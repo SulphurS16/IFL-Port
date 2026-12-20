@@ -107,17 +107,17 @@ for_game! {
     pub fn pthread_mutex_unlock(m: *const AtomicPtr<Mutex>) -> i32 {
         if mutex(m).lock.unlock() { 0 } else { NOT_PERMITTED }
     }
-    fn scePthreadMutexInit(m: *const AtomicPtr<Mutex>, a: *const u64, _name: *const u8) -> i32 {
+    pub fn scePthreadMutexInit(m: *const AtomicPtr<Mutex>, a: *const u64, _name: *const u8) -> i32 {
         pthread_mutex_init(m, a, std::ptr::null())
     }
-    fn scePthreadMutexLock(m: *const AtomicPtr<Mutex>) -> i32 {
+    pub fn scePthreadMutexLock(m: *const AtomicPtr<Mutex>) -> i32 {
         kernel(pthread_mutex_lock(m))
     }
-    fn scePthreadMutexUnlock(m: *const AtomicPtr<Mutex>) -> i32 {
+    pub fn scePthreadMutexUnlock(m: *const AtomicPtr<Mutex>) -> i32 {
         kernel(pthread_mutex_unlock(m))
     }
 
-    fn scePthreadCondInit(c: *const AtomicPtr<Condition>, _a: usize, _name: *const u8) -> i32 {
+    pub fn scePthreadCondInit(c: *const AtomicPtr<Condition>, _a: usize, _name: *const u8) -> i32 {
         put(c, Condition::new());
         0
     }
@@ -132,7 +132,7 @@ for_game! {
         there(c, Condition::new).signal();
         0
     }
-    fn scePthreadCondWait(c: *const AtomicPtr<Condition>, m: *const AtomicPtr<Mutex>) -> i32 {
+    pub fn scePthreadCondWait(c: *const AtomicPtr<Condition>, m: *const AtomicPtr<Mutex>) -> i32 {
         match there(c, Condition::new).wait(&mutex(m).lock, None) {
             Waited::NotLocked => KERNEL + NOT_PERMITTED,
             _ => 0,

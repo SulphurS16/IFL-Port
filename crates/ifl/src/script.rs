@@ -4,6 +4,9 @@
 //!   wait <seconds>                 press <button>[+<button>...] [<seconds>]     hold <button>...     let <button>...
 //!   left <x> <y>   right <x> <y>   (sticks, -1 to 1, up is 1)                   until <part of a file's name> [<seconds at most>]
 //!   picture <name>                 targets <name> (a picture of every target)    say <text>           end
+//!   stop   go                      (the game stands still between two frames, and goes on)
+//!   trail on   trail off           (as `--trail`: pictures get a list of all their frame's steps)
+//!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
 
 use crate::pads::NOW;
 use crate::{display, files, say};
@@ -39,6 +42,9 @@ enum Step {
     Until(String, f64),
     Picture(String, bool),
     Say(String),
+    Still(bool),
+    Trail(bool),
+    More,
     End,
 }
 fn buttons(text: &str) -> Result<u32, String> {
@@ -63,6 +69,10 @@ fn step(line: &str) -> Result<Step, String> {
         "picture" => Step::Picture(rest(), false),
         "targets" => Step::Picture(rest(), true),
         "say" => Step::Say(rest()),
+        "stop" => Step::Still(true),
+        "go" => Step::Still(false),
+        "trail" => Step::Trail(word(1)? == "on"),
+        "more" => Step::More,
         "end" => Step::End,
         other => return Err(format!("{other} isn't a step")),
     })
@@ -70,12 +80,40 @@ fn step(line: &str) -> Result<Step, String> {
 
 /// Reads the list and begins playing it.
 pub fn start(file: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(file).map_err(|e| format!("the list of steps can't be read: {e}"))?;
-    let lines = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).enumerate().filter(|l| !l.1.is_empty());
-    let steps: Vec<(String, Step)> = lines.map(|(i, l)| Ok((l.to_string(), step(l).map_err(|e| format!("line {}: {e}", i + 1))?))).collect::<Result<_, String>>()?;
+    let steps = read(file, 0)?.1;
     files::SEEN.lock().unwrap().0 = true;
-    std::thread::Builder::new().name("player".into()).spawn(move || steps.into_iter().for_each(|(l, s)| play(&l, s))).map_err(|e| e.to_string())?;
+    let file = file.to_path_buf();
+    let run = move || {
+        let mut more = matches!(steps.last(), Some((_, Step::More)));
+        let mut done = read(&file, 0).map_or(0, |r| r.0);
+        steps.into_iter().for_each(|(l, s)| play(&l, s));
+        while more {
+            match read(&file, done) {
+                Ok((n, steps)) => {
+                    done = n;
+                    for (l, s) in steps {
+                        play(&l, s);
+                        say!("done: {l}");
+                    }
+                }
+                Err(e) => {
+                    say!("done: {e}");
+                    more = false;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    std::thread::Builder::new().name("player".into()).spawn(run).map_err(|e| e.to_string())?;
     Ok(())
+}
+/// The steps behind the first `from` lines, and how many lines there are. (A line counts once its end is written.)
+fn read(file: &Path, from: usize) -> Result<(usize, Vec<(String, Step)>), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("the list of steps can't be read: {e}"))?;
+    let all: Vec<&str> = text[..text.rfind('\n').map_or(0, |i| i + 1)].lines().collect();
+    let lines = all.iter().enumerate().skip(from).map(|(i, l)| (i, l.split('#').next().unwrap_or("").trim())).filter(|l| !l.1.is_empty());
+    let steps = lines.map(|(i, l)| Ok((l.to_string(), step(l).map_err(|e| format!("line {}: {e}", i + 1))?))).collect::<Result<_, String>>()?;
+    Ok((all.len(), steps))
 }
 fn play(line: &str, s: Step) {
     let sleep = |n: f64| std::thread::sleep(Duration::from_secs_f64(n.max(0.0)));
@@ -113,6 +151,9 @@ fn play(line: &str, s: Step) {
         }
         Step::Picture(name, all) => display::WANTED.lock().unwrap().push((name, all)),
         Step::Say(text) => say!("{text}"),
+        Step::Still(on) => display::STILL.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Trail(on) => drop(draw::card().map(|k| k.trail.store(on, std::sync::atomic::Ordering::Relaxed))),
+        Step::More => {}
         Step::End => {
             sleep(1.0);
             say!("the steps are over");

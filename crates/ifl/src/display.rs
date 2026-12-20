@@ -107,6 +107,8 @@ fn alone(l: &mut List) {
 }
 /// Frames pictures are made of (`--pictures`), and whether of every target.
 pub static PICTURES: Mutex<(Vec<u64>, bool)> = Mutex::new((Vec::new(), false));
+/// For tests: the game stands still between two frames.
+pub static STILL: AtomicBool = AtomicBool::new(false);
 /// Pictures of the next frame: the name, whether of every target.
 pub static WANTED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 fn frame_end(number: u64, shown: &Targets) -> draw::Frame {
@@ -388,6 +390,9 @@ fn clean(c: usize) {
 
 /// The end of a frame: says now and then how it goes, and waits where there is a limit.
 fn pace(_d: usize) {
+    while STILL.load(Relaxed) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     struct Pace {
         next: Instant,
         since: Instant,

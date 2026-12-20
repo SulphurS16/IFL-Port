@@ -262,6 +262,10 @@ impl Card {
             self.space.forget(from, to);
         }
     }
+    /// Textures that lie there have other pixels now, all of them (a movie's next picture): they stay what they are.
+    pub fn new_pixels(&self, from: usize, to: usize) {
+        self.images.over(from, to).into_iter().for_each(|x| self.images.renew(x, &self.work));
+    }
     /// The processor wrote there.
     pub fn wrote(&self, from: usize, to: usize) {
         if self.space.own(from) {

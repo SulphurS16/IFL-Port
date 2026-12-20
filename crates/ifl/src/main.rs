@@ -2,11 +2,11 @@
 //!
 //!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
-//!       [--play <list of steps>] [--skip <program>,...] [--tell-things]
+//!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies]
 //!
 //! The second line is for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
 //! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`);
-//! programs on the card left out; what the engine draws and leaves out in pictured frames.
+//! programs on the card left out; what the engine draws and leaves out in pictured frames; movies that end at once.
 //!
 //! Codes it ends with: 0 as wished, 1 the game ended by itself with an error, 2 it can't start (a message says why), 3 a fault
 //! (the log says where).
@@ -70,6 +70,7 @@ fn wishes() -> Result<Wishes, String> {
             "--no-card" => w.no_card = true,
             "--check-card" => w.check_card = true,
             "--trail" => w.trail = true,
+            "--no-movies" => movies::NONE.store(true, std::sync::atomic::Ordering::Relaxed),
             "--tell-things" => look::ON.store(true, std::sync::atomic::Ordering::Relaxed),
             "--check-memory" => w.check_memory = true,
             "--skip" => w.skip = value()?.split(',').map(str::to_string).collect(),

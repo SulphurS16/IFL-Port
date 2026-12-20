@@ -149,6 +149,7 @@ dependencies = [
  "host",
  "miniz_oxide",
  "sys",
+ "video",
 ]
 
 [[package]]

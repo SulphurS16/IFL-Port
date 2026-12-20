@@ -49,6 +49,13 @@ pub struct Counts {
     pub making: u32,
 }
 
+/// A stretch of the card's memory a step touches; two loose ones may overlap (a program's own atomic counting).
+#[derive(Clone, Copy)]
+struct Stretch {
+    from: u64,
+    to: u64,
+    loose: bool,
+}
 pub struct Player {
     k: &'static Card,
     c: Commands,
@@ -59,7 +66,8 @@ pub struct Player {
     depth: Option<&'static Target>,
     area: (u32, u32, u32),
     told: Told,
-    touched: Vec<BufferUse>,
+    read: Vec<Stretch>,
+    written: Vec<Stretch>,
     /// Draws of the pass wrote memory or images.
     wrote: bool,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
@@ -91,7 +99,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32) -> Result<Player, String> {
         let c = k.g.commands()?;
-        Ok(Player { k, c, phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), touched: Vec::new(), wrote: false, changed: Vec::new(), late: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new() })
+        Ok(Player { k, c, phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), late: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -128,7 +136,8 @@ impl Player {
     fn wait(&mut self, from: Access, to: Access) {
         self.c.buffers(from, to);
         self.now += 1;
-        self.touched.clear();
+        self.read.clear();
+        self.written.clear();
         self.counts.waits += 1;
     }
     fn end_pass(&mut self) {
@@ -196,11 +205,25 @@ impl Player {
             self.outside();
             self.phase = Phase::Compute;
         }
-        let meets = |a: &BufferUse, b: &BufferUse| a.from < b.to && b.from < a.to && (a.writes || b.writes) && !(a.loose && b.loose);
-        if l.iter().any(|a| self.touched.iter().any(|b| meets(a, b))) {
+        if l.iter().any(|a| self.met(Stretch { from: a.from, to: a.to, loose: a.loose }, a.writes)) {
             self.wait(Access::Compute, Access::Compute);
         }
-        self.touched.extend_from_slice(l);
+        for a in l {
+            if a.writes { &mut self.written } else { &mut self.read }.push(Stretch { from: a.from, to: a.to, loose: a.loose });
+        }
+    }
+    /// Whether a step since the last wait wrote what is to be touched now, or read what is to be written.
+    fn met(&self, a: Stretch, writes: bool) -> bool {
+        let meets = |b: &Stretch| a.from < b.to && b.from < a.to && !(a.loose && b.loose);
+        self.written.iter().any(meets) || writes && self.read.iter().any(meets)
+    }
+    /// The same for a program's constants, which it only reads.
+    fn step_constants(&mut self, l: &[Uniform]) {
+        let of = |u: &Uniform| Stretch { from: u.piece.buffer.address + u.at, to: u.piece.buffer.address + u.at + u.size, loose: false };
+        if !self.written.is_empty() && l.iter().any(|u| self.met(of(u), false)) {
+            self.wait(Access::Compute, Access::Compute);
+        }
+        self.read.extend(l.iter().map(of));
     }
     fn copy(&mut self, to: Place, from: Place, size: u32) {
         let k = self.k;
@@ -260,6 +283,7 @@ impl Player {
         if images.iter().any(|i| self.fresh(i.held) || i.writes && self.seen(i.held)) {
             self.wait(Access::Compute, Access::Compute);
         }
+        self.step_constants(&m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize]);
         self.step(&m.buffers[s.buffers.0 as usize..s.buffers.1 as usize]);
         if let Groups::Indirect(p, at) = r.groups {
             let a = p.buffer.address + at;
