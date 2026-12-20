@@ -1,0 +1,9 @@
+[package]
+name = "gnm"
+version = "0.1.0"
+description = "The PS4's graphics library answered natively: formats, descriptions, layouts"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

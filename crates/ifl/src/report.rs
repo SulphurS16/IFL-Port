@@ -21,14 +21,15 @@ pub fn place(a: u64) -> String {
     }
     format!("{a:#x}")
 }
-/// The calls a stack holds, innermost first: words that point behind a call in the game's code. (Some may be left from earlier.)
+/// The calls the calling thread's stack holds from `sp` on, innermost first: words that point behind a call in the game's code. (Some may be left from earlier.)
 pub fn callers(sp: u64, most: usize) -> Vec<u64> {
     let Some(base) = (host::base() != 0).then(|| host::base() as u64) else { return Vec::new() };
     let code = host::program().code;
     let mut l = Vec::new();
-    for i in 0..1500u64 {
-        // SAFETY: a running thread's stack goes on above its pointer: the thread's first function has our own above it.
-        let v = unsafe { (((sp & !7) + i * 8) as *const u64).read_volatile() };
+    let (first, end) = (sp & !7, sys::thread::stack_end() as u64);
+    for i in 0..(end.saturating_sub(first) / 8).min(1500) {
+        // SAFETY: the calling thread's stack, up to its end.
+        let v = unsafe { ((first + i * 8) as *const u64).read_volatile() };
         if v > base + 8 && v < base + code.1 as u64 {
             // SAFETY: the game's code.
             let b = unsafe { std::slice::from_raw_parts((v - 7) as *const u8, 7) };

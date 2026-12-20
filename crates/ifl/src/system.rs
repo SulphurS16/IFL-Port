@@ -66,6 +66,16 @@ for_game! {
     fn nothing_to_do() -> i32 {
         0
     }
+    /// Whether the player has something that is sold apart. The game itself: yes, it is their copy. Anything else: not known here, so no.
+    fn sceAppContentGetAddcontInfo(_shop: u32, label: *const u8, to: *mut [u32; 6]) -> i32 {
+        let label = unsafe { clib::string(label) };
+        if label != "UNLOCKAPPLICATIO" {
+            say!("the game asks for an extra: {label}");
+            return 0x80D9_0005u32 as i32;
+        }
+        unsafe { *to = [0; 6] };
+        0
+    }
 
     // The engine's clock for files counts in a unit of the system's: billionths of a second here.
     fn file_time() -> i64 {
@@ -140,7 +150,7 @@ ours! {
 }
 system! {
     sceSystemServiceParamGetInt, sceSystemServiceParamGetString, sceUserServiceGetInitialUser, sceUserServiceGetLoginUserIdList,
-    sceUserServiceGetEvent, sceSystemServiceGetStatus, sceSystemServiceGetDisplaySafeAreaInfo,
+    sceUserServiceGetEvent, sceSystemServiceGetStatus, sceSystemServiceGetDisplaySafeAreaInfo, sceAppContentGetAddcontInfo,
     sceUserServiceInitialize = nothing_to_do as *const () as usize,
     sceUserServiceTerminate = nothing_to_do as *const () as usize,
     sceCommonDialogInitialize = nothing_to_do as *const () as usize,

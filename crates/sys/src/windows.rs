@@ -87,6 +87,13 @@ pub fn set_rank(rank: Rank) {
     unsafe { SetThreadPriority(GetCurrentThread(), p) };
 }
 
+pub fn stack_end() -> usize {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: two places of ours.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    high
+}
+
 /// One of the 64 slots that lie in the thread's own block, where `gs` points.
 fn slot() -> u32 {
     static SLOT: OnceLock<u32> = OnceLock::new();

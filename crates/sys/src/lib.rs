@@ -88,6 +88,11 @@ pub mod thread {
         own::set_rank(rank)
     }
 
+    /// Where the calling thread's stack ends (above what is in use).
+    pub fn stack_end() -> usize {
+        own::stack_end()
+    }
+
     /// The calling thread's word: a game's code reads it with one instruction, `mov <register>, gs:[word_place()]`, where its own
     /// system has the thread's data. None: this processor has no such way (Apple's).
     pub fn word_place() -> Option<u32> {

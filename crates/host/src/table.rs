@@ -3,6 +3,7 @@
 use std::sync::atomic::AtomicUsize;
 
 /// One of the program's functions and ours.
+#[derive(Clone, Copy)]
 pub struct Replace {
     /// Offset in the program.
     pub at: u32,

@@ -1,6 +1,6 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
-//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>]
+//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--tell-files]
 //!
 //! Codes it ends with: 0 as wished, 1 the game ended by itself with an error, 2 it can't start (a message says why), 3 a fault
 //! (the log says where).
@@ -8,13 +8,21 @@
 // (What the program asks its system for has the system's names.)
 #![allow(non_snake_case)]
 
+mod audio;
+mod compute;
+mod display;
 mod files;
+mod graphics;
 mod log;
 mod memory;
+mod movies;
+mod pads;
 mod places;
 mod psarc;
 mod report;
+mod saves;
 mod system;
+mod targets;
 mod threads;
 
 use std::path::PathBuf;
@@ -44,6 +52,7 @@ fn wishes() -> Result<Wishes, String> {
             "--game" => w.game = Some(value()?.into()),
             "--own" => w.own = Some(value()?.into()),
             "--console" => w.console = true,
+            "--tell-files" => files::TELL.store(true, std::sync::atomic::Ordering::Relaxed),
             "--seconds" => w.seconds = Some(value()?.parse().map_err(|_| "--seconds needs a number")?),
             _ => return Err(format!("{k} means nothing here")),
         }
@@ -88,8 +97,8 @@ fn main() {
     places::set(places::Places { game, own });
 
     let t = Instant::now();
-    let imports = [clib::imports(), files::imports(), memory::imports(), system::imports()].concat();
-    let table: Vec<_> = [files::table(), memory::table(), system::table(), threads::table()].into_iter().flatten().collect();
+    let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
+    let table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), saves::table(), system::table(), targets::table(), threads::table()].concat();
     let p = host::load(program, &PROGRAM, &PLACES, &imports, &table, missing).unwrap_or_else(|e| cant_start(&e.to_string()));
     say!("the program lies at {:#x}; {} functions of ours in it, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
 

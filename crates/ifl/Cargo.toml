@@ -7,7 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+atrac9 = { path = "../atrac9" }
 clib = { path = "../clib" }
+gnm = { path = "../gnm" }
 host = { path = "../host" }
 sys = { path = "../sys" }
 miniz_oxide = "0.8"

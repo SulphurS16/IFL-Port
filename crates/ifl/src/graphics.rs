@@ -1,0 +1,548 @@
+//! The game's calls into Sony's graphics library, answered by `gnm`: descriptions, words of state, what lies in which slot, draws,
+//! marks and waits. None of the library's own functions run. The engine's contexts keep their place in its memory; what is recorded
+//! lies in a context of ours each of them points to.
+
+use gnm::record::{Place, Shape};
+use gnm::words::{Color, Depth, TextureWish};
+use gnm::{Arena, Buffer, Context, Format, Stage, Texture, layout};
+use host::{for_game, ours};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use sys::{Access, memory};
+
+/// What the frames bring along.
+pub static FRAMES: Arena = Arena::new(more);
+/// (At addresses the card's descriptions can hold.)
+fn more(size: usize) -> Option<usize> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0x28_0000_0000);
+    let size = memory::pages(size);
+    loop {
+        let at = NEXT.fetch_add(size, Relaxed);
+        if at >= 0x30_0000_0000 {
+            return None;
+        }
+        if memory::take(at, size) == Some(at) {
+            return memory::fill(at, size, Access::Write).then_some(at);
+        }
+    }
+}
+
+/// The library's command buffer, inside the engine's context. Ours hangs where the library kept how much it had handed over.
+const OURS: usize = 0x30;
+/// From a context's table of slots back to its command buffer.
+const SLOTS: usize = 0x120;
+
+/// Our context behind one of the game's, by its command buffer.
+#[inline]
+pub fn of(commands: usize) -> &'static mut Context {
+    let p = (commands + OURS) as *mut *mut Context;
+    // SAFETY: the engine clears the memory of a context before it uses one; a context is used by one thread at a time.
+    unsafe {
+        if (*p).is_null() {
+            *p = Box::into_raw(Box::new(Context::new(&FRAMES)));
+        }
+        &mut **p
+    }
+}
+fn slots(table: usize, stage: u32) -> &'static mut gnm::record::Slots {
+    let c = of(table - SLOTS);
+    c.stage(Stage::of(stage).unwrap_or_else(|| crate::end(Err(&format!("it uses a program of kind {stage}")))))
+}
+/// A stage's program. The engine looks itself where the library keeps which one it is.
+pub fn use_program(table: usize, stage: u32, p: usize) {
+    const KEPT: usize = 0xc0a0;
+    // SAFETY: the library's own part of the context, which only we fill.
+    unsafe { *((table + KEPT + stage as usize * 8) as *mut usize) = p };
+    slots(table, stage).program = p;
+}
+/// Puts `n` descriptions into slots from `first` on; what is beyond the last slot is said.
+fn put<T: Copy, const N: usize>(into: &mut [T; N], first: u32, n: u32, from: *const T) {
+    for i in 0..n as usize {
+        match into.get_mut(first as usize + i) {
+            // SAFETY: the game's list of as many descriptions.
+            Some(s) => *s = unsafe { from.add(i).read_unaligned() },
+            None => return crate::say!("a slot that isn't there: {}", first as usize + i),
+        }
+    }
+}
+/// Buffers share their slots with textures, which are twice as long.
+fn put_buffers<const N: usize>(into: &mut [[u32; 8]; N], first: u32, n: u32, from: *const [u32; 4]) {
+    for i in 0..n as usize {
+        match into.get_mut(first as usize + i) {
+            Some(s) => {
+                // SAFETY: as above.
+                s[..4].copy_from_slice(&unsafe { from.add(i).read_unaligned() });
+                s[4..].fill(0);
+            }
+            None => return crate::say!("a slot that isn't there: {}", first as usize + i),
+        }
+    }
+}
+/// Changes some bits of a word.
+#[inline]
+fn bits(w: *mut u32, which: u32, to: u32) {
+    // SAFETY: one of the game's words of state.
+    unsafe { *w = *w & !which | to & which }
+}
+
+// Words of state, as the library makes them.
+for_game! {
+    fn zero(w: *mut u32) {
+        bits(w, !0, 0)
+    }
+    fn raster_new(w: *mut u32) {
+        bits(w, !0, 0x240)
+    }
+    fn view_new(w: *mut u32) {
+        bits(w, !0, 0x43F)
+    }
+    fn bit0(w: *mut u32, on: u32) { bits(w, 1, on & 1) }
+    fn bit1(w: *mut u32, on: u32) { bits(w, 1 << 1, (on & 1) << 1) }
+    fn bit2(w: *mut u32, on: u32) { bits(w, 1 << 2, (on & 1) << 2) }
+    fn bit3(w: *mut u32, on: u32) { bits(w, 1 << 3, (on & 1) << 3) }
+    fn bit5(w: *mut u32, on: u32) { bits(w, 1 << 5, (on & 1) << 5) }
+    fn bit6(w: *mut u32, on: u32) { bits(w, 1 << 6, (on & 1) << 6) }
+    fn bit17(w: *mut u32, on: u32) { bits(w, 1 << 17, (on & 1) << 17) }
+    fn bit19(w: *mut u32, on: u32) { bits(w, 1 << 19, (on & 1) << 19) }
+    fn bit24(w: *mut u32, on: u32) { bits(w, 1 << 24, (on & 1) << 24) }
+    fn bit29(w: *mut u32, on: u32) { bits(w, 1 << 29, (on & 1) << 29) }
+    fn bit30(w: *mut u32, on: u32) { bits(w, 1 << 30, (on & 1) << 30) }
+    fn depth_writes_and_test(w: *mut u32, writes: u32, how: u32) { bits(w, 0x74, how << 4 & 0x70 | (writes & 1) << 2) }
+    fn stencil_test(w: *mut u32, how: u32) { bits(w, 7 << 8, how << 8) }
+    fn stencil_ops(w: *mut u32, fails: u32, passes: u32, hidden: u32) { bits(w, 0xFFF, fails & 15 | (passes & 15) << 4 | (hidden & 15) << 8) }
+    fn cull(w: *mut u32, which: u32) { bits(w, 3, which) }
+    fn bias_on(w: *mut u32, front: u32, back: u32) { bits(w, 3 << 11, (front & 1) << 11 | (back & 1) << 12) }
+    fn blend_color_part(w: *mut u32, source: u32, how: u32, target: u32) { bits(w, 0x1FFF, source & 31 | (how & 7) << 5 | (target & 31) << 8) }
+    fn blend_alpha_part(w: *mut u32, source: u32, how: u32, target: u32) { bits(w, 0x1FFF << 16, (source & 31) << 16 | (how & 7) << 21 | (target & 31) << 24) }
+    fn clip_depth(w: *mut u32, near: u32, far: u32) { bits(w, 3 << 26, (near & 1) << 26 | (far & 1) << 27) }
+    fn clip_planes(w: *mut u32, which: u32) { bits(w, 0x3F, which) }
+    fn clip_mode(w: *mut u32, m: u32) { bits(w, 3 << 14, (m & 3) << 14) }
+}
+
+// Descriptions.
+for_game! {
+    fn format(data: u32, number: u32, x: u32, y: u32, z: u32, w: u32) -> Format {
+        Format::new(data, number, [x, y, z, w])
+    }
+    fn format_bits(f: *const Format) -> u32 {
+        unsafe { (*f).bits() }
+    }
+    fn format_bytes(f: *const Format) -> u32 {
+        unsafe { (*f).bits() >> 3 }
+    }
+    fn format_is_block(f: *const Format) -> bool {
+        unsafe { (*f).is_block() }
+    }
+    fn format_channel(f: *const Format, i: u32) -> u32 {
+        unsafe { (*f).channel(i) }
+    }
+    fn format_plain(data: u64, number: u32) -> Format {
+        Format::plain(data as u32, number)
+    }
+    fn format_of_depth(kind: u32) -> Format {
+        Format::of_depth(kind)
+    }
+    fn buffer_of_pieces(b: *mut Buffer, at: u64, size: u32, count: u32) {
+        unsafe { b.write_unaligned(Buffer::pieces(at, size, count)) }
+    }
+    fn buffer_of_constants(b: *mut Buffer, at: u64, size: u32) {
+        unsafe { b.write_unaligned(Buffer::constants(at, size)) }
+    }
+    fn buffer_of_bytes(b: *mut Buffer, at: u64, size: u32) {
+        unsafe { b.write_unaligned(Buffer::bytes(at, size)) }
+    }
+    fn buffer_memory(b: *mut Buffer, m: u32) {
+        unsafe { (*b).set_memory(m) }
+    }
+    fn buffer_format(b: *mut Buffer, f: Format) {
+        unsafe { (*b).set_format(f) }
+    }
+    fn buffer_format_of(b: *const Buffer) -> Format {
+        unsafe { (*b).format() }
+    }
+    fn texture_wish(w: *mut TextureWish) {
+        unsafe { w.write_unaligned(TextureWish::default()) }
+    }
+    fn texture_new(t: *mut Texture, w: *const TextureWish) -> i32 {
+        let w = unsafe { w.read_unaligned() };
+        match Texture::new(&w) {
+            Some(n) => {
+                unsafe { t.write_unaligned(n) };
+                0
+            }
+            None => {
+                crate::say!("a texture that can't be: {w:?}");
+                0x8EEE_00FFu32 as i32
+            }
+        }
+    }
+    /// The size below, the alignment above.
+    fn texture_size(t: *const Texture) -> u64 {
+        layout::size(unsafe { &*t }).map_or(0, |(n, a)| (a as u64) << 32 | if n >> 32 == 0 { n } else { 0 })
+    }
+    fn texture_format(t: *const Texture) -> Format {
+        unsafe { (*t).format() }
+    }
+    fn texture_address(t: *const Texture) -> u32 {
+        unsafe { (*t).address() }
+    }
+    fn texture_put(t: *mut Texture, a: u32) {
+        unsafe { (*t).set_address(a) }
+    }
+    fn texture_levels(t: *mut Texture, first: u32, last: u32) {
+        unsafe { (*t).set_levels(first, last) }
+    }
+    fn texture_memory(t: *mut Texture, m: u32) {
+        unsafe { (*t).set_memory(m) }
+    }
+    fn texture_place(at: *mut u64, size: *mut u64, t: *const Texture, level: u32, slice: u32) -> i32 {
+        let Some((a, n)) = layout::place(unsafe { &*t }, level, slice) else { return 0x80D3_0000u32 as i32 };
+        unsafe {
+            if !at.is_null() {
+                at.write(a);
+            }
+            if !size.is_null() {
+                size.write(n);
+            }
+        }
+        0
+    }
+    /// What a level of a texture takes. The wish: mode, -, width, height, depth, samples, the first level's pitch, level, slice, flags
+    /// (volume 0x20, powers of two 0x1000), bits of a texel, whether they lie in blocks.
+    fn level_size(out: *mut [u32; 14], wish: *const [u32; 12]) -> i32 {
+        let w = unsafe { wish.read_unaligned() };
+        let data = match (w[11] & 0xFF != 0, w[10]) {
+            (true, 4) => 35,
+            (true, 8) => 37,
+            (false, 8) => 1,
+            (false, 16) => 2,
+            (false, 32) => 4,
+            (false, 64) => 11,
+            (false, 96) => 13,
+            (false, 128) => 14,
+            _ => 0,
+        };
+        let asked = layout::Wish { mode: w[0], width: w[2], height: w[3], depth: w[4], samples: w[5], base_pitch: w[6], mip: w[7], format: Format(data), volume: w[9] & 0x20 != 0, whole: w[9] & 0x1000 != 0 };
+        let Some(l) = layout::surface(&asked) else {
+            crate::say!("a surface that can't be: {w:x?}");
+            return 0x80D3_0000u32 as i32;
+        };
+        unsafe { out.write_unaligned([l.pitch, l.height, l.depth, 0, l.slice as u32, (l.slice >> 32) as u32, array(l.mode), l.align, 8, 8, 1, w[10], 0, l.mode]) };
+        0
+    }
+    fn array_of_mode(out: *mut u32, mode: u32) -> i32 {
+        unsafe { out.write(array(mode)) };
+        0
+    }
+    /// The flags for a kind of surface, for `level_size`.
+    fn level_flags(_larger: u32, flags: *mut u32, kind: u32, whole: u32) -> i32 {
+        let whole = (whole == 1) as u32 * 0x1000;
+        let f = match kind {
+            1 | 2 => 0,
+            4 => 2,
+            5 => 4,
+            6 => 0x40,
+            7 | 10 => whole,
+            8 | 11 => 0x20 | whole,
+            9 | 12 => 0x10 | whole,
+            _ => return 0x80D3_0000u32 as i32,
+        };
+        unsafe { flags.write_unaligned(f) };
+        0
+    }
+
+    fn color_address(c: *const Color) -> u32 {
+        unsafe { (*c).address() }
+    }
+    fn color_put(c: *mut Color, a: u32) {
+        unsafe { (*c).0[0] = a }
+    }
+    fn color_format(c: *const Color) -> Format {
+        unsafe { (*c).format() }
+    }
+    /// (The console's compressed forms of a target: ours have none.)
+    fn no_color_mask(_c: *const Color) -> u32 {
+        0
+    }
+    fn no_color_mask_put(_c: *mut Color, _a: u32) {}
+    fn no_depth_tiles(_d: *const Depth) -> u64 {
+        0
+    }
+    fn depth_address(d: *const Depth) -> u32 {
+        unsafe { (*d).address() }
+    }
+    fn stencil_address(d: *const Depth) -> u32 {
+        unsafe { (*d).stencil_address() }
+    }
+    fn stencil_size(d: *const Depth) -> u32 {
+        let d = unsafe { &*d };
+        if d.has_stencil() { (d.0[7] + 1) * 64 } else { 0 }
+    }
+    /// Whether this is the larger PS4.
+    fn no_larger_model() -> u32 {
+        0
+    }
+    /// Steps of the card's time in a second.
+    fn card_time_steps() -> u64 {
+        TIME_STEPS
+    }
+}
+/// How the library counts the ways a surface lies in memory.
+fn array(mode: u32) -> u32 {
+    match mode {
+        31 => 0,
+        layout::ROWS => 1,
+        5 | 9 | 13 => 2,
+        _ => 4,
+    }
+}
+pub const TIME_STEPS: u64 = 800_000_000;
+
+// What a context is told. `c`: its command buffer.
+for_game! {
+    fn depth_control(c: usize, w: u32) { of(c).state.depth_control = w & 0xC070_07FF }
+    fn raster(c: usize, w: u32) { of(c).state.raster = w & 0x39_3FFF }
+    fn target_mask(c: usize, w: u32) { of(c).state.mask = w }
+    fn stencil_refs(c: usize, w: u32) { of(c).state.stencil_refs = [w; 2] }
+    fn stencil_control(c: usize, w: u32) { of(c).state.stencil_ops = w & 0xFF_FFFF }
+    fn clip(c: usize, w: u32) { of(c).state.clip = w & 0xF7F_E03F }
+    fn render_control(c: usize, w: u32) { of(c).state.render_control = w & 0x1FFF }
+    fn blend(c: usize, target: u32, w: u32) { of(c).state.blend[target as usize & 7] = w & 0xFFFF_1FFF }
+    fn blend_color(r: f32, g: f32, b: f32, a: f32, c: usize) { of(c).state.blend_color = [r, g, b, a] }
+    fn color_control(c: usize, mode: u32, how: u32) { of(c).state.color_control = (mode & 7) << 4 | (how & 0xFF) << 16 }
+    fn primitive(c: usize, kind: u32) { of(c).state.primitive = kind & 0x3F }
+    fn instances(c: usize, n: u32) { of(c).state.instances = n }
+    fn instance_steps(c: usize, a: u32, b: u32) { of(c).state.steps = [a, b] }
+    fn index_size(c: usize, wide: u32, _policy: u32) { of(c).state.wide_indices = wide & 1 != 0 }
+    fn index_base(c: usize, at: usize) { of(c).state.indices = at & !1 }
+    fn index_count(c: usize, n: u32) { of(c).state.index_count = n }
+    fn depth_bounds(least: f32, most: f32, c: usize) { of(c).state.depth_bounds = [least, most] }
+    fn depth_clear(to: f32, c: usize) { of(c).state.depth_clear = to }
+    fn stencil_clear(c: usize, to: u32) { of(c).state.stencil_clear = to & 0xFF }
+    fn bias_front(slope: f32, constant: f32, c: usize) { of(c).state.bias[0] = [slope, constant] }
+    fn bias_back(slope: f32, constant: f32, c: usize) { of(c).state.bias[1] = [slope, constant] }
+    fn plane(x: f32, y: f32, z: f32, w: f32, c: usize, i: u32) {
+        if let Some(p) = of(c).state.planes.get_mut(i as usize) {
+            *p = [x, y, z, w];
+        }
+    }
+    fn view(scale: f32, offset: f32, c: usize, left: i32, top: i32, right: i32, bottom: i32) {
+        let s = &mut of(c).state;
+        s.view = [left, top, right, bottom];
+        s.view_depth = [scale, offset];
+    }
+    fn scissor(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state.scissor = [left, top, right, bottom] }
+    fn scissor2(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state.scissor2 = [left, top, right, bottom] }
+    fn color(c: usize, slot: u32, t: *const Color) { of(c).state.colors[slot as usize & 7] = (!t.is_null()).then(|| unsafe { t.read_unaligned() }) }
+    fn depth(c: usize, t: *const Depth) {
+        of(c).state.depth = (!t.is_null()).then(|| unsafe { t.read_unaligned() }).filter(|d| d.address() | d.stencil_address() != 0)
+    }
+    /// What the console's card needs to be told and ours doesn't: caches, how it splits its work, tiles of its own compression.
+    fn nothing() {}
+
+    fn vertex_program(t: usize, p: usize, _kind: u32, fetch: usize, _places: usize) {
+        use_program(t, 2, p);
+        slots(t, 2).fetch = fetch;
+    }
+    fn pixel_program(t: usize, p: usize, _places: usize) { use_program(t, 1, p) }
+    fn compute_program(t: usize, p: usize, _places: usize) { use_program(t, 0, p) }
+    fn put_constants(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { put(&mut slots(t, stage).constants, first, n, d) }
+    fn put_vertices(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { put(&mut slots(t, stage).vertices, first, n, d) }
+    fn put_buffers_to_read(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { put_buffers(&mut slots(t, stage).read, first, n, d) }
+    fn put_buffers_to_write(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { put_buffers(&mut slots(t, stage).written, first, n, d) }
+    fn put_textures_to_read(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 8]) { put(&mut slots(t, stage).read, first, n, d) }
+    fn put_textures_to_write(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 8]) { put(&mut slots(t, stage).written, first, n, d) }
+    fn put_samplers(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { put(&mut slots(t, stage).samplers, first, n, d) }
+    fn put_counters(t: usize, stage: u32, first: u32, size: u32) { slots(t, stage).counters = first << 16 | size }
+
+    fn draw(c: usize, count: u32, _kind: u32) { of(c).draw(Shape::Count(count)) }
+    fn draw_indexed(c: usize, count: u32, at: usize, _kind: u32) { of(c).draw(Shape::Indices { count, at }) }
+    fn draw_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, false) }
+    fn draw_indexed_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, true) }
+    fn arguments(c: usize, compute: u32, at: usize) { of(c).state.arguments[compute as usize & 1] = at & !7 }
+    fn run(c: usize, x: u32, y: u32, z: u32) { of(c).run([x, y, z]) }
+
+    fn frame_memory(c: usize, size: u32, align: u32) -> *mut u8 { of(c).memory(size as usize, 1 << (align & 31)) }
+
+    fn mark(c: usize, _event: u32, _caches: u32, at: usize, what: u32, value: u64) { of(c).mark(at, what, value) }
+    fn mark_after_programs(c: usize, _event: u32, at: usize, value: u32) { of(c).mark(at, 1, value as u64) }
+    fn wait(c: usize, at: usize, mask: u32, how: u32, value: u32) { of(c).wait(at & !3, mask, how & 7, value) }
+    fn seen(c: usize, end: u32, at: usize) { of(c).ops.push(gnm::record::Op::Seen { at, end: end != 0 }) }
+
+    fn copy(c: usize, to: usize, from: usize, size: u32) { of(c).copy(Place::Memory(to), Place::Memory(from), size) }
+    fn fill_counters(c: usize, base: u32, first: u32, n: u32, value: u32) { of(c).fill(Place::Counters(base + first * 4), value, n * 4) }
+    fn read_counters(c: usize, to: usize, base: u32, first: u32, n: u32) { of(c).copy(Place::Memory(to), Place::Counters(base + first * 4), n * 4) }
+}
+
+ours! {
+    // Words of state.
+    depth_word: 0x7177d0, fn(*mut u32), zero;
+    depth_word_writes_and_test: 0x7177e0, fn(*mut u32, u32, u32), depth_writes_and_test;
+    depth_word_stencil: 0x717850, fn(*mut u32, u32), bit0;
+    depth_word_on: 0x717840, fn(*mut u32, u32), bit1;
+    depth_word_bounds: 0x717880, fn(*mut u32, u32), bit3;
+    depth_word_stencil_test: 0x717800, fn(*mut u32, u32), stencil_test;
+    stencil_word: 0x7179b0, fn(*mut u32), zero;
+    stencil_word_ops: 0x7179c0, fn(*mut u32, u32, u32, u32), stencil_ops;
+    blend_word: 0x716fc0, fn(*mut u32), zero;
+    blend_word_on: 0x716fd0, fn(*mut u32, u32), bit30;
+    blend_word_color: 0x716ff0, fn(*mut u32, u32, u32, u32), blend_color_part;
+    blend_word_alpha: 0x717010, fn(*mut u32, u32, u32, u32), blend_alpha_part;
+    blend_word_alpha_apart: 0x717040, fn(*mut u32, u32), bit29;
+    raster_word: 0x7170e0, fn(*mut u32), raster_new;
+    raster_word_cull: 0x7170f0, fn(*mut u32, u32), cull;
+    raster_word_front: 0x717100, fn(*mut u32, u32), bit2;
+    raster_word_bias: 0x717150, fn(*mut u32, u32, u32), bias_on;
+    clip_word: 0x7173e0, fn(*mut u32), zero;
+    clip_word_planes: 0x7173f0, fn(*mut u32, u32), clip_planes;
+    clip_word_mode: 0x717420, fn(*mut u32, u32), clip_mode;
+    clip_word_17: 0x717460, fn(*mut u32, u32), bit17;
+    clip_word_space: 0x717480, fn(*mut u32, u32), bit19;
+    clip_word_24: 0x7174e0, fn(*mut u32, u32), bit24;
+    clip_word_depth: 0x717500, fn(*mut u32, u32, u32), clip_depth;
+    render_word: 0x717260, fn(*mut u32), zero;
+    render_word_clear_depth: 0x717270, fn(*mut u32, u32), bit0;
+    render_word_clear_stencil: 0x717280, fn(*mut u32, u32), bit1;
+    render_word_stencil_plain: 0x7172b0, fn(*mut u32, u32), bit6;
+    render_word_depth_plain: 0x7172c0, fn(*mut u32, u32), bit5;
+    view_word: 0x717600, fn(*mut u32), view_new;
+    identity_word: 0x7185d0, fn(*mut u32), zero;
+    identity_word_on: 0x7185e0, fn(*mut u32, u32), bit0;
+
+    // Descriptions.
+    format: 0x7011d0, fn(u32, u32, u32, u32, u32, u32) -> Format, format;
+    format_plain: 0x7013e0, fn(u64, u32) -> Format, format_plain;
+    format_of_depth: 0x701460, fn(u32) -> Format, format_of_depth;
+    format_bits: 0x701590, fn(*const Format) -> u32, format_bits;
+    format_bytes: 0x701620, fn(*const Format) -> u32, format_bytes;
+    format_channel: 0x701900, fn(*const Format, u32) -> u32, format_channel;
+    format_is_block: 0x701980, fn(*const Format) -> bool, format_is_block;
+    buffer_of_pieces: 0x700000, fn(*mut Buffer, u64, u32, u32), buffer_of_pieces;
+    buffer_of_constants: 0x7000d0, fn(*mut Buffer, u64, u32), buffer_of_constants;
+    buffer_of_bytes: 0x700100, fn(*mut Buffer, u64, u32), buffer_of_bytes;
+    buffer_memory: 0x6ffe60, fn(*mut Buffer, u32), buffer_memory;
+    buffer_format: 0x6ffea0, fn(*mut Buffer, Format), buffer_format;
+    buffer_format_of: 0x700960, fn(*const Buffer) -> Format, buffer_format_of;
+    texture_wish: 0x71b3a0, fn(*mut TextureWish), texture_wish;
+    texture_new: 0x71b3c0, fn(*mut Texture, *const TextureWish) -> i32, texture_new;
+    texture_size: 0x71b940, fn(*const Texture) -> u64, texture_size;
+    texture_format: 0x71bad0, fn(*const Texture) -> Format, texture_format;
+    texture_address: 0x71d180, fn(*const Texture) -> u32, texture_address;
+    texture_put: 0x71c8c0, fn(*mut Texture, u32), texture_put;
+    texture_levels: 0x71b8f0, fn(*mut Texture, u32, u32), texture_levels;
+    texture_memory: 0x71d450, fn(*mut Texture, u32), texture_memory;
+    texture_place: 0x88cb50, fn(*mut u64, *mut u64, *const Texture, u32, u32) -> i32, texture_place;
+    level_size: 0x882910, fn(*mut [u32; 14], *const [u32; 12]) -> i32, level_size;
+    level_flags: 0x881ef0, fn(u32, *mut u32, u32, u32) -> i32, level_flags;
+    array_of_mode: 0x885010, fn(*mut u32, u32) -> i32, array_of_mode;
+    color_address: 0x719990, fn(*const Color) -> u32, color_address;
+    color_put: 0x719860, fn(*mut Color, u32), color_put;
+    color_format: 0x719700, fn(*const Color) -> Format, color_format;
+    color_mask: 0x719cd0, fn(*const Color) -> u32, no_color_mask;
+    color_mask_put: 0x719bd0, fn(*mut Color, u32), no_color_mask_put;
+    depth_address: 0x7031f0, fn(*const Depth) -> u32, depth_address;
+    depth_address_to_write: 0x7034b0, fn(*const Depth) -> u32, depth_address;
+    depth_stencil: 0x703780, fn(*const Depth) -> u32, stencil_address;
+    depth_stencil_to_write: 0x703a80, fn(*const Depth) -> u32, stencil_address;
+    depth_stencil_size: 0x703cf0, fn(*const Depth) -> u32, stencil_size;
+    depth_tiles: 0x7023d0, fn(*const Depth) -> u64, no_depth_tiles;
+    larger_model: 0x71d8f0, fn() -> u32, no_larger_model;
+    card_time_steps: 0x71d940, fn() -> u64, card_time_steps;
+
+    // State.
+    depth_control: 0x704950, fn(usize, u32), depth_control;
+    depth_bounds: 0x704ad0, fn(f32, f32, usize), depth_bounds;
+    depth_clear: 0x704b40, fn(f32, usize), depth_clear;
+    stencil_clear: 0x704ba0, fn(usize, u32), stencil_clear;
+    stencil_refs: 0x704740, fn(usize, u32), stencil_refs;
+    stencil_control: 0x7049b0, fn(usize, u32), stencil_control;
+    render_control: 0x708a00, fn(usize, u32), render_control;
+    raster: 0x708e80, fn(usize, u32), raster;
+    clip: 0x708bb0, fn(usize, u32), clip;
+    plane: 0x708c10, fn(f32, f32, f32, f32, usize, u32), plane;
+    bias_front: 0x7090f0, fn(f32, f32, usize), bias_front;
+    bias_back: 0x709160, fn(f32, f32, usize), bias_back;
+    blend: 0x704640, fn(usize, u32, u32), blend;
+    blend_color: 0x7046b0, fn(f32, f32, f32, f32, usize), blend_color;
+    color_control: 0x7048d0, fn(usize, u32, u32), color_control;
+    target_mask: 0x704580, fn(usize, u32), target_mask;
+    color: 0x3f60, fn(usize, u32, *const Color), color;
+    depth: 0x704e80, fn(usize, *const Depth), depth;
+    view: 0x107e0, fn(f32, f32, usize, i32, i32, i32, i32), view;
+    scissor: 0x7086c0, fn(usize, i32, i32, i32, i32, i32), scissor;
+    scissor2: 0x708770, fn(usize, i32, i32, i32, i32, i32), scissor2;
+    primitive: 0x7054e0, fn(usize, u32), primitive;
+    instances: 0x706e50, fn(usize, u32), instances;
+    instance_steps: 0x7069e0, fn(usize, u32, u32), instance_steps;
+    index_size: 0x706d20, fn(usize, u32, u32), index_size;
+    index_base: 0x706da0, fn(usize, usize), index_base;
+    index_count: 0x706e00, fn(usize, u32), index_count;
+
+    // Programs and slots.
+    vertex_program: 0x15230, fn(usize, usize, u32, usize, usize), vertex_program;
+    pixel_program: 0x15310, fn(usize, usize, usize), pixel_program;
+    compute_program: 0x15400, fn(usize, usize, usize), compute_program;
+    put_constants: 0x15650, fn(usize, u32, u32, u32, *const Buffer), put_constants;
+    put_vertices: 0x15720, fn(usize, u32, u32, u32, *const Buffer), put_vertices;
+    put_buffers_to_read: 0x157f0, fn(usize, u32, u32, u32, *const [u32; 4]), put_buffers_to_read;
+    put_buffers_to_write: 0x158c0, fn(usize, u32, u32, u32, *const [u32; 4]), put_buffers_to_write;
+    put_textures_to_read: 0x15990, fn(usize, u32, u32, u32, *const [u32; 8]), put_textures_to_read;
+    put_textures_to_write: 0x15a60, fn(usize, u32, u32, u32, *const [u32; 8]), put_textures_to_write;
+    put_samplers: 0x15b30, fn(usize, u32, u32, u32, *const [u32; 4]), put_samplers;
+    put_counters: 0x155f0, fn(usize, u32, u32, u32), put_counters;
+
+    // What is to be done.
+    draw: 0x7057e0, fn(usize, u32, u32), draw;
+    draw_indexed: 0x705a00, fn(usize, u32, usize, u32), draw_indexed;
+    draw_indirect: 0x705d20, fn(usize, u32), draw_indirect;
+    draw_indexed_indirect: 0x7060e0, fn(usize, u32), draw_indexed_indirect;
+    arguments: 0x705910, fn(usize, u32, usize), arguments;
+    run: 0x706830, fn(usize, u32, u32, u32), run;
+    frame_memory: 0x707ef0, fn(usize, u32, u32) -> *mut u8, frame_memory;
+    frame_memory_compute: 0x71e9a0, fn(usize, u32, u32) -> *mut u8, frame_memory;
+    mark: 0x709840, fn(usize, u32, u32, usize, u32, u64), mark;
+    mark_compute: 0x71f110, fn(usize, u32, u32, usize, u32, u64), mark;
+    mark_after_programs: 0x70a2c0, fn(usize, u32, usize, u32), mark_after_programs;
+    wait: 0x709aa0, fn(usize, usize, u32, u32, u32), wait;
+    wait_compute: 0x71f760, fn(usize, usize, u32, u32, u32), wait;
+    seen: 0x709540, fn(usize, u32, usize), seen;
+    copy: 0x104e0, fn(usize, usize, usize, u32), copy;
+    copy_compute: 0x10c40, fn(usize, usize, usize, u32), copy;
+    fill_counters: 0x10a50, fn(usize, u32, u32, u32, u32), fill_counters;
+    fill_counters_compute: 0x10da0, fn(usize, u32, u32, u32, u32), fill_counters;
+    read_counters: 0x10af0, fn(usize, usize, u32, u32, u32), read_counters;
+    read_counters_compute: 0x10e40, fn(usize, usize, u32, u32, u32), read_counters;
+
+    // What only the console's card needs.
+    context_new: 0x38e0, fn(), nothing;
+    context_gone: 0x38f0, fn(), nothing;
+    compute_context_new: 0x4210, fn(), nothing;
+    compute_context_gone: 0x4220, fn(), nothing;
+    slots_before_draw: 0x13750, fn(), nothing;
+    slots_before_run: 0x12b40, fn(), nothing;
+    caches: 0x707c20, fn(), nothing;
+    caches_compute: 0x71f8d0, fn(), nothing;
+    caches_and_wait: 0x709eb0, fn(), nothing;
+    event: 0x707bb0, fn(), nothing;
+    until_shown: 0x70a3e0, fn(), nothing;
+    frames_done: 0x71d710, fn(), nothing;
+    counting: 0x708b30, fn(), nothing;
+    bias_kind: 0x709080, fn(), nothing;
+    vertex_rounding: 0x708410, fn(), nothing;
+    line_width: 0x708ee0, fn(), nothing;
+    clip_rectangles: 0x708d60, fn(), nothing;
+    samples_off: 0x7091d0, fn(), nothing;
+    samples_mode: 0x708a60, fn(), nothing;
+    samples_places: 0x7092c0, fn(), nothing;
+    samples_number: 0x709240, fn(), nothing;
+    samples_places_words: 0x717e70, fn(), nothing;
+    samples_depth_word: 0x717a70, fn(*mut u32), zero;
+    samples_depth_word_number: 0x717a90, fn(), nothing;
+    samples_depth: 0x704a10, fn(), nothing;
+    stripes: 0x706bb0, fn(), nothing;
+    stripes_mask: 0x708ad0, fn(), nothing;
+    stages_geometry: 0x707320, fn(), nothing;
+    stages_used: 0x707e40, fn(), nothing;
+    strips: 0x70a880, fn(), nothing;
+    identities: 0x70a820, fn(), nothing;
+    identities_on: 0x70a940, fn(), nothing;
+}

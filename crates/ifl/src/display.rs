@@ -1,0 +1,352 @@
+//! The engine's display: its sizes, the two pictures it shows in turn, the contexts of a frame, and the frame's beginning and end.
+//! All of it is one object of the engine's, whose functions are ours.
+
+use crate::graphics::{FRAMES, TIME_STEPS, of, use_program};
+use crate::targets::{self, Targets};
+use crate::{compute, say};
+use gnm::Buffer;
+use gnm::nobody::Nobody;
+use gnm::record::Op;
+use host::{for_game, ours, theirs};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::time::{Duration, Instant};
+
+/// Where the object keeps what others of the engine look at.
+mod at {
+    pub const OUT: usize = 0;
+    pub const GAMMA: usize = 8;
+    pub const RENDER: usize = 0xc;
+    /// What a frame writes for the card, in three parts of the engine's: which it uses, how far, until where.
+    pub const PARTS: [(usize, usize, bool); 3] = [(0x28, 0x70_0000, true), (0x58, 0xF0_0000, false), (0x88, 0x4_0000, true)];
+    pub const TIMES: usize = 0x118;
+    pub const SAFE_AREA_FIXED: usize = 0x120;
+    pub const IN_FRAME: usize = 0x121;
+    pub const MARK: usize = 0x124;
+    pub const COUNT: usize = 0x128;
+    pub const HANDED_OVER: usize = 0x130;
+    pub const DEPTH: usize = 0x138;
+    /// The two pictures that are shown in turn, and which is drawn.
+    pub const SHOWN: [usize; 2] = [0x8c4, 0x1050];
+    pub const WHICH: usize = 0x17dc;
+    pub const MAIN: usize = 0x17e0;
+    pub const PART_2: usize = 0x1f6c;
+    /// The frame's first and last context, and the one the main thread writes to.
+    pub const FIRST: usize = 0x1f80;
+    pub const LAST: usize = 0xfe10;
+    pub const CURRENT: usize = 0x1dca0;
+    /// Contexts for the jobs, as they ask for them.
+    pub const OTHERS: usize = 0x1dcc0;
+    pub const OTHERS_SIZE: usize = 0xdef0;
+    pub const OTHERS_NUMBER: usize = 0xdf0ee0;
+    pub const OTHERS_USED: usize = 0xdf0ef0;
+    pub const OTHERS_DONE: usize = 0xdf0ef4;
+    pub const LOCK_30: usize = 0xdf0ef8;
+    pub const MOVIES: usize = 0xdf0efc;
+    pub const OPENED: usize = 0xdf0f00;
+    pub const CHANGED: usize = 0xdf0f04;
+    pub const LARGER: usize = 0xdf0f05;
+    pub const HDR: usize = 0xdf0f07;
+    /// The sizes targets can have: now, and at most.
+    pub const SIZES: usize = 0xdf0f14;
+    pub const LARGEST: usize = 0xdf0f7c;
+}
+const OTHERS: usize = 0xfe;
+
+theirs! {
+    context_new: 0x13f200, fn(usize);
+    context_reset: 0x13f6e0, fn(usize);
+    context_begin: 0x13fdf0, fn(usize);
+    state_new: 0x13f180, fn(*mut u32);
+    bind: 0x13ffa0, fn(usize, usize, *const i32);
+    targets_of_kind: 0x3823b0, fn(*mut Targets, i32, i32, *const u32, u32, usize, usize, u32, u32);
+    times_new: 0x1c5d90, fn(usize);
+    times_begin: 0x1c5de0, fn(usize, usize);
+    times_end: 0x1c5e30, fn(usize, usize);
+    light_begin: 0x195f70, fn(usize, u32);
+    light_wait: 0x1960f0, fn(usize);
+    instances_end: 0x1927c0, fn(usize);
+    reflections_begin: 0x6877e0, fn(usize);
+    movies_before_frame: 0x2faee0, fn(usize);
+}
+fn put<T>(at: usize, v: T) {
+    // SAFETY: a field of the engine's object.
+    unsafe { (at as *mut T).write_unaligned(v) }
+}
+fn get<T: Copy>(at: usize) -> T {
+    // SAFETY: as above.
+    unsafe { (at as *const T).read_unaligned() }
+}
+
+/// Frames a second, at most (0: as many as there can be), in thousandths.
+pub static LIMIT: AtomicU32 = AtomicU32::new(60_000);
+static FRAME: AtomicU64 = AtomicU64::new(0);
+pub fn frames() -> u64 {
+    FRAME.load(Relaxed)
+}
+
+/// What does the lists until something draws them.
+static CARD: Mutex<Option<Nobody>> = Mutex::new(None);
+fn card_time() -> u64 {
+    (clib::time::running().as_nanos() as u64).wrapping_mul(TIME_STEPS / 1_000_000) / 1000
+}
+pub fn play(ops: &[Op]) {
+    let mut c = CARD.lock().unwrap();
+    // SAFETY: lists of the game's, with its own places in memory.
+    unsafe { c.get_or_insert_with(|| Nobody::new(card_time)).play(ops) }
+}
+
+/// Where the next part of a frame's memory begins and ends.
+fn turn_parts(d: usize, which: u32) {
+    for (p, size, _) in at::PARTS {
+        let here: usize = get(d + p + (which as usize & 1) * 8);
+        put(d + p + 0x10, here);
+        put(d + p + 0x18, here + size);
+        put(d + p + 0x28, which & 1);
+    }
+}
+fn gamma(d: usize) {
+    put(d + at::GAMMA, if get::<u8>(d + at::HDR) != 0 { 1.0 } else { get::<f32>(host::at(0x1113498)) * 0.916_666_6 });
+}
+
+// SAFETY, for all of these: `d` is the engine's one display, `c` one of its contexts.
+for_game! {
+    /// The sizes everything else goes by.
+    fn open(d: usize) {
+        let (out, render) = ([1920u32, 1080], [1920u32, 1080]);
+        put(d + at::OUT, out);
+        put(d + at::RENDER, render);
+        put(d + at::LARGER, 0u8);
+        let half = |s: [u32; 2], by: u32| [s[0] >> by, s[1] >> by];
+        let quarter = [(render[0] >> 2).max(480), (render[1] >> 2).max(270)];
+        let tiles = half(render, 1).map(|v| v.div_ceil(20));
+        let sizes = [out, render, render, half(render, 1), quarter, half(quarter, 1), half(quarter, 2), half(quarter, 3), half(quarter, 4), tiles, render, render, half(render, 1)];
+        put(d + at::SIZES, sizes);
+        put(d + at::LARGEST, sizes);
+        // How far the HUD stays away from the edges.
+        put(host::at(0x1f272c0), [1920i32, 1080, 16, 16]);
+        put(d + at::SAFE_AREA_FIXED, 0u8);
+    }
+    fn create(d: usize) {
+        put(d + at::OPENED, get::<i32>(d + at::OPENED) + 1);
+        open(d);
+        put(d + at::MARK, compute::new_mark());
+        (context_open(d + at::FIRST, 0), context_open(d + at::LAST, 0));
+        for (p, size, near) in at::PARTS {
+            let here = targets::take(near, 2 * size as u64, 0x2e);
+            put(d + p, [here, here + size]);
+            put(d + p + 0x20, size as u32);
+        }
+        turn_parts(d, 0);
+        const DEPTH: u32 = 0x500_0002;
+        let make = |o: usize, kind: i32, wishes: &[u32], depth: usize| theirs::targets_of_kind()((d + o) as *mut Targets, kind, wishes.len() as i32, wishes.as_ptr(), 0x2f, 0, depth, 1, 1);
+        make(at::DEPTH, 1, &[DEPTH], 0);
+        let depth = unsafe { &*((d + at::DEPTH) as *const Targets) };
+        make(at::MAIN, 1, &[0x1000_0001, DEPTH | 0x10], &raw const depth.all[depth.depth as usize].depth as usize);
+        // (Of the main one only the first three channels are drawn.)
+        put(d + at::MAIN + 0x24, 7u32);
+        at::SHOWN.iter().for_each(|o| make(*o, 0, &[0x2040_0001], 0));
+        for i in 0..OTHERS {
+            let c = d + at::OTHERS + i * at::OTHERS_SIZE;
+            theirs::context_new()(c);
+            clean(c);
+            context_open(c, 0);
+        }
+        put(d + at::OTHERS_NUMBER, OTHERS as u32);
+        theirs::times_new()(d + at::TIMES);
+        let mut b = Buffer::bytes(get(d + at::PARTS[1].0), 0);
+        b.set_memory(0x6f);
+        put(d + at::PART_2, b);
+    }
+    fn gone(_d: usize) {}
+
+    /// A context before its first use.
+    fn context_open(c: usize, _small: usize) {
+        put(c + 0xde60, 0u32);
+        put(c + 0xd070, 0u32);
+        of(c + 8).reset();
+    }
+    /// The library's part of a context as if new: from its table of slots.
+    fn slots_reset(t: usize) {
+        of(t - 0x120).reset();
+    }
+    fn nothing(_c: usize) {}
+    /// A vertex and a pixel program, as the engine's files pair them.
+    fn programs(c: usize, pair: usize) {
+        put(c + 0xde38, pair);
+        let p: usize = get(pair + 0x10);
+        use_program(c + 0x128, 2, get(p + 0x38));
+        of(c + 8).stage(gnm::Stage::Vertex).fetch = get(p + 0x30);
+        use_program(c + 0x128, 1, get(p + 0x40));
+        // What the engine has in its own slots must be told again.
+        for f in [0xd189, 0xd2e9, 0xd389, 0xd459, 0xd7a9, 0xd839, 0xd889, 0xd939, 0xd989, 0xda11] {
+            put(c + f, 1u8);
+        }
+    }
+    /// A job's context goes on with how things stood for another. (On the PS4 only the engine's note of it was copied: the card was
+    /// told at the end of the list before.)
+    fn go_on_as(c: usize, state: *const u32) {
+        own::go_on_as()(c, state);
+        let w: [u32; 8] = get(state as usize);
+        let s = &mut of(c + 8).state;
+        let into = [&mut s.raster, &mut s.clip, &mut s.render_control];
+        into.into_iter().enumerate().filter(|(i, _)| w[6] >> i & 1 != 0).for_each(|(i, s)| *s = w[i]);
+        if w[6] & 0x10 != 0 {
+            s.depth_control = w[4];
+        }
+        if w[6] & 0x20 != 0 {
+            s.stencil_ops = w[5];
+        }
+        s.stencil_refs = [w[7]; 2];
+        let targets: usize = get(state as usize + 32);
+        if targets != 0 {
+            theirs::bind()(c, targets, (state as usize + 40) as *const i32);
+        }
+    }
+
+    fn begin(d: usize, flags: u32) {
+        FRAMES.next();
+        put(d + at::IN_FRAME, 1u8);
+        let (first, last) = (d + at::FIRST, d + at::LAST);
+        theirs::context_reset()(first);
+        theirs::context_reset()(last);
+        theirs::context_begin()(first);
+        theirs::context_begin()(last);
+        theirs::bind()(first, d + at::MAIN, std::ptr::null());
+        theirs::bind()(last, d + at::MAIN, std::ptr::null());
+        put(d + at::CURRENT, first);
+        put(d + at::CHANGED, 0u8);
+        gamma(d);
+        theirs::light_begin()(host::at(0xf2f750), flags);
+        theirs::reflections_begin()(host::at(0x821e910));
+        put(d + at::OTHERS_DONE, 0u32);
+        theirs::times_begin()(d + at::TIMES, first);
+    }
+    fn light_used(o: usize, i: i32) -> bool {
+        !of(o + 0x950 + i as usize * 0xde90 + 8).ops.is_empty()
+    }
+    /// Everything of the frame is written down; `flags` 4: it is to be shown.
+    fn hand_over(d: usize, flags: u32) {
+        let current: usize = get(d + at::CURRENT);
+        theirs::times_end()(d + at::TIMES, current);
+        theirs::bind()(current, 0, std::ptr::null());
+        theirs::light_wait()(host::at(0xf2f750));
+        theirs::instances_end()(host::at(0xf2eaa0));
+        // The engine has pools for what its jobs write for the card; a frame for which one was too small isn't complete.
+        let full = get::<u16>(host::at(0xf75a54)) != 0 || [0x81a44d8, 0x81a44e8].iter().any(|p| get::<[i32; 2]>(host::at(*p)).windows(2).all(|w| w[0] > w[1]));
+        if full {
+            say!("frame {}: one of the engine's pools was too small", frames());
+        }
+        let count = get::<u64>(d + at::COUNT) + 1;
+        put(d + at::COUNT, count);
+        of(current + 8).mark(compute::mark(get(d + at::MARK)), 2, count);
+
+        // The contexts in the order the engine gives them.
+        let light = (0..5).map(|i| host::at(0xf300a0) + i * 0xde90);
+        let mut jobs: Vec<usize> = (0..get::<u32>(d + at::OTHERS_USED) as usize).map(|i| d + at::OTHERS + i * at::OTHERS_SIZE).collect();
+        jobs.sort_by_key(|c| (get::<i32>(c + 0xde90), get::<u32>(c + 0xde94), *c));
+        let all: Vec<usize> = light.chain([d + at::FIRST]).chain(jobs.iter().copied()).chain([d + at::LAST]).collect();
+        theirs::movies_before_frame()(host::at(0x1f60d10));
+        for c in all {
+            let o = of(c + 8);
+            play(&o.ops);
+            o.ops.clear();
+        }
+        put(d + at::HANDED_OVER, count);
+        if flags & 4 != 0 {
+            put(d + at::WHICH, 1 - get::<u32>(d + at::WHICH));
+        }
+        turn_parts(d, get::<u32>(d + at::PARTS[0].0 + 0x28) ^ 1);
+        for c in jobs {
+            theirs::context_reset()(c);
+            clean(c);
+        }
+        put(d + at::OTHERS_USED, 0u32);
+        put(d + at::IN_FRAME, 0u8);
+        pace(d);
+    }
+
+    /// The game's own wish for 30 frames a second: its option, and while a movie plays.
+    fn lock_30(d: usize, on: u8) {
+        put(d + at::LOCK_30, on);
+    }
+    fn movie_begins(d: usize) {
+        put(d + at::MOVIES, get::<i32>(d + at::MOVIES) + 1);
+    }
+    fn movie_ends(d: usize) {
+        put(d + at::MOVIES, (get::<i32>(d + at::MOVIES) - 1).max(0));
+    }
+    fn gamma_again(d: usize) {
+        gamma(d);
+    }
+    fn gamma_put(to: f32, d: usize) {
+        put(d + at::GAMMA, to);
+    }
+}
+/// The engine's own fields of a job's context.
+fn clean(c: usize) {
+    put(c + 0xde90, -1i32);
+    put(c + 0xde94, [0u32; 4]);
+    put(c + 0xdea1, 0u64);
+    theirs::state_new()((c + 0xdeb0) as *mut u32);
+}
+
+/// The end of a frame: says now and then how it goes, and waits where there is a limit.
+fn pace(_d: usize) {
+    struct Pace {
+        next: Instant,
+        since: Instant,
+        draws: u64,
+        runs: u64,
+        longest: Duration,
+        last: Instant,
+    }
+    static PACE: Mutex<Option<Pace>> = Mutex::new(None);
+    let now = Instant::now();
+    let n = FRAME.fetch_add(1, Relaxed) + 1;
+    let mut p = PACE.lock().unwrap();
+    let p = p.get_or_insert_with(|| Pace { next: now, since: now, draws: 0, runs: 0, longest: Duration::ZERO, last: now });
+    p.longest = p.longest.max(now - p.last);
+    if n.is_power_of_two() && n < 600 || n.is_multiple_of(600) {
+        let mut c = CARD.lock().unwrap();
+        let c = c.as_mut().unwrap();
+        let of = if n.is_multiple_of(600) { 600 } else { n - n / 2 };
+        say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20);
+        let (pieces, loudest) = crate::audio::played();
+        say!("  sound: {:.1} s so far, the loudest {loudest:.3}", pieces as f64 * 1024.0 / 48_000.0);
+        for (at, is, wanted) in c.waits.drain(..) {
+            say!("  a wait nothing fulfilled: {} is {is:x}, not {wanted:x}", crate::report::place(at as u64));
+        }
+        (p.since, p.draws, p.runs, p.longest) = (now, c.draws, c.runs, Duration::ZERO);
+    }
+    let limit = LIMIT.load(Relaxed);
+    if limit > 0 {
+        let step = Duration::from_secs_f64(1e3 / limit as f64);
+        p.next = (p.next + step).max(now - step);
+        if p.next > now {
+            std::thread::sleep(p.next - now);
+        }
+    }
+    p.last = Instant::now();
+}
+
+ours! {
+    create: 0x236410, fn(usize), create;
+    open: 0x236990, fn(usize), open;
+    gone: 0x237020, fn(usize), gone;
+    begin: 0x237670, fn(usize, u32), begin;
+    hand_over: 0x2388c0, fn(usize, u32), hand_over;
+    gamma_again: 0x237250, fn(usize), gamma_again;
+    gamma_put: 0x237600, fn(f32, usize), gamma_put;
+    rate: 0x239920, fn(usize), nothing;
+    lock_30: 0x239950, fn(usize, u8), lock_30;
+    movie_begins: 0x239990, fn(usize), movie_begins;
+    movie_ends: 0x2399d0, fn(usize), movie_ends;
+
+    context_open: 0x13f650, fn(usize, usize), context_open;
+    slots_reset: 0x129a0, fn(usize), slots_reset;
+    card_as_new: 0x13f9c0, fn(usize), nothing;
+    programs: 0x13fa50, fn(usize, usize), programs;
+    go_on_as (also): 0x140670, fn(usize, *const u32), go_on_as;
+    light_used: 0x196160, fn(usize, i32) -> bool, light_used;
+}

@@ -80,6 +80,23 @@ pub fn set_rank(rank: Rank) {
     }
 }
 
+pub fn stack_end() -> usize {
+    #[cfg(target_os = "macos")]
+    // SAFETY: the calling thread's own.
+    return unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) as usize };
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: as above, with places of ours.
+    unsafe {
+        let (mut a, mut at, mut size) = (std::mem::zeroed(), std::ptr::null_mut(), 0);
+        if libc::pthread_getattr_np(libc::pthread_self(), &mut a) != 0 {
+            return 0;
+        }
+        libc::pthread_attr_getstack(&a, &mut at, &mut size);
+        libc::pthread_attr_destroy(&mut a);
+        at as usize + size
+    }
+}
+
 thread_local! {
     static WORD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

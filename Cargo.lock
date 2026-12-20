@@ -86,6 +86,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gnm"
+version = "0.1.0"
+
+[[package]]
 name = "host"
 version = "0.1.0"
 dependencies = [
@@ -108,7 +112,9 @@ dependencies = [
 name = "ifl"
 version = "0.1.0"
 dependencies = [
+ "atrac9",
  "clib",
+ "gnm",
  "host",
  "miniz_oxide",
  "sys",

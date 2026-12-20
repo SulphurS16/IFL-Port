@@ -7,9 +7,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// Where a file of the program's lies; None: there is no such place.
-static PLACES: OnceLock<fn(&str) -> Option<PathBuf>> = OnceLock::new();
-pub fn places(f: fn(&str) -> Option<PathBuf>) {
+/// Where a file of the program's lies, to read it or (true) to write it; None: there is no such place.
+static PLACES: OnceLock<fn(&str, bool) -> Option<PathBuf>> = OnceLock::new();
+pub fn places(f: fn(&str, bool) -> Option<PathBuf>) {
     let _ = PLACES.set(f);
 }
 
@@ -62,8 +62,8 @@ const READ_AHEAD: usize = 64 << 10;
 for_game! {
     fn fopen(name: *const u8, mode: *const u8) -> *mut Stream {
         let (name, mode) = unsafe { (string(name), string(mode)) };
-        let Some(path) = PLACES.get().and_then(|p| p(&name)) else { return std::ptr::null_mut() };
         let (m, both) = (mode.as_bytes().first().copied().unwrap_or(b'r'), mode.contains('+'));
+        let Some(path) = PLACES.get().and_then(|p| p(&name, m != b'r' || both)) else { return std::ptr::null_mut() };
         let mut o = OpenOptions::new();
         match m {
             b'r' => o.read(true).write(both),
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn files_are_written_and_read_back() {
-        places(|n| n.strip_prefix("/test/").map(|n| std::env::temp_dir().join(format!("ifl-clib-{}-{n}", std::process::id()))));
+        places(|n, _| n.strip_prefix("/test/").map(|n| std::env::temp_dir().join(format!("ifl-clib-{}-{n}", std::process::id()))));
         let name = c"/test/a".as_ptr().cast();
         assert!(fopen(c"/elsewhere/a".as_ptr().cast(), c"rb".as_ptr().cast()).is_null() && fopen(name, c"rb".as_ptr().cast()).is_null());
         let b: Vec<u8> = (0..200_000u32).map(|i| (i * 7 >> 3) as u8).collect();
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!((fseek(f, 0, 0), feof(f), fread(got.as_mut_ptr(), 1, 200_010, f)), (0, 0, 200_000));
         assert!(got[..200_000] == b[..] && feof(f) == 1 && ferror(f) == 0);
         fclose(f);
-        std::fs::remove_file(PLACES.get().unwrap()("/test/a").unwrap()).unwrap();
+        std::fs::remove_file(PLACES.get().unwrap()("/test/a", true).unwrap()).unwrap();
         assert_eq!(write((&raw const ERROR).cast_mut().cast(), b""), 0);
     }
 }

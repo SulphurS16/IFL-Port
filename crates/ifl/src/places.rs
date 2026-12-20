@@ -1,5 +1,6 @@
 //! Where the game's paths lie on this PC.
 
+use crate::saves;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -36,17 +37,22 @@ pub fn read(name: &str) -> Option<PathBuf> {
     match root {
         "app0" => get().game.iter().find_map(|g| in_folder(g, rest)),
         "download0" => in_folder(&get().own.join("download"), rest),
+        saves::ROOT => saves::file(&clean(rest), false),
         _ => None,
     }
 }
 /// A path of the game's that may be written.
 pub fn write(name: &str) -> Option<PathBuf> {
     let (root, rest) = split(name)?;
-    (root == "download0").then(|| get().own.join("download").join(clean(rest)))
+    match root {
+        "download0" => Some(get().own.join("download").join(clean(rest))),
+        saves::ROOT => saves::file(&clean(rest), true),
+        _ => None,
+    }
 }
-/// For the C functions, which don't say yet what they want.
-pub fn any(name: &str) -> Option<PathBuf> {
-    read(name).or_else(|| write(name))
+/// For the C functions.
+pub fn any(name: &str, to_write: bool) -> Option<PathBuf> {
+    if to_write { write(name) } else { read(name) }
 }
 
 /// "/app0/art/x" is "app0" and "art/x".

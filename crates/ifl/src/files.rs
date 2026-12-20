@@ -148,7 +148,20 @@ static OPEN: RwLock<Option<Numbers<Arc<Open>>>> = RwLock::new(None);
 /// Archives whose files lie under a path of the game's: the number, the path, the archive.
 static MOUNTED: RwLock<Vec<(i32, String, Arc<Archive>)>> = RwLock::new(Vec::new());
 
+/// Whether every file that is opened is said (for development).
+pub static TELL: AtomicBool = AtomicBool::new(false);
+
 fn open(name: &str) -> Result<Open, i32> {
+    let o = find(name);
+    if TELL.load(Relaxed) {
+        match &o {
+            Ok(_) => crate::say!("opens {name}"),
+            Err(e) => crate::say!("looks for {name}: {e:#x}"),
+        }
+    }
+    o
+}
+fn find(name: &str) -> Result<Open, i32> {
     for (_, under, a) in MOUNTED.read().unwrap().iter().rev() {
         if let Some(i) = name.strip_prefix(under.as_str()).and_then(|n| a.find(n)) {
             return Ok(Open::InArchive(a.clone(), i));
