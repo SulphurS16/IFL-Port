@@ -121,6 +121,7 @@ impl Player {
             self.c.note_time(q);
             let w = what(self);
             self.trail.push((q, w));
+            self.c.point(self.trail.len() as u32);
         }
     }
 

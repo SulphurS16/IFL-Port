@@ -7,6 +7,7 @@ use gnm::record::{Place, Shape};
 use gnm::words::{Color, Depth, TextureWish};
 use gnm::{Arena, Buffer, Format, Stage, Texture, layout};
 use host::{for_game, ours};
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 /// What the frames bring along.
 pub static FRAMES: Arena = Arena::new(crate::memory::for_frames);
@@ -128,6 +129,9 @@ for_game! {
     }
     fn buffer_of_pieces(b: *mut Buffer, at: u64, size: u32, count: u32) {
         unsafe { b.write_unaligned(Buffer::pieces(at, size, count)) }
+    }
+    fn buffer_of_elements(b: *mut Buffer, at: u64, f: Format, stride: u32, count: u32) {
+        unsafe { b.write_unaligned(Buffer::elements(at, f, stride, count)) }
     }
     fn buffer_of_constants(b: *mut Buffer, at: u64, size: u32) {
         unsafe { b.write_unaligned(Buffer::constants(at, size)) }
@@ -294,22 +298,58 @@ pub fn number(t: &mut Texture) {
 
 // What the engine itself writes for the card into the card's memory.
 for_game! {
-    /// Things drawn many times: `n` of them are added, what moves and what doesn't. What comes back is the first one's number.
-    fn add_instances(o: usize, n: i32, moving: *const u8, still: *const u8) -> i32 {
+    /// Lamps: `n` of them are added, how they shine and where. What comes back is the first one's number.
+    fn lamps_add(o: usize, n: i32, shine: *const u8, place: *const u8) -> i32 {
         // SAFETY: the engine's object: how many there are, how many there can be, two lists.
-        let (used, most, lists) = unsafe { (&*((o + 0x15c) as *const std::sync::atomic::AtomicI32), *((o + 0x160) as *const i32), *((o + 0x338) as *const [usize; 2])) };
-        let first = used.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        let (used, most, lists) = unsafe { (&*((o + 0x15c) as *const AtomicI32), *((o + 0x160) as *const i32), *((o + 0x338) as *const [usize; 2])) };
+        let first = used.fetch_add(n, SeqCst);
         let n = (most - first).clamp(0, n.max(0)) as usize;
-        for (to, from, size) in [(lists[0], moving, 0xb0), (lists[1], still, 0x50)] {
+        for (to, from, size) in [(lists[0], shine, LAMP[0]), (lists[1], place, LAMP[1])] {
             let to = to + first.max(0) as usize * size;
             if n > 0 {
                 unsafe { std::ptr::copy_nonoverlapping(from, to as *mut u8, n * size) };
-                if let Some(k) = draw::card() {
-                    k.wrote(to, to + n * size);
-                }
+                wrote(to, n * size);
             }
         }
         first
+    }
+    /// All of a frame's lamps are there. The engine puts one behind them that shines nowhere: programs take it where they have no other.
+    fn lamps_end(o: usize) {
+        // SAFETY: as above, and whether the lists are open.
+        let (open, used, most, lists) = unsafe { (*((o + 0x1d0) as *const bool), *((o + 0x15c) as *const i32), *((o + 0x160) as *const i32), *((o + 0x338) as *const [usize; 2])) };
+        own::lamps_end()(o);
+        if open {
+            let last = used.min(most - 1).max(0) as usize;
+            (0..2).for_each(|i| wrote(lists[i] + last * LAMP[i], LAMP[i]));
+        }
+    }
+    /// The nets of light probes in use, put together in one piece of memory: all of it if there are others now, else how they shine.
+    /// (A job of the engine's. What it goes by is set up before it starts.)
+    fn probes_fill() {
+        own::probes_fill()();
+        // SAFETY: the engine's object: its piece of memory, whether all of it is new, the nets and how many.
+        unsafe {
+            let o = host::at(0x8066730);
+            let (piece, all, nets) = (*((o + 0x408) as *const *const [usize; 12]), *((o + 0x410) as *const bool), *((o + 0x470) as *const i32));
+            let Some(piece) = piece.as_ref() else { return };
+            if all {
+                let (last, count) = (piece[10], piece[11] as u32 as usize);
+                wrote(piece[0], (last + count * 12).saturating_sub(piece[0]));
+                return;
+            }
+            for net in (0..nets.max(0) as usize).map(|i| *((o + 0x418 + i * 8) as *const usize)) {
+                let first = *((net + 0x1a4) as *const i32) as usize;
+                let count = *((*((net + 0x28) as *const usize) + 0x98) as *const i32) as usize;
+                wrote(piece[6] + first * 0x38, count * 0x38);
+            }
+        }
+    }
+}
+/// Bytes of a lamp in each of the two lists.
+const LAMP: [usize; 2] = [0xb0, 0x50];
+fn wrote(at: usize, size: usize) {
+    if let Some(k) = draw::card() {
+        k.wrote(at, at + size);
     }
 }
 
@@ -390,7 +430,9 @@ for_game! {
 }
 
 ours! {
-    add_instances: 0x192550, fn(usize, i32, *const u8, *const u8) -> i32, add_instances;
+    lamps_add: 0x192550, fn(usize, i32, *const u8, *const u8) -> i32, lamps_add;
+    lamps_end (also): 0x1927c0, fn(usize), lamps_end;
+    probes_fill (also): 0x5024b0, fn(), probes_fill;
 
     // Words of state.
     depth_word: 0x7177d0, fn(*mut u32), zero;
@@ -434,6 +476,7 @@ ours! {
     format_bytes: 0x701620, fn(*const Format) -> u32, format_bytes;
     format_channel: 0x701900, fn(*const Format, u32) -> u32, format_channel;
     format_is_block: 0x701980, fn(*const Format) -> bool, format_is_block;
+    buffer_of_elements: 0x6ffdd0, fn(*mut Buffer, u64, Format, u32, u32), buffer_of_elements;
     buffer_of_pieces: 0x700000, fn(*mut Buffer, u64, u32, u32), buffer_of_pieces;
     buffer_of_constants: 0x7000d0, fn(*mut Buffer, u64, u32), buffer_of_constants;
     buffer_of_bytes: 0x700100, fn(*mut Buffer, u64, u32), buffer_of_bytes;

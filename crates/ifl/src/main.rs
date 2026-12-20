@@ -2,10 +2,11 @@
 //!
 //!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
-//!       [--play <list of steps>] [--skip <program>,...]
+//!       [--play <list of steps>] [--skip <program>,...] [--tell-things]
 //!
 //! The second line is for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
-//! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`).
+//! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`);
+//! programs on the card left out; what the engine draws and leaves out in pictured frames.
 //!
 //! Codes it ends with: 0 as wished, 1 the game ended by itself with an error, 2 it can't start (a message says why), 3 a fault
 //! (the log says where).
@@ -19,6 +20,7 @@ mod display;
 mod files;
 mod graphics;
 mod log;
+mod look;
 mod memory;
 mod movies;
 mod pads;
@@ -68,6 +70,7 @@ fn wishes() -> Result<Wishes, String> {
             "--no-card" => w.no_card = true,
             "--check-card" => w.check_card = true,
             "--trail" => w.trail = true,
+            "--tell-things" => look::ON.store(true, std::sync::atomic::Ordering::Relaxed),
             "--check-memory" => w.check_memory = true,
             "--skip" => w.skip = value()?.split(',').map(str::to_string).collect(),
             "--play" => w.play = Some(value()?.into()),
@@ -139,7 +142,10 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), saves::table(), system::table(), targets::table(), threads::table()].concat();
+    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), saves::table(), system::table(), targets::table(), threads::table()].concat();
+    if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
+        table.extend(look::table());
+    }
     let p = host::load(program, &PROGRAM, &PLACES, &imports, &table, missing).unwrap_or_else(|e| cant_start(&e.to_string()));
     say!("the program lies at {:#x}; {} functions of ours in it, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
 

@@ -96,7 +96,8 @@ fn broken<T>(e: impl Into<String>) -> Result<T> {
 const NEAR: usize = 1 << 20;
 
 /// Loads the program: checks it, places it at the first of `places` that is free, gives it `imports` and puts `table` in.
-/// `missing` is called with the name of a function nobody has, should the program call it.
+/// `missing` is called with the name of a function nobody has, should the program call it. An object nobody has is an error at once: the
+/// program would read whatever stands in its place, and nothing would say so.
 pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], table: &[Replace], missing: fn(&str) -> !) -> Result<&'static Program> {
     let sum = sha256(&file);
     let m = Module::parse(file).map_err(|e| Error::Unreadable(e.0))?;
@@ -134,7 +135,7 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
     // What it asks for.
     let ours: HashMap<String, &Import> = imports.iter().map(|i| (sce_elf::nid::nid_for_name(i.name), i)).collect();
     let mut x = Writer::new(base, image, near);
-    let (mut values, mut nobody) = (HashMap::new(), Vec::new());
+    let (mut values, mut nobody, mut no_object) = (HashMap::new(), Vec::new(), Vec::new());
     for r in dynamic.relas.iter().chain(&dynamic.plt_relas) {
         let value = match r.r_type() {
             reloc::NONE => continue,
@@ -153,8 +154,14 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
                                 Some(i) => i.ours as u64,
                                 None => {
                                     let lib = parts.and_then(|n| dynamic.import_lib_by_id(n.1)).map_or("?", |l| l.name.as_str());
-                                    nobody.push(format!("{nid} of {lib}"));
-                                    x.nobody(nobody.len() - 1, called_nobody as *const () as usize)? as u64
+                                    let name = format!("{nid} of {lib}");
+                                    if s.sym_type() == sce_elf::STT_OBJECT {
+                                        no_object.push(name);
+                                        0
+                                    } else {
+                                        nobody.push(name);
+                                        x.nobody(nobody.len() - 1, called_nobody as *const () as usize)? as u64
+                                    }
                                 }
                             }
                         };
@@ -170,6 +177,9 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
         x.image[o..o + 8].copy_from_slice(&value.to_le_bytes());
     }
 
+    if !no_object.is_empty() {
+        return broken(format!("it reads objects of its system's that nobody has: {}", no_object.join(", ")));
+    }
     x.thread_reads(code, known.thread_reads)?;
     x.sse4a(known.sse4a)?;
     for r in table {
@@ -207,8 +217,28 @@ for_game! {
     }
 }
 
+/// Sets the calling thread's arithmetic as each of the console's threads begins with it: numbers too small to be held exactly count as
+/// zero, going in as well as coming out. The program relies on it: what it would divide by such a number it takes for nothing instead,
+/// and where they were kept, its physics came to infinite places. (Systems on PCs begin with both switched off.)
+pub fn console_arithmetic() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // To the nearest, no exceptions, 0x8000: results, 0x40: what goes in. The old unit: 64 bits.
+        let (modes, old): (u32, u16) = (0x9FC0, 0x037F);
+        // SAFETY: sets the modes of this thread's arithmetic.
+        unsafe { std::arch::asm!("ldmxcsr [{}]", "fldcw [{}]", in(reg) &modes, in(reg) &old, options(nostack, readonly)) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Bit 24 does both.
+        // SAFETY: as above.
+        unsafe { std::arch::asm!("mrs {0}, fpcr", "orr {0}, {0}, #0x1000000", "msr fpcr, {0}", out(reg) _, options(nostack, nomem)) };
+    }
+}
+
 /// Gives the calling thread the data the program's code expects each thread to have. (Given back when the thread ends.)
 pub fn enter_thread() {
+    console_arithmetic();
     thread_local!(static DATA: RefCell<Vec<u128>> = const { RefCell::new(Vec::new()) });
     let p = program();
     DATA.with(|d| {
@@ -256,5 +286,22 @@ impl<'a> Writer<'a> {
     }
     fn replace(&mut self, _: &Replace) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A number below 1.2e-38 counts as zero, whether it comes out of a calculation or goes into one.
+    #[test]
+    fn tiny_numbers_count_as_zero() {
+        std::thread::spawn(|| {
+            let (small, tiny, large) = std::hint::black_box((1e-30f32, f32::from_bits(1000), 1e30f32));
+            assert!(std::hint::black_box(small * 1e-10) != 0.0 && std::hint::black_box(tiny * large) != 0.0);
+            super::console_arithmetic();
+            assert_eq!(std::hint::black_box(std::hint::black_box(small) * std::hint::black_box(1e-10)), 0.0);
+            assert_eq!(std::hint::black_box(std::hint::black_box(tiny) * std::hint::black_box(large)), 0.0);
+        })
+        .join()
+        .unwrap();
     }
 }

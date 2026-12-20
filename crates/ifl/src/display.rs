@@ -5,11 +5,11 @@ use crate::graphics::{FRAMES, TIME_STEPS, of, use_program};
 use crate::targets::{self, Targets};
 use crate::{compute, say};
 use draw::List;
-use gnm::Buffer;
+use gnm::{Buffer, Format};
 use gnm::nobody::Nobody;
 use host::{for_game, ours, theirs};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// Where the object keeps what others of the engine look at.
@@ -65,7 +65,7 @@ theirs! {
     times_end: 0x1c5e30, fn(usize, usize);
     light_begin: 0x195f70, fn(usize, u32);
     light_wait: 0x1960f0, fn(usize);
-    instances_end: 0x1927c0, fn(usize);
+    lamps_end: 0x1927c0, fn(usize);
     reflections_begin: 0x6877e0, fn(usize);
     movies_before_frame: 0x2faee0, fn(usize);
 }
@@ -123,6 +123,9 @@ fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
     }
     let file = |name: String| crate::places::own().join(name);
     let mut l = Vec::new();
+    if let Some((name, _)) = names.first() {
+        crate::look::end(name);
+    }
     for (name, all) in names {
         l.push(((shown.all[0].color.address() as usize) << 8, 0, file(format!("{name}.png")), 1.0));
         if let Some(k) = draw::card().filter(|_| all) {
@@ -139,6 +142,25 @@ fn turn_parts(d: usize, which: u32) {
         put(d + p + 0x10, here);
         put(d + p + 0x18, here + size);
         put(d + p + 0x28, which & 1);
+    }
+}
+/// Takes memory for this frame from one of its parts, whose last bytes may be kept for others.
+fn take_part(d: usize, part: usize, size: u32, align: u32, keep: usize) -> Option<usize> {
+    let p = d + at::PARTS[part].0;
+    let end = get::<usize>(p + 0x18) - keep;
+    let place = |next: usize| next.next_multiple_of(align.max(1) as usize);
+    // SAFETY: a field of the engine's object, which its threads count up together.
+    let next = unsafe { AtomicUsize::from_ptr((p + 0x10) as *mut usize) };
+    next.fetch_update(AcqRel, Acquire, |n| Some(place(n) + size as usize).filter(|to| *to <= end)).ok().map(place)
+}
+/// Moving things' hints (in which cell of the light probes each corner lies) are one buffer for the engine, and what it draws knows its
+/// own ones by their distance from that buffer's beginning. So all of them have to come from one part, the one the card's programs write;
+/// this much of its end is theirs alone.
+const FOR_HINTS: usize = 1 << 20;
+fn full(what: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        say!("a frame needs more memory than it has: {what}");
     }
 }
 fn gamma(d: usize) {
@@ -162,6 +184,29 @@ for_game! {
         // How far the HUD stays away from the edges.
         put(host::at(0x1f272c0), [1920i32, 1080, 16, 16]);
         put(d + at::SAFE_AREA_FIXED, 0u8);
+    }
+    /// What the processor writes for the card; then what both write, if it isn't enough. (None: the engine leaves the thing out.)
+    fn frame_memory(d: usize, size: u32, align: u32) -> usize {
+        let there = || take_part(d, 0, size, align, 0).or_else(|| take_part(d, 1, size, align, FOR_HINTS));
+        if size == 0 { 0 } else { there().unwrap_or_else(|| { full("what it draws"); 0 }) }
+    }
+    /// The other way round: for the card's programs to write.
+    fn card_memory(d: usize, size: u32, align: u32) -> usize {
+        let there = || take_part(d, 1, size, align, FOR_HINTS).or_else(|| take_part(d, 0, size, align, 0));
+        if size == 0 { 0 } else { there().unwrap_or_else(|| { full("what programs on the card write"); 0 }) }
+    }
+    fn hints_begin(d: usize) -> usize {
+        get(d + at::PARTS[1].0)
+    }
+    fn hints_end(d: usize) -> usize {
+        get::<usize>(d + at::PARTS[1].0 + 8) + at::PARTS[1].1
+    }
+    fn hints_take(count: u32, to: *mut Buffer) {
+        let d = host::at(0x11362d0);
+        let here = take_part(d, 1, count * 2, 16, 0).unwrap_or_else(|| { full("hints for the light"); hints_begin(d) });
+        let mut b = Buffer::elements(here as u64, get::<Format>(host::at(0x8067560)), 2, count);
+        b.set_memory(0x6d);
+        unsafe { to.write_unaligned(b) };
     }
     fn create(d: usize) {
         put(d + at::OPENED, get::<i32>(d + at::OPENED) + 1);
@@ -246,6 +291,7 @@ for_game! {
 
     fn begin(d: usize, flags: u32) {
         FRAMES.next();
+        crate::look::begin(!WANTED.lock().unwrap().is_empty());
         put(d + at::IN_FRAME, 1u8);
         let (first, last) = (d + at::FIRST, d + at::LAST);
         theirs::context_reset()(first);
@@ -271,7 +317,7 @@ for_game! {
         theirs::times_end()(d + at::TIMES, current);
         theirs::bind()(current, 0, std::ptr::null());
         theirs::light_wait()(host::at(0xf2f750));
-        theirs::instances_end()(host::at(0xf2eaa0));
+        theirs::lamps_end()(host::at(0xf2eaa0));
         // The engine has pools for what its jobs write for the card; a frame for which one was too small isn't complete.
         let full = get::<u16>(host::at(0xf75a54)) != 0 || [0x81a44d8, 0x81a44e8].iter().any(|p| get::<[i32; 2]>(host::at(*p)).windows(2).all(|w| w[0] > w[1]));
         if full {
@@ -395,6 +441,11 @@ ours! {
     create: 0x236410, fn(usize), create;
     open: 0x236990, fn(usize), open;
     gone: 0x237020, fn(usize), gone;
+    frame_memory: 0x237300, fn(usize, u32, u32) -> usize, frame_memory;
+    card_memory: 0x237380, fn(usize, u32, u32) -> usize, card_memory;
+    hints_begin: 0x237520, fn(usize) -> usize, hints_begin;
+    hints_end: 0x237530, fn(usize) -> usize, hints_end;
+    hints_take: 0x5040f0, fn(u32, *mut Buffer), hints_take;
     begin: 0x237670, fn(usize, u32), begin;
     hand_over: 0x2388c0, fn(usize, u32), hand_over;
     gamma_again: 0x237250, fn(usize), gamma_again;

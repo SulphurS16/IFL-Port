@@ -192,6 +192,10 @@ impl Buffer {
         let f = Format::new(4, number::FLOAT, [4, 0, 0, 1]);
         Buffer([address as u32, (address >> 32) as u32 & 0xFFF | (size & 0x3FFF) << 16, count, 0x2000_0000 | in_buffer(f)])
     }
+    /// Elements of a format, each `stride` bytes after the one before.
+    pub fn elements(address: u64, f: Format, stride: u32, count: u32) -> Buffer {
+        Buffer([address as u32, (address >> 32) as u32 & 0xFFF | (stride & 0x3FFF) << 16, count, 0x2000_0000 | in_buffer(f)])
+    }
     /// Bytes, as they are.
     pub fn bytes(address: u64, size: u32) -> Buffer {
         Buffer([address as u32, (address >> 32) as u32 & 0xFFF, size, 0x2000_C004])

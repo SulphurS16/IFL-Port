@@ -52,6 +52,23 @@ pub mod memory {
     }
 }
 
+/// Libraries in files of their own, loaded while the program runs.
+pub mod library {
+    use super::own;
+
+    /// Stays loaded for good.
+    pub struct Library(usize);
+    pub fn open(file: &std::path::Path) -> Option<Library> {
+        own::library(file).map(Library)
+    }
+    impl Library {
+        /// Where one of its functions lies.
+        pub fn place(&self, name: &str) -> Option<usize> {
+            own::library_place(self.0, &std::ffi::CString::new(name).ok()?)
+        }
+    }
+}
+
 pub mod file {
     /// Reads from a place in a file, whoever else reads from it; how much came (nothing: its end).
     pub fn read_at(f: &std::fs::File, to: &mut [u8], at: u64) -> std::io::Result<usize> {
@@ -117,6 +134,12 @@ pub mod fault {
         own::who_writes(from, to, tell)
     }
 
+    /// For development alone: tells of every write to one word of memory (4 bytes, at a multiple of 4) by any thread there is now: where the
+    /// code goes on behind it, and the calls that led there. One word at a time; 0: no more. (Windows on x86 only.)
+    pub fn each_write(word: usize, tell: fn(code: u64, word: usize, way: &[u64])) {
+        own::each_write(word, tell)
+    }
+
     /// The file whose code lies at an address, and how far into it.
     pub fn file_of(address: usize) -> Option<(String, usize)> {
         own::file_of(address)
@@ -133,13 +156,21 @@ pub mod fault {
         Stack,
         Other(u32),
     }
-    #[derive(Clone, Copy, Debug)]
+    /// The calls that led here, innermost first: where each goes on when it comes back. For this the program is built with frame
+    /// pointers (`.cargo/config.toml`), which the game's functions keep too.
+    pub fn way(most: usize) -> Vec<u64> {
+        own::way(most)
+    }
+
+    #[derive(Clone, Debug)]
     pub struct Fault {
         pub kind: Kind,
         /// Where the code was.
         pub at: u64,
         /// rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15 (zeroes on other processors).
         pub registers: [u64; 16],
+        /// The calls that led there, as in `way`.
+        pub way: Vec<u64>,
     }
     pub(crate) static TELL: OnceLock<fn(&Fault)> = OnceLock::new();
     pub(crate) static CODE: OnceLock<(u64, u64)> = OnceLock::new();

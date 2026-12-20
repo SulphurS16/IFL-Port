@@ -1,0 +1,10 @@
+[package]
+name = "video"
+version = "0.1.0"
+description = "Makes pictures of H.264 data through a small library of its own (FFmpeg's decoder behind five functions, tools/video.sh)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sys = { path = "../sys" }

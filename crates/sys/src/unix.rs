@@ -154,7 +154,7 @@ extern "C" fn told(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void
         n => Kind::Other(n as u32),
     };
     if let Some(tell) = TELL.get() {
-        tell(&Fault { kind, at, registers });
+        tell(&Fault { kind, at, registers, way: way_from(registers[5], 32) });
     }
 }
 
@@ -170,4 +170,51 @@ pub fn file_of(address: usize) -> Option<(String, usize)> {
     }
 }
 
+pub fn way(most: usize) -> Vec<u64> {
+    let f: u64;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: reads a register.
+    unsafe {
+        std::arch::asm!("mov {}, rbp", out(reg) f, options(nomem, nostack, preserves_flags))
+    };
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::asm!("mov {}, x29", out(reg) f, options(nomem, nostack, preserves_flags))
+    };
+    way_from(f, most)
+}
+/// From frame to frame: each holds where the next lies, then where the call goes on.
+fn way_from(mut frame: u64, most: usize) -> Vec<u64> {
+    let end = stack_end() as u64;
+    let low = &raw const end as u64;
+    let mut l = Vec::new();
+    while l.len() < most && frame & 7 == 0 && frame >= low && frame + 16 <= end {
+        // SAFETY: two words of the calling thread's stack.
+        let (next, back) = unsafe { ((frame as *const u64).read_volatile(), (frame as *const u64).add(1).read_volatile()) };
+        if back == 0 {
+            break;
+        }
+        l.push(back);
+        if next <= frame {
+            break;
+        }
+        frame = next;
+    }
+    l
+}
+
+pub fn each_write(_word: usize, _tell: fn(u64, usize, &[u64])) {}
 pub fn who_writes(_from: usize, _to: usize, _tell: fn(u64, u64, u64)) {}
+
+pub fn library(file: &std::path::Path) -> Option<usize> {
+    let name = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(file.as_os_str())).ok()?;
+    // SAFETY: a name with its end.
+    let l = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    (!l.is_null()).then_some(l as usize)
+}
+pub fn library_place(l: usize, name: &std::ffi::CStr) -> Option<usize> {
+    // SAFETY: a library that stays, a name with its end.
+    let p = unsafe { libc::dlsym(l as *mut _, name.as_ptr()) };
+    (!p.is_null()).then_some(p as usize)
+}

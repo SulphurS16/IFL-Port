@@ -84,12 +84,43 @@ for_game! {
         (x as f64 * 2f64.powi(power.clamp(-400, 400))) as f32
     }
 }
-names! { acosf, asinf, atanf, atan2, atan2f, tanf, expf, exp2f, pow, powf, fmodf, _FSin, _Sin, _FSinh, _FLog, _Log, __isfinitef, frexpf, ldexpf }
+/// A kind of number in this library's `float.h`: how many digits and powers it has, then three of its values, each in 16 bytes. (Seen used:
+/// the first and the last of the three. The order of the six numbers before them is nobody's concern here.)
+#[repr(C, align(16))]
+struct Kind<T> {
+    digits: i32,
+    bits: i32,
+    most_ten: i32,
+    most_two: i32,
+    least_ten: i32,
+    least_two: i32,
+    /// What lies between 1 and the next number.
+    step: Value<T>,
+    most: Value<T>,
+    /// The smallest one held exactly.
+    least: Value<T>,
+}
+#[repr(C, align(16))]
+struct Value<T>(T);
+static FLOAT: Kind<f32> = Kind { digits: 6, bits: 24, most_ten: 38, most_two: 128, least_ten: -37, least_two: -125, step: Value(f32::EPSILON), most: Value(f32::MAX), least: Value(f32::MIN_POSITIVE) };
+static DOUBLE: Kind<f64> = Kind { digits: 15, bits: 53, most_ten: 308, most_two: 1024, least_ten: -307, least_two: -1021, step: Value(f64::EPSILON), most: Value(f64::MAX), least: Value(f64::MIN_POSITIVE) };
+
+names! { acosf, asinf, atanf, atan2, atan2f, tanf, expf, exp2f, pow, powf, fmodf, _FSin, _Sin, _FSinh, _FLog, _Log, __isfinitef, frexpf, ldexpf, _Flt = &raw const FLOAT as usize, _Dbl = &raw const DOUBLE as usize }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Where the program reads them: 0x20, 0x30 and 0x40 bytes from the beginning.
+    #[test]
+    fn the_limits_lie_where_they_are_read() {
+        // SAFETY: within the two tables.
+        let f = |o: usize| unsafe { *((&raw const FLOAT).cast::<u8>().add(o) as *const f32) };
+        let d = |o: usize| unsafe { *((&raw const DOUBLE).cast::<u8>().add(o) as *const f64) };
+        assert_eq!((f(0x20), f(0x30), f(0x40)), (f32::EPSILON, f32::MAX, f32::MIN_POSITIVE));
+        assert_eq!((d(0x20), d(0x30), d(0x40)), (f64::EPSILON, f64::MAX, f64::MIN_POSITIVE));
+        assert_eq!((FLOAT.digits, FLOAT.bits, DOUBLE.digits, DOUBLE.bits), (6, 24, 15, 53));
+    }
     #[test]
     fn fractions_and_powers_of_two() {
         for x in [1.0f32, -3.7, 0.1, 1e-40, f32::MAX, f32::MIN_POSITIVE, 0.0] {

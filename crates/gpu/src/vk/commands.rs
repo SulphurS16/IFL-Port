@@ -148,9 +148,9 @@ impl Gpu {
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let q = self.queue.lock();
         let n = self.submitted.load(Acquire) + 1;
-        // (Memory put behind buffers since the last submission has to be there.)
+        // (Memory put behind buffers has to be there.)
         let bound = self.bound.load(Acquire);
-        if self.bound_waited.swap(bound, AcqRel) != bound {
+        if bound != 0 {
             waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.binds).value(bound).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
         let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];

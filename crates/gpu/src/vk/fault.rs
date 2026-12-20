@@ -1,14 +1,80 @@
 //! What is known when the device is lost: the address its programs reached for, and what lies there or lay there.
 
-use super::Gpu;
+use super::{Commands, Gpu};
 use crate::gpu_log;
 use ash::vk;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::*};
+
+/// For development (`GPU_WATCH=1`): the driver tells of everything it gives an address, images too, and of everything it takes it from.
+#[derive(Default)]
+struct Places {
+    there: BTreeMap<u64, (u64, u64, vk::ObjectType)>,
+    gone: VecDeque<(u64, u64, u64, vk::ObjectType)>,
+    names: HashMap<u64, String>,
+}
+static PLACES: Mutex<Option<Places>> = Mutex::new(None);
+
+pub(crate) fn watching() -> bool {
+    std::env::var_os("GPU_WATCH").is_some()
+}
+/// What an object is, for the report.
+pub(crate) fn name(handle: u64, what: impl FnOnce() -> String) {
+    if let Some(p) = PLACES.lock().as_mut() {
+        p.names.insert(handle, what());
+    }
+}
+pub(crate) fn watch() {
+    *PLACES.lock() = Some(Places::default());
+}
+pub(crate) unsafe extern "system" fn on_place(_s: vk::DebugUtilsMessageSeverityFlagsEXT, _ty: vk::DebugUtilsMessageTypeFlagsEXT, d: *const vk::DebugUtilsMessengerCallbackDataEXT, _u: *mut std::ffi::c_void) -> vk::Bool32 {
+    // SAFETY: the driver's message, valid during the call; every structure of a chain begins with its type and the next one.
+    unsafe {
+        let mut p = (*d).p_next as *const vk::BaseInStructure;
+        while !p.is_null() && (*p).s_type != vk::StructureType::DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT {
+            p = (*p).p_next;
+        }
+        if p.is_null() || (*d).object_count == 0 {
+            return vk::FALSE;
+        }
+        let (b, o) = (&*(p as *const vk::DeviceAddressBindingCallbackDataEXT), &*(*d).p_objects);
+        if let Some(l) = PLACES.lock().as_mut() {
+            if b.binding_type == vk::DeviceAddressBindingTypeEXT::BIND {
+                l.there.insert(b.base_address, (b.size, o.object_handle, o.object_type));
+            } else if let Some((n, h, t)) = l.there.remove(&b.base_address) {
+                l.gone.push_back((b.base_address, n, h, t));
+                if l.gone.len() > 20000 {
+                    l.gone.pop_front();
+                }
+            }
+        }
+    }
+    vk::FALSE
+}
+fn place(a: u64) -> String {
+    let l = PLACES.lock();
+    let Some(l) = l.as_ref() else { return String::new() };
+    let say = |from: u64, n: u64, h: u64, t: vk::ObjectType| format!("{t:?} {h:#x} {} at {from:#x}, {n} bytes", l.names.get(&h).map_or("", |x| x));
+    let mut s = String::new();
+    for (from, (n, h, t)) in l.there.range(..=a).rev().take(400).filter(|x| a < x.0 + x.1.0).take(3) {
+        s += &format!("; there: {}", say(*from, *n, *h, *t));
+    }
+    for (from, n, h, t) in l.gone.iter().rev().filter(|x| (x.0..x.0 + x.1).contains(&a)).take(4) {
+        s += &format!("; gone: {}", say(*from, *n, *h, *t));
+    }
+    if s.is_empty() {
+        let before = l.there.range(..=a).next_back().map_or(String::new(), |(f, (n, h, t))| format!("; before it {}", say(*f, *n, *h, *t)));
+        let after = l.there.range(a..).next().map_or(String::new(), |(f, (n, h, t))| format!("; after it {}", say(*f, *n, *h, *t)));
+        s = format!("; nothing ever lay there ({} things known){before}{after}", l.there.len());
+    }
+    s
+}
 
 #[derive(Default)]
 pub(crate) struct Fault {
+    /// Marks the device remembers when it is lost (`GPU_WATCH=1`, and only where a driver has them).
+    points: Option<ash::nv::device_diagnostic_checkpoints::Device>,
     get: Option<vk::PFN_vkGetDeviceFaultInfoEXT>,
     /// Buffers with addresses: where, how long, of which kind.
     there: Mutex<BTreeMap<u64, (u64, &'static str)>>,
@@ -18,11 +84,11 @@ pub(crate) struct Fault {
 
 impl Fault {
     /// `known`: the device tells (`VK_EXT_device_fault`).
-    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool) -> Fault {
+    pub fn new(instance: &ash::Instance, dev: &ash::Device, known: bool, points: bool) -> Fault {
         // SAFETY: the extension's own function by its name.
         let get = known.then(|| unsafe { instance.get_device_proc_addr(dev.handle(), c"vkGetDeviceFaultInfoEXT".as_ptr()) }).flatten();
         // SAFETY: the name's own type.
-        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), ..Default::default() }
+        Fault { get: get.map(|f| unsafe { std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetDeviceFaultInfoEXT>(f) }), points: points.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(instance, dev)), ..Default::default() }
     }
     pub fn made(&self, address: u64, size: u64, what: &'static str) {
         if address != 0 {
@@ -54,7 +120,32 @@ impl Fault {
     }
 }
 
+impl Commands {
+    /// Leaves a number (not 0) the device remembers if it is lost later on (`Gpu::came_to`).
+    pub fn point(&mut self, n: u32) {
+        if let Some(p) = &self.gpu().fault.points {
+            // SAFETY: recording; the number is no address anybody reads.
+            unsafe { p.cmd_set_checkpoint(self.raw(), n as usize as *const _) };
+        }
+    }
+}
+
 impl Gpu {
+    /// The last numbers (`Commands::point`) a lost device had finished and had come to.
+    pub fn came_to(&self) -> Option<(u32, u32)> {
+        let p = self.fault.points.as_ref()?;
+        self.with_queue(|q| {
+            // SAFETY: asked of a lost device, as the extension wants it, with room for as many as it says.
+            let l = unsafe {
+                let mut l = vec![vk::CheckpointDataNV::default(); p.get_queue_checkpoint_data_len(q)];
+                p.get_queue_checkpoint_data(q, &mut l);
+                l
+            };
+            let of = |s: vk::PipelineStageFlags| l.iter().filter(|x| x.stage.contains(s)).map(|x| x.p_checkpoint_marker as usize as u32).max();
+            gpu_log!(1, "marks: {:?}", l.iter().map(|x| (x.stage, x.p_checkpoint_marker as usize)).collect::<Vec<_>>());
+            Some((of(vk::PipelineStageFlags::BOTTOM_OF_PIPE).unwrap_or(0), of(vk::PipelineStageFlags::TOP_OF_PIPE).unwrap_or(0)))
+        })
+    }
     /// The device is lost: says what it knows of it, once.
     pub(crate) fn lost(&self) {
         if self.fault.said.swap(true, Relaxed) {
@@ -72,7 +163,7 @@ impl Gpu {
             let _ = get(self.dev.handle(), &mut n, &mut info);
             gpu_log!(2, "the device is lost: {}", std::ffi::CStr::from_ptr(info.description.as_ptr()).to_string_lossy());
             for a in at.iter().take(n.address_info_count as usize) {
-                gpu_log!(2, "  {:?} at {:#x} (to {:#x}): {}", a.address_type, a.reported_address, a.address_precision, self.fault.what(a.reported_address));
+                gpu_log!(2, "  {:?} at {:#x} (to {:#x}): {}", a.address_type, a.reported_address, a.address_precision, self.fault.what(a.reported_address) + &place(a.reported_address));
             }
             for v in own.iter().take(n.vendor_info_count as usize) {
                 gpu_log!(2, "  {} ({:#x}, {:#x})", std::ffi::CStr::from_ptr(v.description.as_ptr()).to_string_lossy(), v.vendor_fault_code, v.vendor_fault_data);

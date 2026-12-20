@@ -59,11 +59,9 @@ pub struct Gpu {
     /// Asks the cleaner to look what the device is done with.
     clean: (Mutex<bool>, Condvar),
     pub(crate) fault: fault::Fault,
-    /// Counts the times memory was put behind a buffer (`Wide`): what the device has done of it, what it was told, what submissions
-    /// waited for already.
+    /// Counts the times memory was put behind a buffer (`Wide`): what the device has done of it, what it was told.
     pub(crate) binds: vk::Semaphore,
     pub(crate) bound: AtomicU64,
-    pub(crate) bound_waited: AtomicU64,
     /// Bytes in staging buffers.
     pub(crate) staging: AtomicU64,
     /// To give a draw its uniform buffers.
@@ -171,8 +169,9 @@ impl Gpu {
                     exts.push(n.as_ptr());
                 }
             }
+            let watch = has(ash::ext::debug_utils::NAME) && fault::watching();
             let debug = has(ash::ext::debug_utils::NAME) && validate;
-            if debug {
+            if debug || watch {
                 exts.push(ash::ext::debug_utils::NAME.as_ptr());
             }
             let more: Vec<CString> = extras.map(|e| e.instance()).unwrap_or_default();
@@ -202,6 +201,11 @@ impl Gpu {
             } else {
                 None
             };
+            if watch {
+                fault::watch();
+                let info = vk::DebugUtilsMessengerCreateInfoEXT::default().message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::INFO).message_type(vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING).pfn_user_callback(Some(fault::on_place));
+                let _ = ash::ext::debug_utils::Instance::new(&entry, &instance).create_debug_utils_messenger(&info, None);
+            }
             // The device: one that does Vulkan 1.3 with what the base path needs, a discrete one before an integrated one.
             let mut best: Option<(u32, vk::PhysicalDevice, u32)> = None;
             for p in err("devices", instance.enumerate_physical_devices())? {
@@ -479,6 +483,15 @@ impl Gpu {
                 names.push(ash::ext::device_fault::NAME.as_ptr());
                 info = info.push_next(&mut w_fault);
             }
+            let points = watch && dhas(ash::nv::device_diagnostic_checkpoints::NAME);
+            if points {
+                names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
+            }
+            let mut w_places = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default().report_address_binding(true);
+            if watch && dhas(ash::ext::device_address_binding_report::NAME) {
+                names.push(ash::ext::device_address_binding_report::NAME.as_ptr());
+                info = info.push_next(&mut w_places);
+            }
             // (What the vendors' libraries ask for beyond that, where the device has it.)
             let more: Vec<CString> = extras.map(|e| e.device(instance.handle(), pdev)).unwrap_or_default();
             for e in &more {
@@ -492,7 +505,7 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let queue = dev.get_device_queue(family, 0);
-            let fault = fault::Fault::new(&instance, &dev, faults);
+            let fault = fault::Fault::new(&instance, &dev, faults, points);
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -540,7 +553,6 @@ impl Gpu {
                 fault,
                 binds: behind,
                 bound: AtomicU64::new(0),
-                bound_waited: AtomicU64::new(0),
                 staging: AtomicU64::new(0),
                 push,
             }));

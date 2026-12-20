@@ -126,7 +126,7 @@ pub fn watch_faults() {
 /// Every fault comes here first: those in the game's code are told now. (Windows would look for the caller's way to deal with it,
 /// and the game's functions have none it knows.)
 unsafe extern "system" fn at_once(p: *mut EXCEPTION_POINTERS) -> i32 {
-    if written(p) {
+    if word_written(p) || written(p) {
         return -1; // (go on)
     }
     // SAFETY: as the system gives it.
@@ -174,8 +174,110 @@ fn told(p: *const EXCEPTION_POINTERS) {
         [0; 16]
     };
     if let Some(tell) = TELL.get() {
-        tell(&Fault { kind, at: r.ExceptionAddress as u64, registers });
+        tell(&Fault { kind, at: r.ExceptionAddress as u64, registers, way: way_from(c, 32) });
     }
+}
+
+#[repr(C, align(16))]
+struct Aligned(CONTEXT);
+pub fn way(most: usize) -> Vec<u64> {
+    // SAFETY: filled with where this thread is.
+    let mut c = unsafe { std::mem::zeroed::<Aligned>() };
+    unsafe { RtlCaptureContext(&mut c.0) };
+    way_from(&c.0, most)
+}
+/// Functions of ours and of the system's have tables that say how to get back from them; the game's keep frames.
+#[cfg(target_arch = "x86_64")]
+fn way_from(c: &CONTEXT, most: usize) -> Vec<u64> {
+    let mut c = Aligned(*c);
+    let end = stack_end() as u64;
+    let mut l = Vec::new();
+    while l.len() < most {
+        let before = c.0.Rsp;
+        let mut base = 0;
+        // SAFETY: the system's tables; what is read of the stack lies in it.
+        unsafe {
+            let f = RtlLookupFunctionEntry(c.0.Rip, &mut base, std::ptr::null_mut());
+            if !f.is_null() {
+                let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.0.Rip, f, &mut c.0, &mut data, &mut frame, std::ptr::null_mut());
+            } else {
+                let at = c.0.Rbp;
+                if at & 7 != 0 || at < before || at + 16 > end {
+                    break;
+                }
+                (c.0.Rbp, c.0.Rip, c.0.Rsp) = ((at as *const u64).read_volatile(), (at as *const u64).add(1).read_volatile(), at + 16);
+            }
+        }
+        if c.0.Rip == 0 || c.0.Rsp <= before || c.0.Rsp > end {
+            break;
+        }
+        l.push(c.0.Rip);
+    }
+    l
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn way_from(_c: &CONTEXT, _most: usize) -> Vec<u64> {
+    Vec::new()
+}
+
+/// The word `each_write` is about, and whom to tell.
+static WORD: std::sync::Mutex<Option<(usize, fn(u64, usize, &[u64]))>> = std::sync::Mutex::new(None);
+/// The processor itself watches the word: each thread has registers for that, which another thread sets while it stands still.
+#[cfg(target_arch = "x86_64")]
+pub fn each_write(word: usize, tell: fn(u64, usize, &[u64])) {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    *WORD.lock().unwrap() = (word != 0).then_some((word, tell));
+    let set = move || {
+        // SAFETY: threads of this process, held only while their two registers are changed.
+        unsafe {
+            let l = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            let mut t: THREADENTRY32 = std::mem::zeroed();
+            t.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut more = Thread32First(l, &mut t);
+            while more != 0 {
+                if t.th32OwnerProcessID == GetCurrentProcessId() && t.th32ThreadID != GetCurrentThreadId() {
+                    let h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
+                    if !h.is_null() {
+                        SuspendThread(h);
+                        let mut c = std::mem::zeroed::<Aligned>();
+                        c.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+                        if GetThreadContext(h, &mut c.0) != 0 {
+                            (c.0.Dr0, c.0.Dr6) = (word as u64, 0);
+                            // (The first of four: on, when written, four bytes.)
+                            c.0.Dr7 = if word == 0 { 0 } else { 1 | 0b1101 << 16 };
+                            SetThreadContext(h, &c.0);
+                        }
+                        ResumeThread(h);
+                        CloseHandle(h);
+                    }
+                }
+                more = Thread32Next(l, &mut t);
+            }
+            CloseHandle(l);
+        }
+    };
+    let _ = std::thread::spawn(set).join();
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn each_write(_word: usize, _tell: fn(u64, usize, &[u64])) {}
+#[cfg(target_arch = "x86_64")]
+fn word_written(p: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: as the system gives it.
+    let (r, c) = unsafe { (&*(*p).ExceptionRecord, &mut *(*p).ContextRecord) };
+    if r.ExceptionCode != EXCEPTION_SINGLE_STEP || c.Dr6 & 1 == 0 {
+        return false;
+    }
+    c.Dr6 = 0;
+    let w = *WORD.lock().unwrap();
+    if let Some((word, tell)) = w {
+        tell(c.Rip, word, &way_from(c, 24));
+    }
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn word_written(_p: *mut EXCEPTION_POINTERS) -> bool {
+    false
 }
 
 /// Pages whose next write is told (development alone).
@@ -215,4 +317,16 @@ pub fn file_of(address: usize) -> Option<(String, usize)> {
     };
     let name = String::from_utf16_lossy(&name[..n as usize]);
     Some((name.rsplit(['\\', '/']).next().unwrap_or("?").to_string(), address - m as usize))
+}
+
+pub fn library(file: &std::path::Path) -> Option<usize> {
+    use std::os::windows::ffi::OsStrExt;
+    let name: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a name with its end. What it needs itself is looked for beside it and with the system, nowhere else.
+    let l = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    (!l.is_null()).then_some(l as usize)
+}
+pub fn library_place(l: usize, name: &std::ffi::CStr) -> Option<usize> {
+    // SAFETY: a library that stays, a name with its end.
+    unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(l as *mut _, name.as_ptr() as *const u8) }.map(|f| f as usize)
 }

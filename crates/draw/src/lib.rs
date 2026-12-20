@@ -332,9 +332,13 @@ impl Card {
     fn tell_trail(&self, l: &[(u32, String)], stuck: bool, to: Option<PathBuf>) {
         let times: Vec<Option<u64>> = l.iter().map(|x| self.g.answer(gpu::Query::Time, x.0)).collect();
         if stuck {
-            let n = times.iter().take_while(|t| t.is_some()).count();
-            for (i, x) in l.iter().enumerate().skip(n.saturating_sub(6)).take(14) {
-                gpu::say(2, &format!("  step {i} of {}{}: {}", l.len(), if i < n { " (done)" } else { "" }, x.1.lines().next().unwrap_or("")));
+            // (What the driver remembers is better: the times are often lost with the device.)
+            let (n, begun) = match self.g.came_to() {
+                Some((n, begun)) => (n as usize, begun as usize),
+                None => (times.iter().take_while(|t| t.is_some()).count(), 0),
+            };
+            for (i, x) in l.iter().enumerate().skip(n.saturating_sub(4)).take(begun.saturating_sub(n).min(40) + 12) {
+                gpu::say(2, &format!("  step {i} of {}{}: {}", l.len(), if i < n { " (done)" } else if i < begun { " (begun)" } else { "" }, x.1.lines().next().unwrap_or("")));
             }
         }
         if let Some(to) = to {

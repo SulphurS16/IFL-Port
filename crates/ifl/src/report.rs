@@ -27,6 +27,11 @@ fn others(sp: u64, most: usize) -> Vec<String> {
         .map(|(name, at)| format!("{name}+{at:#x}"))
         .collect()
 }
+/// Calls in one line: the game's as in the engine notes, others by the file they are in.
+pub fn line(way: &[u64]) -> String {
+    let (base, size) = (host::base() as u64, if host::base() != 0 { host::program().code.1 as u64 } else { 0 });
+    way.iter().map(|a| if size != 0 && (base..base + size).contains(a) { format!("{:x}", a - base) } else { place(*a) }).collect::<Vec<_>>().join(" ")
+}
 /// The calls the calling thread's stack holds from `sp` on, innermost first: words that point behind a call in the game's code. (Some may be left from earlier.)
 pub fn callers(sp: u64, most: usize) -> Vec<u64> {
     let Some(base) = (host::base() != 0).then(|| host::base() as u64) else { return Vec::new() };
@@ -65,6 +70,7 @@ pub fn fault(f: &Fault) {
     for l in NAMES.iter().zip(&f.registers).collect::<Vec<_>>().chunks(4) {
         say!("  {}", l.iter().map(|(n, v)| format!("{n} {:<22}", place(**v))).collect::<String>().trim_end());
     }
+    say!("  by way of: {}", line(&f.way));
     let l = callers(f.registers[4], 24);
     say!("  called from: {}", l.iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "));
     say!("  on the stack: {}", others(f.registers[4], 60).join(" "));

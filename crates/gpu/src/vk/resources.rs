@@ -282,6 +282,7 @@ impl Gpu {
                 }
             };
             err("bind image", self.dev.bind_image_memory(raw, memory.raw, memory.offset))?;
+            super::fault::name(vk::Handle::as_raw(raw), || format!("{}x{}x{}, {} levels, {} layers, {:?}", d.width, d.height, d.depth, d.mips, d.layers, d.format));
             Ok(Image { gpu: self, raw, memory, desc: *d, format, aspect })
         }
     }
