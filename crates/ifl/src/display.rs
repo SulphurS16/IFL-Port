@@ -390,6 +390,7 @@ fn clean(c: usize) {
 
 /// The end of a frame: says now and then how it goes, and waits where there is a limit.
 fn pace(_d: usize) {
+    crate::warp::frame();
     while STILL.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
     }

@@ -49,6 +49,8 @@ enum Step {
     Trail(bool),
     Skip(Vec<String>),
     Look(draw::LookAt),
+    Tasks,
+    Warp(u64, Option<u64>, u32),
     More,
     End,
 }
@@ -82,6 +84,16 @@ fn step(line: &str) -> Result<Step, String> {
             let point = |t: &&str| t.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))).ok_or(format!("{t} isn't a point"));
             let points = w.iter().skip(4).map(|t| point(t)).collect::<Result<_, _>>()?;
             Step::Look(draw::LookAt { program: word(1)?.into(), name: crate::places::own().join(word(2)?), bright: number(3, Some(1.0))? as f32, points })
+        }
+        "tasks" => Step::Tasks,
+        "warp" => {
+            let hex = |t: &str| u64::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("{t} isn't a number in hex"));
+            let checkpoint = match w.get(2) {
+                None | Some(&"-") => None,
+                Some(t) => Some(hex(t)?),
+            };
+            let flags = w.get(3).map(|t| hex(t)).transpose()?.map_or(crate::warp::DEVELOPERS, |f| f as u32);
+            Step::Warp(hex(word(1)?)?, checkpoint, flags)
         }
         "more" => Step::More,
         "end" => Step::End,
@@ -167,6 +179,8 @@ fn play(line: &str, s: Step) {
         Step::Trail(on) => drop(draw::card().map(|k| k.trail.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Skip(l) => drop(draw::card().map(|k| *k.skip.lock() = l)),
         Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
+        Step::Tasks => crate::warp::list(&crate::places::get().own.join("tasks.txt")),
+        Step::Warp(m, c, f) => crate::warp::to(m, c, f),
         Step::More => {}
         Step::End => {
             sleep(1.0);

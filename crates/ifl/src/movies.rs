@@ -178,8 +178,10 @@ for_game! {
         let (width, height) = if number < 5 && 0x17 >> number & 1 != 0 { (get(host::at(0xa8aec0) + number as usize * 4), get(host::at(0xa8aee0) + number as usize * 4)) } else { (1920, 1080) };
         put(thread + at::MOVIE, movie);
         if NONE.load(Relaxed) {
+            say!("movie {number} ({width}x{height}) left out");
             return 0;
         }
+        say!("movie {number} ({width}x{height}) begins");
         // (Small ones are less work than handing them round.)
         let threads = if height > 400 { 4 } else { 1 };
         let d = match ready().and_then(|()| Decoder::new(threads)) {
