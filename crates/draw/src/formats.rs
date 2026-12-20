@@ -3,20 +3,21 @@
 use gnm::record::State;
 use gpu::{Compare, Filter, Format, RasterState, Rect, SamplerDesc, StencilFace, Topology, Viewport, Wrap};
 
-/// A layout and a kind of number as one of our formats (DXGI's numbers).
+/// A layout and a kind of number as one of our formats (DXGI's numbers). Biased numbers (0 to the largest for -1 to 1) are those with a
+/// sign once the top bit of each is turned over: `biased`.
 #[rustfmt::skip]
 pub fn format(f: gnm::Format) -> Option<Format> {
     Some(Format(match (f.data(), f.number()) {
-        (1, 0 | 9) => 61, (1, 1) => 63, (1, 4) => 62, (1, 5) => 64,
-        (2, 0) => 56, (2, 1) => 58, (2, 4) => 57, (2, 5) => 59, (2, 7) => 54,
-        (3, 0 | 9) => 49, (3, 1) => 51, (3, 4) => 50, (3, 5) => 52,
+        (1, 0 | 9) => 61, (1, 1 | 10) => 63, (1, 4) => 62, (1, 5) => 64,
+        (2, 0) => 56, (2, 1 | 10) => 58, (2, 4) => 57, (2, 5) => 59, (2, 7) => 54,
+        (3, 0 | 9) => 49, (3, 1 | 10) => 51, (3, 4) => 50, (3, 5) => 52,
         (4, 4) => 42, (4, 5) => 43, (4, 7) => 41,
-        (5, 0) => 35, (5, 1) => 37, (5, 4) => 36, (5, 5) => 38, (5, 7) => 34,
+        (5, 0) => 35, (5, 1 | 10) => 37, (5, 4) => 36, (5, 5) => 38, (5, 7) => 34,
         (6 | 7, 7) => 26,
         (9, 0) => 24, (9, 4) => 25,
-        (10, 0) => 28, (10, 1) => 31, (10, 4) => 30, (10, 5) => 32, (10, 9) => 29,
+        (10, 0) => 28, (10, 1 | 10) => 31, (10, 4) => 30, (10, 5) => 32, (10, 9) => 29,
         (11, 4) => 17, (11, 5) => 18, (11, 7) => 16,
-        (12, 0) => 11, (12, 1) => 13, (12, 4) => 12, (12, 5) => 14, (12, 7) => 10,
+        (12, 0) => 11, (12, 1 | 10) => 13, (12, 4) => 12, (12, 5) => 14, (12, 7) => 10,
         (14, 4) => 3, (14, 5) => 4, (14, 7) => 2,
         (16, 0) => 85, (34, 7) => 67,
         (35, 9) => 72, (35, _) => 71, (36, 9) => 75, (36, _) => 74, (37, 9) => 78, (37, _) => 77,
@@ -24,6 +25,16 @@ pub fn format(f: gnm::Format) -> Option<Format> {
         (40, 1) => 96, (40, _) => 95, (41, 9) => 99, (41, _) => 98,
         _ => return None,
     }))
+}
+
+/// How many bytes each number of a texture takes whose numbers count from the middle of their range: its pixels are sent with the top bit
+/// of each turned over. 0: any other.
+pub fn biased(f: gnm::Format) -> usize {
+    match (f.data(), f.number()) {
+        (1 | 3 | 10, 10) => 1,
+        (2 | 5 | 12, 10) => 2,
+        _ => 0,
+    }
 }
 
 /// Which channel each component reads: 0 to 3, 4 nothing, 5 one.

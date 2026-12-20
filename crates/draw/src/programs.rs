@@ -2,10 +2,11 @@
 //! each vertex and pixel program's part is made with it, ahead, and joining them at the first draw takes a fraction of a
 //! millisecond. Elsewhere the whole pipeline is made then.
 
+use crate::store::Store;
 use gpu::{Blend, Format, Gpu, Module, Part, Pipeline, PipelineDesc, Topology};
 use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Options, Shader, Shape, Stage, Variant};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
@@ -123,12 +124,16 @@ pub struct Programs {
     by_hash: Mutex<HashMap<u64, &'static Program>>,
     /// By where the game keeps its record of them.
     by_place: RwLock<HashMap<usize, &'static Program>>,
+    /// The same places in their order, to find those in a stretch of memory.
+    places: Mutex<BTreeSet<usize>>,
     fetches: RwLock<HashMap<usize, &'static Fetch>>,
     pipelines: RwLock<HashMap<Key, &'static Planned>>,
     /// Programs for a special use: with a vertex program that lacks some of their inputs, or with targets of another kind.
     variants: Mutex<HashMap<(usize, u32, u8), &'static Option<Module>>>,
-    tasks: Mutex<VecDeque<Task>>,
-    more: Condvar,
+    /// What somebody waits for, and what will be wanted some time.
+    tasks: Mutex<(VecDeque<Task>, VecDeque<Task>)>,
+    /// For those who do the first kind only, and for those who do both.
+    more: [Condvar; 2],
     /// Told when a helper has made something.
     made_one: (Mutex<()>, Condvar),
     /// Parts of pipelines by module and kind, by topology, by targets and blending.
@@ -137,6 +142,8 @@ pub struct Programs {
     outputs: Mutex<HashMap<([Format; 9], [Blend; 8]), Arc<Part>>>,
     /// The part for draws without a pixel program.
     no_pixel: OnceLock<Option<Arc<Part>>>,
+    /// Held by each helper while it has the driver do something; taken for good when the program ends.
+    going: RwLock<()>,
     /// Pipelines made while something waited for them, and the time that took (us).
     pub waited: (AtomicUsize, AtomicU64),
     pub made: AtomicUsize,
@@ -163,8 +170,8 @@ fn hash(p: &shaders::Program, images: &Images) -> u64 {
 }
 
 impl Programs {
-    /// `helpers`: threads that make programs and pipelines ahead.
-    pub fn new(g: &'static Gpu, helpers: usize) -> &'static Programs {
+    /// `helpers`: threads that make programs and pipelines ahead. `folder`: where what the driver makes of them is kept.
+    pub fn new(g: &'static Gpu, helpers: usize, folder: Option<&std::path::Path>) -> &'static Programs {
         let c = &g.caps;
         let options = Options {
             barycentric: c.barycentric,
@@ -173,42 +180,62 @@ impl Programs {
             denorm_flush32: c.flush_denormals,
             group_memory: c.group_memory,
         };
+        // (`GPU_COLD`: as if there were nothing.)
+        match folder.filter(|_| std::env::var_os("GPU_COLD").is_none()).map(|f| Store::open(g, f)) {
+            Some(Ok(Some(s))) => {
+                gpu::say(0, &format!("{} programs are kept from earlier runs", s.programs()));
+                g.keep_with(Box::new(s));
+            }
+            Some(Ok(None)) => gpu::say(0, "the driver keeps programs itself"),
+            Some(Err(e)) => gpu::say(1, &format!("programs can't be kept: {e}")),
+            None => {}
+        }
         let p: &'static Programs = Box::leak(Box::new(Programs {
             g,
             options,
             by_hash: Mutex::default(),
             by_place: RwLock::default(),
+            places: Mutex::default(),
             fetches: RwLock::default(),
             pipelines: RwLock::default(),
             variants: Mutex::default(),
             tasks: Mutex::default(),
-            more: Condvar::new(),
+            more: Default::default(),
             made_one: Default::default(),
             parts: RwLock::default(),
             inputs: Mutex::default(),
             outputs: Mutex::default(),
             no_pixel: OnceLock::new(),
+            going: RwLock::new(()),
             waited: Default::default(),
             made: AtomicUsize::new(0),
         }));
-        for i in 0..helpers {
-            // (Translating goes deep.)
-            std::thread::Builder::new().name(format!("programs {i}")).stack_size(16 << 20).spawn(move || p.helper()).ok();
+        // (Some are only there for what is waited for; the others work ahead, behind everybody else's back. Translating goes deep.)
+        for i in 0..helpers + helpers.div_ceil(3) {
+            let ahead = i < helpers;
+            let run = move || {
+                if ahead {
+                    sys::thread::set_rank(sys::thread::Rank::Behind);
+                }
+                p.helper(ahead)
+            };
+            std::thread::Builder::new().name(format!("programs {i}")).stack_size(16 << 20).spawn(run).ok();
         }
         p
     }
 
-    fn helper(&self) {
+    fn helper(&self, ahead: bool) {
         loop {
             let t = {
                 let mut q = self.tasks.lock();
                 loop {
-                    match q.pop_front() {
-                        Some(t) => break t,
-                        None => self.more.wait(&mut q),
+                    if let Some(t) = q.0.pop_front().or_else(|| if ahead { q.1.pop_front() } else { None }) {
+                        break t;
                     }
+                    self.more[ahead as usize].wait(&mut q);
                 }
             };
+            let going = self.going.read();
             match t {
                 Task::Planned(s) => {
                     s.made.get_or_init(|| self.make(&s.key).map_err(|e| gpu::say(2, &e)).ok());
@@ -219,6 +246,7 @@ impl Programs {
                     self.ready(p);
                 }
             }
+            drop(going);
             self.tell();
         }
     }
@@ -229,8 +257,13 @@ impl Programs {
     /// `first`: somebody waits for it.
     fn ask(&self, t: Task, first: bool) {
         let mut q = self.tasks.lock();
-        if first { q.push_front(t) } else { q.push_back(t) }
-        self.more.notify_one();
+        if first {
+            q.0.push_back(t);
+            self.more[0].notify_one();
+        } else {
+            q.1.push_back(t);
+        }
+        self.more[1].notify_one();
     }
     /// Has a helper make something of a program's and waits for it: the game's threads have small stacks, and translating goes deep.
     fn wait_for<T>(&self, p: &'static Program, cell: &'static OnceLock<Option<T>>) -> Option<&'static T> {
@@ -264,6 +297,21 @@ impl Programs {
             Stage::Compute => self.compute(p).is_some(),
             s => self.module(p).is_some_and(|m| !self.g.caps.parts || self.part(m, if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }).is_some()),
         }
+    }
+    /// Before the program ends: no helper begins anything new, and what each is at gets done. False: not within that time.
+    pub fn stop(&self, most: std::time::Duration) -> bool {
+        *self.tasks.lock() = Default::default();
+        match self.going.try_write_for(most) {
+            Some(g) => {
+                std::mem::forget(g);
+                true
+            }
+            None => false,
+        }
+    }
+    /// How many wait to be made ahead.
+    pub fn left(&self) -> usize {
+        self.tasks.lock().1.len()
     }
     pub fn count(&self) -> (usize, usize) {
         (self.by_hash.lock().len(), self.pipelines.read().len())
@@ -305,6 +353,7 @@ impl Programs {
         };
         let p = self.add(source);
         self.by_place.write().insert(place, p);
+        self.places.lock().insert(place);
         Some(p)
     }
     /// The fetch program at a place.
@@ -330,8 +379,19 @@ impl Programs {
     /// Other bytes lie there now than when its programs were read.
     pub fn changed(&self, from: usize, to: usize) {
         let there = |p: &usize| (from..to).contains(p);
-        if self.by_place.read().keys().any(there) {
-            self.by_place.write().retain(|p, _| !there(p));
+        let gone: Vec<usize> = {
+            let mut l = self.places.lock();
+            let gone: Vec<usize> = l.range(from..to).copied().collect();
+            for p in &gone {
+                l.remove(p);
+            }
+            gone
+        };
+        if !gone.is_empty() {
+            let mut l = self.by_place.write();
+            for p in &gone {
+                l.remove(p);
+            }
         }
         if self.fetches.read().keys().any(there) {
             self.fetches.write().retain(|p, _| !there(p));

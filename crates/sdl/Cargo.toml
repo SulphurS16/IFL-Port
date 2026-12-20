@@ -1,0 +1,10 @@
+[package]
+name = "sdl"
+version = "0.1.0"
+description = "SDL 3's windows, controllers and sound devices, from its library in a file of its own"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sys = { path = "../sys" }

@@ -43,6 +43,21 @@ impl Picture {
         c.barriers();
         Some(Picture { b, width: d.width, height: d.height, format })
     }
+    /// What one pixel holds (of the formats with halves and of plain bytes).
+    pub fn at(&self, x: u32, y: u32) -> Option<[f32; 4]> {
+        let size = self.format.bytes() as usize;
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        // SAFETY: mapped, and the card is done with it.
+        let p = unsafe { std::slice::from_raw_parts(self.b.ptr().add((y * self.width + x) as usize * size), size) };
+        match self.format.family().0 {
+            9 if self.format.0 != 11 => Some(std::array::from_fn(|i| half(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]])))),
+            27 => Some(std::array::from_fn(|i| p[i] as f32 / 255.0)),
+            39 => Some([f32::from_le_bytes([p[0], p[1], p[2], p[3]]), 0.0, 0.0, 0.0]),
+            _ => None,
+        }
+    }
     /// The pixels, red to blue; numbers from 0 to 1 as they are (`bright`: what they are multiplied by).
     pub fn pixels(&self, bright: f32) -> Vec<u8> {
         let n = (self.width * self.height) as usize;

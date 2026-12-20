@@ -1,0 +1,358 @@
+//! SDL 3: windows, controllers and sound devices, the same on every system. Its library is a file beside the program (`tools/sdl.sh`
+//! builds it from SDL's source) that is loaded when the port starts, so building the port needs nothing of it.
+//!
+//! Windows and their events belong to the program's first thread (some systems insist); controllers and sound may be used from any.
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// The library's name on this system.
+pub const FILE: &str = if cfg!(windows) { "SDL3.dll" } else if cfg!(target_os = "macos") { "libSDL3.dylib" } else { "libSDL3.so" };
+
+type Thing = *mut c_void;
+type Wanted = unsafe extern "C" fn(Thing, Thing, i32, i32);
+
+macro_rules! functions {
+    ($($name:ident = $c:literal, fn($($a:ty),*) $(-> $r:ty)?;)*) => {
+        struct Doors { $($name: unsafe extern "C" fn($($a),*) $(-> $r)?,)* }
+        fn doors(l: &sys::library::Library) -> Result<Doors, String> {
+            // SAFETY: SDL's functions by their names, as its headers declare them.
+            unsafe { Ok(Doors { $($name: std::mem::transmute::<usize, unsafe extern "C" fn($($a),*) $(-> $r)?>(l.place($c).ok_or(concat!("SDL has no ", $c))?),)* }) }
+        }
+    };
+}
+functions! {
+    init = "SDL_Init", fn(u32) -> bool;
+    quit = "SDL_Quit", fn();
+    error = "SDL_GetError", fn() -> *const c_char;
+    hint = "SDL_SetHint", fn(*const c_char, *const c_char) -> bool;
+    version = "SDL_GetVersion", fn() -> i32;
+    about = "SDL_SetAppMetadata", fn(*const c_char, *const c_char, *const c_char) -> bool;
+    window = "SDL_CreateWindow", fn(*const c_char, i32, i32, u64) -> Thing;
+    show = "SDL_ShowWindow", fn(Thing) -> bool;
+    pixels = "SDL_GetWindowSizeInPixels", fn(Thing, *mut i32, *mut i32) -> bool;
+    fullscreen = "SDL_SetWindowFullscreen", fn(Thing, bool) -> bool;
+    properties = "SDL_GetWindowProperties", fn(Thing) -> u32;
+    pointer = "SDL_GetPointerProperty", fn(u32, *const c_char, Thing) -> Thing;
+    surface = "SDL_Vulkan_CreateSurface", fn(Thing, Thing, *const c_void, *mut u64) -> bool;
+    event = "SDL_WaitEventTimeout", fn(*mut Raw, i32) -> bool;
+    cursor_shows = "SDL_ShowCursor", fn() -> bool;
+    cursor_hides = "SDL_HideCursor", fn() -> bool;
+    pad_open = "SDL_OpenGamepad", fn(u32) -> Thing;
+    pad_close = "SDL_CloseGamepad", fn(Thing);
+    pad_name = "SDL_GetGamepadName", fn(Thing) -> *const c_char;
+    pad_kind = "SDL_GetGamepadType", fn(Thing) -> i32;
+    pads_read = "SDL_UpdateGamepads", fn();
+    pad_axis = "SDL_GetGamepadAxis", fn(Thing, i32) -> i16;
+    pad_button = "SDL_GetGamepadButton", fn(Thing, i32) -> bool;
+    pad_touch = "SDL_GetGamepadTouchpadFinger", fn(Thing, i32, i32, *mut bool, *mut f32, *mut f32, *mut f32) -> bool;
+    pad_has_sensor = "SDL_GamepadHasSensor", fn(Thing, i32) -> bool;
+    pad_sensor_on = "SDL_SetGamepadSensorEnabled", fn(Thing, i32, bool) -> bool;
+    pad_sensor = "SDL_GetGamepadSensorData", fn(Thing, i32, *mut f32, i32) -> bool;
+    pad_rumble = "SDL_RumbleGamepad", fn(Thing, u16, u16, u32) -> bool;
+    pad_light = "SDL_SetGamepadLED", fn(Thing, u8, u8, u8) -> bool;
+    sound_open = "SDL_OpenAudioDeviceStream", fn(u32, *const Spec, Option<Wanted>, Thing) -> Thing;
+    sound_format = "SDL_GetAudioDeviceFormat", fn(u32, *mut Spec, *mut i32) -> bool;
+    sound_goes = "SDL_ResumeAudioStreamDevice", fn(Thing) -> bool;
+    sound_put = "SDL_PutAudioStreamData", fn(Thing, *const c_void, i32) -> bool;
+    sound_close = "SDL_DestroyAudioStream", fn(Thing);
+}
+static DOORS: OnceLock<Result<Doors, String>> = OnceLock::new();
+fn sdl() -> &'static Doors {
+    DOORS.get().and_then(|d| d.as_ref().ok()).expect("SDL is loaded first")
+}
+fn why() -> String {
+    // SAFETY: SDL's own text, copied at once.
+    unsafe { CStr::from_ptr((sdl().error)()).to_string_lossy().into_owned() }
+}
+fn c(text: &str) -> CString {
+    CString::new(text).unwrap_or_default()
+}
+
+/// Loads the library from the first of these folders that has it; its version.
+pub fn load(folders: &[PathBuf]) -> Result<String, String> {
+    let open = || {
+        let file = folders.iter().map(|f| f.join(FILE)).find(|f| f.is_file()).ok_or(format!("{FILE} is missing"))?;
+        doors(&sys::library::open(&file).ok_or(format!("{FILE} can't be loaded"))?)
+    };
+    let d = DOORS.get_or_init(open).as_ref().map_err(String::clone)?;
+    // SAFETY: a plain question.
+    let v = unsafe { (d.version)() };
+    Ok(format!("{}.{}.{}", v / 1_000_000, v / 1000 % 1000, v % 1000))
+}
+
+pub const VIDEO: u32 = 0x20;
+pub const SOUND: u32 = 0x10;
+pub const PADS: u32 = 0x2000;
+/// A wish for how SDL behaves, before `start`.
+pub fn hint(name: &str, value: &str) {
+    // SAFETY: both are copied.
+    unsafe { (sdl().hint)(c(name).as_ptr(), c(value).as_ptr()) };
+}
+/// Starts parts of SDL; by the program's first thread.
+pub fn start(name: &str, parts: u32) -> Result<(), String> {
+    // SAFETY: as above.
+    unsafe {
+        (sdl().about)(c(name).as_ptr(), std::ptr::null(), std::ptr::null());
+        if (sdl().init)(parts) { Ok(()) } else { Err(why()) }
+    }
+}
+pub fn stop() {
+    // SAFETY: nobody uses it any more: the program ends.
+    unsafe { (sdl().quit)() }
+}
+
+// --- Windows --------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct Window(Thing);
+// SAFETY: SDL names a window by this; who may do what with it is said at each function.
+unsafe impl Send for Window {}
+unsafe impl Sync for Window {}
+
+impl Window {
+    /// A window for Vulkan that can be resized, not shown yet. `quiet`: it never takes the keyboard and stands in no list of windows.
+    pub fn new(title: &str, width: i32, height: i32, quiet: bool) -> Result<Window, String> {
+        const HIDDEN: u64 = 8;
+        const RESIZABLE: u64 = 0x20;
+        const ALL_PIXELS: u64 = 0x2000;
+        const UTILITY: u64 = 0x2_0000;
+        const VULKAN: u64 = 0x1000_0000;
+        const NOT_FOCUSABLE: u64 = 0x8000_0000;
+        let flags = HIDDEN | RESIZABLE | ALL_PIXELS | VULKAN | if quiet { UTILITY | NOT_FOCUSABLE } else { 0 };
+        // SAFETY: the title is copied.
+        let w = unsafe { (sdl().window)(c(title).as_ptr(), width, height, flags) };
+        if w.is_null() { Err(why()) } else { Ok(Window(w)) }
+    }
+    pub fn show(self) {
+        // SAFETY: the window is never closed before the program ends (here and below).
+        unsafe { (sdl().show)(self.0) };
+    }
+    /// Its size in pixels. (From any thread: SDL only looks it up.)
+    pub fn size(self) -> (u32, u32) {
+        let (mut w, mut h) = (0, 0);
+        unsafe { (sdl().pixels)(self.0, &mut w, &mut h) };
+        (w.max(0) as u32, h.max(0) as u32)
+    }
+    /// Over the whole screen, without changing how the screen is set.
+    pub fn fullscreen(self, on: bool) {
+        unsafe { (sdl().fullscreen)(self.0, on) };
+    }
+    /// What Windows calls it; 0 elsewhere.
+    pub fn handle(self) -> usize {
+        unsafe { (sdl().pointer)((sdl().properties)(self.0), c"SDL.window.win32.hwnd".as_ptr(), std::ptr::null_mut()) as usize }
+    }
+    /// Its surface for an instance of Vulkan's.
+    pub fn surface(self, instance: usize) -> Result<u64, String> {
+        let mut s = 0;
+        // SAFETY: the caller's instance.
+        if unsafe { (sdl().surface)(self.0, instance as Thing, std::ptr::null(), &mut s) } { Ok(s) } else { Err(why()) }
+    }
+}
+pub fn cursor(shows: bool) {
+    // SAFETY: plain calls, by the first thread.
+    unsafe { if shows { (sdl().cursor_shows)() } else { (sdl().cursor_hides)() } };
+}
+
+#[repr(C, align(8))]
+struct Raw([u8; 128]);
+impl Raw {
+    fn get<T: Copy>(&self, at: usize) -> T {
+        assert!(at + size_of::<T>() <= 128);
+        // SAFETY: within it; plain numbers.
+        unsafe { (self.0.as_ptr().add(at) as *const T).read_unaligned() }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// The window is closed, or the system asks for an end.
+    Quit,
+    /// The window's size in pixels changed, or it has to be drawn again.
+    Size,
+    Minimized(bool),
+    /// The window gets the keyboard, or loses it.
+    Focus(bool),
+    /// `code`: the key by its place (USB's numbers), `mods`: SDL's bits of shift and the like.
+    Key { code: u32, mods: u16, down: bool, again: bool },
+    /// The mouse: where it is, and how far it moved.
+    Mouse { at: (f32, f32), by: (f32, f32) },
+    /// 1 left, 2 middle, 3 right, 4 and 5 at the side.
+    Button { number: u8, down: bool },
+    Wheel { x: f32, y: f32 },
+    PadCame(u32),
+    PadWent(u32),
+    Other,
+}
+/// What happens next, waited for at most so many milliseconds. Only for the thread that started SDL.
+pub fn next(wait: i32) -> Option<Event> {
+    let mut e = Raw([0; 128]);
+    // SAFETY: SDL fills it.
+    if !unsafe { (sdl().event)(&mut e, wait) } {
+        return None;
+    }
+    Some(match e.get::<u32>(0) {
+        0x100 | 0x210 => Event::Quit,
+        0x204 | 0x207 => Event::Size,
+        0x209 => Event::Minimized(true),
+        0x20a | 0x20b => Event::Minimized(false),
+        0x20e => Event::Focus(true),
+        0x20f => Event::Focus(false),
+        k @ (0x300 | 0x301) => Event::Key { code: e.get(24), mods: e.get(32), down: k == 0x300, again: e.get::<u8>(37) != 0 },
+        0x400 => Event::Mouse { at: (e.get(28), e.get(32)), by: (e.get(36), e.get(40)) },
+        k @ (0x401 | 0x402) => Event::Button { number: e.get(24), down: k == 0x401 },
+        0x403 => Event::Wheel { x: e.get(24), y: e.get(28) },
+        0x653 => Event::PadCame(e.get(16)),
+        0x654 => Event::PadWent(e.get(16)),
+        _ => Event::Other,
+    })
+}
+
+// --- Controllers ----------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Xbox,
+    Ps4,
+    Ps5,
+    Other,
+}
+/// How a controller stands. Buttons have a bit each, in SDL's order: south, east, west, north, back, guide, start, left and right stick,
+/// left and right shoulder, up, down, left, right of the cross, one more, four paddles, the touchpad.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Stand {
+    pub buttons: u32,
+    /// Left x and y, right x and y (down is more), left and right trigger (0 to the largest).
+    pub axes: [i16; 6],
+    /// Fingers on the touchpad, from 0 to 1.
+    pub fingers: [Option<(f32, f32)>; 2],
+    /// Radians a second round its three axes, and metres a second by a second along them.
+    pub turning: Option<[f32; 3]>,
+    pub pushed: Option<[f32; 3]>,
+}
+pub struct Pad {
+    raw: Thing,
+    pub id: u32,
+    pub name: String,
+    pub kind: Kind,
+    sensors: [bool; 2],
+}
+// SAFETY: SDL locks what it knows of controllers itself.
+unsafe impl Send for Pad {}
+unsafe impl Sync for Pad {}
+const PUSHED: i32 = 1;
+const TURNING: i32 = 2;
+
+impl Pad {
+    pub fn open(id: u32) -> Result<Pad, String> {
+        // SAFETY: closed only when this is dropped (here and below).
+        unsafe {
+            let raw = (sdl().pad_open)(id);
+            if raw.is_null() {
+                return Err(why());
+            }
+            let name = (sdl().pad_name)(raw);
+            let name = if name.is_null() { "a controller".into() } else { CStr::from_ptr(name).to_string_lossy().into_owned() };
+            let kind = match (sdl().pad_kind)(raw) {
+                2 | 3 => Kind::Xbox,
+                5 => Kind::Ps4,
+                6 => Kind::Ps5,
+                _ => Kind::Other,
+            };
+            let sensors = [TURNING, PUSHED].map(|s| (sdl().pad_has_sensor)(raw, s) && (sdl().pad_sensor_on)(raw, s, true));
+            Ok(Pad { raw, id, name, kind, sensors })
+        }
+    }
+    pub fn stand(&self) -> Stand {
+        let s = sdl();
+        unsafe {
+            let buttons = (0..21).filter(|b| (s.pad_button)(self.raw, *b)).fold(0, |a, b| a | 1 << b);
+            let axes = std::array::from_fn(|i| (s.pad_axis)(self.raw, i as i32));
+            let fingers = std::array::from_fn(|i| {
+                let (mut down, mut x, mut y, mut p) = (false, 0.0, 0.0, 0.0);
+                ((s.pad_touch)(self.raw, 0, i as i32, &mut down, &mut x, &mut y, &mut p) && down).then_some((x, y))
+            });
+            let sensor = |there: bool, kind: i32| {
+                let mut v = [0f32; 3];
+                (there && (s.pad_sensor)(self.raw, kind, v.as_mut_ptr(), 3)).then_some(v)
+            };
+            Stand { buttons, axes, fingers, turning: sensor(self.sensors[0], TURNING), pushed: sensor(self.sensors[1], PUSHED) }
+        }
+    }
+    /// Shakes it: the large motor and the small one, until told otherwise (at most two seconds).
+    pub fn rumble(&self, large: u8, small: u8) {
+        unsafe { (sdl().pad_rumble)(self.raw, large as u16 * 257, small as u16 * 257, 2000) };
+    }
+    pub fn light(&self, [r, g, b]: [u8; 3]) {
+        unsafe { (sdl().pad_light)(self.raw, r, g, b) };
+    }
+}
+impl Drop for Pad {
+    fn drop(&mut self) {
+        unsafe { (sdl().pad_close)(self.raw) }
+    }
+}
+/// Asks all controllers how they stand just now.
+pub fn read_pads() {
+    // SAFETY: from any thread, as SDL says.
+    unsafe { (sdl().pads_read)() }
+}
+
+// --- Sound ----------------------------------------------------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct Spec {
+    format: u32,
+    channels: i32,
+    rate: i32,
+}
+/// Whoever gives a device its samples: called by the device's own thread for so many numbers (all channels together).
+pub type Give = fn(&mut [f32]);
+/// The default device, whichever that is at the time.
+pub const DEFAULT: u32 = 0xFFFF_FFFF;
+
+/// How many channels a device has.
+pub fn channels(device: u32) -> Option<u32> {
+    let (mut s, mut n) = (Spec::default(), 0);
+    // SAFETY: filled by SDL.
+    unsafe { (sdl().sound_format)(device, &mut s, &mut n) }.then_some(s.channels.max(1) as u32)
+}
+pub struct Sound(Thing);
+// SAFETY: SDL locks a stream itself.
+unsafe impl Send for Sound {}
+impl Sound {
+    /// Begins to play on a device; SDL goes along when the default device becomes another. Numbers from -1 to 1.
+    pub fn open(device: u32, channels: u32, rate: u32, give: Give) -> Result<Sound, String> {
+        const F32: u32 = 0x8120;
+        unsafe extern "C" fn wanted(give: Thing, stream: Thing, more: i32, _all: i32) {
+            // SAFETY: the function handed over below; SDL copies the samples.
+            unsafe {
+                let give = std::mem::transmute::<Thing, Give>(give);
+                let mut room = [0f32; 2048];
+                let mut left = more.max(0) as usize / 4;
+                while left > 0 {
+                    let n = left.min(room.len());
+                    give(&mut room[..n]);
+                    (sdl().sound_put)(stream, room.as_ptr() as *const c_void, (n * 4) as i32);
+                    left -= n;
+                }
+            }
+        }
+        let spec = Spec { format: F32, channels: channels as i32, rate: rate as i32 };
+        // SAFETY: the function lives as long as the program.
+        unsafe {
+            let s = (sdl().sound_open)(device, &spec, Some(wanted), give as Thing);
+            if s.is_null() || !(sdl().sound_goes)(s) {
+                return Err(why());
+            }
+            Ok(Sound(s))
+        }
+    }
+}
+impl Drop for Sound {
+    fn drop(&mut self) {
+        // SAFETY: made by `open`.
+        unsafe { (sdl().sound_close)(self.0) }
+    }
+}

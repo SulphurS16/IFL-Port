@@ -46,7 +46,7 @@ fn room() -> [usize; 3] {
 /// What the card needs to know of it.
 pub fn layout() -> draw::Layout {
     let [near, frames, card] = room();
-    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), both: BOTH, taken, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf() }
+    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), both: BOTH, taken, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf(), programs: crate::places::own().join("programs") }
 }
 fn share(at: usize, size: usize) {
     if let Some(k) = draw::card() {

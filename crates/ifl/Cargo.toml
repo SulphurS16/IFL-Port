@@ -15,4 +15,6 @@ gpu = { path = "../gpu" }
 host = { path = "../host" }
 sys = { path = "../sys" }
 video = { path = "../video" }
+screen = { path = "../screen" }
+sdl = { path = "../sdl" }
 miniz_oxide = "0.8"

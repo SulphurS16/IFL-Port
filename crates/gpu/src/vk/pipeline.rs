@@ -1,9 +1,11 @@
 //! Programs and pipelines.
 
+use super::pieces::in_front;
 use super::resources::{compare, vk_format};
 use super::{Garbage, Gpu, err};
 use crate::{Blend, Format, FormatClass, PipelineDesc, Topology};
 use ash::vk;
+use std::ffi::c_void;
 use std::sync::Arc;
 
 pub struct Module {
@@ -132,10 +134,18 @@ impl Gpu {
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
             stage = stage.push_next(&mut size);
         }
-        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)];
-        // SAFETY: plain object creation.
-        let p = unsafe { self.dev.create_compute_pipelines(self.cache, &info, None) }.map_err(|e| format!("compute pipeline: {}", e.1))?;
-        Ok(Pipeline { gpu: self, raw: p[0], compute: true, parts: vec![] })
+        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
+        let raw = self.kept(&raw const info as *const c_void, info.flags, &|extra, cached| {
+            let mut i = info;
+            // SAFETY: plain object creation.
+            unsafe {
+                i.p_next = in_front(extra, info.p_next);
+                self.dev.create_compute_pipelines(if cached { self.cache } else { vk::PipelineCache::null() }, &[i], None)
+            }
+            .map(|p| p[0])
+            .map_err(|e| format!("compute pipeline: {}", e.1))
+        })?;
+        Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![] })
     }
 
     /// A whole pipeline, made in one piece.
@@ -238,9 +248,18 @@ impl Gpu {
             // (Joined without link-time optimization only: nothing more is kept for it.)
             info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).push_next(&mut lib);
         }
-        // SAFETY: plain object creation.
-        let p = unsafe { self.dev.create_graphics_pipelines(self.cache, &[info], None) }.map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, e.1))?;
-        Ok(p[0])
+        let make = |extra: *mut c_void, cached: bool| {
+            let mut i = info;
+            // SAFETY: plain object creation.
+            unsafe {
+                i.p_next = in_front(extra, info.p_next);
+                self.dev.create_graphics_pipelines(if cached { self.cache } else { vk::PipelineCache::null() }, &[i], None)
+            }
+            .map(|p| p[0])
+            .map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, e.1))
+        };
+        // (Parts without a program take no time, and there is nothing in them worth keeping.)
+        if stages.is_empty() { make(std::ptr::null_mut(), true) } else { self.kept(&raw const info as *const c_void, info.flags, &make) }
     }
 }
 

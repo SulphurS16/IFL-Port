@@ -69,6 +69,15 @@ pub mod library {
     }
 }
 
+/// Puts a window behind all others, without taking the keyboard from any. (`handle`: what the system calls it. Only Windows has a way;
+/// elsewhere such a window stays where it is.)
+pub fn window_behind(handle: usize) {
+    #[cfg(windows)]
+    own::window_behind(handle);
+    #[cfg(unix)]
+    let _ = handle;
+}
+
 pub mod file {
     /// Reads from a place in a file, whoever else reads from it; how much came (nothing: its end).
     pub fn read_at(f: &std::fs::File, to: &mut [u8], at: u64) -> std::io::Result<usize> {

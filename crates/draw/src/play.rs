@@ -6,9 +6,11 @@
 use crate::Card;
 use crate::images::{Held, Target};
 use crate::list::{BufferUse, Corners, Groups, Made, NONE, Run, Set, Stand, Uniform};
+use crate::picture::Picture;
 use crate::programs::Planned;
 use gnm::record::{Op, Place};
 use gpu::{Access, Buffer, Commands, Load, Pass, RasterState, Rect, Submission, Topology, Viewport};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering::*;
 
 /// What the processor is told once the card has done what came before.
@@ -72,14 +74,29 @@ pub struct Player {
     wrote: bool,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
     changed: Vec<&'static Held>,
-    /// Words that go into memory as soon as no pass is open.
-    late: Vec<(usize, [u32; 2])>,
+    /// Samples being counted.
+    counting: Option<Counting>,
+    /// Counts that go into memory as soon as no pass is open: where to, the questions whose answers together are the count.
+    counted: Vec<(usize, Vec<u32>)>,
+    /// Questions to be given back once the card has done all this.
+    asked: Vec<u32>,
     pub marks: Vec<Mark>,
     pub counts: Counts,
     /// Numbers of counted draws with corners in fours, worked out ahead for the pass: the draw, the place in `Card::counted`.
     ahead: Vec<(u32, u64)>,
     /// Where the card is, while that is wanted: after each step its time, and what the step was.
     pub trail: Vec<(u32, String)>,
+    /// `Card::look` as it was when the lists began, and its pictures.
+    look: Option<crate::LookAt>,
+    looked: Vec<(Picture, PathBuf, f32)>,
+}
+
+/// Samples that are counted between two marks of the game's: where the count goes, the questions so far (a new one for each pass), the
+/// one that is open.
+struct Counting {
+    at: usize,
+    asked: Vec<u32>,
+    open: Option<u32>,
 }
 
 /// What became of some lists.
@@ -89,6 +106,9 @@ pub struct Played {
     pub marks: Vec<Mark>,
     pub counts: Counts,
     pub trail: Vec<(u32, String)>,
+    pub looked: Vec<(Picture, PathBuf, f32)>,
+    /// Questions that are free again once the card is done.
+    pub asked: Vec<u32>,
 }
 
 fn same(a: Option<&'static Target>, b: Option<&'static Target>) -> bool {
@@ -99,7 +119,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32) -> Result<Player, String> {
         let c = k.g.commands()?;
-        Ok(Player { k, c, phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), late: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new() })
+        Ok(Player { k, c, phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -121,7 +141,7 @@ impl Player {
         self.wait(Access::All, Access::Host);
         self.now += 1;
         self.step_done(|_| "the end".into());
-        Played { now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), commands: self.c.finish() }
+        Played { now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), commands: self.c.finish() }
     }
     /// Notes the card's time behind a step.
     fn step_done(&mut self, what: impl FnOnce(&Self) -> String) {
@@ -142,6 +162,7 @@ impl Player {
     }
     fn end_pass(&mut self) {
         if self.phase == Phase::Pass {
+            self.count(false);
             self.c.end();
             self.phase = Phase::Open;
             if std::mem::take(&mut self.wrote) {
@@ -154,15 +175,46 @@ impl Player {
         self.end_pass();
         self.wait(Access::All, Access::All);
         self.phase = Phase::Open;
-        let late = std::mem::take(&mut self.late);
-        if !late.is_empty() {
-            for (at, words) in &late {
-                if let Some(p) = self.k.space.find(*at, &self.k.work) {
-                    self.c.barriers();
-                    self.c.write_buffer(&p.buffer, (at - p.from) as u64, words);
+        self.put_counts();
+    }
+    /// The console's card has eight parts that count for themselves, so a count is eight numbers before and eight after (and room for
+    /// eight more); whoever wants it adds up the differences. Here each is what one of our questions says.
+    fn put_counts(&mut self) {
+        let l = std::mem::take(&mut self.counted);
+        if l.is_empty() {
+            return;
+        }
+        let places: Vec<_> = l.iter().map(|(at, _)| self.k.space.find(*at, &self.k.work).map(|p| (&p.buffer, (at - p.from) as u64))).collect();
+        self.c.barriers();
+        for (b, at) in places.iter().flatten() {
+            self.c.write_buffer(b, *at, &[0; 32]);
+        }
+        self.wait(Access::CopyTo, Access::CopyTo);
+        self.c.barriers();
+        for ((_, asked), place) in l.iter().zip(&places) {
+            if let Some((b, at)) = place {
+                asked.iter().take(8).enumerate().for_each(|(i, q)| self.c.put_samples(*q, b, at + i as u64 * 16 + 8));
+            }
+            self.asked.extend(asked);
+        }
+        self.wait(Access::CopyTo, Access::All);
+    }
+    /// The card begins to count, or stops (with the pass, or because all was drawn that counts).
+    fn count(&mut self, on: bool) {
+        let Some(s) = &mut self.counting else { return };
+        match s.open {
+            None if on => {
+                s.open = self.k.g.query(gpu::Query::Samples);
+                if let Some(q) = s.open {
+                    self.c.count_samples(q, true);
                 }
             }
-            self.wait(Access::CopyTo, Access::All);
+            Some(q) if !on => {
+                self.c.count_samples(q, false);
+                s.open = None;
+                s.asked.push(q);
+            }
+            _ => {}
         }
     }
 
@@ -179,12 +231,25 @@ impl Player {
                 Op::Wait { .. } => self.send_changed(),
                 Op::Copy { to, from, size } => self.copy(to, from, size),
                 Op::Fill { to, value, size } => self.fill(to, value, size),
-                // One sample is seen: nothing hides because nobody looked. (The topmost bit says the number is there.)
-                Op::Seen { at, end } => (0..8).for_each(|i| self.late.push((at + i * 16 + end as usize * 8, [end as u32, 1 << 31]))),
+                Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
+                Op::Seen { end: true, .. } => {
+                    self.count(false);
+                    self.counted.extend(self.counting.take().map(|s| (s.at, s.asked)));
+                }
             }
         }
     }
 
+    /// For development: what a draw's targets hold just now.
+    fn look(&mut self, s: &Stand, when: &str) {
+        let Some(l) = self.look.clone() else { return };
+        self.outside();
+        for (i, t) in s.colors.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
+            let file = l.name.with_file_name(format!("{}-step-{:05}-{when}-{i}.png", l.name.file_name().unwrap_or_default().display(), self.counts.draws));
+            self.looked.extend(Picture::ask(self.k.g, &mut self.c, t.held, 0).map(|p| (p, file, l.bright)));
+        }
+        self.begin(s.colors, s.depth);
+    }
     /// Whether something is left out (for development).
     fn skips(&self, names: &str) -> bool {
         let l = self.k.skip.lock();
@@ -275,7 +340,8 @@ impl Player {
     fn run(&mut self, m: &Made, r: &Run) {
         let s = &m.sets[r.set as usize];
         self.counts.runs += 1;
-        if self.phase != Phase::Compute {
+        // (Programs on the card read counts of samples: they have to be there.)
+        if self.phase != Phase::Compute || !self.counted.is_empty() {
             self.outside();
             self.phase = Phase::Compute;
         }
@@ -421,6 +487,11 @@ impl Player {
             self.counts.lost += 1;
             return;
         };
+        // (At most ten draws of a frame: their pictures take room.)
+        let looks = self.looked.len() < 40 && self.look.as_ref().is_some_and(|l| d.pipeline.names().contains(&l.program));
+        if looks {
+            self.look(s, "a");
+        }
         let (c, told) = (&mut self.c, &mut self.told);
         let a = d.pipeline as *const Planned as usize;
         if told.pipeline != a {
@@ -450,6 +521,7 @@ impl Player {
         if let Some(s) = sets[1] {
             self.uniforms(m, s, false, shaders::first_binding(shaders::Stage::Pixel));
         }
+        self.count(true);
         let k = self.k;
         match d.corners {
             // (Fours without indices take them from a list of ours.)
@@ -473,6 +545,9 @@ impl Player {
                 }
                 self.c.draw_indirect(&piece.buffer, at, indices.is_some(), 1, 0);
             }
+        }
+        if looks {
+            self.look(s, "b");
         }
         self.step_done(|p| {
             let seen = |q: &crate::space::Piece, at: u64, n: usize| if q.twin { String::new() } else { format!(" peek {:#x} {n}", q.from + at as usize) };

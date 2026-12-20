@@ -1,12 +1,13 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
-//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>]
+//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
-//!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies]
+//!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies] [--helpers <n>] [--programs <folder>]
 //!
+//! `--test`: the window stays behind all others, nothing is heard, and no device of the player's is looked at.
 //! The second line is for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
 //! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`);
-//! programs on the card left out; what the engine draws and leaves out in pictured frames; movies that end at once.
+//! programs on the card left out; what the engine draws and leaves out in pictured frames; movies that end at once; how many threads make programs ahead; where those made are kept.
 //!
 //! Codes it ends with: 0 as wished, 1 the game ended by itself with an error, 2 it can't start (a message says why), 3 a fault
 //! (the log says where).
@@ -23,6 +24,7 @@ mod log;
 mod look;
 mod memory;
 mod movies;
+mod packages;
 mod pads;
 mod places;
 mod psarc;
@@ -32,6 +34,7 @@ mod script;
 mod system;
 mod targets;
 mod threads;
+mod window;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -56,9 +59,11 @@ struct Wishes {
     check_memory: bool,
     play: Option<PathBuf>,
     skip: Vec<String>,
+    helpers: Option<usize>,
+    programs: Option<PathBuf>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new() };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -67,6 +72,9 @@ fn wishes() -> Result<Wishes, String> {
             "--own" => w.own = Some(value()?.into()),
             "--console" => w.console = true,
             "--tell-files" => files::TELL.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--test" => window::TEST.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--no-window" => window::NONE.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--limit" => display::LIMIT.store((value()?.parse::<f64>().map_err(|_| "--limit needs a number")? * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed),
             "--no-card" => w.no_card = true,
             "--check-card" => w.check_card = true,
             "--trail" => w.trail = true,
@@ -74,6 +82,8 @@ fn wishes() -> Result<Wishes, String> {
             "--tell-things" => look::ON.store(true, std::sync::atomic::Ordering::Relaxed),
             "--check-memory" => w.check_memory = true,
             "--skip" => w.skip = value()?.split(',').map(str::to_string).collect(),
+            "--programs" => w.programs = Some(value()?.into()),
+            "--helpers" => w.helpers = Some(value()?.parse().map_err(|_| "--helpers needs a number")?),
             "--play" => w.play = Some(value()?.into()),
             "--targets" => display::PICTURES.lock().unwrap().1 = true,
             "--pictures" => display::PICTURES.lock().unwrap().0 = value()?.split(',').map(|n| n.parse().map_err(|_| "--pictures needs numbers")).collect::<Result<_, _>>()?,
@@ -93,7 +103,16 @@ pub fn end(why: Result<i32, &str>) -> ! {
     }
     let here = 0u64;
     say!("  called from: {}", report::callers(&raw const here as u64, 16).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "));
-    std::process::exit(if why == Ok(0) { 0 } else { 1 })
+    leave(if why == Ok(0) { 0 } else { 1 })
+}
+/// Ends the program in order, whoever asks for it first.
+pub fn leave(code: i32) -> ! {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    std::mem::forget(ONE.lock());
+    if let Some(k) = draw::card() {
+        k.close();
+    }
+    std::process::exit(code)
 }
 fn missing(name: &str) -> ! {
     end(Err(&format!("it calls {name}, which nobody answers")))
@@ -108,8 +127,12 @@ fn cant_start(why: &str) -> ! {
 fn open_card(w: &Wishes) -> Result<(), String> {
     gpu::set_log(|level, text| say!("card: {}{text}", ["", "", "FAULT: "][level.min(2) as usize]));
     let g = gpu::Gpu::new(&[], w.check_card, None)?;
-    let helpers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8);
-    let k = draw::open(g, &memory::layout(), helpers)?;
+    let helpers = w.helpers.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8));
+    let mut l = memory::layout();
+    if let Some(p) = &w.programs {
+        l.programs = p.clone();
+    }
+    let k = draw::open(g, &l, helpers)?;
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
     k.work.check.on.store(w.check_memory, std::sync::atomic::Ordering::Relaxed);
@@ -136,6 +159,7 @@ fn main() {
     if !w.no_card {
         open_card(&w).unwrap_or_else(|e| cant_start(&e));
     }
+    window::open().unwrap_or_else(|e| cant_start(&e));
 
     if let Some(p) = &w.play {
         script::start(p).unwrap_or_else(|e| cant_start(&e));
@@ -143,7 +167,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), saves::table(), system::table(), targets::table(), threads::table()].concat();
+    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), packages::table(), saves::table(), system::table(), targets::table(), threads::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }
@@ -156,12 +180,13 @@ fn main() {
     let words = Box::leak(Box::new(WORDS));
     words[1] = NAME.as_ptr() as usize;
     let main = clib::threads::start("Main", 4 << 20, sys::thread::Rank::First, p.base + p.entry, words.as_ptr() as usize).unwrap_or_else(|e| cant_start(&format!("A thread can't be started: {e}")));
-    match w.seconds {
-        Some(n) => {
-            std::thread::sleep(Duration::from_secs(n));
-            say!("the time is up");
-            std::process::exit(0);
-        }
-        None => clib::threads::join(main),
-    }
+    // (The program's first thread has the window; the game ends the program by itself.)
+    std::thread::spawn(move || {
+        clib::threads::join(main);
+        end(Ok(0))
+    });
+    let t = Instant::now();
+    window::run(|| w.seconds.is_some_and(|n| t.elapsed() >= Duration::from_secs(n)));
+    say!("the end: {}", if w.seconds.is_some() { "the time is up" } else { "the player's wish" });
+    leave(0)
 }

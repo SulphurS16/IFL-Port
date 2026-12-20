@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+sys = { path = "../sys" }
 gcn = { path = "../gcn" }
 gnm = { path = "../gnm" }
 gpu = { path = "../gpu" }

@@ -9,11 +9,11 @@ use crate::work::{Pixels, Work};
 use gnm::words::{Color, Depth, Texture, kind};
 use gnm::{layout, tiling};
 use gpu::{FormatClass, Gpu, IDENTITY, Image, ImageDesc, ImageKind, Region, Slots, View, ViewDesc, ViewKind, usage};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Shape};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 
 /// How many looks there can be at a time.
 const LOOKS: usize = 1 << 16;
@@ -32,6 +32,10 @@ pub struct Held {
     /// Which channel of the game's memory each of the image's holds (the numbers of the console's formats): some targets have red and
     /// blue the other way round there, ours never.
     order: [u32; 4],
+    /// Its numbers count from the middle of their range in the game's memory (`formats::biased`).
+    biased: usize,
+    /// Its pixels from the game's memory are on their way (whoever wants it before waits for that).
+    sent: AtomicBool,
     pub number: u32,
     /// For the one who makes the commands: between which of its waits it was last read and written.
     pub read: AtomicU32,
@@ -115,6 +119,12 @@ pub struct Images {
     all: Mutex<All>,
     looks: Box<[AtomicPtr<Look>]>,
     by_words: RwLock<HashMap<[u32; 7], u32>>,
+    /// The same by where their pixels lie.
+    by_place: Mutex<BTreeMap<usize, Vec<([u32; 7], u32)>>>,
+    /// Numbers of looks being made, each by one thread.
+    making: Mutex<Vec<u32>>,
+    /// A look is made, or an image's pixels are on their way.
+    made: Condvar,
     /// Numbers given back.
     free: Mutex<Vec<u32>>,
     next: AtomicU32,
@@ -133,7 +143,7 @@ impl Images {
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, all: Mutex::default(), looks, by_words: RwLock::default(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0) }
+        Images { g, all: Mutex::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0) }
     }
 
     /// The number of a T#, for its last word. Nothing is made of it yet.
@@ -152,6 +162,7 @@ impl Images {
             return 0;
         }
         l.insert(k, n);
+        self.by_place.lock().entry(Texture(*w).place()).or_default().push((k, n));
         n
     }
 
@@ -178,11 +189,30 @@ impl Images {
         if let Some(l) = unsafe { self.looks[n as usize].load(Acquire).as_ref() } {
             return l;
         }
-        let mut all = self.all.lock();
+        // One thread makes it; whoever wants the same one waits for that, and nobody else.
+        {
+            let mut m = self.making.lock();
+            while n != 0 && m.contains(&n) {
+                self.made.wait(&mut m);
+            }
+            m.push(n);
+        }
+        struct Done<'a>(&'a Images, u32);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                let mut m = self.0.making.lock();
+                if let Some(i) = m.iter().position(|n| *n == self.1) {
+                    m.swap_remove(i);
+                }
+                drop(m);
+                self.0.made.notify_all();
+            }
+        }
+        let _done = Done(self, n);
         if let Some(l) = unsafe { self.looks[n as usize].load(Acquire).as_ref() } {
             return l;
         }
-        let l = match self.make(w, &mut all, k) {
+        let l = match self.make(w, k) {
             Ok(l) => l,
             Err(e) => {
                 gpu::say(1, &format!("a texture {w:08x?} can't be shown: {e}"));
@@ -196,15 +226,26 @@ impl Images {
         l
     }
 
-    fn make(&self, w: &[u32; 8], all: &mut All, k: &Work) -> Result<Look, String> {
+    /// Waits until an image's pixels are on their way.
+    fn wait_sent(&self, x: &Held) {
+        if !x.sent.load(Acquire) {
+            let mut m = self.making.lock();
+            while !x.sent.load(Acquire) {
+                self.made.wait(&mut m);
+            }
+        }
+    }
+
+    fn make(&self, w: &[u32; 8], k: &Work) -> Result<Look, String> {
         let t = Texture(*w);
         let f = t.format();
         let format = formats::format(f).ok_or_else(|| format!("format {}/{}", f.data(), f.number()))?;
         let at = t.place();
         let deep = t.kind() == kind::D3;
-        let (held, stencil) = match all.stencils.get(&at) {
-            Some(h) if f.data() == 1 => (*h, true),
-            _ => (self.behind(&t, format, at, all, k)?, false),
+        let of_depth = if f.data() == 1 { self.all.lock().stencils.get(&at).copied() } else { None };
+        let (held, stencil) = match of_depth {
+            Some(h) => (h, true),
+            None => (self.behind(&t, format, at, k)?, false),
         };
         let d = held.image.desc;
         // (Its own entry, and one for samplers that take sRGB's curve off.)
@@ -254,18 +295,21 @@ impl Images {
     }
 
     /// The image a T# shows: one that is there, or a new one with its pixels on their way.
-    fn behind(&self, t: &Texture, format: gpu::Format, at: usize, all: &mut All, k: &Work) -> Result<&'static Held, String> {
+    fn behind(&self, t: &Texture, format: gpu::Format, at: usize, k: &Work) -> Result<&'static Held, String> {
+        let mut all = self.all.lock();
         let deep = t.kind() == kind::D3;
         let (w, h, slices, mips) = (t.width(), t.height(), t.slices(), t.mips());
         if let Some(l) = all.images.get(&at) {
             let family = |f: gpu::Format| if f.class() == FormatClass::Block { f.srgb_pair().map_or(f, |p| p.0) } else { f.family() };
             let fits = |x: &&Held| {
                 let d = x.image.desc;
-                let same = if x.is_depth() { format.0 == 41 } else { family(d.format) == family(format) };
+                let same = if x.is_depth() { format.0 == 41 } else { family(d.format) == family(format) && x.biased == formats::biased(t.format()) };
                 (d.width, d.height) == (w, h) && same && d.mips >= mips.min(t.first_level() + 1) && (deep == (d.kind == ImageKind::D3)) && (deep || d.layers >= t.shown_slices()[0] + 1)
             };
             // (The latest: what was made last at a place is what is meant.)
-            if let Some(x) = l.iter().rev().find(|x| fits(x)) {
+            if let Some(x) = l.iter().rev().find(|x| fits(x)).copied() {
+                drop(all);
+                self.wait_sent(x);
                 return Ok(x);
             }
             if let Some(x) = l.iter().rev().find(|x| x.drawn) {
@@ -275,7 +319,8 @@ impl Images {
         }
         let block = format.is_block();
         // (Others look at the same bytes as another kind of number, with or without sRGB's curve: the whole family is allowed.)
-        let made = if format.srgb_pair().is_none() && (block || format.family() == format) { format } else { format.family() };
+        let biased = formats::biased(t.format());
+        let made = if format.srgb_pair().is_none() && (block || format.family() == format || biased != 0) { format } else { format.family() };
         let d = ImageDesc {
             kind: if deep { ImageKind::D3 } else { ImageKind::D2 },
             format: made,
@@ -285,23 +330,29 @@ impl Images {
             layers: if deep { 1 } else { slices },
             mips,
             samples: 1,
-            usage: usage::SAMPLED | if block || format.0 == 67 { 0 } else { usage::STORAGE | usage::COLOR },
+            usage: usage::SAMPLED | if block || format.0 == 67 || biased != 0 { 0 } else { usage::STORAGE | usage::COLOR },
             cube: t.kind() == kind::CUBE,
         };
         let (bytes, _) = layout::size(t).ok_or("no such layout")?;
-        let x = self.add(d, at, at + bytes as usize, 0, None, all, k)?;
+        let x = self.add(d, at, at + bytes as usize, 0, None, biased, &mut all, k)?;
+        // (Unpacking takes its time: others find their images meanwhile.)
+        drop(all);
         // SAFETY: the game's memory, as long as it names the texture.
-        unsafe { self.send(x, t, at, k) }?;
-        Ok(x)
+        let r = unsafe { self.send(x, t, at, k) };
+        let m = self.making.lock();
+        x.sent.store(true, Release);
+        drop(m);
+        self.made.notify_all();
+        r.map(|_| x)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add(&self, d: ImageDesc, from: usize, to: usize, stencil: usize, drawn: Option<[u32; 4]>, all: &mut All, k: &Work) -> Result<&'static Held, String> {
+    fn add(&self, d: ImageDesc, from: usize, to: usize, stencil: usize, drawn: Option<[u32; 4]>, biased: usize, all: &mut All, k: &Work) -> Result<&'static Held, String> {
         let image: &'static Image = Box::leak(Box::new(self.g.image(&d)?));
         self.bytes.fetch_add(image.bytes(), Relaxed);
         all.number += 1;
         let (drawn, order) = (drawn.is_some(), drawn.unwrap_or(PLAIN));
-        let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, number: all.number, read: AtomicU32::new(0), written: AtomicU32::new(0), targets: Mutex::default() }));
+        let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, biased, sent: AtomicBool::new(drawn), number: all.number, read: AtomicU32::new(0), written: AtomicU32::new(0), targets: Mutex::default() }));
         k.new_image(image);
         if let Some(o) = all.images.range(..to).next_back().and_then(|o| o.1.iter().rev().find(|o| o.to > from && (o.drawn || drawn) && to - from >= 64 << 10)) {
             let say = |x: &Held| format!("{} ({}x{}x{} {} at {:#x}{})", x.number, x.image.desc.width, x.image.desc.height, x.image.desc.layers, x.image.desc.format.name(), x.from, if x.drawn { "" } else { ", from a file" });
@@ -357,6 +408,11 @@ impl Images {
                     }
                 }
             }
+            // (Little-endian: the last byte of each number holds its top bit.)
+            if x.biased != 0 {
+                let n = flat * (d * slices) as usize;
+                out[to as usize..][..n].iter_mut().skip(x.biased - 1).step_by(x.biased).for_each(|b| *b ^= 0x80);
+            }
             let px = [size(t.width(), mip), size(t.height(), mip), d];
             l.push(Pixels { image: x.image, region: Region { mip, layer: 0, layers: slices, offset: [0; 3], size: px }, from: b.clone(), at: to });
         }
@@ -397,7 +453,7 @@ impl Images {
         let made = if format.srgb_pair().is_none() && format.family() == format { format } else { format.family() };
         let bytes = layout::rows(w, h, f.bits()).slice as usize * (last + 1) as usize;
         let d = ImageDesc { kind: ImageKind::D2, format: made, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::COLOR | usage::STORAGE, cube: (last + 1) % 6 == 0 && w == h };
-        let x = self.add(d, at, at + bytes, 0, Some(order), &mut all, k)?;
+        let x = self.add(d, at, at + bytes, 0, Some(order), 0, &mut all, k)?;
         self.target(x, 0, first, last + 1 - first, format)
     }
     /// Which level and layer of a texture a target's words name.
@@ -406,8 +462,7 @@ impl Images {
         let [w, h] = c.size();
         let mip = (0..d.mips).find(|m| ((d.width >> m).max(1), (d.height >> m).max(1)) == (w, h))?;
         // (Its T# isn't kept: how the texture lies follows from what any look at it says.)
-        let l = self.by_words.read();
-        let t = l.keys().map(|k| Texture([k[0], k[1], k[2], k[3], k[4], k[5], k[6], 0])).find(|t| t.place() == x.from && (t.width(), t.height(), t.mips()) == (d.width, d.height, d.mips))?;
+        let t = self.described(x.from, d.width, d.height, d.mips)?;
         (0..d.layers).find(|s| layout::place(&t, mip, *s).is_some_and(|p| x.from + p.0 as usize == at)).map(|s| (mip, s))
     }
     pub fn depth(&self, t: &Depth, k: &Work) -> Result<&'static Target, String> {
@@ -423,7 +478,7 @@ impl Images {
                 let format = if stencil != 0 { gpu::Format(20) } else { gpu::Format::D32F };
                 let bytes = layout::rows(w, h, 32).slice as usize * (last + 1) as usize;
                 let d = ImageDesc { kind: ImageKind::D2, format, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::DEPTH, cube: (last + 1) % 6 == 0 && w == h };
-                self.add(d, at, at + bytes, stencil, Some(PLAIN), &mut all, k)?
+                self.add(d, at, at + bytes, stencil, Some(PLAIN), 0, &mut all, k)?
             }
         };
         self.target(x, 0, first, last + 1 - first, x.image.desc.format)
@@ -460,15 +515,19 @@ impl Images {
     /// A texture gets its pixels from the game's memory again: the processor wrote there.
     pub fn renew(&self, x: &'static Held, k: &Work) {
         let d = x.image.desc;
-        let t = {
-            let l = self.by_words.read();
-            l.keys().map(|k| Texture([k[0], k[1], k[2], k[3], k[4], k[5], k[6], 0])).find(|t| t.place() == x.from && (t.width(), t.height(), t.mips()) == (d.width, d.height, d.mips))
-        };
-        let Some(t) = t else { return };
+        let Some(t) = self.described(x.from, d.width, d.height, d.mips) else { return };
+        // (Later pixels must not be overtaken by earlier ones.)
+        self.wait_sent(x);
         // SAFETY: the game's memory, as long as it names the texture.
         if let Err(e) = unsafe { self.send(x, &t, x.from, k) } {
             gpu::say(1, &format!("a texture's new pixels: {e}"));
         }
+    }
+
+    /// What the game says of the texture that begins there.
+    fn described(&self, at: usize, width: u32, height: u32, mips: u32) -> Option<Texture> {
+        let l = self.by_place.lock();
+        l.get(&at)?.iter().map(|(k, _)| Texture([k[0], k[1], k[2], k[3], k[4], k[5], k[6], 0])).find(|t| (t.width(), t.height(), t.mips()) == (width, height, mips))
     }
 
     /// All that lay there is gone, or something else comes.
@@ -486,16 +545,25 @@ impl Images {
             });
         }
         all.images.retain(|_, l| !l.is_empty());
-        let keys: Vec<(usize, u32)> = {
-            let l = self.by_words.read();
-            l.iter().map(|(w, n)| (Texture([w[0], w[1], w[2], w[3], w[4], w[5], w[6], 0]).place(), *n)).filter(|x| (from..to).contains(&x.0) || gone.iter().any(|g| (g.from..g.to).contains(&x.0) || g.stencil == x.0)).collect()
-        };
-        if !keys.is_empty() {
+        // (Whoever reads the pixels just now must be done before something else lies there.)
+        gone.iter().for_each(|x| self.wait_sent(x));
+        // The looks at all that: those that begin there, and those at the images that go.
+        let places: Vec<(usize, usize)> = std::iter::once((from, to)).chain(gone.iter().map(|g| (g.from, g.to))).chain(gone.iter().filter(|g| g.stencil != 0).map(|g| (g.stencil, g.stencil + 1))).collect();
+        let mut looks = Vec::new();
+        {
+            let mut l = self.by_place.lock();
+            for (a, b) in places {
+                let there: Vec<usize> = l.range(a..b).map(|x| *x.0).collect();
+                looks.extend(there.iter().filter_map(|p| l.remove(p)).flatten());
+            }
+        }
+        if !looks.is_empty() {
             let mut l = self.by_words.write();
-            let numbers: std::collections::HashSet<u32> = keys.iter().map(|x| x.1).collect();
-            l.retain(|_, n| !numbers.contains(n));
+            for (w, _) in &looks {
+                l.remove(w);
+            }
             drop(l);
-            for n in numbers {
+            for (_, n) in looks {
                 let p = self.looks[n as usize].swap(std::ptr::null_mut(), AcqRel);
                 // SAFETY: made by `Box::leak`.
                 if let Some(x) = unsafe { p.as_ref() } {

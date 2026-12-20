@@ -1,7 +1,7 @@
 //! What the device says about its own work, some time later: how many samples a group of draws left in their targets, when it
 //! reached a place in a recording.
 
-use super::{Commands, Gpu, err};
+use super::{Buffer, Commands, Gpu, err};
 use ash::vk;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -15,7 +15,7 @@ pub enum Query {
 }
 
 /// How many of each.
-const COUNTS: [u32; 2] = [512, 16384];
+const COUNTS: [u32; 2] = [4096, 16384];
 
 pub(crate) struct Queries {
     pools: [vk::QueryPool; 2],
@@ -55,14 +55,14 @@ impl Gpu {
 }
 
 impl Gpu {
-    /// A question that was never put into a recording.
+    /// A question that was never put into a recording, or whose answer the device has put where it belongs.
     pub fn forget(&self, q: Query, at: u32) {
         self.queries.free.lock()[q as usize].push_back(at);
     }
 }
 
 impl Commands {
-    /// Starts or ends counting samples. Not within a pass.
+    /// Starts or ends counting samples: both within one pass, or both outside.
     pub fn count_samples(&mut self, at: u32, start: bool) {
         let (d, pool) = (&self.gpu().dev, self.gpu().queries.pools[0]);
         let exact = if self.gpu().caps.exact_samples { vk::QueryControlFlags::PRECISE } else { vk::QueryControlFlags::empty() };
@@ -74,6 +74,13 @@ impl Commands {
                 d.cmd_end_query(self.raw(), pool, at);
             }
         }
+    }
+
+    /// Writes how many samples were counted (64 bits), once that is known. Not within a pass.
+    pub fn put_samples(&mut self, at: u32, to: &Buffer, offset: u64) {
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+        // SAFETY: recording.
+        unsafe { self.gpu().dev.cmd_copy_query_pool_results(self.raw(), self.gpu().queries.pools[0], at, 1, to.raw, offset, 8, flags) };
     }
 
     /// Notes when the device has finished all that comes before.

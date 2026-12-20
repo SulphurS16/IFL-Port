@@ -111,10 +111,10 @@ pub static PICTURES: Mutex<(Vec<u64>, bool)> = Mutex::new((Vec::new(), false));
 pub static STILL: AtomicBool = AtomicBool::new(false);
 /// Pictures of the next frame: the name, whether of every target.
 pub static WANTED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
-fn frame_end(number: u64, shown: &Targets) -> draw::Frame {
+fn frame_end(number: u64, shown: &Targets, show: bool) -> draw::Frame {
     let pictures = pictures(number, shown);
     let steps = (!pictures.is_empty()).then(|| crate::places::own().join(format!("frame-{number}-steps.txt")));
-    draw::Frame { number, pictures, steps }
+    draw::Frame { number, shown: show.then_some((shown.all[0].color.address() as usize) << 8), pictures, steps }
 }
 fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
     let mut names = std::mem::take(&mut *WANTED.lock().unwrap());
@@ -339,7 +339,7 @@ for_game! {
             Some(k) => {
                 let lists = all.iter().map(|c| of(c + 8)).filter(|l| !l.ops.is_empty()).map(|l| l.hand_over(k.empty())).collect();
                 let shown = unsafe { &*((d + at::SHOWN[get::<u32>(d + at::WHICH) as usize & 1]) as *const Targets) };
-                k.hand_over(lists, Some(frame_end(count, shown)));
+                k.hand_over(lists, Some(frame_end(count, shown, flags & 4 != 0)));
                 // (The next frame writes where the one before this did.)
                 let t = Instant::now();
                 if !k.wait_for(count - 1) {
@@ -417,7 +417,7 @@ fn pace(_d: usize) {
             let x = std::mem::take(&mut *k.counts.lock());
             (c.draws, c.runs) = (c.draws + x.draws as u64, c.runs + x.runs as u64);
             let (images, looks) = k.images.count();
-            format!(", {} passes, {} waits, {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers, {} MB sent; {:?} programs and pipelines, waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms", x.passes as u64 / of, x.waits as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64)
+            format!(", {} passes, {} waits, {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers, {} MB sent; {:?} programs and pipelines (in packages {} programs and {} textures, {} ms; still {} and {}; {}), waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms", x.passes as u64 / of, x.waits as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), crate::packages::SEEN[0].load(Relaxed), crate::packages::SEEN[1].load(Relaxed), crate::packages::SEEN[2].load(Relaxed) / 1000, k.programs.left(), k.ahead.left(), { let [old, new, bad, lost] = k.g.kept_counts(); format!("{old} from disk, {} made ({lost} not kept), {bad} not taken", new + lost) }, k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64)
         });
         say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data{more}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20);
         if crate::files::TELL.load(Relaxed) {

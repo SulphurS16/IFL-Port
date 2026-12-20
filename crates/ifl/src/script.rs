@@ -6,6 +6,9 @@
 //!   picture <name>                 targets <name> (a picture of every target)    say <text>           end
 //!   stop   go                      (the game stands still between two frames, and goes on)
 //!   trail on   trail off           (as `--trail`: pictures get a list of all their frame's steps)
+//!   skip <program>,... | none      (as `--skip`)
+//!   look <program> <name> <bright> [<x>,<y> ...]   (a frame's draws with a program: pictures of their targets before and after each,
+//!                                   and in the log what these points hold)
 //!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
 
 use crate::pads::NOW;
@@ -44,6 +47,8 @@ enum Step {
     Say(String),
     Still(bool),
     Trail(bool),
+    Skip(Vec<String>),
+    Look(draw::LookAt),
     More,
     End,
 }
@@ -72,6 +77,12 @@ fn step(line: &str) -> Result<Step, String> {
         "stop" => Step::Still(true),
         "go" => Step::Still(false),
         "trail" => Step::Trail(word(1)? == "on"),
+        "skip" => Step::Skip(word(1)?.split(',').filter(|w| *w != "none").map(str::to_string).collect()),
+        "look" => {
+            let point = |t: &&str| t.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))).ok_or(format!("{t} isn't a point"));
+            let points = w.iter().skip(4).map(|t| point(t)).collect::<Result<_, _>>()?;
+            Step::Look(draw::LookAt { program: word(1)?.into(), name: crate::places::own().join(word(2)?), bright: number(3, Some(1.0))? as f32, points })
+        }
         "more" => Step::More,
         "end" => Step::End,
         other => return Err(format!("{other} isn't a step")),
@@ -82,6 +93,7 @@ fn step(line: &str) -> Result<Step, String> {
 pub fn start(file: &Path) -> Result<(), String> {
     let steps = read(file, 0)?.1;
     files::SEEN.lock().unwrap().0 = true;
+    crate::pads::BY_SCRIPT.store(true, std::sync::atomic::Ordering::Relaxed);
     let file = file.to_path_buf();
     let run = move || {
         let mut more = matches!(steps.last(), Some((_, Step::More)));
@@ -153,11 +165,13 @@ fn play(line: &str, s: Step) {
         Step::Say(text) => say!("{text}"),
         Step::Still(on) => display::STILL.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Trail(on) => drop(draw::card().map(|k| k.trail.store(on, std::sync::atomic::Ordering::Relaxed))),
+        Step::Skip(l) => drop(draw::card().map(|k| *k.skip.lock() = l)),
+        Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
         Step::More => {}
         Step::End => {
             sleep(1.0);
             say!("the steps are over");
-            std::process::exit(0);
+            crate::leave(0);
         }
     }
 }

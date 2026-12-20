@@ -330,3 +330,9 @@ pub fn library_place(l: usize, name: &std::ffi::CStr) -> Option<usize> {
     // SAFETY: a library that stays, a name with its end.
     unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(l as *mut _, name.as_ptr() as *const u8) }.map(|f| f as usize)
 }
+
+pub fn window_behind(handle: usize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+    // SAFETY: a window of this program's.
+    unsafe { SetWindowPos(handle as _, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
+}

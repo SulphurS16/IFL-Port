@@ -45,12 +45,13 @@ pub struct Presented {
 }
 
 impl Gpu {
-    #[cfg(windows)]
-    /// A window's surface, by its handles.
-    pub fn surface(&self, hinstance: isize, hwnd: isize) -> Result<Surface, String> {
-        let i = ash::khr::win32_surface::Instance::new(&self._entry, &self.instance);
-        // SAFETY: the caller's window, alive as long as the program.
-        let raw = err("surface", unsafe { i.create_win32_surface(&vk::Win32SurfaceCreateInfoKHR::default().hinstance(hinstance).hwnd(hwnd), None) })?;
+    /// What whoever makes windows needs to make a surface.
+    pub fn instance(&self) -> usize {
+        ash::vk::Handle::as_raw(self.instance.handle()) as usize
+    }
+    /// A window's surface, made for `instance` by whoever made the window, both alive as long as the program.
+    pub fn surface(&self, raw: u64) -> Result<Surface, String> {
+        let raw: vk::SurfaceKHR = ash::vk::Handle::from_raw(raw);
         // SAFETY: plain query.
         if !unsafe { self.surface.get_physical_device_surface_support(self.pdev, self.family, raw) }.unwrap_or(false) {
             return Err("the device can't present in this window".into());

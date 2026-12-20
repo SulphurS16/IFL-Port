@@ -10,7 +10,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    Buffer, Commands, Extras, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View, Wide,
+    AT_ONCE, Buffer, Commands, Extras, Gpu, Image, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View, Wide,
 };
 
 /// Uniform buffers a draw or run brings along (`Commands::uniforms`).
@@ -120,6 +120,8 @@ pub enum Access {
     /// Contents that don't matter (a new image, or one written whole next).
     #[default]
     Nothing,
+    /// An image the window just gave: its contents don't matter, but the submission's waits come first.
+    Taken,
     /// Read by shaders of any stage.
     Read,
     /// Read and written by shaders.

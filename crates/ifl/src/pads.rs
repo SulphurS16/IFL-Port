@@ -1,7 +1,9 @@
 //! Controllers, as the engine asks for them. There is always one: on a PC the keyboard and mouse are there even when no controller is.
 
+use crate::say;
 use host::for_game;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::{Mutex, RwLock};
 
 /// How a controller stands.
 #[derive(Clone, Copy, Debug)]
@@ -10,12 +12,85 @@ pub struct Stand {
     /// Left x and y, right x and y: 0 to 255, 128 in the middle, down is more.
     pub sticks: [u8; 4],
     pub triggers: [u8; 2],
+    /// Fingers on its touchpad, in the touchpad's own steps.
+    pub fingers: [Option<(u16, u16)>; 2],
+    /// Radians a second round its axes; times the earth's pull along them.
+    pub turning: [f32; 3],
+    pub pushed: [f32; 3],
 }
 impl Stand {
-    pub const REST: Stand = Stand { buttons: 0, sticks: [128; 4], triggers: [0; 2] };
+    pub const REST: Stand = Stand { buttons: 0, sticks: [128; 4], triggers: [0; 2], fingers: [None; 2], turning: [0.0; 3], pushed: [0.0, 1.0, 0.0] };
 }
-/// What the first player's controller does now. Whoever reads devices (or plays a test) writes it.
+/// What a list of steps does (`script`): then that counts, and nothing else.
 pub static NOW: Mutex<Stand> = Mutex::new(Stand::REST);
+pub static BY_SCRIPT: AtomicBool = AtomicBool::new(false);
+/// How wide and high the touchpad is, in its steps.
+const TOUCH: [u16; 2] = [1920, 942];
+
+/// Button bits of the PS4's controller, in the order SDL has them (`sdl::Stand`).
+const BITS: [u32; 21] = [0x4000, 0x2000, 0x8000, 0x1000, 0x10_0000, 0, 0x8, 0x2, 0x4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0, 0, 0, 0, 0, 0x10_0000];
+/// The controllers that are there. The one used last plays.
+struct Pads {
+    all: Vec<sdl::Pad>,
+    /// Which one that is.
+    last: u32,
+    /// What the game told the controller: motors, light.
+    motors: [u8; 2],
+    light: Option<[u8; 3]>,
+}
+static PADS: RwLock<Pads> = RwLock::new(Pads { all: Vec::new(), last: 0, motors: [0; 2], light: None });
+
+/// A controller came or went.
+pub fn device(e: sdl::Event) {
+    match e {
+        sdl::Event::PadCame(id) => match sdl::Pad::open(id) {
+            Ok(p) => {
+                say!("controller {id}: {} ({:?})", p.name, p.kind);
+                let mut l = PADS.write().unwrap();
+                if let Some(c) = l.light {
+                    p.light(c);
+                }
+                l.last = id;
+                l.all.push(p);
+            }
+            Err(e) => say!("controller {id} can't be used: {e}"),
+        },
+        sdl::Event::PadWent(id) => {
+            say!("controller {id} is gone");
+            PADS.write().unwrap().all.retain(|p| p.id != id);
+        }
+        _ => {}
+    }
+}
+/// The stand of the controller the player has in hand.
+fn devices() -> Stand {
+    sdl::read_pads();
+    let mut l = PADS.write().unwrap();
+    let stands: Vec<(u32, sdl::Stand)> = l.all.iter().map(|p| (p.id, p.stand())).collect();
+    let used = |s: &sdl::Stand| s.buttons != 0 || s.fingers[0].is_some() || s.axes.iter().any(|a| (*a as i32).abs() > 12_000);
+    if let Some((id, _)) = stands.iter().find(|(id, s)| *id != l.last && used(s)).filter(|_| !stands.iter().any(|(id, s)| *id == l.last && used(s))) {
+        l.last = *id;
+    }
+    let Some((_, s)) = stands.iter().find(|s| s.0 == l.last).or(stands.first()) else { return Stand::REST };
+    from_sdl(s)
+}
+fn from_sdl(s: &sdl::Stand) -> Stand {
+    let mut buttons = (0..21).filter(|b| s.buttons >> b & 1 != 0).fold(0, |a, b| a | BITS[b]);
+    let stick = |v: i16| ((v as i32 + 32768) >> 8) as u8;
+    let trigger = |v: i16| (v.max(0) >> 7) as u8;
+    let triggers = [trigger(s.axes[4]), trigger(s.axes[5])];
+    // (The controller's own buttons for them click a little way in.)
+    buttons |= if triggers[0] > 30 { 0x100 } else { 0 } | if triggers[1] > 30 { 0x200 } else { 0 };
+    let finger = |f: Option<(f32, f32)>| f.map(|(x, y)| ((x.clamp(0.0, 1.0) * (TOUCH[0] - 1) as f32) as u16, (y.clamp(0.0, 1.0) * (TOUCH[1] - 1) as f32) as u16));
+    Stand {
+        buttons,
+        sticks: std::array::from_fn(|i| stick(s.axes[i])),
+        triggers,
+        fingers: s.fingers.map(finger),
+        turning: s.turning.unwrap_or_default(),
+        pushed: s.pushed.map_or(Stand::REST.pushed, |p| p.map(|v| v / 9.806_65)),
+    }
+}
 
 /// The console's record of a controller's state.
 #[repr(C)]
@@ -56,15 +131,39 @@ for_game! {
         1
     }
     fn scePadReadState(_pad: i32, to: *mut State) -> i32 {
-        let n = *NOW.lock().unwrap();
+        let n = if BY_SCRIPT.load(Relaxed) || crate::window::TEST.load(Relaxed) { *NOW.lock().unwrap() } else { devices() };
         let time = clib::time::running().as_micros() as u64;
         unsafe {
-            to.write_unaligned(State { buttons: n.buttons, sticks: n.sticks, triggers: n.triggers, _a: [0; 2], turned: [0.0, 0.0, 0.0, 1.0], pushed: [0.0; 3], turning: [0.0; 3], touches: [0; 6], connected: 1, _b: [0; 3], time, _more: [0; 16], count: 1, _c: [0; 15] });
+            let touch = |i: usize| n.fingers[i].map_or([0; 2], |(x, y)| [x as u32 | (y as u32) << 16, i as u32 + 1]);
+            let touches = [n.fingers.iter().flatten().count() as u32, 0, touch(0)[0], touch(0)[1], touch(1)[0], touch(1)[1]];
+            to.write_unaligned(State { buttons: n.buttons, sticks: n.sticks, triggers: n.triggers, _a: [0; 2], turned: [0.0, 0.0, 0.0, 1.0], pushed: n.pushed, turning: n.turning, touches, connected: 1, _b: [0; 3], time, _more: [0; 16], count: 1, _c: [0; 15] });
         }
         0
     }
     fn scePadGetControllerInformation(_pad: i32, to: *mut About) -> i32 {
-        unsafe { to.write_unaligned(About { dots: 44.86, touch: [1920, 942], dead: [13, 13], connection: 0, count: 1, connected: 1, _a: [0; 3], class: 0, _b: [0; 8] }) };
+        unsafe { to.write_unaligned(About { dots: 44.86, touch: TOUCH, dead: [13, 13], connection: 0, count: 1, connected: 1, _a: [0; 3], class: 0, _b: [0; 8] }) };
+        0
+    }
+    /// The large motor and the small one.
+    fn scePadSetVibration(_pad: i32, how: *const [u8; 2]) -> i32 {
+        let how = unsafe { *how };
+        let mut l = PADS.write().unwrap();
+        // (The game says it again and again; the motors go on for a while by themselves.)
+        if how != [0; 2] || l.motors != [0; 2] {
+            l.motors = how;
+            if let Some(p) = l.all.iter().find(|p| p.id == l.last) {
+                p.rumble(how[0], how[1]);
+            }
+        }
+        0
+    }
+    fn scePadSetLightBar(_pad: i32, color: *const [u8; 4]) -> i32 {
+        let [r, g, b, _] = unsafe { *color };
+        let mut l = PADS.write().unwrap();
+        if l.light != Some([r, g, b]) {
+            l.light = Some([r, g, b]);
+            l.all.iter().for_each(|p| p.light([r, g, b]));
+        }
         0
     }
     fn fine() -> i32 {
@@ -72,9 +171,7 @@ for_game! {
     }
 }
 crate::system! {
-    scePadOpen, scePadReadState, scePadGetControllerInformation,
+    scePadOpen, scePadReadState, scePadGetControllerInformation, scePadSetVibration, scePadSetLightBar,
     scePadInit = fine as *const () as usize,
     scePadClose = fine as *const () as usize,
-    scePadSetLightBar = fine as *const () as usize,
-    scePadSetVibration = fine as *const () as usize,
 }

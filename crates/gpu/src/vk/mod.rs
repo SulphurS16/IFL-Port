@@ -3,6 +3,7 @@
 mod commands;
 mod fault;
 mod memory;
+mod pieces;
 mod pipeline;
 mod query;
 mod resources;
@@ -12,6 +13,7 @@ mod wide;
 pub use commands::{Commands, Pass, Submission};
 pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
+pub use pieces::{AT_ONCE, Keeper};
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
@@ -64,6 +66,9 @@ pub struct Gpu {
     pub(crate) bound: AtomicU64,
     /// Bytes in staging buffers.
     pub(crate) staging: AtomicU64,
+    /// Pipelines in pieces that can be kept, and who keeps them.
+    pub(crate) pieces: Option<pieces::Pieces>,
+    pub(crate) keeper: std::sync::OnceLock<Box<dyn Keeper>>,
     /// To give a draw its uniform buffers.
     pub(crate) push: khr::push_descriptor::Device,
 }
@@ -121,6 +126,18 @@ impl Switch {
     fn new(ty: i32) -> Switch {
         Switch { ty, next: std::ptr::null_mut(), on: 0, second: 0 }
     }
+}
+
+/// `VkPhysicalDevicePipelineBinaryPropertiesKHR`.
+#[repr(C)]
+struct PieceFacts {
+    ty: i32,
+    next: *mut std::ffi::c_void,
+    own_cache: u32,
+    controlled: u32,
+    better: u32,
+    ready_made: u32,
+    packed: u32,
 }
 
 pub(crate) fn err<T>(what: &str, r: Result<T, vk::Result>) -> Result<T, String> {
@@ -239,6 +256,8 @@ impl Gpu {
             let mut f_corners = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
             let mut f_meet = Switch::new(1000434000); // VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR
             let mut f_layout = Switch::new(1000527000); // VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR
+            let mut f_pieces = Switch::new(1000483000); // VkPhysicalDevicePipelineBinaryFeaturesKHR
+            let mut f_fifth = Switch::new(1000470000); // VkPhysicalDeviceMaintenance5Features
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
@@ -280,6 +299,14 @@ impl Gpu {
                 f_layout.next = chain;
                 chain = &raw mut f_layout as *mut _;
             }
+            const PIECES: &CStr = c"VK_KHR_pipeline_binary";
+            const FIFTH: &CStr = c"VK_KHR_maintenance5";
+            let pieces = dhas(PIECES) && dhas(FIFTH) && !without("pieces");
+            if pieces {
+                f_pieces.next = chain;
+                f_fifth.next = &raw mut f_pieces as *mut _;
+                chain = &raw mut f_fifth as *mut _;
+            }
             f2.p_next = chain;
             instance.get_physical_device_features2(pdev, &mut f2);
             let f = f2.features;
@@ -298,7 +325,13 @@ impl Gpu {
             if parts {
                 p2 = p2.push_next(&mut p_parts);
             }
+            let mut p_pieces = PieceFacts { ty: 1000483004, next: p2.p_next, own_cache: 0, controlled: 0, better: 0, ready_made: 0, packed: 0 };
+            if pieces {
+                p2.p_next = &raw mut p_pieces as *mut _;
+            }
             instance.get_physical_device_properties2(pdev, &mut p2);
+            // (A driver that would rather keep them itself does.)
+            let pieces = pieces && f_pieces.on != 0 && f_fifth.on != 0 && p_pieces.better == 0;
             let limits = p2.properties.limits;
             let empty_reads = p2.properties.sparse_properties.residency_non_resident_strict != 0;
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
@@ -472,6 +505,16 @@ impl Gpu {
                     info.p_next = w as *const Switch as *const _;
                 }
             }
+            // (What the port keeps itself the driver needn't keep a second time, on the disk and in memory.)
+            let (mut w_pieces, mut w_fifth, mut w_once) = (Switch::new(1000483000), Switch::new(1000470000), Switch::new(1000483008));
+            if pieces {
+                names.extend([PIECES.as_ptr(), FIFTH.as_ptr()]);
+                for w in [Some(&mut w_pieces), Some(&mut w_fifth), (p_pieces.controlled != 0).then_some(&mut w_once)].into_iter().flatten() {
+                    w.on = 1;
+                    w.next = info.p_next as *mut _;
+                    info.p_next = w as *const Switch as *const _;
+                }
+            }
             if caps.custom_border {
                 names.push(ash::ext::custom_border_color::NAME.as_ptr());
                 info = info.push_next(&mut w_border);
@@ -524,6 +567,7 @@ impl Gpu {
                 Err(_) => err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?,
             };
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
+            let (instance_again, device_again) = (instance.clone(), dev.handle());
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
@@ -543,6 +587,8 @@ impl Gpu {
                 layout,
                 cache,
                 queries,
+                pieces: if pieces { pieces::Pieces::new(&instance_again, device_again) } else { None },
+                keeper: Default::default(),
                 timeline,
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
@@ -606,6 +652,12 @@ impl Gpu {
         }
         self.finished.fetch_max(n, AcqRel);
         true
+    }
+
+    /// Waits until the device has nothing to do. Before the program ends.
+    pub fn idle(&self) {
+        // SAFETY: the queue is held.
+        let _ = self.with_queue(|_| unsafe { self.dev.device_wait_idle() });
     }
 
     pub(crate) fn retire(&self, g: Garbage) {
@@ -673,6 +725,11 @@ impl Gpu {
                 }
             }
         }
+    }
+
+    /// Bytes in buffers that are copied from and not free again yet.
+    pub fn on_the_way(&self) -> u64 {
+        self.staging.load(Relaxed)
     }
 
     /// Video memory in use by this layer and reserved from the device, in bytes.

@@ -3,6 +3,7 @@
 //! The game's threads write lists (`list`): while they ask for a draw, everything it needs is found and noted. A thread of ours makes
 //! commands of the lists in their order (`play`) and hands them to the card; another tells the processor what the card has finished.
 
+pub mod ahead;
 pub mod crew;
 pub mod formats;
 pub mod images;
@@ -11,6 +12,7 @@ pub mod picture;
 pub mod play;
 pub mod programs;
 pub mod space;
+pub mod store;
 pub mod work;
 
 use crate::images::Images;
@@ -37,6 +39,8 @@ pub struct Card {
     pub space: Space,
     pub images: Images,
     pub work: Work,
+    /// Textures of files just loaded.
+    pub ahead: ahead::Ahead,
     /// The first words of every record.
     pub head: [u32; 4],
     pub uniform_align: usize,
@@ -65,11 +69,19 @@ pub struct Card {
     time: fn() -> u64,
     /// Programs whose draws and runs are left out, by their names (for development).
     pub skip: Mutex<Vec<String>>,
+    /// One frame's draws with a program are looked at one by one (for development).
+    pub look: Mutex<Option<LookAt>>,
+    look_points: Mutex<Vec<(u32, u32)>>,
     /// Whether each step's time on the card is noted (for development).
     pub trail: AtomicBool,
     /// What to do when the card doesn't answer any more.
     lost: fn() -> !,
     own_folder: PathBuf,
+    /// The window, where there is one.
+    pub window: Mutex<Option<Box<dyn Show>>>,
+    /// Held by the card's thread while it makes commands and hands them over; taken for good when the program ends.
+    going: Mutex<()>,
+    ending: AtomicBool,
 }
 
 /// The port's own programs (`src/own`, compiled by tools/own-programs.sh).
@@ -89,12 +101,27 @@ struct Job {
     /// The frame these end, and what is done with it.
     frame: Option<Frame>,
 }
+/// Where finished frames are shown: called by the card's thread when all of a frame is handed to the card.
+pub trait Show: Send {
+    fn show(&mut self, k: &'static Card, picture: &'static images::Held);
+}
+/// Pictures of what the draws with a program draw to, before and after each; and what some points hold then.
+#[derive(Clone, Default)]
+pub struct LookAt {
+    pub program: String,
+    /// The files' names begin with it.
+    pub name: PathBuf,
+    pub bright: f32,
+    pub points: Vec<(u32, u32)>,
+}
 /// A picture to be made of an image: where it lies in the game's memory, the layer, the file, how bright.
 pub type Wanted = (usize, u32, PathBuf, f32);
 /// The end of a frame.
 #[derive(Default)]
 pub struct Frame {
     pub number: u64,
+    /// Where the picture that is to be shown lies in the game's memory.
+    pub shown: Option<usize>,
     pub pictures: Vec<Wanted>,
     /// A file for the list of all its steps (while the trail is wanted).
     pub steps: Option<PathBuf>,
@@ -105,6 +132,8 @@ struct Watched {
     frame: Option<u64>,
     pictures: Vec<(Picture, PathBuf, f32)>,
     trail: Vec<(u32, String)>,
+    /// Questions to be given back.
+    asked: Vec<u32>,
     steps: Option<PathBuf>,
 }
 
@@ -130,6 +159,8 @@ pub struct Layout {
     pub lost: fn() -> !,
     /// A folder for what is written down for development.
     pub folder: PathBuf,
+    /// Where what the driver makes of programs is kept.
+    pub programs: PathBuf,
 }
 
 /// Opens the card; from now on lists are drawn.
@@ -161,10 +192,11 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     let a = zeros.buffer.address;
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
-        programs: Programs::new(g, helpers),
+        programs: Programs::new(g, helpers, Some(&l.programs)),
         space: Space::new(g, &shared, l.own, l.taken)?,
         images,
         work: Work::default(),
+        ahead: Default::default(),
         head: [a as u32, (a >> 32) as u32, g.table_size() - 1, 0],
         uniform_align: g.caps.uniform_align as usize,
         both: both.from,
@@ -186,14 +218,22 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         counts: Mutex::default(),
         time: l.time,
         skip: Mutex::default(),
+        look: Mutex::default(),
+        look_points: Mutex::default(),
         trail: AtomicBool::new(false),
         lost: l.lost,
         own_folder: l.folder.clone(),
+        window: Mutex::default(),
+        going: Mutex::default(),
+        ending: AtomicBool::new(false),
     }));
     k.space.add(both);
     let start = |name: &str, f: fn(&'static Card)| std::thread::Builder::new().name(name.into()).stack_size(16 << 20).spawn(move || f(k)).map(|_| ()).map_err(|e| e.to_string());
     start("card", Card::player)?;
     start("card's marks", Card::watcher)?;
+    for i in 0..2 {
+        start(&format!("textures {i}"), |k| k.ahead.run(k))?;
+    }
     CARD.set(k).map_err(|_| "the card is open already")?;
     Ok(k)
 }
@@ -242,6 +282,11 @@ impl Card {
         self.jobs.lock().push_back(Job { lists, frame });
         self.more.notify_one();
     }
+    /// The next frame's draws with a program are looked at.
+    pub fn look_at(&self, l: LookAt) {
+        *self.look_points.lock() = l.points.clone();
+        *self.look.lock() = Some(l);
+    }
     /// Waits until a frame is drawn. False: the card doesn't answer.
     pub fn wait_for(&self, frame: u64) -> bool {
         let mut f = self.frames.lock();
@@ -257,8 +302,9 @@ impl Card {
     pub fn forget(&self, from: usize, to: usize) {
         self.programs.changed(from, to);
         self.work.check.forget(from, to);
+        self.ahead.forget(from, to);
+        self.images.forget(from, to, &self.work);
         if self.space.own(from) {
-            self.images.forget(from, to, &self.work);
             self.space.forget(from, to);
         }
     }
@@ -274,6 +320,28 @@ impl Card {
         self.images.over(from, to).into_iter().for_each(|x| self.images.renew(x, &self.work));
     }
 
+    /// The program is about to end.
+    pub(crate) fn ending(&self) -> bool {
+        self.ending.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Before the program ends: the driver gets nothing more to do, finishes what it is at, and the card comes to rest. (A program that
+    /// ends in the middle of all that leaves it to the system to clean up everything at once.)
+    pub fn close(&self) {
+        let most = std::time::Duration::from_secs(3);
+        self.ending.store(true, std::sync::atomic::Ordering::Relaxed);
+        let quiet = self.programs.stop(most);
+        match self.going.try_lock_for(most) {
+            Some(g) => {
+                std::mem::forget(g);
+                self.g.idle();
+            }
+            None => gpu::say(1, "the card's thread doesn't come to rest"),
+        }
+        if !quiet {
+            gpu::say(1, "programs were still being made at the end");
+        }
+    }
+
     fn player(&'static self) {
         let mut now = 0;
         loop {
@@ -286,6 +354,7 @@ impl Card {
                     }
                 }
             };
+            let _going = self.going.lock();
             let t = std::time::Instant::now();
             let mut p = match Player::new(self, now) {
                 Ok(p) => p,
@@ -305,7 +374,11 @@ impl Card {
                     None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
                 }
             }
-            let play::Played { commands, now: n, marks, counts, trail } = p.finish();
+            let play::Played { commands, now: n, marks, counts, trail, looked, asked } = p.finish();
+            if !looked.is_empty() {
+                *self.look.lock() = None;
+            }
+            pictures.extend(looked);
             now = n;
             {
                 let mut c = self.counts.lock();
@@ -319,10 +392,13 @@ impl Card {
             self.counts.lock().making += t.elapsed().as_micros() as u32;
             match r {
                 Ok(submission) => {
-                    self.watched.lock().push_back(Watched { submission, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, steps: j.frame.as_ref().and_then(|f| f.steps.clone()) });
+                    self.watched.lock().push_back(Watched { submission, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()) });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
+            }
+            if let Some(at) = j.frame.as_ref().and_then(|f| f.shown) && let Some(w) = &mut *self.window.lock() && let Some(h) = self.images.at(at) {
+                w.show(self, h);
             }
             if j.frame.is_some() {
                 self.work.next();
@@ -382,6 +458,7 @@ impl Card {
                 (self.lost)()
             }
             self.tell_trail(&w.trail, false, w.steps);
+            w.asked.iter().for_each(|q| self.g.forget(gpu::Query::Samples, *q));
             for m in w.marks {
                 // SAFETY: the game's memory. Whoever waits for a mark reads it in one go.
                 match m {
@@ -394,7 +471,11 @@ impl Card {
                 *self.frames.lock() = f;
                 self.frame_done.notify_all();
             }
+            let points = self.look_points.lock().clone();
             for (p, file, bright) in w.pictures {
+                for (x, y) in points.iter().filter(|_| file.to_string_lossy().contains("-step-")) {
+                    gpu::say(0, &format!("{} at {x} {y}: {:?}", file.file_name().unwrap_or_default().display(), p.at(*x, *y)));
+                }
                 if let Err(e) = p.write(&file, bright) {
                     gpu::say(1, &format!("{}: {e}", file.display()));
                 }

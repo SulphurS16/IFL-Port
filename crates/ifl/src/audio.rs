@@ -4,7 +4,8 @@
 use crate::say;
 use atrac9::Decoder;
 use host::for_game;
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// One piece of the library's: so many samples of each channel, 48,000 a second.
@@ -16,6 +17,61 @@ struct Port {
     kind: i32,
     channels: usize,
 }
+/// What waits for the device: numbers for all its channels, piece by piece; and who is told when it took some.
+static WAITING: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
+static TAKEN: Condvar = Condvar::new();
+/// The device: how many channels it gets. None: nothing is heard.
+static DEVICE: OnceLock<Option<usize>> = OnceLock::new();
+/// (Closing it would stop the sound.)
+static SOUND: Mutex<Option<sdl::Sound>> = Mutex::new(None);
+
+/// Opens the default device; it gets two channels, or eight where it has that many.
+fn device() -> Option<usize> {
+    *DEVICE.get_or_init(|| {
+        if crate::window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let has = sdl::channels(sdl::DEFAULT).unwrap_or(2);
+        let n = if has >= 6 { 8 } else { 2 };
+        match sdl::Sound::open(sdl::DEFAULT, n, 48_000, give) {
+            Ok(s) => {
+                *SOUND.lock().unwrap() = Some(s);
+                say!("sound: a device with {has} channels gets {n}");
+                Some(n as usize)
+            }
+            Err(e) => {
+                say!("sound: no device: {e}");
+                None
+            }
+        }
+    })
+}
+/// The device's thread asks for its next samples. (Too late: silence.)
+fn give(to: &mut [f32]) {
+    let mut w = WAITING.lock().unwrap();
+    for t in to {
+        *t = w.pop_front().unwrap_or(0.0);
+    }
+    drop(w);
+    TAKEN.notify_one();
+}
+/// A piece for the device, in its channels: front left and right, centre, deep, behind left and right, beside left and right.
+fn put(s: &[f32], has: usize, wants: usize) {
+    let mut w = WAITING.lock().unwrap();
+    for f in s.chunks_exact(has) {
+        match (has, wants) {
+            (8, 2) => {
+                // (Centre and sides go to both fronts at equal loudness; the deep channel is left out, as the standard says.)
+                const PART: f32 = std::f32::consts::FRAC_1_SQRT_2;
+                let side = |i: usize| (f[i] + PART * (f[2] + f[4 + i] + f[6 + i])).clamp(-1.0, 1.0);
+                w.extend([side(0), side(1)]);
+            }
+            (h, n) if h == n => w.extend(f),
+            _ => w.extend((0..wants).map(|i| if i < 2 { f[i.min(has - 1)] } else { 0.0 })),
+        }
+    }
+}
+
 /// The ports the library has open, and when the device wants the next piece.
 struct Out {
     ports: Vec<Option<Port>>,
@@ -66,10 +122,14 @@ for_game! {
     fn sceAudioOutOutputs(list: *const (i32, *const f32), n: u32) -> i32 {
         let wait = {
             let mut o = OUT.lock().unwrap();
+            let mut heard = None;
             for i in 0..n as usize {
                 let (port, piece) = unsafe { *list.add(i) };
                 // (What goes to a controller's speaker has no place to go yet.)
                 let Some(Some(p)) = o.ports.get((port - 1) as usize) else { continue };
+                if p.kind == 0 && heard.is_none() {
+                    heard = device().inspect(|n| put(unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) }, p.channels, *n));
+                }
                 if p.kind == 0 {
                     let s = unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) };
                     let l = s.iter().fold(0f32, |a, b| a.max(b.abs()));
@@ -77,6 +137,17 @@ for_game! {
                 }
             }
             o.pieces += 1;
+            if let Some(n) = heard {
+                // One piece stays ahead of the device, as on the console. (A device that stops asking doesn't stop the game.)
+                drop(o);
+                let most = Duration::from_millis(200);
+                let w = WAITING.lock().unwrap();
+                let mut w = TAKEN.wait_timeout_while(w, most, |w| w.len() > SAMPLES * n).unwrap().0;
+                if w.len() > 4 * SAMPLES * n {
+                    w.clear();
+                }
+                return 0;
+            }
             let now = Instant::now();
             // Nothing is heard: the pieces are taken at the pace a device takes them.
             let next = o.next.map_or(now, |t| t + PIECE).max(now - 4 * PIECE);
