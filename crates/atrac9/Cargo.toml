@@ -1,0 +1,9 @@
+[package]
+name = "atrac9"
+version = "0.1.0"
+description = "ATRAC9 decoder: a Rust port of LibAtrac9 (Alex Barney, MIT, licenses/libatrac9.txt)"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

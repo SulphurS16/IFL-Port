@@ -1,0 +1,13 @@
+[package]
+name = "ifl"
+version.workspace = true
+description = "A native PC port of inFAMOUS First Light"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clib = { path = "../clib" }
+host = { path = "../host" }
+sys = { path = "../sys" }
+miniz_oxide = "0.8"
