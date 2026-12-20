@@ -54,6 +54,8 @@ pub(crate) struct Spec {
     /// The depth test before the program (DB_SHADER_CONTROL asks for it, and the program neither kills nor exports depth).
     pub early_tests: bool,
     pub mrt: [MrtSpec; 8],
+    /// The second target's export is the first target's second colour for blending.
+    pub dual: bool,
     pub cs_local_size: [u32; 3],
     pub cs_rsrc2: u32,
     /// Compute programs of one wave that share data between lanes run as a wave: 1 those without loops or s_barrier, 2 all.
@@ -1207,6 +1209,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         denorm_flush32: (rsrc1 >> 16) & 3 != 3 && o.denorm_flush32,
         early_tests: false,
         mrt: [MrtSpec::default(); 8],
+        dual: v.dual,
         cs_local_size: [1; 3],
         cs_rsrc2: 0,
         wave_mode: 1,

@@ -311,7 +311,12 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
                 Some(&x) => x,
                 None => {
                     let ty = if whole { tr.t.v4u } else { tr.t.v4f };
-                    let v = tr.output(ty, None, Some(tgt));
+                    // (Vulkan has the second colour for blending as the first target's second one.)
+                    let second = tr.spec.dual && tgt == 1;
+                    let v = tr.output(ty, None, Some(if second { 0 } else { tgt }));
+                    if second {
+                        tr.b.decorate(v, spirv::Decoration::Index, [rspirv::dr::Operand::LiteralBit32(1)]);
+                    }
                     tr.out_mrt.insert(tgt, (ty, v));
                     (ty, v)
                 }

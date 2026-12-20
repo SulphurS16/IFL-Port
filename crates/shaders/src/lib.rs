@@ -72,6 +72,8 @@ pub struct Variant {
     pub missing_inputs: u32,
     /// Pixel programs: targets whose kind of number is the other one than the export format suggests.
     pub flip_targets: u8,
+    /// Pixel programs: the first target blends with a second colour, the one the program exports to the second target.
+    pub dual: bool,
     /// Images that are something else than their use suggests (resource number, shape, kind of number).
     pub images: Vec<(u32, Shape, Class)>,
 }

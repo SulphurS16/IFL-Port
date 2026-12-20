@@ -56,9 +56,15 @@ for_game! {
                     if address == 0 {
                         continue;
                     }
-                    if kind == 1 {
-                        // SAFETY: a texture's description, complete since its address is right.
-                        k.ahead.texture(unsafe { (address as *const [u32; 8]).read_unaligned() });
+                    // SAFETY: what the engine has just put an address into: a texture's description or a program's record.
+                    let mut w = unsafe { (address as *const [u32; 8]).read_unaligned() };
+                    if kind == 1 || is_texture(&w) {
+                        // (Complete, since its address is right.) Its number goes into the last word, which the card doesn't read, so
+                        // that draws naming it find it at once.
+                        w[7] = k.images.number(&w);
+                        // SAFETY: the package's own memory, as above.
+                        unsafe { ((address + 28) as *mut u32).write_unaligned(w[7]) };
+                        k.ahead.texture(w);
                         textures += 1;
                     } else if let Some(p) = unsafe { k.programs.of(address - 8) } {
                         // (The address of the code is the third word of a program's record.)
@@ -77,6 +83,11 @@ for_game! {
             say!("a package with {n} programs and {textures} textures took {} ms more", us / 1000);
         }
     }
+}
+/// Kind 4 puts the address shifted by 8 into a word: the first of a texture's description or the third of a program's record.
+fn is_texture(w: &[u32; 8]) -> bool {
+    let t = gnm::Texture(*w);
+    (gnm::words::kind::D1..=gnm::words::kind::SAMPLES_ARRAY).contains(&t.kind()) && t.format().data() != 0 && w[5..] == [0; 3]
 }
 ours! {
     put_right (also): 0x38e260, fn(usize, *const i32), put_right;

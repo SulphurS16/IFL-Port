@@ -129,7 +129,7 @@ pub struct Programs {
     fetches: RwLock<HashMap<usize, &'static Fetch>>,
     pipelines: RwLock<HashMap<Key, &'static Planned>>,
     /// Programs for a special use: with a vertex program that lacks some of their inputs, or with targets of another kind.
-    variants: Mutex<HashMap<(usize, u32, u8), &'static Option<Module>>>,
+    variants: Mutex<HashMap<(usize, u32, u8, bool), &'static Option<Module>>>,
     /// What somebody waits for, and what will be wanted some time.
     tasks: Mutex<(VecDeque<Task>, VecDeque<Task>)>,
     /// For those who do the first kind only, and for those who do both.
@@ -430,12 +430,12 @@ impl Programs {
             .as_ref()
     }
     /// A program for a special use.
-    fn variant(&self, p: &'static Program, missing: u32, flip: u8) -> Option<&'static Module> {
-        let k = (p as *const Program as usize, missing, flip);
+    fn variant(&self, p: &'static Program, missing: u32, flip: u8, dual: bool) -> Option<&'static Module> {
+        let k = (p as *const Program as usize, missing, flip, dual);
         if let Some(m) = self.variants.lock().get(&k) {
             return m.as_ref();
         }
-        let v = Variant { missing_inputs: missing, flip_targets: flip, images: p.images.clone() };
+        let v = Variant { missing_inputs: missing, flip_targets: flip, dual, images: p.images.clone() };
         let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok();
         self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
     }
@@ -536,7 +536,10 @@ impl Programs {
                     flip |= 1 << i;
                 }
             }
-            d.pixel = if missing == 0 && flip == 0 { self.module(p) } else { self.variant(p, missing, flip) };
+            // (Blending with the program's second colour: factors 16 to 19.)
+            let b = blend(k.blend[0], 15);
+            let dual = b.enable && b.color[..2].iter().chain(&b.alpha[..2]).any(|f| (16..=19).contains(f)) && ps.targets & 2 != 0;
+            d.pixel = if missing == 0 && flip == 0 && !dual { self.module(p) } else { self.variant(p, missing, flip, dual) };
             if d.pixel.is_none() {
                 return Err(none(p));
             }
