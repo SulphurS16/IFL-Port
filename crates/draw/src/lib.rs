@@ -63,10 +63,13 @@ pub struct Card {
     frame_done: Condvar,
     pub counts: Mutex<Counts>,
     time: fn() -> u64,
+    /// Programs whose draws and runs are left out, by their names (for development).
+    pub skip: Mutex<Vec<String>>,
     /// Whether each step's time on the card is noted (for development).
     pub trail: AtomicBool,
     /// What to do when the card doesn't answer any more.
     lost: fn() -> !,
+    own_folder: PathBuf,
 }
 
 /// The port's own programs (`src/own`, compiled by tools/own-programs.sh).
@@ -116,7 +119,7 @@ pub struct Layout {
     /// Addresses the card will read where they are.
     pub shared: Vec<(usize, usize)>,
     /// Addresses of what was the card's own.
-    pub own: Vec<(usize, usize)>,
+    pub own: (usize, usize),
     /// Bytes of memory that both write all the time: the card's own where the processor can write it (`Card::both`).
     pub both: usize,
     /// What the game took memory in: whole pages of `space::PAGE`.
@@ -125,6 +128,8 @@ pub struct Layout {
     pub time: fn() -> u64,
     /// Ends everything: the card doesn't answer any more.
     pub lost: fn() -> !,
+    /// A folder for what is written down for development.
+    pub folder: PathBuf,
 }
 
 /// Opens the card; from now on lists are drawn.
@@ -157,7 +162,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
         programs: Programs::new(g, helpers),
-        space: Space::new(g, &shared, &l.own, l.taken),
+        space: Space::new(g, &shared, l.own, l.taken)?,
         images,
         work: Work::default(),
         head: [a as u32, (a >> 32) as u32, g.table_size() - 1, 0],
@@ -180,8 +185,10 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         frame_done: Condvar::new(),
         counts: Mutex::default(),
         time: l.time,
+        skip: Mutex::default(),
         trail: AtomicBool::new(false),
         lost: l.lost,
+        own_folder: l.folder.clone(),
     }));
     k.space.add(both);
     let start = |name: &str, f: fn(&'static Card)| std::thread::Builder::new().name(name.into()).stack_size(16 << 20).spawn(move || f(k)).map(|_| ()).map_err(|e| e.to_string());
@@ -189,6 +196,19 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     start("card's marks", Card::watcher)?;
     CARD.set(k).map_err(|_| "the card is open already")?;
     Ok(k)
+}
+
+/// What the processor can read now of the places a step's text names as `peek <address> <words>` (for development).
+fn peek(text: &str) -> String {
+    let mut out = String::new();
+    for p in text.split("peek ").skip(1) {
+        let mut w = p.split_whitespace();
+        let (Some(a), Some(n)) = (w.next().and_then(|a| usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()), w.next().and_then(|n| n.parse::<usize>().ok())) else { continue };
+        // SAFETY: the port's own words about the game's memory.
+        let l: Vec<u32> = (0..n).map(|i| unsafe { (a as *const u32).add(i).read_unaligned() }).collect();
+        out += &format!("\n      at {a:#x}: {l:x?} {:?}", l.iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>());
+    }
+    out
 }
 
 impl Card {
@@ -239,7 +259,7 @@ impl Card {
         self.work.check.forget(from, to);
         if self.space.own(from) {
             self.images.forget(from, to, &self.work);
-            self.space.forget(from, to, &self.work);
+            self.space.forget(from, to);
         }
     }
     /// The processor wrote there.
@@ -247,9 +267,7 @@ impl Card {
         if self.space.own(from) {
             self.space.wrote(from, to, &self.work);
         }
-        if self.images.over(from, to) {
-            self.images.renew(from, to, &self.work);
-        }
+        self.images.over(from, to).into_iter().for_each(|x| self.images.renew(x, &self.work));
     }
 
     fn player(&'static self) {
@@ -329,7 +347,7 @@ impl Card {
                     let t = t.unwrap_or(last);
                     let us = t.saturating_sub(last) as f64 * self.g.caps.timestamps_ns / 1e3;
                     last = t.max(last);
-                    format!("{i} ({us:.1} us) {}\n", x.1)
+                    format!("{i} ({us:.1} us) {}{}\n", x.1, peek(&x.1))
                 })
                 .collect();
             let _ = std::fs::write(to, text);
@@ -349,7 +367,10 @@ impl Card {
             };
             if !self.g.wait(w.submission) {
                 gpu::say(2, "the card stopped answering");
-                self.tell_trail(&w.trail, true, None);
+                for p in self.space.all() {
+                    gpu::say(1, &format!("  {:#x} to {:#x} lies at {:#x}{}", p.from, p.to, p.buffer.address, if p.twin { ", a copy" } else { "" }));
+                }
+                self.tell_trail(&w.trail, true, Some(self.own_folder.join("stuck-steps.txt")));
                 (self.lost)()
             }
             self.tell_trail(&w.trail, false, w.steps);

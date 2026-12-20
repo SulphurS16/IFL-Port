@@ -47,10 +47,10 @@ impl Fault {
         if let Some((b, n, w)) = before.filter(|x| a < x.0 + x.1) {
             return format!("byte {} of a buffer of {n} ({w})", a - b);
         }
-        if let Some(x) = self.gone.lock().iter().rev().find(|x| (x.0..x.0 + x.1).contains(&a)) {
-            return format!("byte {} of a buffer of {} that is gone ({})", a - x.0, x.1, x.2);
-        }
-        before.map_or("before all buffers".into(), |(b, n, w)| format!("{} bytes behind the end of a buffer of {n} ({w})", a - b - n))
+        let after = l.range(a..).next().map_or(String::new(), |(b, (n, w))| format!(", {} bytes before one of {n} ({w})", b - a));
+        let before = before.map_or("before all buffers".into(), |(b, n, w)| format!("{} bytes behind the end of a buffer of {n} ({w}) at {b:#x}", a - b - n));
+        let gone: Vec<String> = self.gone.lock().iter().rev().filter(|x| (x.0..x.0 + x.1).contains(&a)).take(4).map(|x| format!("; was byte {} of one of {} ({})", a - x.0, x.1, x.2)).collect();
+        format!("{before}{after}{}", gone.concat())
     }
 }
 

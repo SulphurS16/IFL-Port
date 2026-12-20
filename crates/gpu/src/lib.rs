@@ -10,7 +10,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    Buffer, Commands, Extras, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View,
+    Buffer, Commands, Extras, Gpu, Image, MappedRange, Memory, Module, Part, Pass, Pipeline, Present, Presented, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View, Wide,
 };
 
 /// Uniform buffers a draw or run brings along (`Commands::uniforms`).
@@ -56,6 +56,8 @@ pub struct Caps {
     pub import: u64,
     /// Images may stay in one layout for every use at no cost.
     pub one_layout: bool,
+    /// Buffers may have memory behind some of their pages only, and reads of the others give zeros (`Gpu::wide`).
+    pub sparse: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

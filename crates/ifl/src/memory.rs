@@ -17,6 +17,8 @@ const ALL: u64 = 5056 << 20;
 /// system's lies.
 const NEAR: usize = 512 << 20;
 const FRAMES: usize = 1 << 30;
+/// (The engine takes 3,391 MB.)
+const CARD: usize = 3456 << 20;
 const PLACES: [[usize; 3]; 3] = [[0x20_0000_0000, 0x28_0000_0000, 0x30_0000_0000], [0x40_0000_0000, 0x48_0000_0000, 0x50_0000_0000], [0x80_0000_0000, 0x88_0000_0000, 0x90_0000_0000]];
 
 /// What the processor and the card's programs write in turn: part of each frame's memory (twice what one takes), the particles' pool.
@@ -28,7 +30,7 @@ const BOTH: usize = FRAME_PART + PARTICLES;
 static ROOM: OnceLock<[usize; 3]> = OnceLock::new();
 fn room() -> [usize; 3] {
     *ROOM.get_or_init(|| {
-        let sizes = [NEAR, FRAMES, ALL as usize];
+        let sizes = [NEAR, FRAMES, CARD];
         for p in PLACES {
             let got: Vec<_> = p.iter().zip(sizes).map(|(at, n)| (memory::take(*at, n), *at, n)).collect();
             if got.iter().all(|g| g.0 == Some(g.1)) {
@@ -44,7 +46,7 @@ fn room() -> [usize; 3] {
 /// What the card needs to know of it.
 pub fn layout() -> draw::Layout {
     let [near, frames, card] = room();
-    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: vec![(card, card + ALL as usize)], both: BOTH, taken, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")) }
+    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), both: BOTH, taken, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf() }
 }
 fn share(at: usize, size: usize) {
     if let Some(k) = draw::card() {
@@ -140,7 +142,7 @@ for_game! {
             return true;
         }
         let (n, i) = (memory::pages(size as usize), (kind != 0) as usize);
-        if n > [NEAR, ALL as usize][i] {
+        if n > [NEAR, CARD][i] {
             return false;
         }
         // (Filled with zeroes where it is first touched: what the game never uses costs nothing.)

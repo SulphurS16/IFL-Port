@@ -2,7 +2,7 @@
 //!
 //!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
-//!       [--play <list of steps>]
+//!       [--play <list of steps>] [--skip <program>,...]
 //!
 //! The second line is for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
 //! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`).
@@ -53,9 +53,10 @@ struct Wishes {
     trail: bool,
     check_memory: bool,
     play: Option<PathBuf>,
+    skip: Vec<String>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new() };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -68,6 +69,7 @@ fn wishes() -> Result<Wishes, String> {
             "--check-card" => w.check_card = true,
             "--trail" => w.trail = true,
             "--check-memory" => w.check_memory = true,
+            "--skip" => w.skip = value()?.split(',').map(str::to_string).collect(),
             "--play" => w.play = Some(value()?.into()),
             "--targets" => display::PICTURES.lock().unwrap().1 = true,
             "--pictures" => display::PICTURES.lock().unwrap().0 = value()?.split(',').map(|n| n.parse().map_err(|_| "--pictures needs numbers")).collect::<Result<_, _>>()?,
@@ -104,6 +106,7 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     let g = gpu::Gpu::new(&[], w.check_card, None)?;
     let helpers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8);
     let k = draw::open(g, &memory::layout(), helpers)?;
+    *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
     k.work.check.on.store(w.check_memory, std::sync::atomic::Ordering::Relaxed);
     Ok(())

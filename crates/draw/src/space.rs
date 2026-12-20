@@ -1,15 +1,16 @@
 //! Where the game's memory lies for the card. Two kinds: memory the card reads where it is (what the processor writes anew all the
-//! time), and memory that was the console's card's own: of that, the buffers the card is told to use get a twin in its video memory.
+//! time), and memory that was the console's card's own. That has a map of its own in video memory, with the same distances between any
+//! two things in it (the game may reckon with them), and memory only behind what the card is told to use.
 //!
 //! Memory is looked up by pages, so finding a buffer takes a few instructions.
 
 use crate::work::Work;
-use gpu::{Buffer, Gpu};
+use gpu::{Buffer, Gpu, Wide};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
 
-pub const PAGE: usize = 32 << 10;
+pub const PAGE: usize = 64 << 10;
 
 /// A stretch of the game's memory and where the card has it.
 pub struct Piece {
@@ -33,33 +34,65 @@ struct Region {
     page: usize,
     own: bool,
 }
+impl Region {
+    fn pages(&self, from: usize, to: usize) -> std::ops::Range<usize> {
+        self.page + (from - self.from) / PAGE..self.page + (to - self.from).div_ceil(PAGE)
+    }
+}
+
+/// The map of what was the console's card's own memory.
+struct Own {
+    piece: &'static Piece,
+    /// To put memory behind it; None: there is memory behind all of it.
+    wide: Option<Wide>,
+    /// Pages that have memory.
+    backed: Vec<bool>,
+}
 
 pub struct Space {
     g: &'static Gpu,
     regions: Vec<Region>,
+    /// What each page is part of; none: not there (yet), or the game's bytes there are others now.
     pages: Box<[AtomicPtr<Piece>]>,
-    /// By where they begin.
+    /// Those the card reads where they are, by where they begin.
     pieces: Mutex<BTreeMap<usize, &'static Piece>>,
-    /// What the game took its memory in: from, to. Whole pages, where the card has twins.
+    own: Mutex<Own>,
+    /// What the game took its memory in: from, to, in whole pages.
     taken: fn(usize) -> Option<(usize, usize)>,
+    /// Bytes of video memory behind the map.
     pub twins: AtomicU64,
 }
 
 impl Space {
     /// `shared`, `own`: stretches of addresses. Nothing need be there yet.
-    pub fn new(g: &'static Gpu, shared: &[(usize, usize)], own: &[(usize, usize)], taken: fn(usize) -> Option<(usize, usize)>) -> Space {
+    pub fn new(g: &'static Gpu, shared: &[(usize, usize)], own: (usize, usize), taken: fn(usize) -> Option<(usize, usize)>) -> Result<Space, String> {
         let mut page = 0;
         let regions: Vec<_> = shared
             .iter()
             .map(|r| (*r, false))
-            .chain(own.iter().map(|r| (*r, true)))
+            .chain([(own, true)])
             .map(|((from, to), own)| {
                 let r = Region { from, to, page, own };
                 page += (to - from).div_ceil(PAGE);
                 r
             })
             .collect();
-        Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), pieces: Mutex::default(), taken, twins: AtomicU64::new(0) }
+        let size = (own.1 - own.0) as u64;
+        let (buffer, wide) = if g.caps.sparse {
+            let (b, w) = g.wide(size)?;
+            if !(PAGE as u64).is_multiple_of(w.page) {
+                return Err(format!("the device's pages are {} KiB", w.page >> 10));
+            }
+            (b, Some(w))
+        } else {
+            // (All of it from the start, where a device can't do with less.)
+            gpu::say(1, &format!("the device can't leave parts of buffers empty: {} MiB are taken at once", size >> 20));
+            (g.buffer(size)?, None)
+        };
+        let piece: &'static Piece = Box::leak(Box::new(Piece { from: own.0, to: own.1, buffer, twin: true }));
+        let n = (own.1 - own.0).div_ceil(PAGE);
+        let backed = vec![wide.is_none(); n];
+        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, twins: AtomicU64::new(0) })
     }
 
     fn region(&self, address: usize) -> Option<&Region> {
@@ -70,24 +103,25 @@ impl Space {
         self.region(address).is_some_and(|r| r.own)
     }
 
-    /// The piece an address lies in, made if it isn't there yet; None: the card can't reach it.
+    /// The piece an address lies in, made ready if it isn't yet; None: the card can't reach it.
     #[inline]
     pub fn find(&self, address: usize, w: &Work) -> Option<&'static Piece> {
         let r = self.region(address)?;
         let p = self.pages[r.page + (address - r.from) / PAGE].load(Acquire);
-        // SAFETY: pieces stay for some frames after they are taken out.
+        // SAFETY: pieces stay for good.
         if let Some(p) = unsafe { p.as_ref() } {
             return Some(p);
         }
-        if r.own { self.twin(address, r, w) } else { None }
+        if r.own { self.ready(address, r, w) } else { None }
     }
 
     fn put(&self, r: &Region, p: &'static Piece) {
-        for i in (p.from - r.from) / PAGE..(p.to - r.from).div_ceil(PAGE) {
-            self.pages[r.page + i].store(p as *const Piece as *mut Piece, Release);
-        }
+        self.pages[r.pages(p.from, p.to)].iter().for_each(|x| x.store(p as *const Piece as *mut Piece, Release));
     }
-
+    /// All pieces the card reads where they are.
+    pub fn all(&self) -> Vec<&'static Piece> {
+        self.pieces.lock().values().copied().chain([self.own.lock().piece]).collect()
+    }
     /// A piece made elsewhere, in a region of its own.
     pub fn add(&self, p: &'static Piece) {
         if let Some(r) = self.region(p.from) {
@@ -101,57 +135,69 @@ impl Space {
     /// # Safety
     /// It stays as long as the program.
     pub unsafe fn share(&self, from: usize, size: usize) -> Result<(), String> {
-        let r = self.region(from).ok_or("memory outside of what was said")?;
         // SAFETY: the caller's promise.
         let buffer = unsafe { self.g.import(from as *mut u8, size as u64) }?;
-        let p = Box::leak(Box::new(Piece { from, to: from + size, buffer, twin: false }));
-        self.pieces.lock().insert(from, p);
-        self.put(r, p);
+        self.add(Box::leak(Box::new(Piece { from, to: from + size, buffer, twin: false })));
         Ok(())
     }
 
+    /// Runs of pages of a stretch for which something holds.
+    fn runs(&self, r: &Region, from: usize, to: usize, is: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+        let mut l: Vec<(usize, usize)> = Vec::new();
+        for i in r.pages(from, to) {
+            let at = r.from + (i - r.page) * PAGE;
+            if is(i) {
+                match l.last_mut() {
+                    Some(x) if x.1 == at => x.1 += PAGE,
+                    _ => l.push((at, at + PAGE)),
+                }
+            }
+        }
+        l
+    }
+
+    /// Everything of what the game took there, sent to the card where it isn't yet.
     #[cold]
-    fn twin(&self, address: usize, r: &Region, w: &Work) -> Option<&'static Piece> {
-        let mut l = self.pieces.lock();
-        let here = self.pages[r.page + (address - r.from) / PAGE].load(Acquire);
-        // SAFETY: as in `find`.
-        if let Some(p) = unsafe { here.as_ref() } {
-            return Some(p);
+    fn ready(&self, address: usize, r: &Region, w: &Work) -> Option<&'static Piece> {
+        let mut o = self.own.lock();
+        let gone = |i: usize| self.pages[i].load(Acquire).is_null();
+        if !gone(r.page + (address - r.from) / PAGE) {
+            return Some(o.piece);
         }
         let Some((from, to)) = (self.taken)(address) else {
             gpu::say(1, &format!("a buffer at {address:#x}, which nobody took"));
             return None;
         };
-        let buffer = self.g.buffer((to - from) as u64).map_err(|e| gpu::say(2, &format!("{} KB for buffers at {from:#x}: {e}", (to - from) >> 10))).ok()?;
-        let p: &'static Piece = Box::leak(Box::new(Piece { from, to, buffer, twin: true }));
-        self.twins.fetch_add((to - from) as u64, Relaxed);
-        w.send(self.g, p, from, to);
-        l.insert(from, p);
-        self.put(r, p);
-        Some(p)
+        let backed = &o.backed;
+        for (a, b) in self.runs(r, from, to, |i| !backed[i - r.page]) {
+            let wide = o.wide.as_ref()?;
+            if let Err(e) = self.g.back(wide, &o.piece.buffer, (a - r.from) as u64, (b - a) as u64) {
+                gpu::say(2, &format!("{} KB for buffers at {a:#x}: {e}", (b - a) >> 10));
+                return None;
+            }
+            self.twins.fetch_add((b - a) as u64, Relaxed);
+        }
+        let all = r.pages(from, to);
+        o.backed[all.start - r.page..all.end - r.page].fill(true);
+        for (a, b) in self.runs(r, from, to, gone) {
+            w.send(self.g, o.piece, a, b.min(to));
+        }
+        self.pages[all].iter().for_each(|x| x.store(o.piece as *const Piece as *mut Piece, Release));
+        Some(o.piece)
     }
 
-    /// The processor wrote there: the card's twin gets the same.
+    /// The processor wrote there: the card gets the same, where it has the rest.
     pub fn wrote(&self, from: usize, to: usize, w: &Work) {
-        let l = self.pieces.lock();
-        for p in l.range(..to).rev().map(|x| *x.1).take_while(|p| p.to > from) {
-            if p.twin {
-                w.send(self.g, p, from.max(p.from), to.min(p.to));
-            }
+        let Some(r) = self.region(from).filter(|r| r.own) else { return };
+        let o = self.own.lock();
+        for (a, b) in self.runs(r, from, to, |i| !self.pages[i].load(Acquire).is_null()) {
+            w.send(self.g, o.piece, a.max(from), b.min(to));
         }
     }
-    /// All that lay there is gone, or something else comes: twins go.
-    pub fn forget(&self, from: usize, to: usize, w: &Work) {
-        let mut l = self.pieces.lock();
-        let gone: Vec<&'static Piece> = l.range(..to).rev().map(|x| *x.1).take_while(|p| p.to > from).filter(|p| p.twin).collect();
-        for p in gone {
-            l.remove(&p.from);
-            let Some(r) = self.region(p.from) else { continue };
-            for i in (p.from - r.from) / PAGE..(p.to - r.from).div_ceil(PAGE) {
-                self.pages[r.page + i].store(std::ptr::null_mut(), Release);
-            }
-            self.twins.fetch_sub((p.to - p.from) as u64, Relaxed);
-            w.retire(p);
-        }
+    /// All that lay there is gone, or something else comes: sent anew when it is used.
+    pub fn forget(&self, from: usize, to: usize) {
+        let Some(r) = self.region(from).filter(|r| r.own) else { return };
+        let _o = self.own.lock();
+        self.pages[r.pages(from, to)].iter().for_each(|x| x.store(std::ptr::null_mut(), Release));
     }
 }

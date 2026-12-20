@@ -7,6 +7,7 @@ mod pipeline;
 mod query;
 mod resources;
 mod swapchain;
+mod wide;
 
 pub use commands::{Commands, Pass, Submission};
 pub use memory::{MappedRange, Memory};
@@ -16,6 +17,7 @@ pub use query::Query;
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, Image, Slots, View};
 pub use swapchain::{Present, Presented, Surface, Swapchain};
+pub use wide::Wide;
 
 use crate::{Caps, gpu_log};
 use ash::{khr, vk};
@@ -57,6 +59,13 @@ pub struct Gpu {
     /// Asks the cleaner to look what the device is done with.
     clean: (Mutex<bool>, Condvar),
     pub(crate) fault: fault::Fault,
+    /// Counts the times memory was put behind a buffer (`Wide`): what the device has done of it, what it was told, what submissions
+    /// waited for already.
+    pub(crate) binds: vk::Semaphore,
+    pub(crate) bound: AtomicU64,
+    pub(crate) bound_waited: AtomicU64,
+    /// Bytes in staging buffers.
+    pub(crate) staging: AtomicU64,
     /// To give a draw its uniform buffers.
     pub(crate) push: khr::push_descriptor::Device,
 }
@@ -96,8 +105,8 @@ pub(crate) enum Garbage {
     View(vk::ImageView),
     /// Entries of the table.
     Slots(u32, u32),
-    /// With its address.
-    Buffer(vk::Buffer, Memory, u64),
+    /// With its address, and what it counted as on its way.
+    Buffer(vk::Buffer, Memory, u64, u64),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
     Swapchain(vk::SwapchainKHR, Vec<vk::Semaphore>),
 }
@@ -287,6 +296,7 @@ impl Gpu {
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
             let limits = p2.properties.limits;
+            let empty_reads = p2.properties.sparse_properties.residency_non_resident_strict != 0;
             let name = p2.properties.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
             let missing: Vec<&str> = [
                 ("dynamic rendering", f13.dynamic_rendering),
@@ -344,8 +354,15 @@ impl Gpu {
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
+                sparse: f.sparse_binding != 0
+                    && f.sparse_residency_buffer != 0
+                    && empty_reads
+                    && instance.get_physical_device_queue_family_properties(pdev)[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+                    && !without("sparse"),
             };
             let mut want = vk::PhysicalDeviceFeatures {
+                sparse_binding: caps.sparse as u32,
+                sparse_residency_buffer: caps.sparse as u32,
                 draw_indirect_first_instance: f.draw_indirect_first_instance,
                 robust_buffer_access: f.robust_buffer_access,
                 image_cube_array: f.image_cube_array,
@@ -478,6 +495,8 @@ impl Gpu {
             let fault = fault::Fault::new(&instance, &dev, faults);
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
+            let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let behind = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
             let table = resources::Table::new(&dev, p_index.max_descriptor_set_update_after_bind_sampled_images.min(p_index.max_descriptor_set_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_sampled_images))?;
             let queries = query::Queries::new(&dev)?;
             // What a draw or run brings along: a uniform buffer at each binding, the first half for vertex and compute programs.
@@ -519,6 +538,10 @@ impl Gpu {
                 ready_commands: Mutex::new(Vec::new()),
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
+                binds: behind,
+                bound: AtomicU64::new(0),
+                bound_waited: AtomicU64::new(0),
+                staging: AtomicU64::new(0),
                 push,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
@@ -555,7 +578,13 @@ impl Gpu {
         }
         let (s, v) = ([self.timeline], [n]);
         // SAFETY: the device's own semaphore.
-        let r = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), 5_000_000_000) };
+        let more = |seconds: u64| unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), seconds * 1_000_000_000) };
+        let mut r = more(5);
+        if r == Err(vk::Result::TIMEOUT) {
+            // (After a fault drivers take some seconds to say that the device is lost; only then they say why.)
+            gpu_log!(2, "submission {n} takes more than 5 seconds (finished {})", self.finished());
+            r = more(10);
+        }
         if let Err(e) = r {
             gpu_log!(2, "waiting for submission {n} (finished {}): {e}", self.finished());
             if e == vk::Result::ERROR_DEVICE_LOST {
@@ -613,7 +642,8 @@ impl Gpu {
                     }
                     Garbage::View(v) => self.dev.destroy_image_view(v, None),
                     Garbage::Slots(first, count) => self.table.free(first, count),
-                    Garbage::Buffer(b, m, address) => {
+                    Garbage::Buffer(b, m, address, staging) => {
+                        self.staging.fetch_sub(staging, Relaxed);
                         self.fault.freed(address);
                         self.dev.destroy_buffer(b, None);
                         self.memory.free(&self.dev, m);

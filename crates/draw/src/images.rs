@@ -452,28 +452,22 @@ impl Images {
         self.all.lock().images.get(&address)?.iter().rev().find(|x| x.drawn).copied()
     }
 
-    /// Whether textures from the game's memory lie in a stretch of it.
-    pub fn over(&self, from: usize, to: usize) -> bool {
+    /// The textures from the game's memory that lie in a stretch of it.
+    pub fn over(&self, from: usize, to: usize) -> Vec<&'static Held> {
         let all = self.all.lock();
-        all.images.range(from.saturating_sub(all.longest)..to).any(|x| x.1.iter().any(|x| x.to > from && !x.drawn))
+        all.images.range(from.saturating_sub(all.longest)..to).flat_map(|x| x.1.iter().copied()).filter(|x| x.to > from && !x.drawn).collect()
     }
-    /// The processor wrote there: textures get their pixels again.
-    pub fn renew(&self, from: usize, to: usize, k: &Work) {
-        let l: Vec<&'static Held> = {
-            let all = self.all.lock();
-            all.images.range(from.saturating_sub(all.longest)..to).flat_map(|x| x.1.iter().copied()).filter(|x| x.to > from && !x.drawn).collect()
+    /// A texture gets its pixels from the game's memory again: the processor wrote there.
+    pub fn renew(&self, x: &'static Held, k: &Work) {
+        let d = x.image.desc;
+        let t = {
+            let l = self.by_words.read();
+            l.keys().map(|k| Texture([k[0], k[1], k[2], k[3], k[4], k[5], k[6], 0])).find(|t| t.place() == x.from && (t.width(), t.height(), t.mips()) == (d.width, d.height, d.mips))
         };
-        for x in l {
-            let d = x.image.desc;
-            let t = {
-                let l = self.by_words.read();
-                l.keys().map(|k| Texture([k[0], k[1], k[2], k[3], k[4], k[5], k[6], 0])).find(|t| t.place() == x.from && (t.width(), t.height(), t.mips()) == (d.width, d.height, d.mips))
-            };
-            let Some(t) = t else { continue };
-            // SAFETY: the game's memory, as long as it names the texture.
-            if let Err(e) = unsafe { self.send(x, &t, x.from, k) } {
-                gpu::say(1, &format!("a texture's new pixels: {e}"));
-            }
+        let Some(t) = t else { return };
+        // SAFETY: the game's memory, as long as it names the texture.
+        if let Err(e) = unsafe { self.send(x, &t, x.from, k) } {
+            gpu::say(1, &format!("a texture's new pixels: {e}"));
         }
     }
 

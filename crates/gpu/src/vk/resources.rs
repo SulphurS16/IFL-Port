@@ -59,6 +59,9 @@ pub struct Slots {
     pub count: u32,
 }
 
+/// Bytes that may wait in staging buffers at a time: a fault that sends without end must not take all of the system's memory.
+const MOST_STAGING: u64 = 3 << 30;
+
 pub struct Buffer {
     gpu: &'static Gpu,
     pub(crate) raw: vk::Buffer,
@@ -66,6 +69,8 @@ pub struct Buffer {
     pub size: u64,
     /// Where it lies for programs, which read every buffer by address.
     pub address: u64,
+    /// Counts against what may be on its way to the device at a time.
+    staging: bool,
 }
 
 unsafe impl Send for Buffer {}
@@ -83,7 +88,7 @@ impl Drop for View {
 }
 impl Drop for Buffer {
     fn drop(&mut self) {
-        self.gpu.retire(Garbage::Buffer(self.raw, self.memory, self.address));
+        self.gpu.retire(Garbage::Buffer(self.raw, self.memory, self.address, if self.staging { self.size } else { 0 }));
     }
 }
 impl Drop for Slots {
@@ -362,6 +367,11 @@ impl Gpu {
             usage |= U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
         }
         let size = size.max(16).next_multiple_of(16);
+        let staging = kind == Kind::Staging;
+        if staging && self.staging.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size > MOST_STAGING {
+            self.staging.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!("more than {} MiB on their way to the device", MOST_STAGING >> 20));
+        }
         // SAFETY: as for images.
         unsafe {
             let raw = err("buffer", self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None))?;
@@ -374,15 +384,17 @@ impl Gpu {
                 }
             };
             err("bind buffer", self.dev.bind_buffer_memory(raw, memory.raw, memory.offset))?;
-            Ok(self.made(raw, memory, size, ["device", "upload", "staging", "readback"][kind as usize]))
+            let mut b = self.made(raw, memory, size, ["device", "upload", "staging", "readback"][kind as usize]);
+            b.staging = staging;
+            Ok(b)
         }
     }
 
-    fn made(&'static self, raw: vk::Buffer, memory: Memory, size: u64, what: &'static str) -> Buffer {
+    pub(crate) fn made(&'static self, raw: vk::Buffer, memory: Memory, size: u64, what: &'static str) -> Buffer {
         // SAFETY: the buffer was made for it.
         let address = unsafe { self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(raw)) };
         self.fault.made(address, size, what);
-        Buffer { gpu: self, raw, memory, size, address }
+        Buffer { gpu: self, raw, memory, size, address, staging: false }
     }
 
     /// Device memory for `size` bytes.

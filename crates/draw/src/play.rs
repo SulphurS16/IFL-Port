@@ -62,6 +62,8 @@ pub struct Player {
     touched: Vec<BufferUse>,
     /// Draws of the pass wrote memory or images.
     wrote: bool,
+    /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
+    changed: Vec<&'static Held>,
     /// Words that go into memory as soon as no pass is open.
     late: Vec<(usize, [u32; 2])>,
     pub marks: Vec<Mark>,
@@ -89,13 +91,23 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32) -> Result<Player, String> {
         let c = k.g.commands()?;
-        Ok(Player { k, c, phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), touched: Vec::new(), wrote: false, late: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new() })
+        Ok(Player { k, c, phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), touched: Vec::new(), wrote: false, changed: Vec::new(), late: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
         &mut self.c
     }
+    fn send_changed(&mut self) {
+        if !self.changed.is_empty() {
+            for x in std::mem::take(&mut self.changed) {
+                self.k.images.renew(x, &self.k.work);
+            }
+            self.outside();
+            self.k.work.play(&mut self.c);
+        }
+    }
     pub fn finish(mut self) -> Played {
+        self.send_changed();
         self.outside();
         self.c.barriers();
         self.wait(Access::All, Access::Host);
@@ -153,14 +165,20 @@ impl Player {
                 Op::Run { made } => self.run(m, &m.runs[made as usize]),
                 Op::Mark { at, value, bytes } => self.marks.push(Mark::Number { at, value, bytes }),
                 Op::Time { at } => self.marks.push(Mark::Time { at }),
-                // (What needs what is known from what each step touches.)
-                Op::Wait { .. } => {}
+                // (Else what needs what is known from what each step touches.)
+                Op::Wait { .. } => self.send_changed(),
                 Op::Copy { to, from, size } => self.copy(to, from, size),
                 Op::Fill { to, value, size } => self.fill(to, value, size),
                 // One sample is seen: nothing hides because nobody looked. (The topmost bit says the number is there.)
                 Op::Seen { at, end } => (0..8).for_each(|i| self.late.push((at + i * 16 + end as usize * 8, [end as u32, 1 << 31]))),
             }
         }
+    }
+
+    /// Whether something is left out (for development).
+    fn skips(&self, names: &str) -> bool {
+        let l = self.k.skip.lock();
+        !l.is_empty() && l.iter().any(|s| names.contains(s.as_str()))
     }
 
     // --- Memory -----------------------------------------------------------------------------------------------------------------
@@ -185,15 +203,20 @@ impl Player {
     }
     fn copy(&mut self, to: Place, from: Place, size: u32) {
         let k = self.k;
-        // What lies in images' memory is not looked at there: it is copied where the game has it, and sent anew.
-        if let (Place::Memory(t), Place::Memory(f)) = (to, from) {
-            if k.space.own(t) && k.images.over(t, t + size as usize) {
+        // What lies in textures' memory isn't looked at there: it is copied where the game has it, and sent anew.
+        if let (Place::Memory(t), Place::Memory(f)) = (to, from)
+            && k.space.own(t)
+        {
+            let l = k.images.over(t, t + size as usize);
+            if !l.is_empty() {
                 // SAFETY: the game's own memory.
                 unsafe { std::ptr::copy(f as *const u8, t as *mut u8, size as usize) };
                 k.work.check.sent(t, t + size as usize);
-                k.images.renew(t, t + size as usize, &k.work);
-                self.outside();
-                k.work.play(&mut self.c);
+                for x in l {
+                    if !self.changed.iter().any(|c| std::ptr::eq(*c, x)) {
+                        self.changed.push(x);
+                    }
+                }
                 return;
             }
         }
@@ -366,6 +389,9 @@ impl Player {
         if s.clears != (None, None) {
             return self.c.clear_targets(&[], s.clears.0, s.clears.1, rect, self.area.2);
         }
+        if self.skips(&d.pipeline.names()) {
+            return;
+        }
         let Some(pipeline) = d.pipeline.get(self.k.programs) else {
             self.counts.lost += 1;
             return;
@@ -424,6 +450,8 @@ impl Player {
             }
         }
         self.step_done(|p| {
+            let seen = |q: &crate::space::Piece, at: u64, n: usize| if q.twin { String::new() } else { format!(" peek {:#x} {n}", q.from + at as usize) };
+            let numbers = if let Corners::Indirect { piece, at, .. } = d.corners { seen(piece, at, 5) } else { String::new() };
             let what = match d.corners {
                 Corners::Count(n) => format!("{n}"),
                 Corners::Indices { count, .. } => format!("{count} by indices"),
@@ -431,7 +459,7 @@ impl Player {
             };
             let t: Vec<String> = p.colors.iter().flatten().chain(&p.depth).map(|t| t.held.number.to_string()).collect();
             let notes = |i: u32| m.notes.get(i as usize).map_or("", |n| n);
-            format!("draw {what} x {} with {} to {}; view {:?} cut {:?}; {:?}; blend {}\n      {}\n    pixels:\n      {}", d.instances, d.pipeline.names(), t.join(" "), s.view.0, s.view.1, s.raster, d.pipeline.blending(), notes(d.vertex), notes(d.pixel))
+            format!("draw {what} x {} with {} to {}; view {:?} cut {:?}; {:?}; blend {}\n      {}\n    pixels:\n      {}", d.instances, d.pipeline.names(), t.join(" "), s.view.0, s.view.1, s.raster, d.pipeline.blending(), notes(d.vertex), notes(d.pixel)) + &numbers
         });
     }
     fn indices(&mut self, b: &Buffer, at: u64, wide: bool) {
