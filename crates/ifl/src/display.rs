@@ -4,9 +4,9 @@
 use crate::graphics::{FRAMES, TIME_STEPS, of, use_program};
 use crate::targets::{self, Targets};
 use crate::{compute, say};
+use draw::List;
 use gnm::Buffer;
 use gnm::nobody::Nobody;
-use gnm::record::Op;
 use host::{for_game, ours, theirs};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -17,7 +17,7 @@ mod at {
     pub const OUT: usize = 0;
     pub const GAMMA: usize = 8;
     pub const RENDER: usize = 0xc;
-    /// What a frame writes for the card, in three parts of the engine's: which it uses, how far, until where.
+    /// What a frame writes for the card, in three parts of the engine's: which it uses, how far, until where; in near memory or not.
     pub const PARTS: [(usize, usize, bool); 3] = [(0x28, 0x70_0000, true), (0x58, 0xF0_0000, false), (0x88, 0x4_0000, true)];
     pub const TIMES: usize = 0x118;
     pub const SAFE_AREA_FIXED: usize = 0x120;
@@ -81,19 +81,55 @@ fn get<T: Copy>(at: usize) -> T {
 /// Frames a second, at most (0: as many as there can be), in thousandths.
 pub static LIMIT: AtomicU32 = AtomicU32::new(60_000);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Microseconds the game waited for frames before.
+static WAITED: AtomicU64 = AtomicU64::new(0);
 pub fn frames() -> u64 {
     FRAME.load(Relaxed)
 }
 
-/// What does the lists until something draws them.
-static CARD: Mutex<Option<Nobody>> = Mutex::new(None);
-fn card_time() -> u64 {
+/// What does the lists where there is no card.
+static NOBODY: Mutex<Option<Nobody>> = Mutex::new(None);
+pub fn card_time() -> u64 {
     (clib::time::running().as_nanos() as u64).wrapping_mul(TIME_STEPS / 1_000_000) / 1000
 }
-pub fn play(ops: &[Op]) {
-    let mut c = CARD.lock().unwrap();
+/// Has a list done that isn't a frame's.
+pub fn play(l: &mut List) {
+    match draw::card() {
+        Some(k) => k.hand_over(vec![l.hand_over(k.empty())], None),
+        None => alone(l),
+    }
+}
+fn alone(l: &mut List) {
+    let mut c = NOBODY.lock().unwrap();
     // SAFETY: lists of the game's, with its own places in memory.
-    unsafe { c.get_or_insert_with(|| Nobody::new(card_time)).play(ops) }
+    unsafe { c.get_or_insert_with(|| Nobody::new(card_time)).play(&l.ops) }
+    l.ops.clear();
+}
+/// Frames pictures are made of (`--pictures`), and whether of every target.
+pub static PICTURES: Mutex<(Vec<u64>, bool)> = Mutex::new((Vec::new(), false));
+/// Pictures of the next frame: the name, whether of every target.
+pub static WANTED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+fn frame_end(number: u64, shown: &Targets) -> draw::Frame {
+    let pictures = pictures(number, shown);
+    let steps = (!pictures.is_empty()).then(|| crate::places::own().join(format!("frame-{number}-steps.txt")));
+    draw::Frame { number, pictures, steps }
+}
+fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
+    let mut names = std::mem::take(&mut *WANTED.lock().unwrap());
+    let mut p = PICTURES.lock().unwrap();
+    if let Some(i) = p.0.iter().position(|n| *n == frame) {
+        p.0.remove(i);
+        names.push((format!("frame-{frame}"), p.1));
+    }
+    let file = |name: String| crate::places::own().join(name);
+    let mut l = Vec::new();
+    for (name, all) in names {
+        l.push(((shown.all[0].color.address() as usize) << 8, 0, file(format!("{name}.png")), 1.0));
+        if let Some(k) = draw::card().filter(|_| all) {
+            l.extend(k.images.drawn().into_iter().map(|(at, n, what)| (at, 0, file(format!("{name}-{n:03}-{what}.png")), 1.0)));
+        }
+    }
+    l
 }
 
 /// Where the next part of a frame's memory begins and ends.
@@ -133,7 +169,11 @@ for_game! {
         put(d + at::MARK, compute::new_mark());
         (context_open(d + at::FIRST, 0), context_open(d + at::LAST, 0));
         for (p, size, near) in at::PARTS {
-            let here = targets::take(near, 2 * size as u64, 0x2e);
+            // (The second is for what the processor and the card's programs write in turn.)
+            let here = match draw::card() {
+                Some(k) if !near => k.both,
+                _ => targets::take(near, 2 * size as u64, 0x2e),
+            };
             put(d + p, [here, here + size]);
             put(d + p + 0x20, size as u32);
         }
@@ -188,7 +228,7 @@ for_game! {
     fn go_on_as(c: usize, state: *const u32) {
         own::go_on_as()(c, state);
         let w: [u32; 8] = get(state as usize);
-        let s = &mut of(c + 8).state;
+        let s = of(c + 8).state();
         let into = [&mut s.raster, &mut s.clip, &mut s.render_control];
         into.into_iter().enumerate().filter(|(i, _)| w[6] >> i & 1 != 0).for_each(|(i, s)| *s = w[i]);
         if w[6] & 0x10 != 0 {
@@ -247,10 +287,19 @@ for_game! {
         jobs.sort_by_key(|c| (get::<i32>(c + 0xde90), get::<u32>(c + 0xde94), *c));
         let all: Vec<usize> = light.chain([d + at::FIRST]).chain(jobs.iter().copied()).chain([d + at::LAST]).collect();
         theirs::movies_before_frame()(host::at(0x1f60d10));
-        for c in all {
-            let o = of(c + 8);
-            play(&o.ops);
-            o.ops.clear();
+        match draw::card() {
+            Some(k) => {
+                let lists = all.iter().map(|c| of(c + 8)).filter(|l| !l.ops.is_empty()).map(|l| l.hand_over(k.empty())).collect();
+                let shown = unsafe { &*((d + at::SHOWN[get::<u32>(d + at::WHICH) as usize & 1]) as *const Targets) };
+                k.hand_over(lists, Some(frame_end(count, shown)));
+                // (The next frame writes where the one before this did.)
+                let t = Instant::now();
+                if !k.wait_for(count - 1) {
+                    crate::end(Err("the graphics card doesn't answer any more"));
+                }
+                WAITED.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+            }
+            None => all.iter().for_each(|c| alone(of(c + 8))),
         }
         put(d + at::HANDED_OVER, count);
         if flags & 4 != 0 {
@@ -302,16 +351,28 @@ fn pace(_d: usize) {
         last: Instant,
     }
     static PACE: Mutex<Option<Pace>> = Mutex::new(None);
+    /// Frames between two reports.
+    const STEP: u64 = 120;
     let now = Instant::now();
     let n = FRAME.fetch_add(1, Relaxed) + 1;
     let mut p = PACE.lock().unwrap();
     let p = p.get_or_insert_with(|| Pace { next: now, since: now, draws: 0, runs: 0, longest: Duration::ZERO, last: now });
     p.longest = p.longest.max(now - p.last);
-    if n.is_power_of_two() && n < 600 || n.is_multiple_of(600) {
-        let mut c = CARD.lock().unwrap();
-        let c = c.as_mut().unwrap();
-        let of = if n.is_multiple_of(600) { 600 } else { n - n / 2 };
-        say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20);
+    if n.is_power_of_two() && n < STEP || n.is_multiple_of(STEP) {
+        let mut c = NOBODY.lock().unwrap();
+        let c = c.get_or_insert_with(|| Nobody::new(card_time));
+        let of = if n.is_multiple_of(STEP) { STEP } else { n - n / 2 };
+        let more = draw::card().map_or(String::new(), |k| {
+            let x = std::mem::take(&mut *k.counts.lock());
+            (c.draws, c.runs) = (c.draws + x.draws as u64, c.runs + x.runs as u64);
+            let (images, looks) = k.images.count();
+            format!(", {} passes, {} waits, {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers, {} MB sent; {:?} programs and pipelines, waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms", x.passes as u64 / of, x.waits as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64)
+        });
+        say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data{more}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20);
+        if crate::files::TELL.load(Relaxed) {
+            crate::memory::tell();
+        }
+        crate::memory::check();
         let (pieces, loudest) = crate::audio::played();
         say!("  sound: {:.1} s so far, the loudest {loudest:.3}", pieces as f64 * 1024.0 / 48_000.0);
         for (at, is, wanted) in c.waits.drain(..) {

@@ -1,6 +1,7 @@
 //! The engine's targets: one function makes them all. Ours have none of the console's compression and lie in rows; what is drawn into
 //! them lies in the card's own memory, theirs is only for what the game itself reads or writes there.
 
+use crate::graphics::number;
 use gnm::words::{self, Color, Depth};
 use gnm::{Format, Texture};
 use host::{for_game, ours, theirs};
@@ -115,6 +116,10 @@ for_game! {
                 let at = place(shared, format.bits(), layers, &mut t.color_sizes[0]);
                 t.color = Color::new(width, height, layers, format, at);
                 t.read = words::of_target(width, height, layers, plain(format), at, cube);
+                if let Some(Err(e)) = draw::card().map(|k| k.images.color(&t.color, &k.work)) {
+                    crate::say!("a target can't be made: {e}");
+                }
+                number(&mut t.read);
             } else {
                 let stencil = f & flag::STENCIL != 0;
                 let (mut z, mut s) = (0, 0);
@@ -130,8 +135,13 @@ for_game! {
                 }
                 t.depth = Depth::new(width, height, depth_layers, z, stencil.then_some(s));
                 t.read = words::of_target(width, height, depth_layers, Format::of_depth(3), z, cube);
+                if let Some(Err(e)) = draw::card().map(|k| k.images.depth(&t.depth, &k.work)) {
+                    crate::say!("a depth target can't be made: {e}");
+                }
+                number(&mut t.read);
                 if stencil {
                     t.read_stencil = words::of_target(width, height, depth_layers, Format::of_stencil(true, gnm::format::number::UINT), s, cube);
+                    number(&mut t.read_stencil);
                 }
             }
         }
@@ -151,6 +161,10 @@ for_game! {
         one.color = c;
         one.color_sizes[0] = n as u32;
         one.read = *t;
+        // (The texture has to be there before one of its levels is drawn into.)
+        if let Some(k) = draw::card() {
+            k.images.look(&t.0, &k.work);
+        }
     }
 }
 ours! {

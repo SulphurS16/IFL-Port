@@ -157,3 +157,17 @@ extern "C" fn told(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void
         tell(&Fault { kind, at, registers });
     }
 }
+
+pub fn file_of(address: usize) -> Option<(String, usize)> {
+    // SAFETY: only asks.
+    unsafe {
+        let mut i: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(address as *const c_void, &mut i) == 0 || i.dli_fname.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(i.dli_fname).to_string_lossy().into_owned();
+        Some((name.rsplit('/').next().unwrap_or("?").to_string(), address - i.dli_fbase as usize))
+    }
+}
+
+pub fn who_writes(_from: usize, _to: usize, _tell: fn(u64, u64, u64)) {}

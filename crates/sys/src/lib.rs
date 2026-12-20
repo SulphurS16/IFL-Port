@@ -111,6 +111,17 @@ pub mod fault {
     use super::own;
     use std::sync::OnceLock;
 
+    /// For development alone: says once which code writes next into each page of a stretch of memory (Windows only; elsewhere nothing
+    /// happens).
+    pub fn who_writes(from: usize, to: usize, tell: fn(code: u64, address: u64, sp: u64)) {
+        own::who_writes(from, to, tell)
+    }
+
+    /// The file whose code lies at an address, and how far into it.
+    pub fn file_of(address: usize) -> Option<(String, usize)> {
+        own::file_of(address)
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Kind {
         Reading(u64),

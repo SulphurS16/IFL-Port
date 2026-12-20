@@ -38,6 +38,9 @@ pub const fn first_binding(stage: Stage) -> u32 {
 pub const HEAD: u32 = 4;
 /// In a vertex buffer's description (its last word): an element for each instance, not for each vertex.
 pub const BY_INSTANCE: u32 = 1 << 31;
+/// In a sampler's word of a record: what it reads has the curve of sRGB taken off, whatever the texture's format says. Such a look at a
+/// texture is the entry behind its own (every texture that is read has two).
+pub const DEGAMMA: u32 = 1 << 31;
 /// Bytes of a constant buffer a program can reach.
 pub const CONSTANT_BYTES: u32 = 64 << 10;
 

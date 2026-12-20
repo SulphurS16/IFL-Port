@@ -1,5 +1,6 @@
 //! What a game tells the library, written down: how things stand (state, programs, what lies in which slot) and a list of what is to
-//! be done. One context is one list of the game's, written by one thread at a time.
+//! be done. One context is one list of the game's, written by one thread at a time. What a draw or run needs of how things stand is
+//! gathered by whoever draws (`Op::Draw::made`), while the game's own threads ask for it.
 //!
 //! Slots are numbered, as the game's programs name them. The library would turn them into places in memory its programs can follow;
 //! here they stay slots, so that what a draw reads and writes is known without looking into memory.
@@ -43,7 +44,7 @@ impl Slots {
 }
 
 /// How things stand for a draw, in the console's words.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct State {
     pub colors: [Option<Color>; 8],
     pub depth: Option<Depth>,
@@ -128,9 +129,9 @@ pub enum Place {
 /// One thing of a list.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Op {
-    Draw { shape: Shape, vertex: usize, pixel: usize },
-    Run { groups: [u32; 3], program: usize },
-    RunIndirect { at: usize, program: usize },
+    /// `made`: its number among those gathered for it.
+    Draw { made: u32 },
+    Run { made: u32 },
     /// A number goes into memory once all before it is done: someone may be waiting for it.
     Mark { at: usize, value: u64, bytes: u8 },
     /// The card's time goes into memory once all before it is done.
@@ -144,8 +145,10 @@ pub enum Op {
 }
 
 pub struct Context {
-    pub state: State,
-    pub stages: [Slots; 3],
+    state: State,
+    stages: [Slots; 3],
+    /// What was told anew since this was last asked: the state, then each stage.
+    pub told: [bool; 4],
     pub ops: Vec<Op>,
     piece: Piece,
     arena: &'static Arena,
@@ -153,12 +156,13 @@ pub struct Context {
 
 impl Context {
     pub fn new(arena: &'static Arena) -> Context {
-        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], ops: Vec::new(), piece: Piece::default(), arena }
+        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], told: [true; 4], ops: Vec::new(), piece: Piece::default(), arena }
     }
     /// As if new, with its list empty; the list keeps its memory.
     pub fn reset(&mut self) {
         self.state = State::FRESH;
         self.stages = [Slots::NONE, Slots::NONE, Slots::NONE];
+        self.told = [true; 4];
         self.ops.clear();
     }
     /// Memory until the card has done this frame.
@@ -166,24 +170,27 @@ impl Context {
     pub fn memory(&mut self, size: usize, align: usize) -> *mut u8 {
         self.arena.take(&mut self.piece, size, align)
     }
+    /// To tell a stage something.
     #[inline]
     pub fn stage(&mut self, s: Stage) -> &mut Slots {
+        self.told[1 + s as usize] = true;
         &mut self.stages[s as usize]
     }
+    /// To tell how things stand for draws.
+    #[inline]
+    pub fn state(&mut self) -> &mut State {
+        self.told[0] = true;
+        &mut self.state
+    }
+    #[inline]
+    pub fn now(&self) -> &State {
+        &self.state
+    }
+    #[inline]
+    pub fn slots(&self, s: Stage) -> &Slots {
+        &self.stages[s as usize]
+    }
 
-    pub fn draw(&mut self, shape: Shape) {
-        let op = Op::Draw { shape, vertex: self.stages[Stage::Vertex as usize].program, pixel: self.stages[Stage::Pixel as usize].program };
-        self.ops.push(op);
-    }
-    pub fn draw_indirect(&mut self, offset: u32, indexed: bool) {
-        self.draw(Shape::Indirect { at: self.state.arguments[0] + offset as usize, indexed });
-    }
-    pub fn run(&mut self, groups: [u32; 3]) {
-        self.ops.push(Op::Run { groups, program: self.stages[0].program });
-    }
-    pub fn run_indirect(&mut self, offset: u32) {
-        self.ops.push(Op::RunIndirect { at: self.state.arguments[1] + offset as usize, program: self.stages[0].program });
-    }
     /// `what`: 1 a number of 32 bits, 2 one of 64, 3 and 4 the card's time.
     pub fn mark(&mut self, at: usize, what: u32, value: u64) {
         match what {

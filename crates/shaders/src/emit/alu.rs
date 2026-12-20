@@ -1773,9 +1773,131 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                 uout(tr, &v, value)?;
             }
         }
+        // 64-bit floats: worked out with 32 bits (see `narrow`).
+        0x14C | 0x164..=0x167 | 0x183 | 0x184 | 0x18F | 0x190 | 0x195 | 0x196 | 0x1AF => {
+            let n = match v.op {
+                0x14C => 3,
+                0x164..=0x167 => 2,
+                _ => 1,
+            };
+            let mut s = Vec::new();
+            for k in 0..n {
+                s.push(match v.op {
+                    0x184 => {
+                        let a = usrc(tr, ins, &v, 0)?;
+                        let a = tr.to_i(a)?;
+                        e(tr.b.convert_s_to_f(f, None, a))?
+                    }
+                    0x196 => {
+                        let a = usrc(tr, ins, &v, 0)?;
+                        e(tr.b.convert_u_to_f(f, None, a))?
+                    }
+                    0x190 => fsrc(tr, ins, &v, 0)?,
+                    _ => {
+                        let x = narrow(tr, ins, v.src[k])?;
+                        modified(tr, &v, k, x)?
+                    }
+                });
+            }
+            let r = match v.op {
+                0x14C => {
+                    let m = e(tr.b.f_mul(f, None, s[0], s[1]))?;
+                    e(tr.b.f_add(f, None, m, s[2]))?
+                }
+                0x164 => e(tr.b.f_add(f, None, s[0], s[1]))?,
+                0x165 => e(tr.b.f_mul(f, None, s[0], s[1]))?,
+                0x166 => tr.glsl2(f, GLOp::FMin, s[0], s[1])?,
+                0x167 => tr.glsl2(f, GLOp::FMax, s[0], s[1])?,
+                0x1AF => {
+                    let one = tr.f(1.0);
+                    e(tr.b.f_div(f, None, one, s[0]))?
+                }
+                _ => s[0],
+            };
+            match v.op {
+                0x18F => fout(tr, &v, r)?,
+                0x183 => {
+                    let r = e(tr.b.convert_f_to_s(i, None, r))?;
+                    let r = tr.to_u(r)?;
+                    uout(tr, &v, r)?;
+                }
+                0x195 => {
+                    let r = e(tr.b.convert_f_to_u(u, None, r))?;
+                    uout(tr, &v, r)?;
+                }
+                _ => {
+                    let (lo, hi) = widen(tr, r)?;
+                    tr.set_vreg(v.dst as u32, lo)?;
+                    tr.set_vreg(v.dst as u32 + 1, hi)?;
+                }
+            }
+        }
         _ => tr.warn(format!("{:#x}: unsupported {} (vop3 op {:#x})", ins.pc, ins.name(), v.op)),
     }
     Ok(())
+}
+
+/// A 64-bit float in two registers as one of 32 bits. (Not every card has the long ones, Apple's none; the one program of the game's
+/// that uses them hands its result on in 32 bits.)
+fn narrow(tr: &mut T, ins: &Inst, op: u16) -> R<Word> {
+    let (f, u, bt) = (tr.t.f32, tr.t.u32, tr.t.bool_);
+    // Constants that are written into the instruction are floats for floats.
+    if (240..=247).contains(&op) {
+        let x = tr.operand(ins, op)?;
+        return tr.to_f(x);
+    }
+    if (128..=208).contains(&op) {
+        let x = tr.operand(ins, op)?;
+        let x = tr.to_i(x)?;
+        return e(tr.b.convert_s_to_f(f, None, x));
+    }
+    let (lo, hi) = vsrc64(tr, ins, op)?;
+    let (k20, k29, k3, m11, m20, sign, rebias) = (tr.u(20), tr.u(29), tr.u(3), tr.u(0x7FF), tr.u(0xF_FFFF), tr.u(1 << 31), tr.u(1023 - 127));
+    let ex = e(tr.b.shift_right_logical(u, None, hi, k20))?;
+    let ex = e(tr.b.bitwise_and(u, None, ex, m11))?;
+    let (top, low) = (e(tr.b.bitwise_and(u, None, hi, m20))?, e(tr.b.shift_right_logical(u, None, lo, k29))?);
+    let top = e(tr.b.shift_left_logical(u, None, top, k3))?;
+    let m = e(tr.b.bitwise_or(u, None, top, low))?;
+    let s = e(tr.b.bitwise_and(u, None, hi, sign))?;
+    let x = e(tr.b.i_sub(u, None, ex, rebias))?;
+    let k23 = tr.u(23);
+    let x = e(tr.b.shift_left_logical(u, None, x, k23))?;
+    let x = e(tr.b.bitwise_or(u, None, x, m))?;
+    // (Too small: nothing. Too large: without end.)
+    let least = tr.u(1023 - 126);
+    let small = e(tr.b.u_less_than(bt, None, ex, least))?;
+    let most = tr.u(1023 + 127);
+    let large = e(tr.b.u_greater_than(bt, None, ex, most))?;
+    let (zero, inf) = (tr.u(0), tr.u(0x7F80_0000));
+    let x = e(tr.b.select(u, None, small, zero, x))?;
+    let x = e(tr.b.select(u, None, large, inf, x))?;
+    let x = e(tr.b.bitwise_or(u, None, x, s))?;
+    tr.to_f(x)
+}
+/// The other way round: the two words, low and high.
+fn widen(tr: &mut T, x: Word) -> R<(Word, Word)> {
+    let (u, bt) = (tr.t.u32, tr.t.bool_);
+    let x = tr.to_u(x)?;
+    let (sign, k3, k29, rest, rebias, zero) = (tr.u(1 << 31), tr.u(3), tr.u(29), tr.u(0x7FFF_FFFF), tr.u((1023 - 127) << 20), tr.u(0));
+    let s = e(tr.b.bitwise_and(u, None, x, sign))?;
+    let a = e(tr.b.bitwise_and(u, None, x, rest))?;
+    let hi = e(tr.b.shift_right_logical(u, None, a, k3))?;
+    let hi = e(tr.b.i_add(u, None, hi, rebias))?;
+    let lo = e(tr.b.shift_left_logical(u, None, a, k29))?;
+    let least = tr.u(0x80_0000);
+    let none = e(tr.b.u_less_than(bt, None, a, least))?;
+    let (lo, hi) = (e(tr.b.select(u, None, none, zero, lo))?, e(tr.b.select(u, None, none, zero, hi))?);
+    Ok((lo, e(tr.b.bitwise_or(u, None, hi, s))?))
+}
+fn modified(tr: &mut T, v: &V, k: usize, x: Word) -> R<Word> {
+    let mut x = x;
+    if v.abs >> k & 1 != 0 {
+        x = tr.glsl1(tr.t.f32, GLOp::FAbs, x)?;
+    }
+    if v.neg >> k & 1 != 0 {
+        x = e(tr.b.f_negate(tr.t.f32, None, x))?;
+    }
+    Ok(x)
 }
 
 /// +-inf -> +-max_float (the clamping transcendental ops); NaN stays NaN.

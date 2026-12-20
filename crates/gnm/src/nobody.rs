@@ -29,7 +29,7 @@ impl Nobody {
         for op in ops {
             match *op {
                 Op::Draw { .. } => self.draws += 1,
-                Op::Run { .. } | Op::RunIndirect { .. } => self.runs += 1,
+                Op::Run { .. } => self.runs += 1,
                 // SAFETY, for all of these: the caller's promise. Whoever waits for a mark reads it in one go.
                 Op::Mark { at, value, bytes: 8 } => unsafe { std::ptr::write_volatile(at as *mut u64, value) },
                 Op::Mark { at, value, .. } => unsafe { std::ptr::write_volatile(at as *mut u32, value as u32) },
@@ -85,7 +85,7 @@ mod tests {
         c.fill(Place::Counters(0x404), 3, 8);
         c.copy(Place::Memory(at + 16), Place::Counters(0x400), 16);
         c.copy(Place::Memory(at + 40), Place::Memory(at), 8);
-        c.run([1, 2, 3]);
+        c.ops.push(Op::Run { made: 0 });
         c.mark(at + 48, 4, 0);
         let mut n = Nobody::new(|| 99);
         // SAFETY: the places lie in `m` and in the arena.

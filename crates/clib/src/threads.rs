@@ -43,7 +43,7 @@ type Run = game_fn!(fn(usize) -> usize);
 
 /// Starts a thread with the program's function. (Its stack holds our functions too: they get room of their own on top.)
 pub fn start(name: &str, stack: usize, rank: Rank, run: usize, with: usize) -> std::io::Result<&'static Thread> {
-    const OURS: usize = 512 << 10;
+    const OURS: usize = 1 << 20;
     let t = new(name);
     let go = move || {
         ME.with(|m| m.set(Some(t)));

@@ -3,23 +3,29 @@
 use crate::say;
 use sys::fault::{Fault, Kind};
 
-/// The port's own code in memory, from where to where.
-fn own_code() -> (u64, u64) {
-    // (From a place that is surely in it; far enough around for all of the program.)
-    let here = own_code as *const () as u64;
-    (here.saturating_sub(64 << 20), here + (64 << 20))
-}
-/// An address as a place: "game+0x…" as in the engine notes, "port+0x…" from this function's own place.
+/// An address as a place: "game+0x…" as in the engine notes, else the file its code is from and how far into it.
 pub fn place(a: u64) -> String {
     let base = host::base() as u64;
     if base != 0 && (base..base + host::program().size as u64 + (1 << 20)).contains(&a) {
         return format!("game+{:#x}", a - base);
     }
-    let (lo, hi) = own_code();
-    if (lo..hi).contains(&a) {
-        return format!("port{:+#x}", a as i64 - own_code as *const () as i64);
+    match sys::fault::file_of(a as usize) {
+        Some((name, at)) => format!("{name}+{at:#x}"),
+        None => format!("{a:#x}"),
     }
-    format!("{a:#x}")
+}
+/// Places in anybody's code the calling thread's stack holds from `sp` on, innermost first: as good as the way there where the code
+/// isn't the game's.
+fn others(sp: u64, most: usize) -> Vec<String> {
+    let (first, end) = (sp & !7, sys::thread::stack_end() as u64);
+    (0..(end.saturating_sub(first) / 8).min(2000))
+        // SAFETY: the calling thread's stack, up to its end.
+        .map(|i| unsafe { ((first + i * 8) as *const u64).read_volatile() })
+        .filter(|v| *v > 1 << 32)
+        .filter_map(|v| sys::fault::file_of(v as usize))
+        .take(most)
+        .map(|(name, at)| format!("{name}+{at:#x}"))
+        .collect()
 }
 /// The calls the calling thread's stack holds from `sp` on, innermost first: words that point behind a call in the game's code. (Some may be left from earlier.)
 pub fn callers(sp: u64, most: usize) -> Vec<u64> {
@@ -61,5 +67,6 @@ pub fn fault(f: &Fault) {
     }
     let l = callers(f.registers[4], 24);
     say!("  called from: {}", l.iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "));
+    say!("  on the stack: {}", others(f.registers[4], 60).join(" "));
     std::process::exit(3);
 }

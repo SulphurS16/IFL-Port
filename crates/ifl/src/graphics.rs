@@ -2,43 +2,28 @@
 //! marks and waits. None of the library's own functions run. The engine's contexts keep their place in its memory; what is recorded
 //! lies in a context of ours each of them points to.
 
+use draw::List;
 use gnm::record::{Place, Shape};
 use gnm::words::{Color, Depth, TextureWish};
-use gnm::{Arena, Buffer, Context, Format, Stage, Texture, layout};
+use gnm::{Arena, Buffer, Format, Stage, Texture, layout};
 use host::{for_game, ours};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use sys::{Access, memory};
 
 /// What the frames bring along.
-pub static FRAMES: Arena = Arena::new(more);
-/// (At addresses the card's descriptions can hold.)
-fn more(size: usize) -> Option<usize> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0x28_0000_0000);
-    let size = memory::pages(size);
-    loop {
-        let at = NEXT.fetch_add(size, Relaxed);
-        if at >= 0x30_0000_0000 {
-            return None;
-        }
-        if memory::take(at, size) == Some(at) {
-            return memory::fill(at, size, Access::Write).then_some(at);
-        }
-    }
-}
+pub static FRAMES: Arena = Arena::new(crate::memory::for_frames);
 
 /// The library's command buffer, inside the engine's context. Ours hangs where the library kept how much it had handed over.
 const OURS: usize = 0x30;
 /// From a context's table of slots back to its command buffer.
 const SLOTS: usize = 0x120;
 
-/// Our context behind one of the game's, by its command buffer.
+/// Our list behind one of the game's contexts, by its command buffer.
 #[inline]
-pub fn of(commands: usize) -> &'static mut Context {
-    let p = (commands + OURS) as *mut *mut Context;
+pub fn of(commands: usize) -> &'static mut List {
+    let p = (commands + OURS) as *mut *mut List;
     // SAFETY: the engine clears the memory of a context before it uses one; a context is used by one thread at a time.
     unsafe {
         if (*p).is_null() {
-            *p = Box::into_raw(Box::new(Context::new(&FRAMES)));
+            *p = Box::into_raw(Box::new(List::new(&FRAMES)));
         }
         &mut **p
     }
@@ -185,8 +170,11 @@ for_game! {
     fn texture_address(t: *const Texture) -> u32 {
         unsafe { (*t).address() }
     }
+    /// From here on it is a texture of the card's: its last word is our number for it.
     fn texture_put(t: *mut Texture, a: u32) {
-        unsafe { (*t).set_address(a) }
+        let t = unsafe { &mut *t };
+        t.set_address(a);
+        number(t);
     }
     fn texture_levels(t: *mut Texture, first: u32, last: u32) {
         unsafe { (*t).set_levels(first, last) }
@@ -297,44 +285,72 @@ fn array(mode: u32) -> u32 {
 }
 pub const TIME_STEPS: u64 = 800_000_000;
 
+/// Gives a texture's words its number.
+pub fn number(t: &mut Texture) {
+    if let Some(k) = draw::card() {
+        t.0[7] = k.images.number(&t.0);
+    }
+}
+
+// What the engine itself writes for the card into the card's memory.
+for_game! {
+    /// Things drawn many times: `n` of them are added, what moves and what doesn't. What comes back is the first one's number.
+    fn add_instances(o: usize, n: i32, moving: *const u8, still: *const u8) -> i32 {
+        // SAFETY: the engine's object: how many there are, how many there can be, two lists.
+        let (used, most, lists) = unsafe { (&*((o + 0x15c) as *const std::sync::atomic::AtomicI32), *((o + 0x160) as *const i32), *((o + 0x338) as *const [usize; 2])) };
+        let first = used.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        let n = (most - first).clamp(0, n.max(0)) as usize;
+        for (to, from, size) in [(lists[0], moving, 0xb0), (lists[1], still, 0x50)] {
+            let to = to + first.max(0) as usize * size;
+            if n > 0 {
+                unsafe { std::ptr::copy_nonoverlapping(from, to as *mut u8, n * size) };
+                if let Some(k) = draw::card() {
+                    k.wrote(to, to + n * size);
+                }
+            }
+        }
+        first
+    }
+}
+
 // What a context is told. `c`: its command buffer.
 for_game! {
-    fn depth_control(c: usize, w: u32) { of(c).state.depth_control = w & 0xC070_07FF }
-    fn raster(c: usize, w: u32) { of(c).state.raster = w & 0x39_3FFF }
-    fn target_mask(c: usize, w: u32) { of(c).state.mask = w }
-    fn stencil_refs(c: usize, w: u32) { of(c).state.stencil_refs = [w; 2] }
-    fn stencil_control(c: usize, w: u32) { of(c).state.stencil_ops = w & 0xFF_FFFF }
-    fn clip(c: usize, w: u32) { of(c).state.clip = w & 0xF7F_E03F }
-    fn render_control(c: usize, w: u32) { of(c).state.render_control = w & 0x1FFF }
-    fn blend(c: usize, target: u32, w: u32) { of(c).state.blend[target as usize & 7] = w & 0xFFFF_1FFF }
-    fn blend_color(r: f32, g: f32, b: f32, a: f32, c: usize) { of(c).state.blend_color = [r, g, b, a] }
-    fn color_control(c: usize, mode: u32, how: u32) { of(c).state.color_control = (mode & 7) << 4 | (how & 0xFF) << 16 }
-    fn primitive(c: usize, kind: u32) { of(c).state.primitive = kind & 0x3F }
-    fn instances(c: usize, n: u32) { of(c).state.instances = n }
-    fn instance_steps(c: usize, a: u32, b: u32) { of(c).state.steps = [a, b] }
-    fn index_size(c: usize, wide: u32, _policy: u32) { of(c).state.wide_indices = wide & 1 != 0 }
-    fn index_base(c: usize, at: usize) { of(c).state.indices = at & !1 }
-    fn index_count(c: usize, n: u32) { of(c).state.index_count = n }
-    fn depth_bounds(least: f32, most: f32, c: usize) { of(c).state.depth_bounds = [least, most] }
-    fn depth_clear(to: f32, c: usize) { of(c).state.depth_clear = to }
-    fn stencil_clear(c: usize, to: u32) { of(c).state.stencil_clear = to & 0xFF }
-    fn bias_front(slope: f32, constant: f32, c: usize) { of(c).state.bias[0] = [slope, constant] }
-    fn bias_back(slope: f32, constant: f32, c: usize) { of(c).state.bias[1] = [slope, constant] }
+    fn depth_control(c: usize, w: u32) { of(c).state().depth_control = w & 0xC070_07FF }
+    fn raster(c: usize, w: u32) { of(c).state().raster = w & 0x39_3FFF }
+    fn target_mask(c: usize, w: u32) { of(c).state().mask = w }
+    fn stencil_refs(c: usize, w: u32) { of(c).state().stencil_refs = [w; 2] }
+    fn stencil_control(c: usize, w: u32) { of(c).state().stencil_ops = w & 0xFF_FFFF }
+    fn clip(c: usize, w: u32) { of(c).state().clip = w & 0xF7F_E03F }
+    fn render_control(c: usize, w: u32) { of(c).state().render_control = w & 0x1FFF }
+    fn blend(c: usize, target: u32, w: u32) { of(c).state().blend[target as usize & 7] = w & 0xFFFF_1FFF }
+    fn blend_color(r: f32, g: f32, b: f32, a: f32, c: usize) { of(c).state().blend_color = [r, g, b, a] }
+    fn color_control(c: usize, mode: u32, how: u32) { of(c).state().color_control = (mode & 7) << 4 | (how & 0xFF) << 16 }
+    fn primitive(c: usize, kind: u32) { of(c).state().primitive = kind & 0x3F }
+    fn instances(c: usize, n: u32) { of(c).state().instances = n }
+    fn instance_steps(c: usize, a: u32, b: u32) { of(c).state().steps = [a, b] }
+    fn index_size(c: usize, wide: u32, _policy: u32) { of(c).state().wide_indices = wide & 1 != 0 }
+    fn index_base(c: usize, at: usize) { of(c).state().indices = at & !1 }
+    fn index_count(c: usize, n: u32) { of(c).state().index_count = n }
+    fn depth_bounds(least: f32, most: f32, c: usize) { of(c).state().depth_bounds = [least, most] }
+    fn depth_clear(to: f32, c: usize) { of(c).state().depth_clear = to }
+    fn stencil_clear(c: usize, to: u32) { of(c).state().stencil_clear = to & 0xFF }
+    fn bias_front(slope: f32, constant: f32, c: usize) { of(c).state().bias[0] = [slope, constant] }
+    fn bias_back(slope: f32, constant: f32, c: usize) { of(c).state().bias[1] = [slope, constant] }
     fn plane(x: f32, y: f32, z: f32, w: f32, c: usize, i: u32) {
-        if let Some(p) = of(c).state.planes.get_mut(i as usize) {
+        if let Some(p) = of(c).state().planes.get_mut(i as usize) {
             *p = [x, y, z, w];
         }
     }
     fn view(scale: f32, offset: f32, c: usize, left: i32, top: i32, right: i32, bottom: i32) {
-        let s = &mut of(c).state;
+        let s = of(c).state();
         s.view = [left, top, right, bottom];
         s.view_depth = [scale, offset];
     }
-    fn scissor(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state.scissor = [left, top, right, bottom] }
-    fn scissor2(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state.scissor2 = [left, top, right, bottom] }
-    fn color(c: usize, slot: u32, t: *const Color) { of(c).state.colors[slot as usize & 7] = (!t.is_null()).then(|| unsafe { t.read_unaligned() }) }
+    fn scissor(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state().scissor = [left, top, right, bottom] }
+    fn scissor2(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state().scissor2 = [left, top, right, bottom] }
+    fn color(c: usize, slot: u32, t: *const Color) { of(c).state().colors[slot as usize & 7] = (!t.is_null()).then(|| unsafe { t.read_unaligned() }) }
     fn depth(c: usize, t: *const Depth) {
-        of(c).state.depth = (!t.is_null()).then(|| unsafe { t.read_unaligned() }).filter(|d| d.address() | d.stencil_address() != 0)
+        of(c).state().depth = (!t.is_null()).then(|| unsafe { t.read_unaligned() }).filter(|d| d.address() | d.stencil_address() != 0)
     }
     /// What the console's card needs to be told and ours doesn't: caches, how it splits its work, tiles of its own compression.
     fn nothing() {}
@@ -358,7 +374,7 @@ for_game! {
     fn draw_indexed(c: usize, count: u32, at: usize, _kind: u32) { of(c).draw(Shape::Indices { count, at }) }
     fn draw_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, false) }
     fn draw_indexed_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, true) }
-    fn arguments(c: usize, compute: u32, at: usize) { of(c).state.arguments[compute as usize & 1] = at & !7 }
+    fn arguments(c: usize, compute: u32, at: usize) { of(c).state().arguments[compute as usize & 1] = at & !7 }
     fn run(c: usize, x: u32, y: u32, z: u32) { of(c).run([x, y, z]) }
 
     fn frame_memory(c: usize, size: u32, align: u32) -> *mut u8 { of(c).memory(size as usize, 1 << (align & 31)) }
@@ -374,6 +390,8 @@ for_game! {
 }
 
 ours! {
+    add_instances: 0x192550, fn(usize, i32, *const u8, *const u8) -> i32, add_instances;
+
     // Words of state.
     depth_word: 0x7177d0, fn(*mut u32), zero;
     depth_word_writes_and_test: 0x7177e0, fn(*mut u32, u32, u32), depth_writes_and_test;

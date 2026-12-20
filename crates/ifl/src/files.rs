@@ -150,9 +150,17 @@ static MOUNTED: RwLock<Vec<(i32, String, Arc<Archive>)>> = RwLock::new(Vec::new(
 
 /// Whether every file that is opened is said (for development).
 pub static TELL: AtomicBool = AtomicBool::new(false);
+/// Names of files opened, while a list of steps waits for some.
+pub static SEEN: Mutex<(bool, Vec<String>)> = Mutex::new((false, Vec::new()));
 
 fn open(name: &str) -> Result<Open, i32> {
     let o = find(name);
+    {
+        let mut s = SEEN.lock().unwrap();
+        if s.0 && o.is_ok() {
+            s.1.push(name.to_string());
+        }
+    }
     if TELL.load(Relaxed) {
         match &o {
             Ok(_) => crate::say!("opens {name}"),
@@ -483,7 +491,12 @@ for_game! {
                 }
                 let Some(f) = get_open(file) else { return (BAD_NUMBER, 0) };
                 match f.read(std::slice::from_raw_parts_mut(to.get(), n.max(0) as usize), from as u64) {
-                    Ok(n) => (0, n as i64),
+                    Ok(n) => {
+                        if let Some(k) = draw::card() {
+                            k.forget(to.get() as usize, to.get() as usize + n);
+                        }
+                        (0, n as i64)
+                    }
                     Err(e) => {
                         say!("a file can't be read: {e}");
                         (CANT_READ, 0)

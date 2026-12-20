@@ -81,14 +81,20 @@ fn entry(tr: &mut T, var: Word, ty: Word, index: Word, same: bool) -> R<Word> {
     Ok(v)
 }
 
-/// The image whose description stands in the registers from `s` on: its last word is the number.
-fn image_at(tr: &mut T, s: u32, shape: Shape, class: Class, storage: bool) -> R<(Word, Word)> {
+/// The image whose description stands in the registers from `s` on: its last word is the number. `sampler`: the registers of the one
+/// it is read with, which may want the look without sRGB's curve.
+fn image_at(tr: &mut T, s: u32, shape: Shape, class: Class, storage: bool, sampler: Option<u32>) -> R<(Word, Word)> {
     let (var, ty) = table(tr, shape, class, storage);
-    let n = tr.sreg(s + 7)?;
+    let mut n = tr.sreg(s + 7)?;
+    if let (Some(r), Class::Float) = (sampler, class) {
+        let (w, k) = (tr.sreg(r + 3)?, tr.u(31));
+        let more = e(tr.b.shift_right_logical(tr.t.u32, None, w, k))?;
+        n = e(tr.b.i_add(tr.t.u32, None, n, more))?;
+    }
     // (A number past the table would cost us the card: the last entry, an image of nothing.)
     let last = super::memory::last_image(tr)?;
     let i = tr.glsl2(tr.t.u32, GLOp::UMin, n, last)?;
-    let same = !tr.lane_registers(s, 8);
+    let same = !tr.lane_registers(s, 8) && !sampler.is_some_and(|r| tr.lane_registers(r, 4));
     Ok((entry(tr, var, ty, i, same)?, ty))
 }
 
@@ -101,7 +107,8 @@ fn sampler_at(tr: &mut T, s: u32) -> R<Word> {
             v
         }
     };
-    let i = tr.sreg(s + 3)?;
+    let (w, m) = (tr.sreg(s + 3)?, tr.u(!crate::DEGAMMA));
+    let i = e(tr.b.bitwise_and(tr.t.u32, None, w, m))?;
     let same = !tr.lane_registers(s, 4);
     entry(tr, var, tr.sampler_ty, i, same)
 }
@@ -175,7 +182,9 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
         Class::Int => (tr.t.v4i, tr.t.i32),
         Class::Uint => (tr.t.v4u, u),
     };
-    let (image, img_ty) = image_at(tr, ins.mem_srsrc() as u32, shape, class, storage)?;
+    // (32 and above are read through a sampler.)
+    let sampler = (ins.op >= 32).then(|| ins.mimg_ssamp() as u32);
+    let (image, img_ty) = image_at(tr, ins.mem_srsrc() as u32, shape, class, storage, sampler)?;
     // The components `mask` names, to registers in a row.
     let write = |tr: &mut T, res: Word, mask: u32| -> R<()> {
         for (k, c) in (0..4).filter(|c| mask & (1 << c) != 0).enumerate() {

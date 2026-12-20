@@ -1,0 +1,122 @@
+//! Plays from a list of steps (for development): the game runs unseen, and somebody has to press its buttons. A step a line, one after
+//! another; `#` begins a note:
+//!
+//!   wait <seconds>                 press <button>[+<button>...] [<seconds>]     hold <button>...     let <button>...
+//!   left <x> <y>   right <x> <y>   (sticks, -1 to 1, up is 1)                   until <part of a file's name> [<seconds at most>]
+//!   picture <name>                 targets <name> (a picture of every target)    say <text>           end
+
+use crate::pads::NOW;
+use crate::{display, files, say};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const BUTTONS: [(&str, u32); 17] = [
+    ("l3", 0x2),
+    ("r3", 0x4),
+    ("options", 0x8),
+    ("up", 0x10),
+    ("right", 0x20),
+    ("down", 0x40),
+    ("left", 0x80),
+    ("l2", 0x100),
+    ("r2", 0x200),
+    ("l1", 0x400),
+    ("r1", 0x800),
+    ("triangle", 0x1000),
+    ("circle", 0x2000),
+    ("cross", 0x4000),
+    ("square", 0x8000),
+    ("touchpad", 0x10_0000),
+    ("none", 0),
+];
+
+enum Step {
+    Wait(f64),
+    Press(u32, f64),
+    Hold(u32),
+    Let(u32),
+    Stick(usize, f64, f64),
+    Until(String, f64),
+    Picture(String, bool),
+    Say(String),
+    End,
+}
+fn buttons(text: &str) -> Result<u32, String> {
+    text.split('+').map(|b| BUTTONS.iter().find(|x| x.0 == b).map(|x| x.1).ok_or(format!("no button is called {b}"))).try_fold(0, |a, b| Ok(a | b?))
+}
+fn step(line: &str) -> Result<Step, String> {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let number = |i: usize, or: Option<f64>| match w.get(i) {
+        Some(t) => t.parse::<f64>().map_err(|_| format!("{t} isn't a number")),
+        None => or.ok_or("a number is missing".to_string()),
+    };
+    let word = |i: usize| w.get(i).copied().ok_or("something is missing".to_string());
+    let rest = || w[1..].join(" ");
+    Ok(match w[0] {
+        "wait" => Step::Wait(number(1, None)?),
+        "press" => Step::Press(buttons(word(1)?)?, number(2, Some(0.12))?),
+        "hold" => Step::Hold(buttons(word(1)?)?),
+        "let" => Step::Let(buttons(word(1)?)?),
+        "left" => Step::Stick(0, number(1, None)?, number(2, None)?),
+        "right" => Step::Stick(2, number(1, None)?, number(2, None)?),
+        "until" => Step::Until(word(1)?.into(), number(2, Some(60.0))?),
+        "picture" => Step::Picture(rest(), false),
+        "targets" => Step::Picture(rest(), true),
+        "say" => Step::Say(rest()),
+        "end" => Step::End,
+        other => return Err(format!("{other} isn't a step")),
+    })
+}
+
+/// Reads the list and begins playing it.
+pub fn start(file: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("the list of steps can't be read: {e}"))?;
+    let lines = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).enumerate().filter(|l| !l.1.is_empty());
+    let steps: Vec<(String, Step)> = lines.map(|(i, l)| Ok((l.to_string(), step(l).map_err(|e| format!("line {}: {e}", i + 1))?))).collect::<Result<_, String>>()?;
+    files::SEEN.lock().unwrap().0 = true;
+    std::thread::Builder::new().name("player".into()).spawn(move || steps.into_iter().for_each(|(l, s)| play(&l, s))).map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn play(line: &str, s: Step) {
+    let sleep = |n: f64| std::thread::sleep(Duration::from_secs_f64(n.max(0.0)));
+    if !matches!(s, Step::Wait(_)) {
+        say!("step: {line}");
+    }
+    match s {
+        Step::Wait(n) => sleep(n),
+        Step::Press(b, n) => {
+            NOW.lock().unwrap().buttons |= b;
+            sleep(n);
+            NOW.lock().unwrap().buttons &= !b;
+        }
+        Step::Hold(b) => NOW.lock().unwrap().buttons |= b,
+        Step::Let(b) => NOW.lock().unwrap().buttons &= !b,
+        Step::Stick(i, x, y) => {
+            let to = |v: f64| (128.0 + v * 127.5).clamp(0.0, 255.0) as u8;
+            let mut n = NOW.lock().unwrap();
+            (n.sticks[i], n.sticks[i + 1]) = (to(x), to(-y));
+        }
+        Step::Until(name, most) => {
+            let t = Instant::now();
+            loop {
+                if files::SEEN.lock().unwrap().1.iter().any(|f| f.contains(&name)) {
+                    say!("  {name} after {:.1} s", t.elapsed().as_secs_f64());
+                    break;
+                }
+                if t.elapsed().as_secs_f64() > most {
+                    say!("  {name} never came");
+                    break;
+                }
+                sleep(0.05);
+            }
+            files::SEEN.lock().unwrap().1.clear();
+        }
+        Step::Picture(name, all) => display::WANTED.lock().unwrap().push((name, all)),
+        Step::Say(text) => say!("{text}"),
+        Step::End => {
+            sleep(1.0);
+            say!("the steps are over");
+            std::process::exit(0);
+        }
+    }
+}

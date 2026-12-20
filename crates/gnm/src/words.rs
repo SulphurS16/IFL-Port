@@ -108,6 +108,14 @@ impl Texture {
     pub fn samples(&self) -> u32 {
         if self.kind() >= kind::SAMPLES { self.0[3] >> 16 & 0xF } else { 0 }
     }
+    /// The first level it shows.
+    pub fn first_level(&self) -> u32 {
+        if self.kind() >= kind::SAMPLES { 0 } else { self.0[3] >> 12 & 0xF }
+    }
+    /// The first and the last slice it shows.
+    pub fn shown_slices(&self) -> [u32; 2] {
+        [self.0[5] & 0x1FFF, self.0[5] >> 13 & 0x1FFF]
+    }
     /// How many levels the memory holds.
     pub fn mips(&self) -> u32 {
         if self.kind() >= kind::SAMPLES { 1 } else { (self.0[3] >> 16 & 0xF) + 1 }
@@ -132,6 +140,10 @@ impl Texture {
     /// Where it lies, in steps of 256 bytes.
     pub fn address(&self) -> u32 {
         self.0[0] & !self.swizzle()
+    }
+    /// The same in bytes, all of it.
+    pub fn place(&self) -> usize {
+        ((self.0[1] as usize & 0x3F) << 32 | self.address() as usize) << 8
     }
     pub fn set_address(&mut self, a: u32) {
         let s = self.swizzle();
@@ -161,6 +173,16 @@ fn in_buffer(f: Format) -> u32 {
     f.0 >> 12 & 0xFFF | (f.0 & 0x700) << 4 | if there { (f.0 & 0xF) << 15 } else { 0 }
 }
 impl Buffer {
+    pub fn address(&self) -> usize {
+        self.0[0] as usize | (self.0[1] as usize & 0xFFF) << 32
+    }
+    pub fn stride(&self) -> u32 {
+        self.0[1] >> 16 & 0x3FFF
+    }
+    /// All of it in bytes.
+    pub fn size(&self) -> u64 {
+        self.0[2] as u64 * self.stride().max(1) as u64
+    }
     /// Constants: pieces of 16 bytes.
     pub fn constants(address: u64, size: u32) -> Buffer {
         Buffer([address as u32, (address >> 32) as u32 & 0xFFF | 16 << 16, size.wrapping_add(15) >> 4, 0x2007_7FAC])
@@ -192,6 +214,13 @@ impl Buffer {
 #[repr(C)]
 pub struct Color(pub [u32; 16]);
 impl Color {
+    pub fn size(&self) -> [u32; 2] {
+        [self.0[15] & 0xFFFF, self.0[15] >> 16]
+    }
+    /// The first and the last slice that is drawn into.
+    pub fn slices(&self) -> [u32; 2] {
+        [self.0[3] & 0x7FF, self.0[3] >> 13 & 0x7FF]
+    }
     pub fn format(&self) -> Format {
         let i = self.0[4];
         Format::of_color(i >> 2 & 0x1F, i >> 8 & 7, i >> 11 & 3)
@@ -230,6 +259,12 @@ impl Color {
 #[repr(C)]
 pub struct Depth(pub [u32; 13]);
 impl Depth {
+    pub fn size(&self) -> [u32; 2] {
+        [self.0[12] & 0xFFFF, self.0[12] >> 16]
+    }
+    pub fn slices(&self) -> [u32; 2] {
+        [self.0[8] & 0x7FF, self.0[8] >> 13 & 0x7FF]
+    }
     pub fn format(&self) -> Format {
         Format::of_depth(self.0[0] & 3)
     }

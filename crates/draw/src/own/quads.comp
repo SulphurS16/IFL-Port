@@ -1,0 +1,17 @@
+// The numbers of a draw the card counted, for corners that come in fours: the same for our list of indices (two triangles each).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer From { uint count, instances, first, first_instance; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer To { uint count, instances, first, base, first_instance; };
+layout(push_constant) uniform Words { uvec2 from; uvec2 to; uint most; };
+void main() {
+    From f = From(from);
+    To t = To(to);
+    t.count = min(f.count / 4, most) * 6;
+    t.instances = f.instances;
+    t.first = 0;
+    t.base = f.first;
+    t.first_instance = f.first_instance;
+}

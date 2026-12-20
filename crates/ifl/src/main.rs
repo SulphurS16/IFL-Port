@@ -1,6 +1,11 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
-//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--tell-files]
+//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>]
+//!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
+//!       [--play <list of steps>]
+//!
+//! The second line is for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
+//! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`).
 //!
 //! Codes it ends with: 0 as wished, 1 the game ended by itself with an error, 2 it can't start (a message says why), 3 a fault
 //! (the log says where).
@@ -21,6 +26,7 @@ mod places;
 mod psarc;
 mod report;
 mod saves;
+mod script;
 mod system;
 mod targets;
 mod threads;
@@ -42,9 +48,14 @@ struct Wishes {
     own: Option<PathBuf>,
     console: bool,
     seconds: Option<u64>,
+    no_card: bool,
+    check_card: bool,
+    trail: bool,
+    check_memory: bool,
+    play: Option<PathBuf>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -53,6 +64,13 @@ fn wishes() -> Result<Wishes, String> {
             "--own" => w.own = Some(value()?.into()),
             "--console" => w.console = true,
             "--tell-files" => files::TELL.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--no-card" => w.no_card = true,
+            "--check-card" => w.check_card = true,
+            "--trail" => w.trail = true,
+            "--check-memory" => w.check_memory = true,
+            "--play" => w.play = Some(value()?.into()),
+            "--targets" => display::PICTURES.lock().unwrap().1 = true,
+            "--pictures" => display::PICTURES.lock().unwrap().0 = value()?.split(',').map(|n| n.parse().map_err(|_| "--pictures needs numbers")).collect::<Result<_, _>>()?,
             "--seconds" => w.seconds = Some(value()?.parse().map_err(|_| "--seconds needs a number")?),
             _ => return Err(format!("{k} means nothing here")),
         }
@@ -80,21 +98,41 @@ fn cant_start(why: &str) -> ! {
     std::process::exit(2)
 }
 
+/// The graphics card, for all that is drawn.
+fn open_card(w: &Wishes) -> Result<(), String> {
+    gpu::set_log(|level, text| say!("card: {}{text}", ["", "", "FAULT: "][level.min(2) as usize]));
+    let g = gpu::Gpu::new(&[], w.check_card, None)?;
+    let helpers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8);
+    let k = draw::open(g, &memory::layout(), helpers)?;
+    k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
+    k.work.check.on.store(w.check_memory, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 fn main() {
     let w = wishes().unwrap_or_else(|e| cant_start(&e));
-    let own = w.own.unwrap_or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("data"))).unwrap_or_else(|| "data".into()));
+    let own = w.own.clone().unwrap_or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("data"))).unwrap_or_else(|| "data".into()));
     log::start(&own, w.console);
     sys::fault::tell(report::fault);
+    // (Before anything of other makers' is loaded: there are few places for the game threads' word, and drivers take some.)
+    sys::thread::word_place();
     clib::say_with(log::games);
     clib::run::end_with(end);
     clib::stdio::places(places::any);
 
-    let Some(folder) = w.game else { cant_start("Where is the game? (--game <folder>)") };
+    let Some(folder) = w.game.clone() else { cant_start("Where is the game? (--game <folder>)") };
     let game = places::find_game(&folder);
     let Some(newest) = game.first() else { cant_start("There is no game in that folder: a folder with eboot.bin in it is needed.") };
     let program = std::fs::read(newest.join("eboot.bin")).unwrap_or_else(|e| cant_start(&format!("The game's program can't be read: {e}")));
     say!("the game's files: {} folders", game.len());
     places::set(places::Places { game, own });
+    if !w.no_card {
+        open_card(&w).unwrap_or_else(|e| cant_start(&e));
+    }
+
+    if let Some(p) = &w.play {
+        script::start(p).unwrap_or_else(|e| cant_start(&e));
+    }
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();

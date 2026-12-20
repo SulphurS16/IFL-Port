@@ -126,12 +126,19 @@ pub fn watch_faults() {
 /// Every fault comes here first: those in the game's code are told now. (Windows would look for the caller's way to deal with it,
 /// and the game's functions have none it knows.)
 unsafe extern "system" fn at_once(p: *mut EXCEPTION_POINTERS) -> i32 {
+    if written(p) {
+        return -1; // (go on)
+    }
     // SAFETY: as the system gives it.
     let r = unsafe { &*(*p).ExceptionRecord };
     let at = r.ExceptionAddress as u64;
     let ours = CODE.get().is_some_and(|(lo, hi)| (*lo..*hi).contains(&at));
     // (Nobody's code lies in the lowest megabyte: a call through a pointer that was never set.)
-    if r.ExceptionCode as u32 & 0xC000_0000 == 0xC000_0000 && (ours || at < 0x10_0000) || r.ExceptionCode == EXCEPTION_BREAKPOINT && ours {
+    // (What breaks the process's own heap never comes back; neither does code of the system's that stops itself.)
+    let broken = r.ExceptionCode as u32 == 0xC000_0374 || r.ExceptionCode as u32 == 0xC000_0409;
+    // (The port's own code and what copies memory for it never wait for a fault either. The driver's does, and deals with it.)
+    let port = || file_of(at as usize).is_some_and(|f| f.0.ends_with(".exe") || f.0.starts_with("VCRUNTIME"));
+    if r.ExceptionCode as u32 & 0xC000_0000 == 0xC000_0000 && (ours || at < 0x10_0000 || port()) || r.ExceptionCode == EXCEPTION_BREAKPOINT || r.ExceptionCode == EXCEPTION_STACK_OVERFLOW || broken {
         told(p);
     }
     EXCEPTION_CONTINUE_SEARCH
@@ -169,4 +176,43 @@ fn told(p: *const EXCEPTION_POINTERS) {
     if let Some(tell) = TELL.get() {
         tell(&Fault { kind, at: r.ExceptionAddress as u64, registers });
     }
+}
+
+/// Pages whose next write is told (development alone).
+static WATCHED: std::sync::RwLock<Vec<(usize, usize, fn(u64, u64, u64))>> = std::sync::RwLock::new(Vec::new());
+pub fn who_writes(from: usize, to: usize, tell: fn(u64, u64, u64)) {
+    WATCHED.write().unwrap().push((from & !0xFFF, (to + 0xFFF) & !0xFFF, tell));
+    set_access(from & !0xFFF, to - (from & !0xFFF), Access::Read);
+}
+fn written(p: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: as the system gives it.
+    let (r, c) = unsafe { (&*(*p).ExceptionRecord, &*(*p).ContextRecord) };
+    if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.ExceptionInformation[0] != 1 {
+        return false;
+    }
+    let at = r.ExceptionInformation[1];
+    let Some(w) = WATCHED.read().unwrap().iter().find(|w| (w.0..w.1).contains(&at)).copied() else { return false };
+    set_access(at & !0xFFF, 0x1000, Access::Write);
+    #[cfg(target_arch = "x86_64")]
+    (w.2)(r.ExceptionAddress as u64, at as u64, c.Rsp);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = c;
+        (w.2)(r.ExceptionAddress as u64, at as u64, 0);
+    }
+    true
+}
+
+pub fn file_of(address: usize) -> Option<(String, usize)> {
+    use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW};
+    let (mut m, mut name) = (std::ptr::null_mut(), [0u16; 512]);
+    // SAFETY: only asks; the name fits or is cut.
+    let n = unsafe {
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, address as *const u16, &mut m) == 0 {
+            return None;
+        }
+        GetModuleFileNameW(m, name.as_mut_ptr(), name.len() as u32)
+    };
+    let name = String::from_utf16_lossy(&name[..n as usize]);
+    Some((name.rsplit(['\\', '/']).next().unwrap_or("?").to_string(), address - m as usize))
 }

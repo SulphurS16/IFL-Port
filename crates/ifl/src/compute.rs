@@ -117,8 +117,7 @@ for_game! {
             *word(q, at::COUNT)
         };
         c.mark(mark(unsafe { *word(q, at::MARK) }), 1, n as u64);
-        display::play(&c.ops);
-        c.ops.clear();
+        display::play(c);
         n
     }
 }

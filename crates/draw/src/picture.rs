@@ -1,0 +1,122 @@
+//! Pictures of images, for looking at what was drawn: written as PNG files without packing them.
+
+use crate::images::Held;
+use gpu::{Access, Buffer, Commands, Gpu, Region};
+use std::path::Path;
+
+/// An image on its way back to the processor.
+pub struct Picture {
+    b: Buffer,
+    width: u32,
+    height: u32,
+    format: gpu::Format,
+}
+
+fn half(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, (h >> 10 & 31) as u32, (h & 1023) as u32);
+    let v = match e {
+        0 => m as f32 / 16_777_216.0,
+        31 => f32::INFINITY,
+        _ => f32::from_bits((e + 112) << 23 | m << 13),
+    };
+    if s != 0 { -v } else { v }
+}
+fn small(v: u32, bits: u32) -> f32 {
+    let (e, m) = (v >> bits & 31, v & ((1 << bits) - 1));
+    if e == 0 { m as f32 / (1 << bits) as f32 / 16384.0 } else { f32::from_bits((e + 112) << 23 | m << (23 - bits)) }
+}
+
+impl Picture {
+    /// Asks for the first level and a layer of an image; outside of any pass, all before it waited for.
+    pub fn ask(g: &'static Gpu, c: &mut Commands, h: &Held, layer: u32) -> Option<Picture> {
+        let d = h.image.desc;
+        let format = if h.is_depth() { gpu::Format(41) } else { d.format };
+        if format.is_block() || layer >= d.layers.max(d.depth) {
+            return None;
+        }
+        let b = g.readback_buffer(d.width as u64 * d.height as u64 * format.bytes() as u64).ok()?;
+        c.buffers(Access::All, Access::CopyFrom);
+        c.barriers();
+        let (layer, z) = if d.depth > 1 { (0, layer) } else { (layer, 0) };
+        c.copy_from_image(h.image, &Region { mip: 0, layer, layers: 1, offset: [0, 0, z as i32], size: [d.width, d.height, 1] }, &b, 0, false);
+        c.buffers(Access::CopyTo, Access::All);
+        c.barriers();
+        Some(Picture { b, width: d.width, height: d.height, format })
+    }
+    /// The pixels, red to blue; numbers from 0 to 1 as they are (`bright`: what they are multiplied by).
+    pub fn pixels(&self, bright: f32) -> Vec<u8> {
+        let n = (self.width * self.height) as usize;
+        let size = self.format.bytes() as usize;
+        // SAFETY: mapped, and the card is done with it.
+        let all = unsafe { std::slice::from_raw_parts(self.b.ptr(), n * size) };
+        let to = |v: f32| (v * bright).clamp(0.0, 1.0).mul_add(255.0, 0.5) as u8;
+        let mut out = Vec::with_capacity(n * 3);
+        for p in all.chunks_exact(size) {
+            let h = |i: usize| u16::from_le_bytes([p[i * 2], p[i * 2 + 1]]);
+            let w = |i: usize| u32::from_le_bytes([p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]]);
+            let rgb = match self.format.family().0 {
+                27 => [p[0], p[1], p[2]],
+                87..=93 => [p[2], p[1], p[0]],
+                23 => [to((w(0) & 1023) as f32 / 1023.0), to((w(0) >> 10 & 1023) as f32 / 1023.0), to((w(0) >> 20 & 1023) as f32 / 1023.0)],
+                9 if self.format.0 == 11 => [0, 1, 2].map(|i| to(h(i) as f32 / 65535.0)),
+                9 => [0, 1, 2].map(|i| to(half(h(i)))),
+                26 => [to(small(w(0) & 2047, 6)), to(small(w(0) >> 11 & 2047, 6)), to(small(w(0) >> 22, 5))],
+                1 => [0, 1, 2].map(|i| to(f32::from_bits(w(i)))),
+                15 => [to(f32::from_bits(w(0))), to(f32::from_bits(w(1))), 0],
+                33 if self.format.0 == 35 => [to(h(0) as f32 / 65535.0), to(h(1) as f32 / 65535.0), 0],
+                33 => [to(half(h(0))), to(half(h(1))), 0],
+                39 => [to(f32::from_bits(w(0))); 3],
+                48 => [p[0], p[1], 0],
+                53 if self.format.0 == 54 => [to(half(h(0))); 3],
+                53 => [to(h(0) as f32 / 65535.0); 3],
+                60 => [p[0]; 3],
+                _ => [255, 0, 255],
+            };
+            out.extend(rgb);
+        }
+        out
+    }
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+    pub fn write(&self, to: &Path, bright: f32) -> std::io::Result<()> {
+        png(to, self.width, self.height, &self.pixels(bright))
+    }
+}
+
+/// A PNG file of 8 bits for each of three channels, its data in plain blocks.
+pub fn png(to: &Path, width: u32, height: u32, rgb: &[u8]) -> std::io::Result<()> {
+    let table: [u32; 256] = std::array::from_fn(|i| (0..8).fold(i as u32, |c, _| if c & 1 != 0 { 0xEDB8_8320 ^ c >> 1 } else { c >> 1 }));
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut part = |name: &[u8; 4], d: &[u8]| {
+        out.extend((d.len() as u32).to_be_bytes());
+        let from = out.len();
+        out.extend(name);
+        out.extend(d);
+        let crc = !out[from..].iter().fold(!0u32, |c, b| table[(c as u8 ^ b) as usize] ^ c >> 8);
+        out.extend(crc.to_be_bytes());
+    };
+    part(b"IHDR", &[&width.to_be_bytes()[..], &height.to_be_bytes()[..], &[8, 2, 0, 0, 0]].concat());
+    let row = width as usize * 3;
+    let raw: Vec<u8> = rgb.chunks_exact(row).flat_map(|r| std::iter::once(0).chain(r.iter().copied())).collect();
+    let mut z = vec![0x78, 1];
+    let n = raw.chunks(65535).count();
+    for (i, b) in raw.chunks(65535).enumerate() {
+        z.push((i + 1 == n) as u8);
+        z.extend((b.len() as u16).to_le_bytes());
+        z.extend((!(b.len() as u16)).to_le_bytes());
+        z.extend(b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for x in raw.chunks(5000) {
+        for v in x {
+            a += *v as u32;
+            b += a;
+        }
+        (a, b) = (a % 65521, b % 65521);
+    }
+    z.extend((b << 16 | a).to_be_bytes());
+    part(b"IDAT", &z);
+    part(b"IEND", &[]);
+    std::fs::write(to, out)
+}

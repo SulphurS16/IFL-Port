@@ -1,0 +1,375 @@
+//! Draws on a card of today what a game told the PS4's graphics library. Knows no certain game.
+//!
+//! The game's threads write lists (`list`): while they ask for a draw, everything it needs is found and noted. A thread of ours makes
+//! commands of the lists in their order (`play`) and hands them to the card; another tells the processor what the card has finished.
+
+pub mod crew;
+pub mod formats;
+pub mod images;
+pub mod list;
+pub mod picture;
+pub mod play;
+pub mod programs;
+pub mod space;
+pub mod work;
+
+use crate::images::Images;
+use crate::picture::Picture;
+use crate::play::{Counts, Mark, Player};
+use crate::programs::Programs;
+use crate::space::{Piece, Space};
+use crate::work::Work;
+use gpu::{Buffer, Gpu};
+pub use list::{List, Made};
+use parking_lot::{Condvar, Mutex, RwLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+/// How many shapes of four corners without indices a draw can have.
+pub const QUADS: u32 = 1 << 16;
+
+/// The card with all that is known about the game's things on it.
+pub struct Card {
+    pub g: &'static Gpu,
+    pub programs: &'static Programs,
+    pub space: Space,
+    pub images: Images,
+    pub work: Work,
+    /// The first words of every record.
+    pub head: [u32; 4],
+    pub uniform_align: usize,
+    /// Where the memory lies that both write (`Layout::both`).
+    pub both: usize,
+    /// Zeros, for what isn't there.
+    pub zeros: &'static Piece,
+    /// The console's card's own counters.
+    pub counters: &'static Buffer,
+    quads: &'static Buffer,
+    /// Numbers of draws the card counted, as our lists of indices need them: used in turn.
+    counted: &'static Buffer,
+    counted_next: AtomicU64,
+    own: Own,
+    samplers: RwLock<HashMap<[u32; 4], u32>>,
+    strange: Mutex<HashSet<(usize, String)>>,
+    jobs: Mutex<VecDeque<Job>>,
+    more: Condvar,
+    /// Lists that were played: their memory is used again.
+    empty: Mutex<Vec<Made>>,
+    watched: Mutex<VecDeque<Watched>>,
+    watch: Condvar,
+    frames: Mutex<u64>,
+    frame_done: Condvar,
+    pub counts: Mutex<Counts>,
+    time: fn() -> u64,
+    /// Whether each step's time on the card is noted (for development).
+    pub trail: AtomicBool,
+    /// What to do when the card doesn't answer any more.
+    lost: fn() -> !,
+}
+
+/// The port's own programs (`src/own`, compiled by tools/own-programs.sh).
+struct Own {
+    quads: gpu::Pipeline,
+}
+impl Own {
+    fn new(g: &'static Gpu) -> Result<Own, String> {
+        let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
+        let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))? })
+    }
+}
+
+struct Job {
+    lists: Vec<Made>,
+    /// The frame these end, and what is done with it.
+    frame: Option<Frame>,
+}
+/// A picture to be made of an image: where it lies in the game's memory, the layer, the file, how bright.
+pub type Wanted = (usize, u32, PathBuf, f32);
+/// The end of a frame.
+#[derive(Default)]
+pub struct Frame {
+    pub number: u64,
+    pub pictures: Vec<Wanted>,
+    /// A file for the list of all its steps (while the trail is wanted).
+    pub steps: Option<PathBuf>,
+}
+struct Watched {
+    submission: u64,
+    marks: Vec<Mark>,
+    frame: Option<u64>,
+    pictures: Vec<(Picture, PathBuf, f32)>,
+    trail: Vec<(u32, String)>,
+    steps: Option<PathBuf>,
+}
+
+static CARD: OnceLock<&'static Card> = OnceLock::new();
+#[inline]
+pub fn card() -> Option<&'static Card> {
+    CARD.get().copied()
+}
+
+/// What the port says of the game's memory.
+pub struct Layout {
+    /// Addresses the card will read where they are.
+    pub shared: Vec<(usize, usize)>,
+    /// Addresses of what was the card's own.
+    pub own: Vec<(usize, usize)>,
+    /// Bytes of memory that both write all the time: the card's own where the processor can write it (`Card::both`).
+    pub both: usize,
+    /// What the game took memory in: whole pages of `space::PAGE`.
+    pub taken: fn(usize) -> Option<(usize, usize)>,
+    /// The card's time, as the game counts it.
+    pub time: fn() -> u64,
+    /// Ends everything: the card doesn't answer any more.
+    pub lost: fn() -> !,
+}
+
+/// Opens the card; from now on lists are drawn.
+pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card, String> {
+    let leak = |b: Buffer| -> &'static Buffer { Box::leak(Box::new(b)) };
+    let zeros: &'static Piece = Box::leak(Box::new(Piece { from: 0, to: 0, buffer: g.buffer(64 << 10)?, twin: true }));
+    let counters = leak(g.buffer(64 << 10)?);
+    let quads = leak(g.buffer(QUADS as u64 * 24)?);
+    let from = g.staging_buffer(quads.size)?;
+    for q in 0..QUADS {
+        for (i, c) in [0, 1, 2, 0, 2, 3].into_iter().enumerate() {
+            // SAFETY: mapped, and large enough.
+            unsafe { (from.ptr() as *mut u32).add((q * 6) as usize + i).write(q * 4 + c) };
+        }
+    }
+    let mut c = g.commands()?;
+    c.fill_buffer(&zeros.buffer, 0, zeros.buffer.size, 0);
+    c.fill_buffer(counters, 0, counters.size, 0);
+    c.copy_buffer(&from, 0, quads, 0, quads.size);
+    c.buffers(gpu::Access::CopyTo, gpu::Access::All);
+    g.submit(vec![c.finish()], &[], None)?;
+    let images = Images::new(g);
+    let both: &'static Piece = {
+        let b = g.upload_buffer(l.both as u64)?;
+        let at = b.ptr() as usize;
+        Box::leak(Box::new(Piece { from: at, to: at + l.both, buffer: b, twin: false }))
+    };
+    let shared: Vec<_> = l.shared.iter().copied().chain([(both.from, both.to)]).collect();
+    let a = zeros.buffer.address;
+    let k: &'static Card = Box::leak(Box::new(Card {
+        g,
+        programs: Programs::new(g, helpers),
+        space: Space::new(g, &shared, &l.own, l.taken),
+        images,
+        work: Work::default(),
+        head: [a as u32, (a >> 32) as u32, g.table_size() - 1, 0],
+        uniform_align: g.caps.uniform_align as usize,
+        both: both.from,
+        zeros,
+        counters,
+        quads,
+        counted: leak(g.buffer(256 << 10)?),
+        counted_next: AtomicU64::new(0),
+        own: Own::new(g)?,
+        samplers: RwLock::default(),
+        strange: Mutex::default(),
+        jobs: Mutex::default(),
+        more: Condvar::new(),
+        empty: Mutex::default(),
+        watched: Mutex::default(),
+        watch: Condvar::new(),
+        frames: Mutex::new(0),
+        frame_done: Condvar::new(),
+        counts: Mutex::default(),
+        time: l.time,
+        trail: AtomicBool::new(false),
+        lost: l.lost,
+    }));
+    k.space.add(both);
+    let start = |name: &str, f: fn(&'static Card)| std::thread::Builder::new().name(name.into()).stack_size(16 << 20).spawn(move || f(k)).map(|_| ()).map_err(|e| e.to_string());
+    start("card", Card::player)?;
+    start("card's marks", Card::watcher)?;
+    CARD.set(k).map_err(|_| "the card is open already")?;
+    Ok(k)
+}
+
+impl Card {
+    /// Says once that something isn't as expected.
+    pub(crate) fn strange(&self, at: usize, what: &str) {
+        let mut l = self.strange.lock();
+        if l.len() < 200 && l.insert((at >> 16, what.to_string())) {
+            gpu::say(1, &format!("{what} at {at:#x} isn't known to the card"));
+        }
+    }
+    /// The number of a sampler, with its wish to have sRGB's curve taken off.
+    pub fn sampler(&self, w: &[u32; 4]) -> u32 {
+        if let Some(n) = self.samplers.read().get(w) {
+            return *n;
+        }
+        let n = self.g.sampler(&formats::sampler(w)).unwrap_or_else(|e| {
+            gpu::say(2, &e);
+            0
+        });
+        let n = n | if w[0] & 1 << 20 != 0 { shaders::DEGAMMA } else { 0 };
+        self.samplers.write().insert(*w, n);
+        n
+    }
+
+    /// Memory for a list's next things.
+    pub fn empty(&self) -> Made {
+        self.empty.lock().pop().unwrap_or_default()
+    }
+    /// Lists to be drawn, after all before them.
+    pub fn hand_over(&self, lists: Vec<Made>, frame: Option<Frame>) {
+        self.jobs.lock().push_back(Job { lists, frame });
+        self.more.notify_one();
+    }
+    /// Waits until a frame is drawn. False: the card doesn't answer.
+    pub fn wait_for(&self, frame: u64) -> bool {
+        let mut f = self.frames.lock();
+        while *f < frame {
+            if self.frame_done.wait_for(&mut f, std::time::Duration::from_secs(15)).timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The bytes there are others now: nothing found there before holds.
+    pub fn forget(&self, from: usize, to: usize) {
+        self.programs.changed(from, to);
+        self.work.check.forget(from, to);
+        if self.space.own(from) {
+            self.images.forget(from, to, &self.work);
+            self.space.forget(from, to, &self.work);
+        }
+    }
+    /// The processor wrote there.
+    pub fn wrote(&self, from: usize, to: usize) {
+        if self.space.own(from) {
+            self.space.wrote(from, to, &self.work);
+        }
+        if self.images.over(from, to) {
+            self.images.renew(from, to, &self.work);
+        }
+    }
+
+    fn player(&'static self) {
+        let mut now = 0;
+        loop {
+            let j = {
+                let mut q = self.jobs.lock();
+                loop {
+                    match q.pop_front() {
+                        Some(j) => break j,
+                        None => self.more.wait(&mut q),
+                    }
+                }
+            };
+            let t = std::time::Instant::now();
+            let mut p = match Player::new(self, now) {
+                Ok(p) => p,
+                Err(e) => {
+                    gpu::say(2, &e);
+                    continue;
+                }
+            };
+            self.work.play(p.commands());
+            for l in &j.lists {
+                p.play(l);
+            }
+            let mut pictures = Vec::new();
+            for (at, layer, file, bright) in j.frame.iter().flat_map(|f| &f.pictures) {
+                match self.images.at(*at) {
+                    Some(h) => pictures.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright))),
+                    None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
+                }
+            }
+            let play::Played { commands, now: n, marks, counts, trail } = p.finish();
+            now = n;
+            {
+                let mut c = self.counts.lock();
+                c.draws += counts.draws;
+                c.runs += counts.runs;
+                c.passes += counts.passes;
+                c.waits += counts.waits;
+                c.lost += counts.lost;
+            }
+            let r = self.g.submit(vec![commands], &[], None);
+            self.counts.lock().making += t.elapsed().as_micros() as u32;
+            match r {
+                Ok(submission) => {
+                    self.watched.lock().push_back(Watched { submission, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, steps: j.frame.as_ref().and_then(|f| f.steps.clone()) });
+                    self.watch.notify_one();
+                }
+                Err(e) => gpu::say(2, &e),
+            }
+            if j.frame.is_some() {
+                self.work.next();
+                self.g.collect();
+            }
+            self.empty.lock().extend(j.lists);
+        }
+    }
+
+    /// `stuck`: where the card came to. `to`: a file for all steps, with the time between their ends (microseconds).
+    fn tell_trail(&self, l: &[(u32, String)], stuck: bool, to: Option<PathBuf>) {
+        let times: Vec<Option<u64>> = l.iter().map(|x| self.g.answer(gpu::Query::Time, x.0)).collect();
+        if stuck {
+            let n = times.iter().take_while(|t| t.is_some()).count();
+            for (i, x) in l.iter().enumerate().skip(n.saturating_sub(6)).take(14) {
+                gpu::say(2, &format!("  step {i} of {}{}: {}", l.len(), if i < n { " (done)" } else { "" }, x.1.lines().next().unwrap_or("")));
+            }
+        }
+        if let Some(to) = to {
+            let mut last = times.first().copied().flatten().unwrap_or(0);
+            let text: String = l
+                .iter()
+                .zip(&times)
+                .enumerate()
+                .map(|(i, (x, t))| {
+                    let t = t.unwrap_or(last);
+                    let us = t.saturating_sub(last) as f64 * self.g.caps.timestamps_ns / 1e3;
+                    last = t.max(last);
+                    format!("{i} ({us:.1} us) {}\n", x.1)
+                })
+                .collect();
+            let _ = std::fs::write(to, text);
+        }
+    }
+
+    fn watcher(&'static self) {
+        loop {
+            let w = {
+                let mut q = self.watched.lock();
+                loop {
+                    match q.pop_front() {
+                        Some(w) => break w,
+                        None => self.watch.wait(&mut q),
+                    }
+                }
+            };
+            if !self.g.wait(w.submission) {
+                gpu::say(2, "the card stopped answering");
+                self.tell_trail(&w.trail, true, None);
+                (self.lost)()
+            }
+            self.tell_trail(&w.trail, false, w.steps);
+            for m in w.marks {
+                // SAFETY: the game's memory. Whoever waits for a mark reads it in one go.
+                match m {
+                    Mark::Number { at, value, bytes: 8 } => unsafe { std::ptr::write_volatile(at as *mut u64, value) },
+                    Mark::Number { at, value, .. } => unsafe { std::ptr::write_volatile(at as *mut u32, value as u32) },
+                    Mark::Time { at } => unsafe { std::ptr::write_volatile(at as *mut u64, (self.time)()) },
+                }
+            }
+            if let Some(f) = w.frame {
+                *self.frames.lock() = f;
+                self.frame_done.notify_all();
+            }
+            for (p, file, bright) in w.pictures {
+                if let Err(e) = p.write(&file, bright) {
+                    gpu::say(1, &format!("{}: {e}", file.display()));
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "draw"
+version = "0.1.0"
+description = "Draws what a game told the PS4's graphics library (gnm) on a card of today: its memory, textures, targets, programs, lists"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gcn = { path = "../gcn" }
+gnm = { path = "../gnm" }
+gpu = { path = "../gpu" }
+shaders = { path = "../shaders" }
+parking_lot = "0.12"

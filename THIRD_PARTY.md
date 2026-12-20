@@ -6,7 +6,9 @@ Kept as things come in: what, whose, version, license, where it is used, how it 
 | What | Version | License | Where |
 | --- | --- | --- | --- |
 | LibAtrac9 (Alex Barney), as a Rust version of the author's | - | MIT, `licenses/libatrac9.txt` goes with every program that contains it | `crates/atrac9` |
-| parking_lot, with parking_lot_core, lock_api, scopeguard, smallvec, cfg-if (redox_syscall on no system of ours) | 0.12.5 | MIT or Apache-2.0 | `crates/sync` |
+| parking_lot, with parking_lot_core, lock_api, scopeguard, smallvec, cfg-if (redox_syscall on no system of ours) | 0.12.5 | MIT or Apache-2.0 | `crates/sync`, `crates/gpu`, `crates/draw` |
+| ash (Vulkan's interface in Rust), with libloading | 0.38 | MIT or Apache-2.0; libloading ISC | `crates/gpu` |
+| rspirv (writes SPIR-V), with spirv | 0.13 | Apache-2.0 | `crates/shaders` |
 | iced-x86, with lazy_static | 1.22.0 | MIT; MIT or Apache-2.0 | `crates/host` |
 | sha2, with digest, block-buffer, crypto-common, generic-array, typenum, cpufeatures | 0.10.9 | MIT or Apache-2.0; generic-array MIT | `crates/host` |
 | miniz_oxide, with adler2 | 0.8.9 | MIT, Zlib or Apache-2.0; adler2 also 0BSD | `crates/ifl` |

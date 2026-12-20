@@ -14,6 +14,9 @@ static PLACES: OnceLock<Places> = OnceLock::new();
 pub fn set(p: Places) {
     let _ = PLACES.set(p);
 }
+pub fn own() -> &'static std::path::Path {
+    &get().own
+}
 pub fn get() -> &'static Places {
     PLACES.get().expect("set at the start")
 }
