@@ -22,13 +22,24 @@ struct Bytes {
     from: Arc<Buffer>,
 }
 
+/// Things to be done on the card, taken to be recorded.
 #[derive(Default)]
-struct Waiting {
+pub struct Waiting {
     new: Vec<&'static Image>,
     pixels: Vec<Pixels>,
     bytes: Vec<Bytes>,
     /// Few bytes: they go along with the commands.
     few: Vec<(&'static Piece, u64, Vec<u32>)>,
+}
+
+impl Waiting {
+    /// What recording it writes: stretches of the card's memory, and images.
+    pub fn targets(&self) -> (Vec<(u64, u64)>, Vec<usize>) {
+        let mut b: Vec<(u64, u64)> = self.bytes.iter().map(|x| (x.to.buffer.address + x.offset, x.to.buffer.address + x.offset + x.size)).collect();
+        b.extend(self.few.iter().map(|(p, at, words)| (p.buffer.address + at, p.buffer.address + at + words.len() as u64 * 4)));
+        let i = self.new.iter().map(|i| *i as *const Image as usize).chain(self.pixels.iter().map(|p| p.image as *const Image as usize)).collect();
+        (b, i)
+    }
 }
 
 /// Bytes that go along with the commands.
@@ -44,6 +55,17 @@ pub struct Work {
     old: Mutex<VecDeque<(u64, Box<dyn Any + Send>)>>,
     pub sent: AtomicU64,
     pub check: Check,
+    /// Sent in lists on the main queue the card may not have done yet: stretches of its memory (from, to, 0) or images (0, 0, the
+    /// image), each with the list's number. Work on the other queue that needs one waits for it.
+    flying: Mutex<Vec<Flying>>,
+}
+/// Something on its way to the card in a list on the main queue (numbered as they are handed over).
+#[derive(Clone, Copy)]
+pub struct Flying {
+    pub from: u64,
+    pub to: u64,
+    pub image: usize,
+    pub job: u64,
 }
 
 /// Looks for what the processor writes into memory the card has copies of, without anybody saying so (for development): remembers what
@@ -150,6 +172,49 @@ impl Work {
     /// Records all that waits.
     pub fn play(&self, c: &mut Commands) {
         let w = std::mem::take(&mut *self.waiting.lock());
+        self.record(c, w);
+    }
+    /// Takes all that waits for a list on the main queue, numbered `job` when it was handed over, and notes what it touches.
+    pub fn take_on_main(&self, job: u64) -> Waiting {
+        let mut l = self.waiting.lock();
+        let w = std::mem::take(&mut *l);
+        let mut f = self.flying.lock();
+        f.extend(w.bytes.iter().map(|b| Flying { from: b.to.buffer.address + b.offset, to: b.to.buffer.address + b.offset + b.size, image: 0, job }));
+        f.extend(w.few.iter().map(|(p, at, words)| Flying { from: p.buffer.address + at, to: p.buffer.address + at + words.len() as u64 * 4, image: 0, job }));
+        f.extend(w.new.iter().map(|i| Flying { from: 0, to: 0, image: *i as *const Image as usize, job }));
+        f.extend(w.pixels.iter().map(|p| Flying { from: 0, to: 0, image: p.image as *const Image as usize, job }));
+        w
+    }
+    /// Takes, for the main queue's list `job` while it is being made, what makes these images ready and sends them their pixels.
+    pub fn take_images(&self, images: &[usize], job: u64) -> Waiting {
+        let mut l = self.waiting.lock();
+        let of = |i: &Image| images.contains(&(i as *const Image as usize));
+        let w = Waiting { new: l.new.extract_if(.., |i| of(i)).collect(), pixels: l.pixels.extract_if(.., |p| of(p.image)).collect(), bytes: Vec::new(), few: Vec::new() };
+        let mut f = self.flying.lock();
+        f.extend(w.new.iter().map(|i| Flying { from: 0, to: 0, image: *i as *const Image as usize, job }));
+        f.extend(w.pixels.iter().map(|p| Flying { from: 0, to: 0, image: p.image as *const Image as usize, job }));
+        w
+    }
+    /// Takes all that waits for a list on the other queue, handed over just now, with what is still on its way in lists on the main
+    /// queue (those up to `done` are finished). Where that queue can't write depth or stencil, what does so stays for the main
+    /// queue: None if the list needs one of those images (it goes to the main queue then).
+    pub fn take_apart(&self, done: u64, compute_only: bool, needs: &[usize]) -> Option<(Waiting, Vec<Flying>)> {
+        let mut l = self.waiting.lock();
+        let depth = |i: &Image| compute_only && i.desc.usage & usage::DEPTH != 0;
+        if l.new.iter().copied().chain(l.pixels.iter().map(|p| p.image)).any(|i| depth(i) && needs.contains(&(i as *const Image as usize))) {
+            return None;
+        }
+        let mut w = std::mem::take(&mut *l);
+        if compute_only {
+            l.new = w.new.extract_if(.., |i| depth(i)).collect();
+            l.pixels = w.pixels.extract_if(.., |p| depth(p.image)).collect();
+        }
+        let mut f = self.flying.lock();
+        f.retain(|x| x.job > done);
+        Some((w, f.clone()))
+    }
+    /// Records what was taken.
+    pub fn record(&self, c: &mut Commands, w: Waiting) {
         if w.new.is_empty() && w.pixels.is_empty() && w.bytes.is_empty() && w.few.is_empty() {
             return;
         }

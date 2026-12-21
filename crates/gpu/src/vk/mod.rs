@@ -53,9 +53,12 @@ pub struct Gpu {
     timeline: vk::Semaphore,
     submitted: AtomicU64,
     finished: AtomicU64,
-    /// What to free once the device has passed a submission.
-    garbage: Mutex<VecDeque<(u64, Garbage)>>,
-    free_commands: Mutex<Vec<(u64, commands::Recorder)>>,
+    /// A second queue of the same family, where it is (`Lane::Apart`): work that mustn't wait behind the frames.
+    pub(crate) apart: Option<Apart>,
+    /// What to free once the device has passed a submission on each queue.
+    garbage: Mutex<VecDeque<(u64, u64, Garbage)>>,
+    /// Recordings submitted: on which queue, as which submission.
+    free_commands: Mutex<Vec<(Lane, u64, commands::Recorder)>>,
     /// Recordings begun ahead by the cleaner.
     ready_commands: Mutex<Vec<commands::Recorder>>,
     /// Asks the cleaner to look what the device is done with.
@@ -71,6 +74,25 @@ pub struct Gpu {
     pub(crate) keeper: std::sync::OnceLock<Box<dyn Keeper>>,
     /// To give a draw its uniform buffers.
     pub(crate) push: khr::push_descriptor::Device,
+}
+
+/// One of the device's queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// The frames, and all there is where there is one queue.
+    Main,
+    /// Work submitted apart from the frames (the engine's compute queue), on a second queue.
+    Apart,
+}
+pub(crate) struct Apart {
+    pub(crate) queue: Mutex<vk::Queue>,
+    /// Its family: one for compute alone where there is one (only such a queue runs beside the frames on some cards), else the
+    /// main queue's.
+    pub(crate) family: u32,
+    /// Counts its submissions, as `timeline` does the main queue's.
+    pub(crate) timeline: vk::Semaphore,
+    pub(crate) submitted: AtomicU64,
+    pub(crate) finished: AtomicU64,
 }
 
 // SAFETY: Vulkan's objects may be used from any thread; those that need one user at a time are behind locks.
@@ -468,8 +490,17 @@ impl Gpu {
                     _ => {}
                 }
             }
-            let prio = [1.0f32];
-            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+            // (A second queue, so that work apart from the frames doesn't wait behind them: of a family for compute alone where
+            // there is one, which on some cards is the only kind that runs beside drawing; else of the same family.)
+            let families = instance.get_physical_device_queue_family_properties(pdev);
+            let alone = families.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) && q.queue_count > 0).map(|i| i as u32);
+            let apart_family = if without("apart") { None } else { alone.filter(|_| !without("compute_family")).or((families[family as usize].queue_count >= 2).then_some(family)) };
+            let two = apart_family == Some(family);
+            let prio = [1.0f32; 2];
+            let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..if two { 2 } else { 1 }])];
+            if let Some(f) = apart_family.filter(|f| *f != family) {
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1]));
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
                 names.push(ash::ext::robustness2::NAME.as_ptr());
@@ -548,6 +579,16 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let queue = dev.get_device_queue(family, 0);
+            let apart = match apart_family {
+                Some(f) => {
+                    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+                    let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
+                    let q = dev.get_device_queue(f, if two { 1 } else { 0 });
+                    gpu_log!(0, "work apart from the frames on a queue of family {f}{}", if two { " (the same)" } else { ", for compute alone" });
+                    Some(Apart { queue: Mutex::new(q), family: f, timeline, submitted: AtomicU64::new(0), finished: AtomicU64::new(0) })
+                }
+                None => None,
+            };
             let fault = fault::Fault::new(&instance, &dev, faults, points);
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
@@ -592,6 +633,7 @@ impl Gpu {
                 timeline,
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
+                apart,
                 garbage: Mutex::new(VecDeque::new()),
                 free_commands: Mutex::new(Vec::new()),
                 ready_commands: Mutex::new(Vec::new()),
@@ -656,14 +698,67 @@ impl Gpu {
 
     /// Waits until the device has nothing to do. Before the program ends.
     pub fn idle(&self) {
-        // SAFETY: the queue is held.
+        // SAFETY: all queues are held.
+        let _apart = self.apart.as_ref().map(|a| a.queue.lock());
         let _ = self.with_queue(|_| unsafe { self.dev.device_wait_idle() });
     }
 
+    /// Whether there is a second queue for work apart from the frames.
+    pub fn has_apart(&self) -> bool {
+        self.apart.is_some()
+    }
+    /// Both families, where the second queue is of another: what both use is shared by them.
+    pub(crate) fn families(&self) -> Option<[u32; 2]> {
+        self.apart.as_ref().filter(|a| a.family != self.family).map(|a| [self.family, a.family])
+    }
+    /// Whether the second queue can't do what only drawing queues can (depth and stencil written by copies and clears).
+    pub fn apart_compute_only(&self) -> bool {
+        self.families().is_some()
+    }
+    /// The last submission on a queue the device has finished.
+    pub fn finished_on(&self, lane: Lane) -> u64 {
+        match (lane, &self.apart) {
+            (Lane::Apart, Some(a)) => {
+                // SAFETY: the device's own semaphore.
+                let v = unsafe { self.dev.get_semaphore_counter_value(a.timeline) }.unwrap_or(0);
+                a.finished.fetch_max(v, AcqRel).max(v)
+            }
+            (Lane::Apart, None) => u64::MAX,
+            (Lane::Main, _) => self.finished(),
+        }
+    }
+    /// Waits until the device has finished submission `n` on a queue. False: it stopped answering.
+    pub fn wait_on(&self, lane: Lane, n: u64) -> bool {
+        let Some(a) = self.apart.as_ref().filter(|_| lane == Lane::Apart) else { return self.wait(n) };
+        if a.finished.load(Acquire) >= n {
+            return true;
+        }
+        let (s, v) = ([a.timeline], [n]);
+        // SAFETY: the device's own semaphore.
+        let r = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), 15_000_000_000) };
+        if let Err(e) = r {
+            gpu_log!(2, "waiting for submission {n} apart (finished {}): {e}", self.finished_on(Lane::Apart));
+            if e == vk::Result::ERROR_DEVICE_LOST {
+                self.lost();
+            }
+            return false;
+        }
+        a.finished.fetch_max(n, AcqRel);
+        true
+    }
+    /// The number the next submission on a queue gets.
+    pub fn next_on(&self, lane: Lane) -> u64 {
+        match (lane, &self.apart) {
+            (Lane::Apart, Some(a)) => a.submitted.load(Acquire) + 1,
+            _ => self.next_submission(),
+        }
+    }
+
     pub(crate) fn retire(&self, g: Garbage) {
-        // (Recordings not submitted yet may name it: kept for a few submissions more.)
+        // (Recordings not submitted yet may name it: kept for a few submissions more, on each queue.)
         let at = self.submitted.load(Acquire) + 8;
-        self.garbage.lock().push_back((at, g));
+        let apart = self.apart.as_ref().map_or(0, |a| a.submitted.load(Acquire) + 8);
+        self.garbage.lock().push_back((at, apart, g));
     }
 
     /// Has what the device no longer uses freed. Called once a frame.
@@ -688,12 +783,12 @@ impl Gpu {
     }
 
     fn free_garbage(&self) {
-        let done = self.finished();
+        let (done, apart) = (self.finished(), self.finished_on(Lane::Apart));
         loop {
             let g = {
                 let mut q = self.garbage.lock();
                 match q.front() {
-                    Some(x) if x.0 <= done => q.pop_front().unwrap().1,
+                    Some(x) if x.0 <= done && x.1 <= apart => q.pop_front().unwrap().2,
                     _ => break,
                 }
             };

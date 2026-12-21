@@ -37,9 +37,9 @@ pub struct Held {
     /// Its pixels from the game's memory are on their way (whoever wants it before waits for that).
     sent: AtomicBool,
     pub number: u32,
-    /// For the one who makes the commands: between which of its waits it was last read and written.
-    pub read: AtomicU32,
-    pub written: AtomicU32,
+    /// For the ones who make the commands, one for each queue: between which of its waits it was last read and written.
+    pub read: [AtomicU32; 2],
+    pub written: [AtomicU32; 2],
     targets: Mutex<Vec<(TargetKey, &'static Target)>>,
 }
 type TargetKey = (u32, u32, u32, gpu::Format);
@@ -352,7 +352,7 @@ impl Images {
         self.bytes.fetch_add(image.bytes(), Relaxed);
         all.number += 1;
         let (drawn, order) = (drawn.is_some(), drawn.unwrap_or(PLAIN));
-        let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, biased, sent: AtomicBool::new(drawn), number: all.number, read: AtomicU32::new(0), written: AtomicU32::new(0), targets: Mutex::default() }));
+        let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, biased, sent: AtomicBool::new(drawn), number: all.number, read: Default::default(), written: Default::default(), targets: Mutex::default() }));
         k.new_image(image);
         if let Some(o) = all.images.range(..to).next_back().and_then(|o| o.1.iter().rev().find(|o| o.to > from && (o.drawn || drawn) && to - from >= 64 << 10)) {
             let say = |x: &Held| format!("{} ({}x{}x{} {} at {:#x}{})", x.number, x.image.desc.width, x.image.desc.height, x.image.desc.layers, x.image.desc.format.name(), x.from, if x.drawn { "" } else { ", from a file" });

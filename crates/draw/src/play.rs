@@ -49,6 +49,15 @@ pub struct Counts {
     pub lost: u32,
     /// Microseconds spent making commands.
     pub making: u32,
+    /// Lists that aren't a frame's (compute work): how many, microseconds making them, and microseconds from being handed over
+    /// until the card had done them.
+    pub apart: u32,
+    pub apart_making: u64,
+    pub apart_done: u64,
+    /// Of those, how many waited for a submission on the main queue.
+    pub apart_after: u32,
+    /// Microseconds from being handed over until submitted.
+    pub apart_sent: u64,
 }
 
 /// A stretch of the card's memory a step touches; two loose ones may overlap (a program's own atomic counting).
@@ -61,6 +70,12 @@ struct Stretch {
 pub struct Player {
     k: &'static Card,
     c: Commands,
+    /// The queue it is for, and on the main queue its list's number.
+    lane: gpu::Lane,
+    job: u64,
+    /// For the other queue: all stretches of the card's memory and the images its steps touch.
+    pub touched: Vec<(u64, u64)>,
+    pub touched_images: Vec<usize>,
     phase: Phase,
     /// Between which of our waits we are.
     now: u32,
@@ -109,6 +124,9 @@ pub struct Played {
     pub looked: Vec<(Picture, PathBuf, f32)>,
     /// Questions that are free again once the card is done.
     pub asked: Vec<u32>,
+    /// For the other queue: what its steps touched.
+    pub touched: Vec<(u64, u64)>,
+    pub touched_images: Vec<usize>,
 }
 
 fn same(a: Option<&'static Target>, b: Option<&'static Target>) -> bool {
@@ -117,9 +135,9 @@ fn same(a: Option<&'static Target>, b: Option<&'static Target>) -> bool {
 
 impl Player {
     /// `now`: goes on counting from the last one's.
-    pub fn new(k: &'static Card, now: u32) -> Result<Player, String> {
-        let c = k.g.commands()?;
-        Ok(Player { k, c, phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
+    pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64) -> Result<Player, String> {
+        let c = k.g.commands_on(lane)?;
+        Ok(Player { k, c, lane, job, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -127,11 +145,20 @@ impl Player {
     }
     fn send_changed(&mut self) {
         if !self.changed.is_empty() {
-            for x in std::mem::take(&mut self.changed) {
+            let changed = std::mem::take(&mut self.changed);
+            for x in &changed {
                 self.k.images.renew(x, &self.k.work);
             }
             self.outside();
-            self.k.work.play(&mut self.c);
+            if self.lane == gpu::Lane::Main {
+                // (Only what these images need: the rest that waits belongs to lists handed over after this one.)
+                let images: Vec<usize> = changed.iter().map(|x| x.image as *const gpu::Image as usize).collect();
+                let w = self.k.work.take_images(&images, self.job);
+                self.k.work.record(&mut self.c, w);
+            } else {
+                // (Compute work copies nothing: what waits is left to the main queue, which notes it.)
+                self.k.strange(0, "a list apart from the frames that changes textures");
+            }
         }
     }
     pub fn finish(mut self) -> Played {
@@ -141,7 +168,7 @@ impl Player {
         self.wait(Access::All, Access::Host);
         self.now += 1;
         self.step_done(|_| "the end".into());
-        Played { now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), commands: self.c.finish() }
+        Played { now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images), commands: self.c.finish() }
     }
     /// Notes the card's time behind a step.
     fn step_done(&mut self, what: impl FnOnce(&Self) -> String) {
@@ -276,6 +303,9 @@ impl Player {
         for a in l {
             if a.writes { &mut self.written } else { &mut self.read }.push(Stretch { from: a.from, to: a.to, loose: a.loose });
         }
+        if self.lane == gpu::Lane::Apart {
+            self.touched.extend(l.iter().map(|a| (a.from, a.to)));
+        }
     }
     /// Whether a step since the last wait wrote what is to be touched now, or read what is to be written.
     fn met(&self, a: Stretch, writes: bool) -> bool {
@@ -289,6 +319,9 @@ impl Player {
             self.wait(Access::Compute, Access::Compute);
         }
         self.read.extend(l.iter().map(of));
+        if self.lane == gpu::Lane::Apart {
+            self.touched.extend(l.iter().map(|u| { let s = of(u); (s.from, s.to) }));
+        }
     }
     fn copy(&mut self, to: Place, from: Place, size: u32) {
         let k = self.k;
@@ -356,7 +389,10 @@ impl Player {
             self.step(&[BufferUse { from: a, to: a + 12, writes: false, loose: false }]);
         }
         for i in images {
-            if i.writes { &i.held.written } else { &i.held.read }.store(self.now, Relaxed);
+            (if i.writes { &i.held.written } else { &i.held.read })[self.lane as usize].store(self.now, Relaxed);
+            if self.lane == gpu::Lane::Apart {
+                self.touched_images.push(i.held.image as *const gpu::Image as usize);
+            }
         }
         self.c.barriers();
         let p = r.pipeline as *const _ as usize;
@@ -376,10 +412,10 @@ impl Player {
 
     /// Whether an image was written since the last wait (and so can't be looked at).
     fn fresh(&self, h: &Held) -> bool {
-        h.written.load(Relaxed) == self.now
+        h.written[self.lane as usize].load(Relaxed) == self.now
     }
     fn seen(&self, h: &Held) -> bool {
-        h.read.load(Relaxed) == self.now
+        h.read[self.lane as usize].load(Relaxed) == self.now
     }
     fn begin(&mut self, colors: [Option<&'static Target>; 8], depth: Option<&'static Target>) {
         self.end_pass();
@@ -395,7 +431,7 @@ impl Player {
             self.area = (1, 1, 1);
         }
         (self.colors, self.depth) = (colors, depth);
-        colors.iter().flatten().for_each(|t| t.held.written.store(self.now, Relaxed));
+        colors.iter().flatten().for_each(|t| t.held.written[self.lane as usize].store(self.now, Relaxed));
         let p = Pass { colors: colors.map(|t| t.map(|t| (&t.view, Load::Keep))), depth: depth.map(|t| (&t.view, Load::Keep, Load::Keep, false)), width: self.area.0, height: self.area.1, layers: self.area.2 };
         self.c.begin(&p);
         self.phase = Phase::Pass;
@@ -464,12 +500,12 @@ impl Player {
             self.begin(s.colors, s.depth);
         }
         for i in sets.iter().flatten().flat_map(|s| images(s)) {
-            if i.writes { &i.held.written } else { &i.held.read }.store(self.now, Relaxed);
+            (if i.writes { &i.held.written } else { &i.held.read })[self.lane as usize].store(self.now, Relaxed);
             self.wrote |= i.writes;
         }
         self.wrote |= sets.iter().flatten().any(|s| m.buffers[s.buffers.0 as usize..s.buffers.1 as usize].iter().any(|b| b.writes));
         if let Some(t) = s.depth.filter(|_| writes_depth) {
-            t.held.written.store(self.now, Relaxed);
+            t.held.written[self.lane as usize].store(self.now, Relaxed);
         }
         // The rectangle drawn to is cut to the targets: nothing may go beyond them.
         let (v, r) = s.view;

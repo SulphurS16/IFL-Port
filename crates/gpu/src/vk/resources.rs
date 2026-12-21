@@ -251,6 +251,7 @@ impl Gpu {
             flags |= vk::ImageCreateFlags::EXTENDED_USAGE; // (no device stores to sRGB)
         }
         let mut fl = vk::ImageFormatListCreateInfo::default().view_formats(&list);
+        let both = self.families();
         let mut info = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(if d.kind == ImageKind::D3 { vk::ImageType::TYPE_3D } else { vk::ImageType::TYPE_2D })
@@ -262,6 +263,9 @@ impl Gpu {
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(u)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if let Some(f) = &both {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f);
+        }
         if mutable && !list.is_empty() {
             info = info.push_next(&mut fl);
         }
@@ -375,7 +379,12 @@ impl Gpu {
         }
         // SAFETY: as for images.
         unsafe {
-            let raw = err("buffer", self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None))?;
+            let both = self.families();
+            let mut info = vk::BufferCreateInfo::default().size(size).usage(usage);
+            if let Some(f) = &both {
+                info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f);
+            }
+            let raw = err("buffer", self.dev.create_buffer(&info, None))?;
             let req = self.dev.get_buffer_memory_requirements(raw);
             let memory = match self.memory.alloc(&self.dev, req, kind, true) {
                 Ok(m) => m,
@@ -430,7 +439,12 @@ impl Gpu {
             err("memory of the process", f.get_memory_host_pointer_properties(kind, ptr as *const _, &mut p))?;
             let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(kind);
             let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
-            let raw = err("buffer over the process's memory", self.dev.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut ext), None))?;
+            let both = self.families();
+            let mut info = vk::BufferCreateInfo::default().size(size).usage(usage).push_next(&mut ext);
+            if let Some(f) = &both {
+                info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f);
+            }
+            let raw = err("buffer over the process's memory", self.dev.create_buffer(&info, None))?;
             let req = self.dev.get_buffer_memory_requirements(raw);
             let ty = self.memory.shared_type(req.memory_type_bits & p.memory_type_bits).ok_or("no kind of memory fits the process's own")?;
             let mut imp = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(kind).host_pointer(ptr as *mut _);

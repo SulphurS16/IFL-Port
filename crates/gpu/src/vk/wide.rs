@@ -24,7 +24,11 @@ impl Gpu {
         }
         use vk::BufferUsageFlags as U;
         let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
-        let info = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        let both = self.families();
+        let mut info = vk::BufferCreateInfo::default().size(size).usage(usage).flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);
+        if let Some(f) = &both {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f);
+        }
         // SAFETY: plain object creation.
         let (raw, req) = unsafe {
             let raw = err("a buffer with empty parts", self.dev.create_buffer(&info, None))?;

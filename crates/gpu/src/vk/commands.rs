@@ -2,7 +2,7 @@
 
 use super::pipeline::{compare_index, stencil_op};
 use super::resources::{Buffer, Image, View, compare};
-use super::{Gpu, Pipeline, err};
+use super::{Gpu, Lane, Pipeline, err};
 use crate::{Access, Load, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
 use std::sync::atomic::Ordering::*;
@@ -19,6 +19,8 @@ pub struct Commands {
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
     /// Stages and accesses of memory barriers asked for since the last `barriers`.
     memory: vk::MemoryBarrier2<'static>,
+    /// For a queue that can't draw.
+    compute_only: bool,
 }
 
 // SAFETY: a recording moves between threads only as a whole.
@@ -28,13 +30,15 @@ unsafe impl Send for Commands {}
 pub struct Submission {
     r: Option<Recorder>,
     gpu: &'static Gpu,
+    /// Recorded for a family for compute alone.
+    compute_only: bool,
 }
 unsafe impl Send for Submission {}
 
 impl Drop for Submission {
     fn drop(&mut self) {
         if let Some(r) = self.r.take() {
-            self.gpu.free_commands.lock().push((0, r));
+            self.gpu.free_commands.lock().push((if self.compute_only { Lane::Apart } else { Lane::Main }, 0, r));
         }
     }
 }
@@ -88,29 +92,46 @@ fn layers(i: &Image, r: &Region, aspect: vk::ImageAspectFlags) -> vk::ImageSubre
 impl Gpu {
     /// A new recording.
     pub fn commands(&'static self) -> Result<Commands, String> {
+        self.commands_on(Lane::Main)
+    }
+    /// A new recording for a queue.
+    pub fn commands_on(&'static self, lane: Lane) -> Result<Commands, String> {
+        if let Some(a) = self.apart.as_ref().filter(|a| lane == Lane::Apart && a.family != self.family) {
+            // (Of the second queue's family: its own pools.)
+            let done = self.finished_on(Lane::Apart);
+            let free = {
+                let mut g = self.free_commands.lock();
+                g.iter().position(|x| x.0 == Lane::Apart && x.1 <= done).map(|i| g.swap_remove(i).2)
+            };
+            let r = self.begin_in(free, a.family)?;
+            return Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true });
+        }
         let ready = self.ready_commands.lock().pop();
         let r = match ready {
             Some(r) => r,
             None => {
-                let done = self.finished();
+                let done = [self.finished(), self.finished_on(Lane::Apart)];
+                let other = self.families().is_some();
                 let free = {
                     let mut g = self.free_commands.lock();
-                    g.iter().position(|x| x.0 <= done).map(|i| g.swap_remove(i).1)
+                    g.iter().position(|x| x.1 <= done[x.0 as usize] && !(other && x.0 == Lane::Apart)).map(|i| g.swap_remove(i).2)
                 };
                 self.begin(free)?
             }
         };
-        Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default() })
+        Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
     pub(crate) fn make_ready(&self) {
-        let done = self.finished();
+        let done = [self.finished(), self.finished_on(Lane::Apart)];
+        let other = self.families().is_some();
         let mut free = Vec::new();
         self.free_commands.lock().retain_mut(|x| {
-            let over = x.0 <= done;
+            // (Recordings of the other family are begun again by whoever wants one.)
+            let over = x.1 <= done[x.0 as usize] && !(other && x.0 == Lane::Apart);
             if over {
-                free.push(Recorder { pool: x.1.pool, raw: x.1.raw });
+                free.push(Recorder { pool: x.2.pool, raw: x.2.raw });
             }
             !over
         });
@@ -120,6 +141,9 @@ impl Gpu {
 
     /// A recording begun: one the device is done with, or a new one.
     fn begin(&self, free: Option<Recorder>) -> Result<Recorder, String> {
+        self.begin_in(free, self.family)
+    }
+    fn begin_in(&self, free: Option<Recorder>, family: u32) -> Result<Recorder, String> {
         // SAFETY: a pool is reset and used only once the device has finished its commands.
         unsafe {
             let r = match free {
@@ -128,15 +152,17 @@ impl Gpu {
                     r
                 }
                 None => {
-                    let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
+                    let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
                     Recorder { pool, raw }
                 }
             };
             err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))?;
             let cmd = r.raw;
-            for p in [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] {
-                self.dev.cmd_bind_descriptor_sets(cmd, p, self.layout, 0, &[self.table.set], &[]);
+            // (A family for compute alone has no drawing.)
+            let points: &[vk::PipelineBindPoint] = if family == self.family { &[vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] } else { &[vk::PipelineBindPoint::COMPUTE] };
+            for p in points {
+                self.dev.cmd_bind_descriptor_sets(cmd, *p, self.layout, 0, &[self.table.set], &[]);
             }
             Ok(r)
         }
@@ -145,16 +171,31 @@ impl Gpu {
     /// Submits recordings in order as one; waits for what `wait` names first (an image to draw on), signals what `signal`
     /// names after. Returns the submission's number.
     pub fn submit(&self, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>) -> Result<u64, String> {
+        self.submit_on(Lane::Main, l, wait, signal, 0)
+    }
+    /// The same on a queue; first the other queue's submission `after` is waited for (0: none).
+    pub fn submit_on(&self, lane: Lane, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>, after: u64) -> Result<u64, String> {
         let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
-        let q = self.queue.lock();
-        let n = self.submitted.load(Acquire) + 1;
+        let apart = self.apart.as_ref().filter(|_| lane == Lane::Apart);
+        let (other, timeline, count) = match (apart, &self.apart) {
+            (Some(a), _) => (Some(self.timeline), a.timeline, &a.submitted),
+            (None, a) => (a.as_ref().map(|a| a.timeline), self.timeline, &self.submitted),
+        };
+        if after != 0 && let Some(o) = other {
+            waits.push(vk::SemaphoreSubmitInfo::default().semaphore(o).value(after).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
+        let q = match apart {
+            Some(a) => a.queue.lock(),
+            None => self.queue.lock(),
+        };
+        let n = count.load(Acquire) + 1;
         // (Memory put behind buffers has to be there.)
         let bound = self.bound.load(Acquire);
         if bound != 0 {
             waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.binds).value(bound).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
-        let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(timeline).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         if let Some(s) = signal {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
@@ -165,11 +206,12 @@ impl Gpu {
             self.lost();
         }
         err("submit", r)?;
-        self.submitted.store(n, Release);
+        count.store(n, Release);
         drop(q);
+        let lane = if apart.is_some() { Lane::Apart } else { Lane::Main };
         let mut g = self.free_commands.lock();
         for mut s in l {
-            g.push((n, s.r.take().unwrap()));
+            g.push((lane, n, s.r.take().unwrap()));
         }
         Ok(n)
     }
@@ -185,7 +227,7 @@ impl Commands {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take(), gpu: self.gpu }
+        Submission { r: self.r.take(), gpu: self.gpu, compute_only: self.compute_only }
     }
 
     pub fn gpu(&self) -> &'static Gpu {
@@ -206,7 +248,8 @@ impl Commands {
     pub fn lend(&mut self, f: impl FnOnce(vk::CommandBuffer)) {
         self.barriers();
         f(self.cmd);
-        for p in [vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] {
+        let points: &[vk::PipelineBindPoint] = if self.compute_only { &[vk::PipelineBindPoint::COMPUTE] } else { &[vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] };
+        for &p in points {
             // SAFETY: as when the recording was begun.
             unsafe { self.gpu.dev.cmd_bind_descriptor_sets(self.cmd, p, self.gpu.layout, 0, &[self.gpu.table.set], &[]) };
         }
