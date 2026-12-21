@@ -10,6 +10,11 @@ use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
 
+thread_local! {
+    /// Set while a package's things are made ready (`ready` counts that apart).
+    pub static LOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub const PAGE: usize = 64 << 10;
 
 /// A stretch of the game's memory and where the card has it.
@@ -61,6 +66,8 @@ pub struct Space {
     taken: fn(usize) -> Option<(usize, usize)>,
     /// Bytes of video memory behind the map.
     pub twins: AtomicU64,
+    /// Microseconds spent making memory ready for the card: while packages were loaded, and when something first drew with it.
+    pub readied: [AtomicU64; 2],
 }
 
 impl Space {
@@ -92,7 +99,7 @@ impl Space {
         let piece: &'static Piece = Box::leak(Box::new(Piece { from: own.0, to: own.1, buffer, twin: true }));
         let n = (own.1 - own.0).div_ceil(PAGE);
         let backed = vec![wide.is_none(); n];
-        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, twins: AtomicU64::new(0) })
+        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, twins: AtomicU64::new(0), readied: Default::default() })
     }
 
     fn region(&self, address: usize) -> Option<&Region> {
@@ -159,6 +166,13 @@ impl Space {
     /// Everything of what the game took there, sent to the card where it isn't yet.
     #[cold]
     fn ready(&self, address: usize, r: &Region, w: &Work) -> Option<&'static Piece> {
+        let t = std::time::Instant::now();
+        let p = self.ready_now(address, r, w);
+        let us = t.elapsed().as_micros() as u64;
+        if LOADING.with(|l| l.get()) { &self.readied[0] } else { &self.readied[1] }.fetch_add(us, Relaxed);
+        p
+    }
+    fn ready_now(&self, address: usize, r: &Region, w: &Work) -> Option<&'static Piece> {
         let mut o = self.own.lock();
         let gone = |i: usize| self.pages[i].load(Acquire).is_null();
         if !gone(r.page + (address - r.from) / PAGE) {

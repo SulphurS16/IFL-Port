@@ -22,8 +22,8 @@ struct Places {
     again: i32,
 }
 
-/// Programs and textures seen, and microseconds spent on finding them.
-pub static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Programs and textures seen, microseconds spent on finding them, buffers.
+pub static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 // SAFETY: the engine's own lists, as its function has just read them.
 for_game! {
@@ -40,11 +40,33 @@ for_game! {
         }
         let at = |i: usize| unsafe { *l.add(i) };
         let kinds = at(0).max(0) as usize;
-        let (mut list, mut n, mut textures) = (unsafe { l.add(1 + 2 * kinds) } as *const u8, 0, 0);
+        let (mut list, mut n, mut textures, mut buffers) = (unsafe { l.add(1 + 2 * kinds) } as *const u8, 0, 0, 0);
         for i in 0..kinds {
             let end = unsafe { list.add(at(2 + 2 * i) as usize * 2) };
-            // (The others: pointers, buffers.)
+            // (The others: pointers.)
             let kind = at(1 + 2 * i);
+            if kind == 2 && !no_buffers_ahead() {
+                // Buffers: what the memory they lie in holds goes to the card now, with the next list handed over.
+                draw::space::LOADING.with(|l| l.set(true));
+                let (mut p, mut hint) = (Places { next: list, end, base: -1, last: -1, again: 0 }, 0usize);
+                loop {
+                    let o = theirs::next_place()(&mut p);
+                    if o < 0 {
+                        break;
+                    }
+                    let address = theirs::in_memory()(parts + 0x30, o, &mut hint);
+                    if address == 0 {
+                        continue;
+                    }
+                    // SAFETY: a buffer's description the engine has just put its address into.
+                    let w = unsafe { (address as *const [u32; 2]).read_unaligned() };
+                    let base = w[0] as usize | (w[1] as usize & 0xfff) << 32;
+                    if base != 0 && k.space.own(base) && k.space.find(base, &k.work).is_some() {
+                        buffers += 1;
+                    }
+                }
+                draw::space::LOADING.with(|l| l.set(false));
+            }
             if kind == 1 || kind == 4 {
                 let (mut p, mut hint) = (Places { next: list, end, base: -1, last: -1, again: 0 }, 0usize);
                 loop {
@@ -77,12 +99,18 @@ for_game! {
         }
         SEEN[0].fetch_add(n, Relaxed);
         SEEN[1].fetch_add(textures, Relaxed);
+        SEEN[3].fetch_add(buffers, Relaxed);
         let us = t.elapsed().as_micros() as u64;
         SEEN[2].fetch_add(us, Relaxed);
         if us > 20_000 {
-            say!("a package with {n} programs and {textures} textures took {} ms more", us / 1000);
+            say!("a package with {n} programs, {textures} textures and {buffers} buffers took {} ms more", us / 1000);
         }
     }
+}
+/// For comparisons (IFL_NO_BUFFERS_AHEAD=1): buffers are made ready only when first drawn with.
+fn no_buffers_ahead() -> bool {
+    static NO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO.get_or_init(|| std::env::var("IFL_NO_BUFFERS_AHEAD").is_ok())
 }
 /// Kind 4 puts the address shifted by 8 into a word: the first of a texture's description or the third of a program's record.
 fn is_texture(w: &[u32; 8]) -> bool {
