@@ -91,6 +91,10 @@ impl Commands {
 }
 
 impl Gpu {
+    /// How many times memory was put behind a buffer so far (`Wide`): every submission after waits until the device did that.
+    pub fn binds_made(&self) -> u64 {
+        self.bound.load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// The device's time (as its time queries give it) and the system clock's ticks at the same moment, where the driver can tell.
     pub fn calibrated(&self, clock: crate::HostClock) -> Option<(u64, u64)> {
         let (d, domains) = self.calibrated.as_ref()?;

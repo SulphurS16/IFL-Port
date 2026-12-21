@@ -305,8 +305,15 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     start("card's marks", |k| k.watcher(gpu::Lane::Main))?;
     gpu::say(0, &format!("big frames made on {} threads", makers()));
     if g.has_apart() {
-        start("card apart", Card::apart)?;
-        start("card's marks apart", |k| k.watcher(gpu::Lane::Apart))?;
+        // (The game's main thread waits for this work within its frame: these two come first.)
+        start("card apart", |k| {
+            sys::thread::set_rank(sys::thread::Rank::First);
+            k.apart()
+        })?;
+        start("card's marks apart", |k| {
+            sys::thread::set_rank(sys::thread::Rank::First);
+            k.watcher(gpu::Lane::Apart)
+        })?;
     }
     for i in 0..2 {
         start(&format!("textures {i}"), |k| k.ahead.run(k))?;
