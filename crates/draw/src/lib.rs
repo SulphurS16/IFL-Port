@@ -293,6 +293,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     let start = |name: &str, f: fn(&'static Card)| std::thread::Builder::new().name(name.into()).stack_size(16 << 20).spawn(move || f(k)).map(|_| ()).map_err(|e| e.to_string());
     start("card", Card::player)?;
     start("card's marks", |k| k.watcher(gpu::Lane::Main))?;
+    gpu::say(0, &format!("big frames made on {} threads", makers()));
     if g.has_apart() {
         start("card apart", Card::apart)?;
         start("card's marks apart", |k| k.watcher(gpu::Lane::Apart))?;
