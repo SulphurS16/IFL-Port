@@ -202,9 +202,14 @@ fn one_maker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("IFL_ONE_MAKER").is_ok())
 }
-/// Frames with at least so many ops are made on several threads, so many at most.
+/// Frames with at least so many ops are made on several threads.
 const BIG: usize = 2000;
-const MAKERS: usize = 4;
+/// How many threads make a frame: one for each four of the processor's threads, four at most (the game's own threads need the
+/// rest; with four or fewer, one).
+fn makers() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 4))
+}
 
 /// Opens the card; from now on lists are drawn.
 pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card, String> {
@@ -440,7 +445,7 @@ impl Card {
             // Big frames are made on several threads, each a stretch of the lists into a recording of its own, all submitted as one.
             // (Each begins with a full wait, so it follows all before it; frames whose steps' times are noted are made on one.)
             let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
-            let several = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && ops >= BIG && !one_maker() && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
+            let several = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && ops >= BIG && makers() > 1 && !one_maker() && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
             let times = j.frame.as_ref().and_then(|_| self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time)));
             let made = if several { self.make_several(&mut j, &mut nows, times) } else { None };
             let (commands, marks, counts, trail, pictures, asked) = match made {
@@ -643,7 +648,7 @@ impl Card {
         let (mut from, mut sum) = (0, 0);
         for (i, l) in j.lists.iter().enumerate() {
             sum += l.ops.len();
-            if sum * MAKERS >= ops * (parts.len() + 1) && parts.len() + 1 < MAKERS {
+            if sum * makers() >= ops * (parts.len() + 1) && parts.len() + 1 < makers() {
                 parts.push(from..i + 1);
                 from = i + 1;
             }
