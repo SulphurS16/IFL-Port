@@ -181,7 +181,8 @@ impl Images {
     }
     #[cold]
     fn search(&self, w: &[u32; 8], k: &Work) -> &'static Look {
-        if w[..7] == [0; 7] || Texture(*w).format().data() == 0 || Texture(*w).kind() < kind::D1 {
+        // (A texture that has no memory yet, as a movie's before its first picture, shows nothing: there is nothing to read.)
+        if w[..7] == [0; 7] || Texture(*w).format().data() == 0 || Texture(*w).kind() < kind::D1 || Texture(*w).place() == 0 {
             return self.nothing;
         }
         let n = self.number(w);
