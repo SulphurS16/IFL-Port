@@ -406,6 +406,7 @@ impl Gpu {
                 exact_samples: f.occlusion_query_precise != 0,
                 parts: parts && f_parts.graphics_pipeline_library != 0 && p_parts.graphics_pipeline_library_fast_linking != 0 && p_parts.graphics_pipeline_library_independent_interpolation_decoration != 0,
                 dynamic_clamp: dynamic && f_dynamic.extended_dynamic_state3_depth_clamp_enable != 0 && f.depth_clamp != 0,
+                depth_bounds: f.depth_bounds != 0 && !without("depth_bounds"),
                 barycentric: f_corners.fragment_shader_barycentric != 0,
                 lanes: if f13.subgroup_size_control != 0 && p_sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) { (p_sizes.min_subgroup_size, p_sizes.max_subgroup_size) } else { (p_lanes.subgroup_size, p_lanes.subgroup_size) },
                 usual_lanes: p_lanes.subgroup_size,

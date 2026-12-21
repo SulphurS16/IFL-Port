@@ -43,6 +43,8 @@ pub struct Caps {
     pub parts: bool,
     /// Whether depth is clamped instead of clipped is set while recording (`Commands::clamp_depth`), not in the pipeline.
     pub dynamic_clamp: bool,
+    /// Pixels can be left out by the depth that lies there already (`RasterState::depth_bounds`).
+    pub depth_bounds: bool,
     /// Pixel programs can read a triangle's three corners.
     pub barycentric: bool,
     /// The fewest and most lanes a compute program's subgroup can be asked to have, and how many it has unasked.
@@ -273,6 +275,8 @@ pub struct RasterState {
     pub front: StencilFace,
     pub back: StencilFace,
     pub stencil_ref: u8,
+    /// Only where the depth already there lies within these (the depth bounds test); None: everywhere.
+    pub depth_bounds: Option<[f32; 2]>,
 }
 
 /// What happens to a target when a pass begins.

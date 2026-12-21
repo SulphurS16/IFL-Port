@@ -443,6 +443,12 @@ impl Commands {
                 d.cmd_set_depth_write_enable(c, s.depth_test && s.depth_write);
                 d.cmd_set_depth_compare_op(c, compare(s.depth_compare));
             }
+            if self.gpu.caps.depth_bounds && new(|a, b| a.depth_bounds == b.depth_bounds) {
+                d.cmd_set_depth_bounds_test_enable(c, s.depth_bounds.is_some());
+                if let Some([least, most]) = s.depth_bounds {
+                    d.cmd_set_depth_bounds(c, least.clamp(0.0, 1.0), most.clamp(0.0, 1.0));
+                }
+            }
             if new(|a, b| (a.stencil, a.stencil_read, a.stencil_write, a.front, a.back, a.stencil_ref) == (b.stencil, b.stencil_read, b.stencil_write, b.front, b.back, b.stencil_ref)) {
                 d.cmd_set_stencil_test_enable(c, s.stencil);
                 if s.stencil {
@@ -478,6 +484,7 @@ impl Commands {
             front: face,
             back: face,
             stencil_ref: 0,
+            depth_bounds: None,
         };
         self.raster(&s, None);
         self.blend_constants([0.0; 4]);

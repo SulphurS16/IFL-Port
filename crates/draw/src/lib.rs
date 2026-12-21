@@ -155,6 +155,8 @@ pub struct Frame {
 }
 struct Watched {
     submission: u64,
+    /// A frame's: the card's times at its beginning and end (questions to be answered).
+    times: Option<(u32, u32)>,
     /// On the main queue: the list's number.
     job: u64,
     handed: std::time::Instant,
@@ -192,6 +194,15 @@ pub struct Layout {
     /// Where what the driver makes of programs is kept.
     pub programs: PathBuf,
 }
+
+/// For comparisons: every frame made on one thread (IFL_ONE_MAKER=1).
+fn one_maker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("IFL_ONE_MAKER").is_ok())
+}
+/// Frames with at least so many ops are made on several threads, so many at most.
+const BIG: usize = 2000;
+const MAKERS: usize = 4;
 
 /// Opens the card; from now on lists are drawn.
 pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card, String> {
@@ -410,7 +421,7 @@ impl Card {
     }
 
     fn player(&'static self) {
-        let mut now = 0;
+        let mut nows = [0u32; play::SLOTS];
         loop {
             let mut j = {
                 let mut q = self.jobs.lock();
@@ -423,32 +434,50 @@ impl Card {
             };
             let _going = self.going.lock();
             let t = std::time::Instant::now();
-            let mut p = match Player::new(self, now, gpu::Lane::Main, j.id) {
-                Ok(p) => p,
-                Err(e) => {
-                    gpu::say(2, &e);
-                    continue;
+            // Big frames are made on several threads, each a stretch of the lists into a recording of its own, all submitted as one.
+            // (Each begins with a full wait, so it follows all before it; frames whose steps' times are noted are made on one.)
+            let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
+            let several = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && ops >= BIG && !one_maker() && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
+            let times = j.frame.as_ref().and_then(|_| self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time)));
+            let made = if several { self.make_several(&mut j, &mut nows, times) } else { None };
+            let (commands, marks, counts, trail, pictures, asked) = match made {
+                Some(m) => m,
+                None => {
+                    let mut p = match Player::new(self, nows[0], gpu::Lane::Main, j.id, 0) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            gpu::say(2, &e);
+                            continue;
+                        }
+                    };
+                    if let Some((a, _)) = times {
+                        p.commands().note_time(a);
+                    }
+                    if let Some((w, _)) = j.taken.take() {
+                        self.work.record(p.commands(), w);
+                    }
+                    for l in &j.lists {
+                        p.play(l);
+                    }
+                    if let Some((_, b)) = times {
+                        p.commands().note_time(b);
+                    }
+                    let mut pictures = Vec::new();
+                    for (at, layer, file, bright) in j.frame.iter().flat_map(|f| &f.pictures) {
+                        match self.images.at(*at) {
+                            Some(h) => pictures.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright))),
+                            None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
+                        }
+                    }
+                    let play::Played { commands, now: n, marks, counts, trail, looked, asked, .. } = p.finish();
+                    if !looked.is_empty() {
+                        *self.look.lock() = None;
+                    }
+                    pictures.extend(looked);
+                    nows[0] = n;
+                    (vec![commands], marks, counts, trail, pictures, asked)
                 }
             };
-            if let Some((w, _)) = j.taken.take() {
-                self.work.record(p.commands(), w);
-            }
-            for l in &j.lists {
-                p.play(l);
-            }
-            let mut pictures = Vec::new();
-            for (at, layer, file, bright) in j.frame.iter().flat_map(|f| &f.pictures) {
-                match self.images.at(*at) {
-                    Some(h) => pictures.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright))),
-                    None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
-                }
-            }
-            let play::Played { commands, now: n, marks, counts, trail, looked, asked, .. } = p.finish();
-            if !looked.is_empty() {
-                *self.look.lock() = None;
-            }
-            pictures.extend(looked);
-            now = n;
             {
                 let mut c = self.counts.lock();
                 c.draws += counts.draws;
@@ -463,7 +492,7 @@ impl Card {
                     self.apart_sent_now.wait_for(&mut s, std::time::Duration::from_millis(100));
                 }
             }
-            let r = self.g.submit_on(gpu::Lane::Main, vec![commands], &[], None, j.apart_before);
+            let r = self.g.submit_on(gpu::Lane::Main, commands, &[], None, j.apart_before);
             {
                 let mut c = self.counts.lock();
                 c.making += t.elapsed().as_micros() as u32;
@@ -476,7 +505,7 @@ impl Card {
                 Ok(submission) => {
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
-                    self.watched.lock().push_back(Watched { submission, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()) });
+                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()) });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
@@ -541,10 +570,17 @@ impl Card {
             // (Each list handed over is one submission, so that the frames know which to wait for: even one that failed.)
             // (What it sends needs what lists on the main queue still send to the same places: their memory and images.)
             let (sends, sends_images) = waiting.targets();
-            let made = Player::new(self, now, gpu::Lane::Apart, 0).map(|mut p| {
+            let times = self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time));
+            let made = Player::new(self, now, gpu::Lane::Apart, 0, 1).map(|mut p| {
+                if let Some((a, _)) = times {
+                    p.commands().note_time(a);
+                }
                 self.work.record(p.commands(), waiting);
                 for l in &j.lists {
                     p.play(l);
+                }
+                if let Some((_, b)) = times {
+                    p.commands().note_time(b);
                 }
                 p.finish()
             });
@@ -585,13 +621,97 @@ impl Card {
             }
             match r {
                 Ok(submission) => {
-                    self.apart_watched.lock().push_back(Watched { submission, job: 0, handed: j.handed, marks, frame: None, pictures: Vec::new(), steps: (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt"))), trail, asked: Vec::new() });
+                    self.apart_watched.lock().push_back(Watched { submission, times, job: 0, handed: j.handed, marks, frame: None, pictures: Vec::new(), steps: (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt"))), trail, asked: Vec::new() });
                     self.apart_watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
             }
             self.empty.lock().extend(j.lists);
         }
+    }
+
+    /// A frame's lists made on several threads. None: one of them failed (it is made again on one).
+    #[allow(clippy::type_complexity)]
+    fn make_several(&'static self, j: &mut Job, nows: &mut [u32; play::SLOTS], times: Option<(u32, u32)>) -> Option<(Vec<gpu::Submission>, Vec<Mark>, Counts, Vec<(u32, String)>, Vec<(Picture, PathBuf, f32)>, Vec<u32>)> {
+        // Stretches of about the same number of ops, in order.
+        let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
+        let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut from, mut sum) = (0, 0);
+        for (i, l) in j.lists.iter().enumerate() {
+            sum += l.ops.len();
+            if sum * MAKERS >= ops * (parts.len() + 1) && parts.len() + 1 < MAKERS {
+                parts.push(from..i + 1);
+                from = i + 1;
+            }
+        }
+        parts.push(from..j.lists.len());
+        let slots = [0, 2, 3, 4, 5];
+        let mut taken = j.taken.take();
+        let lists = &j.lists;
+        let id = j.id;
+        let made: Vec<Result<play::Played, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let (slot, now, w) = (slots[i], nows[slots[i]], if i == 0 { taken.take() } else { None });
+                    let r = r.clone();
+                    let last = i + 1 == parts.len();
+                    std::thread::Builder::new()
+                        .name(format!("card {i}"))
+                        .spawn_scoped(s, move || {
+                            let mut p = Player::new(self, now, gpu::Lane::Main, id, slot)?;
+                            let c = p.commands();
+                            if let Some((a, _)) = times.filter(|_| i == 0) {
+                                c.note_time(a);
+                            }
+                            if let Some((w, _)) = w {
+                                self.work.record(c, w);
+                            }
+                            for l in &lists[r] {
+                                p.play(l);
+                            }
+                            if let Some((_, b)) = times.filter(|_| last) {
+                                p.commands().note_time(b);
+                            }
+                            Ok(p.finish())
+                        })
+                        .expect("a thread to make commands")
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a thread making commands failed".into()))).collect()
+        });
+        let mut out = (Vec::new(), Vec::new(), Counts::default(), Vec::new(), Vec::new(), Vec::new());
+        for (i, m) in made.into_iter().enumerate() {
+            match m {
+                Ok(p) => {
+                    nows[slots[i]] = p.now;
+                    out.0.push(p.commands);
+                    out.1.extend(p.marks);
+                    let c = &mut out.2;
+                    (c.draws, c.runs, c.passes, c.waits, c.lost) = (c.draws + p.counts.draws, c.runs + p.counts.runs, c.passes + p.counts.passes, c.waits + p.counts.waits, c.lost + p.counts.lost);
+                    out.5.extend(p.asked);
+                }
+                Err(e) => {
+                    gpu::say(2, &e);
+                    return None;
+                }
+            }
+        }
+        // Pictures of the frame, in a recording behind.
+        if let Some(f) = j.frame.as_ref().filter(|f| !f.pictures.is_empty()) {
+            let mut p = Player::new(self, nows[0], gpu::Lane::Main, id, 0).ok()?;
+            for (at, layer, file, bright) in &f.pictures {
+                match self.images.at(*at) {
+                    Some(h) => out.4.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright))),
+                    None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
+                }
+            }
+            let done = p.finish();
+            nows[0] = done.now;
+            out.0.push(done.commands);
+        }
+        Some(out)
     }
 
     /// The submission the main queue's list `job` became, waiting until it is made (lists handed over before don't wait for what
@@ -641,6 +761,18 @@ impl Card {
             }
             if w.frame.is_none() {
                 self.counts.lock().apart_done += w.handed.elapsed().as_micros() as u64;
+            }
+            if let Some((a, b)) = w.times {
+                if let (Some(s), Some(e)) = (self.g.answer(gpu::Query::Time, a), self.g.answer(gpu::Query::Time, b)) {
+                    let mut c = self.counts.lock();
+                    let us = (e.saturating_sub(s) as f64 * self.g.caps.timestamps_ns / 1e3) as u64;
+                    if lane == gpu::Lane::Main {
+                        c.card += us;
+                        c.card_frames += 1;
+                    } else {
+                        c.card_apart += us;
+                    }
+                }
             }
             if lane == gpu::Lane::Main {
                 self.main_done.fetch_max(w.job, std::sync::atomic::Ordering::Relaxed);

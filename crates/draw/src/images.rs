@@ -37,9 +37,9 @@ pub struct Held {
     /// Its pixels from the game's memory are on their way (whoever wants it before waits for that).
     sent: AtomicBool,
     pub number: u32,
-    /// For the ones who make the commands, one for each queue: between which of its waits it was last read and written.
-    pub read: [AtomicU32; 2],
-    pub written: [AtomicU32; 2],
+    /// For the ones who make the commands, one for each (`play::SLOTS`): between which of its waits it was last read and written.
+    pub read: [AtomicU32; crate::play::SLOTS],
+    pub written: [AtomicU32; crate::play::SLOTS],
     targets: Mutex<Vec<(TargetKey, &'static Target)>>,
 }
 type TargetKey = (u32, u32, u32, gpu::Format);

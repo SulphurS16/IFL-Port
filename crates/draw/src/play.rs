@@ -39,6 +39,9 @@ struct Told {
     compute: usize,
 }
 
+/// Those making commands at once: 0 and 2 onwards the main queue's (a frame's lists are made on several threads), 1 the queue
+/// apart.
+pub const SLOTS: usize = 6;
 /// Figures of a frame.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Counts {
@@ -60,6 +63,11 @@ pub struct Counts {
     pub apart_sent: u64,
     /// Barriers the engine asked for among compute work.
     pub barriers: u32,
+    /// Microseconds the card took for frames, and for how many.
+    pub card: u64,
+    pub card_frames: u32,
+    /// Microseconds the card took for the work apart.
+    pub card_apart: u64,
 }
 
 /// A stretch of the card's memory a step touches; two loose ones may overlap (a program's own atomic counting).
@@ -72,9 +80,10 @@ struct Stretch {
 pub struct Player {
     k: &'static Card,
     c: Commands,
-    /// The queue it is for, and on the main queue its list's number.
+    /// The queue it is for, and on the main queue its list's number; which of those making commands it is (`SLOTS`).
     lane: gpu::Lane,
     job: u64,
+    slot: usize,
     /// For the other queue: all stretches of the card's memory and the images its steps touch.
     pub touched: Vec<(u64, u64)>,
     pub touched_images: Vec<usize>,
@@ -137,9 +146,9 @@ fn same(a: Option<&'static Target>, b: Option<&'static Target>) -> bool {
 
 impl Player {
     /// `now`: goes on counting from the last one's.
-    pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64) -> Result<Player, String> {
+    pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -400,7 +409,7 @@ impl Player {
             self.step(&[BufferUse { from: a, to: a + 12, writes: false, loose: false }]);
         }
         for i in images {
-            (if i.writes { &i.held.written } else { &i.held.read })[self.lane as usize].store(self.now, Relaxed);
+            (if i.writes { &i.held.written } else { &i.held.read })[self.slot].store(self.now, Relaxed);
             if self.lane == gpu::Lane::Apart {
                 self.touched_images.push(i.held.image as *const gpu::Image as usize);
             }
@@ -423,10 +432,10 @@ impl Player {
 
     /// Whether an image was written since the last wait (and so can't be looked at).
     fn fresh(&self, h: &Held) -> bool {
-        h.written[self.lane as usize].load(Relaxed) == self.now
+        h.written[self.slot].load(Relaxed) == self.now
     }
     fn seen(&self, h: &Held) -> bool {
-        h.read[self.lane as usize].load(Relaxed) == self.now
+        h.read[self.slot].load(Relaxed) == self.now
     }
     fn begin(&mut self, colors: [Option<&'static Target>; 8], depth: Option<&'static Target>) {
         self.end_pass();
@@ -442,7 +451,7 @@ impl Player {
             self.area = (1, 1, 1);
         }
         (self.colors, self.depth) = (colors, depth);
-        colors.iter().flatten().for_each(|t| t.held.written[self.lane as usize].store(self.now, Relaxed));
+        colors.iter().flatten().for_each(|t| t.held.written[self.slot].store(self.now, Relaxed));
         let p = Pass { colors: colors.map(|t| t.map(|t| (&t.view, Load::Keep))), depth: depth.map(|t| (&t.view, Load::Keep, Load::Keep, false)), width: self.area.0, height: self.area.1, layers: self.area.2 };
         self.c.begin(&p);
         self.phase = Phase::Pass;
@@ -511,12 +520,12 @@ impl Player {
             self.begin(s.colors, s.depth);
         }
         for i in sets.iter().flatten().flat_map(|s| images(s)) {
-            (if i.writes { &i.held.written } else { &i.held.read })[self.lane as usize].store(self.now, Relaxed);
+            (if i.writes { &i.held.written } else { &i.held.read })[self.slot].store(self.now, Relaxed);
             self.wrote |= i.writes;
         }
         self.wrote |= sets.iter().flatten().any(|s| m.buffers[s.buffers.0 as usize..s.buffers.1 as usize].iter().any(|b| b.writes));
         if let Some(t) = s.depth.filter(|_| writes_depth) {
-            t.held.written[self.lane as usize].store(self.now, Relaxed);
+            t.held.written[self.slot].store(self.now, Relaxed);
         }
         // The rectangle drawn to is cut to the targets: nothing may go beyond them.
         let (v, r) = s.view;

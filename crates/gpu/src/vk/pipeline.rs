@@ -207,7 +207,7 @@ impl Gpu {
         let blends: Vec<_> = (0..n).map(|i| if d.colors[i] == Format::NONE { Default::default() } else { blend(&d.blend[i]) }).collect();
         let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
         use vk::DynamicState as D;
-        let dynamic = [
+        let mut dynamic = vec![
             D::VIEWPORT_WITH_COUNT,
             D::SCISSOR_WITH_COUNT,
             D::CULL_MODE,
@@ -224,10 +224,15 @@ impl Gpu {
             D::DEPTH_BIAS_ENABLE,
             D::DEPTH_BIAS,
             D::BLEND_CONSTANTS,
-            D::DEPTH_CLAMP_ENABLE_EXT,
         ];
-        // (The last one only where the device has it.)
-        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic[..dynamic.len() - !self.caps.dynamic_clamp as usize]);
+        // (These only where the device has them.)
+        if self.caps.dynamic_clamp {
+            dynamic.push(D::DEPTH_CLAMP_ENABLE_EXT);
+        }
+        if self.caps.depth_bounds {
+            dynamic.extend([D::DEPTH_BOUNDS_TEST_ENABLE, D::DEPTH_BOUNDS]);
+        }
+        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         let depth = vk_format(d.depth);
         let stencil = if d.depth.class() == FormatClass::DepthStencil { depth } else { vk::Format::UNDEFINED };
         let mut ri = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(depth).stencil_attachment_format(stencil);

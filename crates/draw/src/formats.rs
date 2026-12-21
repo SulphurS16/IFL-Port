@@ -117,6 +117,7 @@ pub fn raster(s: &State) -> RasterState {
         front,
         back: if d & 0x80 != 0 { face(12, d >> 20) } else { front },
         stencil_ref: refs as u8,
+        depth_bounds: (d & 8 != 0).then_some(s.depth_bounds),
     }
 }
 
