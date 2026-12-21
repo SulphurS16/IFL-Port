@@ -548,9 +548,11 @@ impl Card {
                 }
                 p.finish()
             });
+            let mut trail = Vec::new();
             let (commands, marks, after) = match made {
-                Ok(p) => {
+                Ok(mut p) => {
                     now = p.now;
+                    trail = std::mem::take(&mut p.trail);
                     {
                         let mut c = self.counts.lock();
                         (c.runs, c.waits, c.lost) = (c.runs + p.counts.runs, c.waits + p.counts.waits, c.lost + p.counts.lost);
@@ -583,7 +585,7 @@ impl Card {
             }
             match r {
                 Ok(submission) => {
-                    self.apart_watched.lock().push_back(Watched { submission, job: 0, handed: j.handed, marks, frame: None, pictures: Vec::new(), trail: Vec::new(), asked: Vec::new(), steps: None });
+                    self.apart_watched.lock().push_back(Watched { submission, job: 0, handed: j.handed, marks, frame: None, pictures: Vec::new(), steps: (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt"))), trail, asked: Vec::new() });
                     self.apart_watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),

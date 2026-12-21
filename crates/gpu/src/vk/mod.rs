@@ -496,10 +496,14 @@ impl Gpu {
             let alone = families.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) && q.queue_count > 0).map(|i| i as u32);
             let apart_family = if without("apart") { None } else { alone.filter(|_| !without("compute_family")).or((families[family as usize].queue_count >= 2).then_some(family)) };
             let two = apart_family == Some(family);
-            let prio = [1.0f32; 2];
+            // (The game waits for the work apart within its frame, as soon as the next frame begins: that queue comes first.)
+            let main_prio = if apart_family.is_some() && !without("priority") { 0.5f32 } else { 1.0 };
+            let prio = [main_prio, 1.0f32];
             let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..if two { 2 } else { 1 }])];
+            // (A global priority above other programs' was tried, VK_KHR_global_priority: with RivaTuner's layer, which many players
+            // have, the loader then fails while the device is made. The priority among this device's queues is enough.)
             if let Some(f) = apart_family.filter(|f| *f != family) {
-                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[..1]));
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[1..]));
             }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
