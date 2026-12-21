@@ -312,12 +312,16 @@ impl Player {
     }
     /// A step among compute work: it waits for those before it that it can't run beside.
     fn step(&mut self, l: &[BufferUse]) {
+        // (On the queue apart the engine's own barriers order the runs.)
+        self.step_as(l, self.lane == gpu::Lane::Main)
+    }
+    /// The same, `infer`: whether waits are found from what is touched.
+    fn step_as(&mut self, l: &[BufferUse], infer: bool) {
         if self.phase != Phase::Compute {
             self.outside();
             self.phase = Phase::Compute;
         }
-        // (On the queue apart the engine's own barriers order the runs.)
-        if self.lane == gpu::Lane::Main && l.iter().any(|a| self.met(Stretch { from: a.from, to: a.to, loose: a.loose }, a.writes)) {
+        if infer && l.iter().any(|a| self.met(Stretch { from: a.from, to: a.to, loose: a.loose }, a.writes)) {
             self.wait(Access::Compute, Access::Compute);
         }
         for a in l {
@@ -367,9 +371,13 @@ impl Player {
             return;
         };
         let n = size as u64 & !3;
-        self.step(&[BufferUse { from: a.address + f, to: a.address + f + n, writes: false, loose: false }, BufferUse { from: b.address + at, to: b.address + at + n, writes: true, loose: false }]);
+        // (Copies and fills are done before what follows them, as the console's are, on either queue.)
+        self.step_as(&[BufferUse { from: a.address + f, to: a.address + f + n, writes: false, loose: false }, BufferUse { from: b.address + at, to: b.address + at + n, writes: true, loose: false }], true);
         self.c.barriers();
         self.c.copy_buffer(a, f, b, at, n);
+        if self.lane == gpu::Lane::Apart {
+            self.wait(Access::CopyTo, Access::All);
+        }
         self.step_done(|_| format!("copy {n}"));
     }
     fn fill(&mut self, to: Place, value: u32, size: u32) {
@@ -377,9 +385,12 @@ impl Player {
             self.counts.lost += 1;
             return;
         };
-        self.step(&[BufferUse { from: b.address + at, to: b.address + at + size as u64, writes: true, loose: false }]);
+        self.step_as(&[BufferUse { from: b.address + at, to: b.address + at + size as u64, writes: true, loose: false }], true);
         self.c.barriers();
         self.c.fill_buffer(b, at, size as u64, value);
+        if self.lane == gpu::Lane::Apart {
+            self.wait(Access::CopyTo, Access::All);
+        }
     }
 
     // --- Compute ----------------------------------------------------------------------------------------------------------------

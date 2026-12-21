@@ -74,6 +74,8 @@ pub struct Card {
     /// Lists on the main queue: how many were handed over; which submission each became (dropped once finished); the last one
     /// the card has done.
     main_handed: AtomicU64,
+    /// The submission that made the card's own things ready at the start: work apart waits for it too.
+    opening: u64,
     /// Held while lists are handed over (by any of the game's threads): what each takes, and what it waits for, follow one order.
     handing: Mutex<()>,
     main_sent: Mutex<VecDeque<(u64, u64)>>,
@@ -222,7 +224,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     c.fill_buffer(counters, 0, counters.size, 0);
     c.copy_buffer(&from, 0, quads, 0, quads.size);
     c.buffers(gpu::Access::CopyTo, gpu::Access::All);
-    g.submit(vec![c.finish()], &[], None)?;
+    let opening = g.submit(vec![c.finish()], &[], None)?;
     let images = Images::new(g);
     let both: &'static Piece = {
         let b = g.upload_buffer(l.both as u64)?;
@@ -260,6 +262,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         apart_sent: Mutex::new(0),
         apart_sent_now: Condvar::new(),
         main_handed: AtomicU64::new(0),
+        opening,
         handing: Mutex::new(()),
         main_sent: Mutex::default(),
         main_sent_now: Condvar::new(),
@@ -602,7 +605,8 @@ impl Card {
                         }
                     };
                     let need = flying.iter().filter(|f| meets(f)).map(|f| f.job).max().unwrap_or(0);
-                    (vec![p.commands], p.marks, self.submission_of(need))
+                    let after = self.submission_of(need);
+                    (vec![p.commands], p.marks, if self.g.finished() < self.opening { after.max(self.opening) } else { after })
                 }
                 Err(e) => {
                     gpu::say(2, &e);
