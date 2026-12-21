@@ -98,6 +98,8 @@ pub struct Card {
     look_points: Mutex<Vec<(u32, u32)>>,
     /// Whether each step's time on the card is noted (for development).
     pub trail: AtomicBool,
+    /// The card's time and the system's steady clock at one moment, and when that was taken (`host_ticks`).
+    calibration: Mutex<(u64, u64, u64)>,
     /// What to do when the card doesn't answer any more.
     lost: fn() -> !,
     own_folder: PathBuf,
@@ -123,6 +125,8 @@ impl Own {
 struct Job {
     lists: Vec<Made>,
     handed: std::time::Instant,
+    /// The same on the system's steady clock (`sys::time`).
+    ticks: u64,
     /// On the main queue: how many lists apart from the frames were handed over before (their submissions are waited for). Apart:
     /// what waited to be sent when it was handed over, and what was then still on its way in submissions on the main queue.
     apart_before: u64,
@@ -171,6 +175,8 @@ struct Watched {
     /// Questions to be given back.
     asked: Vec<u32>,
     steps: Option<PathBuf>,
+    /// Apart: when it was handed over, its thread took it and it was submitted, on the system's steady clock (else zeros).
+    hops: [u64; 3],
 }
 
 static CARD: OnceLock<&'static Card> = OnceLock::new();
@@ -286,6 +292,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         look: Mutex::default(),
         look_points: Mutex::default(),
         trail: AtomicBool::new(false),
+        calibration: Mutex::new((0, 0, 0)),
         lost: l.lost,
         own_folder: l.folder.clone(),
         window: Mutex::default(),
@@ -351,14 +358,14 @@ impl Card {
     /// wrote before is seen by it, and by all handed over later, on either queue.
     pub fn hand_over(&self, lists: Vec<Made>, frame: Option<Frame>) {
         use std::sync::atomic::Ordering::Relaxed;
-        let handed = std::time::Instant::now();
+        let (handed, ticks) = (std::time::Instant::now(), sys::time::ticks());
         let _one_at_a_time = self.handing.lock();
         if frame.is_none() && self.g.has_apart() {
             let needs: Vec<usize> = lists.iter().flat_map(|m| m.images.iter().map(|i| i.held.image as *const gpu::Image as usize)).collect();
             let mut q = self.apart_jobs.lock();
             if let Some(taken) = self.work.take_apart(self.main_done.load(Relaxed), self.g.apart_compute_only(), &needs) {
                 self.apart_handed.fetch_add(1, Relaxed);
-                q.push_back(Job { lists, frame, handed, apart_before: 0, taken: Some(taken), id: 0 });
+                q.push_back(Job { lists, frame, handed, ticks, apart_before: 0, taken: Some(taken), id: 0 });
                 drop(q);
                 self.apart_more.notify_one();
                 return;
@@ -368,7 +375,7 @@ impl Card {
         let id = self.main_handed.fetch_add(1, Relaxed) + 1;
         let w = self.work.take_on_main(id);
         let apart_before = self.apart_handed.load(Relaxed);
-        q.push_back(Job { lists, frame, handed, apart_before, taken: Some((w, Vec::new())), id });
+        q.push_back(Job { lists, frame, handed, ticks, apart_before, taken: Some((w, Vec::new())), id });
         drop(q);
         self.more.notify_one();
     }
@@ -517,7 +524,7 @@ impl Card {
                 Ok(submission) => {
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
-                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()) });
+                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), hops: [0; 3] });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
@@ -563,6 +570,22 @@ impl Card {
         }
     }
 
+    /// A time of the card's on the system's steady clock, where the driver relates the two (taken again each second).
+    fn host_ticks(&self, card: u64) -> Option<u64> {
+        let now = sys::time::ticks();
+        let mut c = self.calibration.lock();
+        if c.2 == 0 || now.saturating_sub(c.2) > sys::time::per_second() {
+            let clock = match sys::time::clock() {
+                sys::time::Clock::PerformanceCounter => gpu::HostClock::PerformanceCounter,
+                sys::time::Clock::MonotonicRaw => gpu::HostClock::MonotonicRaw,
+            };
+            let (g, h) = self.g.calibrated(clock)?;
+            *c = (g, h, now);
+        }
+        let ns = (card as i128 - c.0 as i128) as f64 * self.g.caps.timestamps_ns;
+        Some((c.1 as f64 + ns * sys::time::per_second() as f64 / 1e9) as u64)
+    }
+
     /// Lists apart from the frames, on the second queue: made and submitted at once.
     fn apart(&'static self) {
         let mut now = 1 << 30;
@@ -576,6 +599,7 @@ impl Card {
                     }
                 }
             };
+            let popped = sys::time::ticks();
             let _going = self.apart_going.lock();
             let t = std::time::Instant::now();
             let (waiting, flying) = j.taken.unwrap_or_default();
@@ -623,6 +647,7 @@ impl Card {
                 }
             };
             let r = self.g.submit_on(gpu::Lane::Apart, commands, &[], None, after);
+            let submitted = sys::time::ticks();
             *self.apart_sent.lock() += 1;
             self.apart_sent_now.notify_all();
             {
@@ -634,7 +659,7 @@ impl Card {
             }
             match r {
                 Ok(submission) => {
-                    self.apart_watched.lock().push_back(Watched { submission, times, job: 0, handed: j.handed, marks, frame: None, pictures: Vec::new(), steps: (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt"))), trail, asked: Vec::new() });
+                    self.apart_watched.lock().push_back(Watched { submission, times, job: 0, handed: j.handed, marks, frame: None, pictures: Vec::new(), steps: (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt"))), trail, asked: Vec::new(), hops: [j.ticks, popped, submitted] });
                     self.apart_watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
@@ -754,7 +779,9 @@ impl Card {
                     }
                 }
             };
-            if !self.g.wait_on(lane, w.submission) {
+            let waited = self.g.wait_on(lane, w.submission);
+            let seen = sys::time::ticks();
+            if !waited {
                 gpu::say(2, "the card stopped answering");
                 for p in self.space.all() {
                     gpu::say(1, &format!("  {:#x} to {:#x} lies at {:#x}{}", p.from, p.to, p.buffer.address, if p.twin { ", a copy" } else { "" }));
@@ -774,6 +801,19 @@ impl Card {
             }
             if w.frame.is_none() {
                 self.counts.lock().apart_done += w.handed.elapsed().as_micros() as u64;
+            }
+            // (Where the time of a list apart went, from being handed over until its marks were written.)
+            if w.hops[0] != 0 {
+                let marked = sys::time::ticks();
+                let card = w.times.and_then(|(a, b)| Some((self.host_ticks(self.g.answer(gpu::Query::Time, a)?)?, self.host_ticks(self.g.answer(gpu::Query::Time, b)?)?)));
+                if let Some((begun, ended)) = card {
+                    let us = |t: u64| (t.saturating_sub(w.hops[0]) as f64 * 1e6 / sys::time::per_second() as f64) as u64;
+                    let mut c = self.counts.lock();
+                    for (s, t) in c.apart_hops.iter_mut().zip([w.hops[1], w.hops[2], begun, ended, seen, marked]) {
+                        *s += us(t);
+                    }
+                    c.apart_hopped += 1;
+                }
             }
             if let Some((a, b)) = w.times {
                 if let (Some(s), Some(e)) = (self.g.answer(gpu::Query::Time, a), self.g.answer(gpu::Query::Time, b)) {

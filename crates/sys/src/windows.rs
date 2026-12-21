@@ -336,3 +336,24 @@ pub fn window_behind(handle: usize) {
     // SAFETY: a window of this program's.
     unsafe { SetWindowPos(handle as _, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) };
 }
+
+// --- The steady clock -----------------------------------------------------------------------------------------------------
+
+pub fn ticks() -> u64 {
+    let mut t = 0i64;
+    // SAFETY: a place of ours.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
+    t as u64
+}
+pub fn per_second() -> u64 {
+    static PER_SECOND: OnceLock<u64> = OnceLock::new();
+    *PER_SECOND.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: a place of ours.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+        f.max(1) as u64
+    })
+}
+pub fn clock() -> crate::time::Clock {
+    crate::time::Clock::PerformanceCounter
+}

@@ -256,7 +256,15 @@ impl List {
             }
         }
         // (Pipelines may be made for the format words the program reads its buffers by: from the record as it is now.)
-        self.formats[s as usize] = if shader.formats.is_empty() { 0 } else { k.programs.formats_of(&shader.formats.iter().map(|&i| record.get(i as usize).copied().unwrap_or(0)).collect::<Vec<_>>()) };
+        self.formats[s as usize] = match shader.formats.len() {
+            0 => 0,
+            n if n <= 16 => {
+                let mut w = [0u32; 16];
+                w.iter_mut().zip(&shader.formats).for_each(|(w, &i)| *w = record.get(i as usize).copied().unwrap_or(0));
+                k.programs.formats_of(&w[..n])
+            }
+            _ => k.programs.formats_of(&shader.formats.iter().map(|&i| record.get(i as usize).copied().unwrap_or(0)).collect::<Vec<_>>()),
+        };
         // Uniform buffers: the record, then the constants.
         let put = |a: usize, n: u64| k.space.find(a, &k.work).map(|p| Uniform { piece: p, at: (a - p.from) as u64, size: n });
         let Some(r) = put(record.as_ptr() as usize, words as u64 * 4) else {

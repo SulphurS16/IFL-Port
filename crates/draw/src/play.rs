@@ -68,6 +68,10 @@ pub struct Counts {
     pub card_frames: u32,
     /// Microseconds the card took for the work apart.
     pub card_apart: u64,
+    /// Lists apart: microseconds from being handed over until their thread took them, submitted them, the card began and ended
+    /// them, their marks thread saw that, and wrote their marks; summed over `apart_hopped` of them.
+    pub apart_hops: [u64; 6],
+    pub apart_hopped: u32,
 }
 
 /// A stretch of the card's memory a step touches; two loose ones may overlap (a program's own atomic counting).

@@ -132,6 +132,30 @@ pub mod thread {
     }
 }
 
+/// The system's steady clock, the one the graphics card's driver can relate its own clock to.
+pub mod time {
+    use super::own;
+
+    /// Which clock it is.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Clock {
+        /// Windows' performance counter.
+        PerformanceCounter,
+        /// The monotonic clock without corrections, in nanoseconds.
+        MonotonicRaw,
+    }
+    /// Its ticks now; `per_second` of them make a second.
+    pub fn ticks() -> u64 {
+        own::ticks()
+    }
+    pub fn per_second() -> u64 {
+        own::per_second()
+    }
+    pub fn clock() -> Clock {
+        own::clock()
+    }
+}
+
 /// Faults aren't a way of working here: they are told, and then the program ends.
 pub mod fault {
     use super::own;

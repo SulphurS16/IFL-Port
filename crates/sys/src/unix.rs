@@ -218,3 +218,18 @@ pub fn library_place(l: usize, name: &std::ffi::CStr) -> Option<usize> {
     let p = unsafe { libc::dlsym(l as *mut _, name.as_ptr()) };
     (!p.is_null()).then_some(p as usize)
 }
+
+// --- The steady clock -----------------------------------------------------------------------------------------------------
+
+pub fn ticks() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a place of ours.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+pub fn per_second() -> u64 {
+    1_000_000_000
+}
+pub fn clock() -> crate::time::Clock {
+    crate::time::Clock::MonotonicRaw
+}

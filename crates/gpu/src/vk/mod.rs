@@ -76,6 +76,8 @@ pub struct Gpu {
     pub(crate) push: khr::push_descriptor::Device,
     /// For development (GPU_STATISTICS=1): what the driver says it made of each program.
     pub(crate) executables: Option<khr::pipeline_executable_properties::Device>,
+    /// To relate the device's times to the system's steady clock, where the driver can (and which clocks it can relate).
+    pub(crate) calibrated: Option<(khr::calibrated_timestamps::Device, Vec<vk::TimeDomainKHR>)>,
 }
 
 /// One of the device's queues.
@@ -564,6 +566,11 @@ impl Gpu {
                 names.push(ash::ext::device_fault::NAME.as_ptr());
                 info = info.push_next(&mut w_fault);
             }
+            // (The device's times on the system's clock: for measuring how long work waits.)
+            let calibrated = dhas(khr::calibrated_timestamps::NAME);
+            if calibrated {
+                names.push(khr::calibrated_timestamps::NAME.as_ptr());
+            }
             // (For development: what the driver made of each program, registers and instructions.)
             let statistics = std::env::var_os("GPU_STATISTICS").is_some() && dhas(khr::pipeline_executable_properties::NAME);
             let mut w_statistics = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
@@ -613,6 +620,10 @@ impl Gpu {
             // What a draw or run brings along: a uniform buffer at each binding, the first half for vertex and compute programs.
             let binds: Vec<_> = (0..crate::UNIFORMS).map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
             let draws = err("uniform buffers", dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds).flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR), None))?;
+            let calibrated = calibrated.then(|| {
+                let domains = khr::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev).unwrap_or_default();
+                (khr::calibrated_timestamps::Device::new(&instance, &dev), domains)
+            });
             let executables = statistics.then(|| khr::pipeline_executable_properties::Device::new(&instance, &dev));
             let push = khr::push_descriptor::Device::new(&instance, &dev);
             let sets = [table.layout, draws];
@@ -659,6 +670,7 @@ impl Gpu {
                 staging: AtomicU64::new(0),
                 push,
                 executables,
+                calibrated,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)

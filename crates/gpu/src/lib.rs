@@ -237,6 +237,13 @@ pub struct PipelineDesc<'a> {
     pub pixel_constants: &'a [u32],
 }
 
+/// The system's steady clock, to relate the device's times to (`Gpu::calibrated`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostClock {
+    PerformanceCounter,
+    MonotonicRaw,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Viewport {
     pub x: f32,
