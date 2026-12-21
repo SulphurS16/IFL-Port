@@ -142,6 +142,8 @@ pub enum Op {
     Fill { to: Place, value: u32, size: u32 },
     /// How many samples passed the depth test so far, at the beginning and at the end of what is counted.
     Seen { at: usize, end: bool },
+    /// Compute work: what comes after needs what came before (the engine says so where it does).
+    Barrier,
 }
 
 pub struct Context {

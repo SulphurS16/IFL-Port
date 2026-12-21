@@ -102,8 +102,10 @@ for_game! {
         let lanes = unsafe { *r.add(6) * *r.add(7) * *r.add(8) }.max(1);
         of(q + at::COMMANDS).run([(n as u32).wrapping_add(lanes - 1) / lanes, 1, 1])
     }
-    /// What comes after needs what came before. (Known from what each step reads and writes.)
-    fn barrier(_q: usize) {}
+    /// What comes after needs what came before.
+    fn barrier(q: usize) {
+        of(q + at::COMMANDS).ops.push(gnm::record::Op::Barrier)
+    }
     /// Begins its memory for the console's commands anew: ours keeps none.
     fn rewind(_q: usize) {}
     fn has_work(q: usize) -> bool {

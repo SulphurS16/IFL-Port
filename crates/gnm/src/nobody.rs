@@ -58,6 +58,7 @@ impl Nobody {
                     }
                 }
                 // One sample is seen: nothing hides because nobody looked. (The topmost bit says the number is there.)
+                Op::Barrier => {}
                 Op::Seen { at, end } => (0..8).for_each(|i| unsafe { std::ptr::write_volatile((at as *mut u64).add(i * 2 + end as usize), end as u64 | 1 << 63) }),
             }
         }

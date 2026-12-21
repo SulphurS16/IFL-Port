@@ -58,6 +58,8 @@ pub struct Counts {
     pub apart_after: u32,
     /// Microseconds from being handed over until submitted.
     pub apart_sent: u64,
+    /// Barriers the engine asked for among compute work.
+    pub barriers: u32,
 }
 
 /// A stretch of the card's memory a step touches; two loose ones may overlap (a program's own atomic counting).
@@ -256,6 +258,14 @@ impl Player {
                 Op::Time { at } => self.marks.push(Mark::Time { at }),
                 // (Else what needs what is known from what each step touches.)
                 Op::Wait { .. } => self.send_changed(),
+                Op::Barrier => {
+                    self.counts.barriers += 1;
+                    // (On the queue apart, as on the console's compute queue, runs go on beside each other but where the engine
+                    // says otherwise.)
+                    if self.lane == gpu::Lane::Apart {
+                        self.wait(Access::Compute, Access::Compute);
+                    }
+                }
                 Op::Copy { to, from, size } => self.copy(to, from, size),
                 Op::Fill { to, value, size } => self.fill(to, value, size),
                 Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
@@ -297,7 +307,8 @@ impl Player {
             self.outside();
             self.phase = Phase::Compute;
         }
-        if l.iter().any(|a| self.met(Stretch { from: a.from, to: a.to, loose: a.loose }, a.writes)) {
+        // (On the queue apart the engine's own barriers order the runs.)
+        if self.lane == gpu::Lane::Main && l.iter().any(|a| self.met(Stretch { from: a.from, to: a.to, loose: a.loose }, a.writes)) {
             self.wait(Access::Compute, Access::Compute);
         }
         for a in l {
@@ -315,7 +326,7 @@ impl Player {
     /// The same for a program's constants, which it only reads.
     fn step_constants(&mut self, l: &[Uniform]) {
         let of = |u: &Uniform| Stretch { from: u.piece.buffer.address + u.at, to: u.piece.buffer.address + u.at + u.size, loose: false };
-        if !self.written.is_empty() && l.iter().any(|u| self.met(of(u), false)) {
+        if self.lane == gpu::Lane::Main && !self.written.is_empty() && l.iter().any(|u| self.met(of(u), false)) {
             self.wait(Access::Compute, Access::Compute);
         }
         self.read.extend(l.iter().map(of));
@@ -379,7 +390,7 @@ impl Player {
             self.phase = Phase::Compute;
         }
         let images = &m.images[s.images.0 as usize..s.images.1 as usize];
-        if images.iter().any(|i| self.fresh(i.held) || i.writes && self.seen(i.held)) {
+        if self.lane == gpu::Lane::Main && images.iter().any(|i| self.fresh(i.held) || i.writes && self.seen(i.held)) {
             self.wait(Access::Compute, Access::Compute);
         }
         self.step_constants(&m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize]);
@@ -446,7 +457,7 @@ impl Player {
         for op in &m.ops[from..] {
             let made = match op {
                 Op::Draw { made } if *made != NONE => *made,
-                Op::Mark { .. } | Op::Time { .. } | Op::Wait { .. } | Op::Seen { .. } => continue,
+                Op::Mark { .. } | Op::Time { .. } | Op::Wait { .. } | Op::Seen { .. } | Op::Barrier => continue,
                 _ => break,
             };
             let d = &m.draws[made as usize];
