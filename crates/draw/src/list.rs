@@ -117,6 +117,8 @@ pub struct List {
     made: Made,
     /// What was found last for each stage, and the state: valid while nothing was told anew.
     bound: [Option<(&'static Program, u32)>; 3],
+    /// For each stage the number of the format words its program reads buffers by, as its record has them (`Programs::formats_of`).
+    formats: [u32; 3],
     stand: u32,
     pipeline: Option<(Key, &'static Planned)>,
     lost: u32,
@@ -138,7 +140,7 @@ unsafe impl Send for Made {}
 
 impl List {
     pub fn new(arena: &'static Arena) -> List {
-        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], stand: NONE, pipeline: None, lost: 0 }
+        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0 }
     }
     /// As if new.
     pub fn reset(&mut self) {
@@ -253,6 +255,8 @@ impl List {
                 }
             }
         }
+        // (Pipelines may be made for the format words the program reads its buffers by: from the record as it is now.)
+        self.formats[s as usize] = if shader.formats.is_empty() { 0 } else { k.programs.formats_of(&shader.formats.iter().map(|&i| record.get(i as usize).copied().unwrap_or(0)).collect::<Vec<_>>()) };
         // Uniform buffers: the record, then the constants.
         let put = |a: usize, n: u64| k.space.find(a, &k.work).map(|p| Uniform { piece: p, at: (a - p.from) as u64, size: n });
         let Some(r) = put(record.as_ptr() as usize, words as u64 * 4) else {
@@ -348,7 +352,7 @@ impl List {
             quads,
             blend_color: s.blend_color,
             clears: (None, None),
-            key: Key { vertex: 0, pixel: 0, blend: s.blend, mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology, lines: s.raster >> 3 & 3 == 1 && s.raster >> 5 & 7 == 1 },
+            key: Key { vertex: 0, pixel: 0, blend: s.blend, mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology, lines: s.raster >> 3 & 3 == 1 && s.raster >> 5 & 7 == 1, formats: [0; 2] },
         };
         // (Other ways than plain drawing only serve the console's compression.)
         let mode = s.color_control >> 4 & 7;
@@ -413,6 +417,7 @@ impl List {
         let mut key = stand.key;
         key.vertex = vertex as *const Program as usize;
         key.pixel = pixel.map_or(0, |p| p.0 as *const Program as usize);
+        key.formats = [self.formats[Stage::Vertex as usize], if pixel.is_some() { self.formats[Stage::Pixel as usize] } else { 0 }];
         let instances = now.instances;
         let pipeline = match self.pipeline {
             Some((of, p)) if of == key => p,

@@ -33,6 +33,10 @@ pub struct Memory {
     sharps: HashMap<[Word; 4], Sharp>,
     /// The program stores to memory.
     pub writes: bool,
+    /// Format words (word 3 of a description) as specialization constants: for each constant's number the record word it stands
+    /// for, and the constant. (A pipeline made with the words a draw has gets a format reader of one format: see `specialized`.)
+    pub formats: Vec<u32>,
+    format_constants: Vec<Word>,
 }
 
 #[derive(Clone, Copy)]
@@ -275,6 +279,42 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
 // ---------------------------------------------------------------------------
 // Buffers
 
+/// What no format word is: a specialization constant left so means "as the record says while running".
+pub const ANY_FORMAT: u32 = u32::MAX;
+
+/// A format word that is record word `at`: the word as the record has it while running, unless the pipeline was made with the word
+/// the draw has (a specialization constant); then it is that constant, and the driver keeps only that format's way of reading.
+fn specialized(tr: &mut T, at: Option<u32>, w3: Word) -> R<Word> {
+    let Some(at) = at else { return Ok(w3) };
+    let c = match tr.mem.formats.iter().position(|&x| x == at) {
+        Some(i) => tr.mem.format_constants[i],
+        None => {
+            let c = tr.b.spec_constant_bit32(tr.t.u32, ANY_FORMAT);
+            tr.b.decorate(c, Decoration::SpecId, [Operand::LiteralBit32(tr.mem.formats.len() as u32)]);
+            tr.mem.formats.push(at);
+            tr.mem.format_constants.push(c);
+            c
+        }
+    };
+    let any = tr.u(ANY_FORMAT);
+    let open = e(tr.b.i_equal(tr.t.bool_, None, c, any))?;
+    e(tr.b.select(tr.t.u32, None, open, w3, c))
+}
+/// The record word that holds the format word of the description an instruction uses, where the analysis knows where that comes
+/// from on every way to it.
+fn format_word(tr: &T, ins: &Inst) -> Option<u32> {
+    let &(r, _) = tr.plan.inst_res.get(&ins.pc)?;
+    let at = match tr.plan.resources.get(r)?.dwords.get(3)? {
+        Prov::User(reg) => *reg as u32,
+        Prov::Mem(Ptr::User(b), off) if Some(*b) == tr.map.beyond => 16 + off / 4,
+        _ => return None,
+    };
+    match tr.map.word(tr.program, at).ok()? {
+        From::Record(w) => Some(w),
+        From::Nothing => None,
+    }
+}
+
 /// The description in registers `s`..`s + 3`.
 fn sharp(tr: &mut T, s: u32) -> R<Sharp> {
     let w = [tr.sreg(s)?, tr.sreg(s + 1)?, tr.sreg(s + 2)?, tr.sreg(s + 3)?];
@@ -318,7 +358,8 @@ pub fn vertex(tr: &mut T, at: u32, vertex: Word, instance: Word, first: u32, n: 
     let spot = zeros(tr)?;
     let from = e(tr.b.select(tr.t.u64, None, inside, place, spot))?;
     let f = tr.mem.fetch.ok_or("the format reader is missing")?;
-    let v = e(tr.b.function_call(tr.t.v4u, None, f, [from, w[3]]))?;
+    let w3 = specialized(tr, Some(at + 3), w[3])?;
+    let v = e(tr.b.function_call(tr.t.v4u, None, f, [from, w3]))?;
     for k in 0..n {
         let x = e(tr.b.composite_extract(u, None, v, [k]))?;
         tr.set_vreg_raw(first + k, x)?;
@@ -431,7 +472,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
         let spot = zeros(tr)?;
         let from = e(tr.b.select(tr.t.u64, None, go, place, spot))?;
         if op <= 3 {
-            let format = if typed { tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12) | 0xFAC) } else { sh.format };
+            let format = if typed { tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12) | 0xFAC) } else { specialized(tr, format_word(tr, ins), sh.format)? };
             let f = tr.mem.fetch.ok_or("the format reader is missing")?;
             let v = e(tr.b.function_call(tr.t.v4u, None, f, [from, format]))?;
             for k in 0..=op as u32 {
@@ -462,7 +503,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     super::lanes::guarded(tr, go, &mut |tr| {
         match op {
             4..=7 => {
-                let format = if typed { tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12)) } else { sh.format };
+                let format = if typed { tr.u((ins.mtbuf_dfmt() << 15) | (ins.mtbuf_nfmt() << 12)) } else { specialized(tr, format_word(tr, ins), sh.format)? };
                 store_formatted(tr, place, vd, (op & 3) as u32 + 1, format)
             }
             24 | 26 => {

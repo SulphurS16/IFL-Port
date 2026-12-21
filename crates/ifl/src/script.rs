@@ -7,6 +7,8 @@
 //!   stop   go                      (the game stands still between two frames, and goes on)
 //!   trail on   trail off           (as `--trail`: pictures get a list of all their frame's steps)
 //!   skip <program>,... | none      (as `--skip`)
+//!   empty off | pixels | corners   (for measuring: draws keep all their commands but give no pixels, or nor any corners)
+//!   formats on | off               (for comparing: draws take pipelines made for their buffers' formats, or read them while running)
 //!   look <program> <name> <bright> [<x>,<y> ...]   (a frame's draws with a program: pictures of their targets before and after each,
 //!                                   and in the log what these points hold)
 //!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
@@ -48,6 +50,8 @@ enum Step {
     Still(bool),
     Trail(bool),
     Skip(Vec<String>),
+    Empty(u8),
+    Formats(bool),
     Look(draw::LookAt),
     Tasks,
     Warp(u64, Option<u64>, u32),
@@ -79,6 +83,8 @@ fn step(line: &str) -> Result<Step, String> {
         "stop" => Step::Still(true),
         "go" => Step::Still(false),
         "trail" => Step::Trail(word(1)? == "on"),
+        "formats" => Step::Formats(word(1)? == "on"),
+        "empty" => Step::Empty(match word(1)? { "off" => 0, "pixels" => 1, "corners" => 2, w => return Err(format!("empty off, pixels or corners, not {w}")) }),
         "skip" => Step::Skip(word(1)?.split(',').filter(|w| *w != "none").map(str::to_string).collect()),
         "look" => {
             let point = |t: &&str| t.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))).ok_or(format!("{t} isn't a point"));
@@ -178,6 +184,8 @@ fn play(line: &str, s: Step) {
         Step::Still(on) => display::STILL.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Trail(on) => drop(draw::card().map(|k| k.trail.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Skip(l) => drop(draw::card().map(|k| *k.skip.lock() = l)),
+        Step::Empty(e) => drop(draw::card().map(|k| k.bare.store(e, std::sync::atomic::Ordering::Relaxed))),
+        Step::Formats(on) => drop(draw::card().map(|k| k.programs.formats_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
         Step::Tasks => crate::warp::list(&crate::places::get().own.join("tasks.txt")),
         Step::Warp(m, c, f) => crate::warp::to(m, c, f),

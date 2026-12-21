@@ -232,6 +232,9 @@ pub struct PipelineDesc<'a> {
     pub alpha_to_coverage: bool,
     /// Nothing goes on to the rasterizer: for programs that only write buffers.
     pub undrawn: bool,
+    /// Values for the programs' specialization constants, numbered from 0 (none: they keep their own).
+    pub vertex_constants: &'a [u32],
+    pub pixel_constants: &'a [u32],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]

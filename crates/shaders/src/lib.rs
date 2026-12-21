@@ -106,6 +106,8 @@ pub struct Shader {
     pub structured: bool,
     /// What each of its images was taken for, with the slot it lies in.
     pub images: Vec<(u8, ImageUse)>,
+    /// For each of its specialization constants, in their order: the record word whose value it may be given (a format word).
+    pub formats: Vec<u32>,
     pub warnings: Vec<String>,
 }
 

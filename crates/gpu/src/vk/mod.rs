@@ -74,6 +74,8 @@ pub struct Gpu {
     pub(crate) keeper: std::sync::OnceLock<Box<dyn Keeper>>,
     /// To give a draw its uniform buffers.
     pub(crate) push: khr::push_descriptor::Device,
+    /// For development (GPU_STATISTICS=1): what the driver says it made of each program.
+    pub(crate) executables: Option<khr::pipeline_executable_properties::Device>,
 }
 
 /// One of the device's queues.
@@ -562,6 +564,13 @@ impl Gpu {
                 names.push(ash::ext::device_fault::NAME.as_ptr());
                 info = info.push_next(&mut w_fault);
             }
+            // (For development: what the driver made of each program, registers and instructions.)
+            let statistics = std::env::var_os("GPU_STATISTICS").is_some() && dhas(khr::pipeline_executable_properties::NAME);
+            let mut w_statistics = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
+            if statistics {
+                names.push(khr::pipeline_executable_properties::NAME.as_ptr());
+                info = info.push_next(&mut w_statistics);
+            }
             let points = watch && dhas(ash::nv::device_diagnostic_checkpoints::NAME);
             if points {
                 names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
@@ -604,6 +613,7 @@ impl Gpu {
             // What a draw or run brings along: a uniform buffer at each binding, the first half for vertex and compute programs.
             let binds: Vec<_> = (0..crate::UNIFORMS).map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
             let draws = err("uniform buffers", dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds).flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR), None))?;
+            let executables = statistics.then(|| khr::pipeline_executable_properties::Device::new(&instance, &dev));
             let push = khr::push_descriptor::Device::new(&instance, &dev);
             let sets = [table.layout, draws];
             let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).size(128)];
@@ -648,6 +658,7 @@ impl Gpu {
                 bound: AtomicU64::new(0),
                 staging: AtomicU64::new(0),
                 push,
+                executables,
             }));
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)

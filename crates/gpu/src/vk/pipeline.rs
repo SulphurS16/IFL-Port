@@ -39,6 +39,18 @@ pub struct Part {
     gpu: &'static Gpu,
     raw: vk::Pipeline,
 }
+impl Part {
+    /// For development: what the driver made of it (`GPU_STATISTICS=1`).
+    pub fn statistics(&self) -> String {
+        self.gpu.statistics(self.raw)
+    }
+}
+impl Pipeline {
+    /// For development: what the driver made of it (`GPU_STATISTICS=1`).
+    pub fn statistics(&self) -> String {
+        self.gpu.statistics(self.raw)
+    }
+}
 
 impl Drop for Part {
     fn drop(&mut self) {
@@ -134,7 +146,7 @@ impl Gpu {
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
             stage = stage.push_next(&mut size);
         }
-        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout);
+        let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout).flags(self.capture());
         let raw = self.kept(&raw const info as *const c_void, info.flags, &|extra, cached| {
             let mut i = info;
             // SAFETY: plain object creation.
@@ -146,6 +158,33 @@ impl Gpu {
             .map_err(|e| format!("compute pipeline: {}", e.1))
         })?;
         Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![] })
+    }
+
+    /// For development (GPU_STATISTICS=1): pipelines are made so that the driver can say what it made.
+    fn capture(&self) -> vk::PipelineCreateFlags {
+        if self.executables.is_some() { vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR } else { vk::PipelineCreateFlags::empty() }
+    }
+    /// What the driver says it made of each program of a pipeline (GPU_STATISTICS=1), a line each; else nothing.
+    fn statistics(&self, raw: vk::Pipeline) -> String {
+        let Some(x) = &self.executables else { return String::new() };
+        let mut out = String::new();
+        // SAFETY: queries about a pipeline made with the statistics asked for.
+        unsafe {
+            for (i, e) in x.get_pipeline_executable_properties(&vk::PipelineInfoKHR::default().pipeline(raw)).unwrap_or_default().iter().enumerate() {
+                out += &format!("{} ({} lanes):", e.name_as_c_str().map_or("?".into(), |n| n.to_string_lossy()), e.subgroup_size);
+                for s in x.get_pipeline_executable_statistics(&vk::PipelineExecutableInfoKHR::default().pipeline(raw).executable_index(i as u32)).unwrap_or_default() {
+                    let v = match s.format {
+                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => s.value.b32 as f64,
+                        vk::PipelineExecutableStatisticFormatKHR::INT64 => s.value.i64 as f64,
+                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => s.value.u64 as f64,
+                        _ => s.value.f64,
+                    };
+                    out += &format!(" {} {v}", s.name_as_c_str().map_or("?".into(), |n| n.to_string_lossy()));
+                }
+                out += "\n";
+            }
+        }
+        out
     }
 
     /// A whole pipeline, made in one piece.
@@ -174,7 +213,7 @@ impl Gpu {
     pub fn join(&'static self, parts: [Arc<Part>; 4]) -> Result<Pipeline, String> {
         let raw = parts.each_ref().map(|p| p.raw);
         let mut l = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
-        let info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).push_next(&mut l)];
+        let info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).flags(self.capture()).push_next(&mut l)];
         // SAFETY: plain object creation.
         let p = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
         Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into() })
@@ -183,13 +222,22 @@ impl Gpu {
     /// `part`: which part alone, None for a whole pipeline. What doesn't belong to a part is ignored by the interface's rules.
     fn make(&self, d: &PipelineDesc, part: Option<Lib>) -> Result<vk::Pipeline, String> {
         let has = |l: Lib| part.is_none_or(|p| p == l);
+        // (The programs' specialization constants, where values are given: one word each, numbered from 0.)
+        let entries = |n: usize| (0..n as u32).map(|i| vk::SpecializationMapEntry { constant_id: i, offset: 4 * i, size: 4 }).collect::<Vec<_>>();
+        let bytes = |w: &[u32]| unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4) };
+        let (ve, pe) = (entries(d.vertex_constants.len()), entries(d.pixel_constants.len()));
+        let (vs, ps) = (vk::SpecializationInfo::default().map_entries(&ve).data(bytes(d.vertex_constants)), vk::SpecializationInfo::default().map_entries(&pe).data(bytes(d.pixel_constants)));
         let mut stages = Vec::new();
-        for (m, s, of) in [
-            (d.vertex, vk::ShaderStageFlags::VERTEX, Lib::PRE_RASTERIZATION_SHADERS),
-            (d.pixel, vk::ShaderStageFlags::FRAGMENT, Lib::FRAGMENT_SHADER),
+        for (m, s, of, c) in [
+            (d.vertex, vk::ShaderStageFlags::VERTEX, Lib::PRE_RASTERIZATION_SHADERS, &vs),
+            (d.pixel, vk::ShaderStageFlags::FRAGMENT, Lib::FRAGMENT_SHADER, &ps),
         ] {
             if let (Some(m), true) = (m, has(of)) {
-                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(s).module(m.raw).name(c"main"));
+                let mut x = vk::PipelineShaderStageCreateInfo::default().stage(s).module(m.raw).name(c"main");
+                if c.map_entry_count != 0 {
+                    x = x.specialization_info(c);
+                }
+                stages.push(x);
             }
         }
         let vi = vk::PipelineVertexInputStateCreateInfo::default();
@@ -249,9 +297,10 @@ impl Gpu {
             .dynamic_state(&dy)
             .layout(self.layout)
             .push_next(&mut ri);
+        info = info.flags(self.capture());
         if part.is_some() {
             // (Joined without link-time optimization only: nothing more is kept for it.)
-            info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR).push_next(&mut lib);
+            info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.capture()).push_next(&mut lib);
         }
         let make = |extra: *mut c_void, cached: bool| {
             let mut i = info;

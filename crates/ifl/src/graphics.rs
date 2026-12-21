@@ -423,6 +423,12 @@ for_game! {
     fn mark_after_programs(c: usize, _event: u32, at: usize, value: u32) { of(c).mark(at, 1, value as u64) }
     fn wait(c: usize, at: usize, mask: u32, how: u32, value: u32) { of(c).wait(at & !3, mask, how & 7, value) }
     fn seen(c: usize, end: u32, at: usize) { of(c).ops.push(gnm::record::Op::Seen { at, end: end != 0 }) }
+    /// What was drawn into these targets within these 256-byte blocks must be finished (size all ones: all memory).
+    fn caches(c: usize, base: u32, size: u32, targets: u32, _caches: u32, _more: u32, _stall: i32) {
+        let size = if size == u32::MAX { usize::MAX } else { (size as usize) << 8 };
+        of(c).ops.push(gnm::record::Op::Flush { at: (base as usize) << 8, size, targets })
+    }
+    fn caches_and_wait(c: usize, _caches: u32, _more: u32, _stall: i32) { of(c).ops.push(gnm::record::Op::Flush { at: 0, size: usize::MAX, targets: u32::MAX }) }
 
     fn copy(c: usize, to: usize, from: usize, size: u32) { of(c).copy(Place::Memory(to), Place::Memory(from), size) }
     fn fill_counters(c: usize, base: u32, first: u32, n: u32, value: u32) { of(c).fill(Place::Counters(base + first * 4), value, n * 4) }
@@ -566,6 +572,8 @@ ours! {
     wait: 0x709aa0, fn(usize, usize, u32, u32, u32), wait;
     wait_compute: 0x71f760, fn(usize, usize, u32, u32, u32), wait;
     seen: 0x709540, fn(usize, u32, usize), seen;
+    caches: 0x707c20, fn(usize, u32, u32, u32, u32, u32, i32), caches;
+    caches_and_wait: 0x709eb0, fn(usize, u32, u32, i32), caches_and_wait;
     copy: 0x104e0, fn(usize, usize, usize, u32), copy;
     copy_compute: 0x10c40, fn(usize, usize, usize, u32), copy;
     fill_counters: 0x10a50, fn(usize, u32, u32, u32, u32), fill_counters;
@@ -580,9 +588,7 @@ ours! {
     compute_context_gone: 0x4220, fn(), nothing;
     slots_before_draw: 0x13750, fn(), nothing;
     slots_before_run: 0x12b40, fn(), nothing;
-    caches: 0x707c20, fn(), nothing;
     caches_compute: 0x71f8d0, fn(), nothing;
-    caches_and_wait: 0x709eb0, fn(), nothing;
     event: 0x707bb0, fn(), nothing;
     until_shown: 0x70a3e0, fn(), nothing;
     frames_done: 0x71d710, fn(), nothing;

@@ -91,6 +91,8 @@ pub struct Card {
     time: fn() -> u64,
     /// Programs whose draws and runs are left out, by their names (for development).
     pub skip: Mutex<Vec<String>>,
+    /// For measuring (development): 1, draws keep all their commands but give no pixels; 2, nor any corners (`play.rs`).
+    pub bare: std::sync::atomic::AtomicU8,
     /// One frame's draws with a program are looked at one by one (for development).
     pub look: Mutex<Option<LookAt>>,
     look_points: Mutex<Vec<(u32, u32)>>,
@@ -280,6 +282,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         counts: Mutex::default(),
         time: l.time,
         skip: Mutex::default(),
+        bare: std::sync::atomic::AtomicU8::new(0),
         look: Mutex::default(),
         look_points: Mutex::default(),
         trail: AtomicBool::new(false),

@@ -1550,6 +1550,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         record_words: map.words,
         constants: map.constants.clone(),
         images: tr.shapes.list().into_iter().filter_map(|i| Some((map.slot_of[i.resource as usize]?, i))).collect(),
+        formats: std::mem::take(&mut tr.mem.formats),
         warnings: tr.warnings,
     };
     Ok((out, WaveWant { wanted, cross_lane_reads }))

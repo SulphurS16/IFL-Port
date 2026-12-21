@@ -98,6 +98,12 @@ pub struct Player {
     written: Vec<Stretch>,
     /// Draws of the pass wrote memory or images.
     wrote: bool,
+    /// The pass's targets the engine said must be finished (`Op::Flush`) after this pass drew into them: what reads them after has to
+    /// wait. Whether the depth target was read before the pass began.
+    flushed: Vec<*const Held>,
+    depth_seen_before: bool,
+    /// `Card::bare` as it was when the list began.
+    bare: u8,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
     changed: Vec<&'static Held>,
     /// Samples being counted.
@@ -148,7 +154,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, bare: k.bare.load(Relaxed), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -192,6 +198,8 @@ impl Player {
     }
 
     fn wait(&mut self, from: Access, to: Access) {
+        // (In the trail the card's time before the wait: so what came since the last one is timed as a whole.)
+        self.step_done(|_| format!("wait {from:?} {to:?}\n"));
         self.c.buffers(from, to);
         self.now += 1;
         self.read.clear();
@@ -275,6 +283,7 @@ impl Player {
                         self.wait(Access::Compute, Access::Compute);
                     }
                 }
+                Op::Flush { at, size, targets } => self.flush(at, size, targets),
                 Op::Copy { to, from, size } => self.copy(to, from, size),
                 Op::Fill { to, value, size } => self.fill(to, value, size),
                 Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
@@ -448,6 +457,22 @@ impl Player {
     fn seen(&self, h: &Held) -> bool {
         h.read[self.slot].load(Relaxed) == self.now
     }
+    /// The engine says what was drawn into these targets within these bytes must be finished for what reads it after: within a pass
+    /// that is noted for the pass's own targets the pass drew into (else what each step touches says what waits for what).
+    fn flush(&mut self, at: usize, size: usize, targets: u32) {
+        self.step_done(|_| format!("flush {at:#x} {size:#x} {targets:#x}\n"));
+        if self.phase != Phase::Pass {
+            return;
+        }
+        let end = at.saturating_add(size);
+        let covers = |h: &Held| targets == u32::MAX || h.from < end && at < h.to || h.stencil != 0 && h.stencil < end && at <= h.stencil;
+        let l: Vec<*const Held> = self.colors.iter().flatten().chain(&self.depth).map(|t| t.held).filter(|h| self.fresh(h) && covers(h)).map(|h| h as *const Held).collect();
+        for h in l {
+            if !self.flushed.contains(&h) {
+                self.flushed.push(h);
+            }
+        }
+    }
     fn begin(&mut self, colors: [Option<&'static Target>; 8], depth: Option<&'static Target>) {
         self.end_pass();
         if self.phase == Phase::Compute {
@@ -456,6 +481,8 @@ impl Player {
         if colors.iter().flatten().any(|t| self.fresh(t.held) || self.seen(t.held)) || depth.is_some_and(|t| self.fresh(t.held)) {
             self.wait(Access::All, Access::All);
         }
+        self.depth_seen_before = depth.is_some_and(|t| self.seen(t.held));
+        self.flushed.clear();
         let all = colors.iter().flatten().chain(&depth);
         self.area = all.fold((u32::MAX, u32::MAX, u32::MAX), |a, t| (a.0.min(t.width), a.1.min(t.height), a.2.min(t.layers)));
         if self.area.0 == u32::MAX {
@@ -477,7 +504,7 @@ impl Player {
         for op in &m.ops[from..] {
             let made = match op {
                 Op::Draw { made } if *made != NONE => *made,
-                Op::Mark { .. } | Op::Time { .. } | Op::Wait { .. } | Op::Seen { .. } | Op::Barrier => continue,
+                Op::Mark { .. } | Op::Time { .. } | Op::Wait { .. } | Op::Seen { .. } | Op::Barrier | Op::Flush { .. } => continue,
                 _ => break,
             };
             let d = &m.draws[made as usize];
@@ -517,8 +544,12 @@ impl Player {
         let images = |s: &Set| &m.images[s.images.0 as usize..s.images.1 as usize];
         let writes_depth = s.depth.is_some() && (s.raster.depth_write && s.raster.depth_test || s.raster.stencil && s.raster.stencil_write != 0 || s.clears != (None, None));
         let mut changes = self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
-        // What it looks at must be finished.
-        let clash = sets.iter().flatten().flat_map(|s| images(s)).any(|i| self.fresh(i.held) || i.writes && self.seen(i.held)) || writes_depth && s.depth.is_some_and(|t| self.seen(t.held));
+        // What it looks at must be finished; but what it reads of its own targets is what the console's card would read: what the
+        // pass drew so far may or may not be there, all before the engine's last word that it must be finished is (`flush`). (Were
+        // they drawn before the pass began, it begins after a wait.) In the same way it may write the depth target the pass read.
+        let own = |h: &Held| s.colors.iter().flatten().chain(&s.depth).any(|t| std::ptr::eq(t.held, h)) && !self.flushed.contains(&(h as *const Held));
+        let clash = sets.iter().flatten().flat_map(|s| images(s)).any(|i| if i.writes { self.fresh(i.held) || self.seen(i.held) } else { self.fresh(i.held) && !own(i.held) })
+            || writes_depth && s.depth.is_some_and(|t| self.seen(t.held)) && (changes || self.depth_seen_before);
         if clash {
             self.end_pass();
             if self.phase != Phase::Compute {
@@ -561,7 +592,8 @@ impl Player {
         }
         let (c, told) = (&mut self.c, &mut self.told);
         let a = d.pipeline as *const Planned as usize;
-        if told.pipeline != a {
+        let switched = told.pipeline != a;
+        if switched {
             told.pipeline = a;
             c.pipeline(pipeline);
         }
@@ -569,6 +601,7 @@ impl Player {
             c.raster(&s.raster, told.raster.as_ref());
             told.raster = Some(s.raster);
         }
+        let rect = if self.bare == 0 { rect } else { Rect { x: 0, y: 0, width: 0, height: 0 } };
         if told.view != Some((v, rect)) {
             c.viewports(&[v], &[rect]);
             told.view = Some((v, rect));
@@ -590,16 +623,17 @@ impl Player {
         }
         self.count(true);
         let k = self.k;
+        let instances = if self.bare == 2 { 0 } else { d.instances };
         match d.corners {
             // (Fours without indices take them from a list of ours.)
             Corners::Count(n) if s.quads => {
                 self.indices(k.quads, 0, true);
-                self.c.draw_indexed((n / 4).min(crate::QUADS) * 6, d.instances, 0, 0, 0);
+                self.c.draw_indexed((n / 4).min(crate::QUADS) * 6, instances, 0, 0, 0);
             }
-            Corners::Count(n) => self.c.draw(n, d.instances, 0, 0),
+            Corners::Count(n) => self.c.draw(n, instances, 0, 0),
             Corners::Indices { piece, at, count, wide } => {
                 self.indices(&piece.buffer, at, wide);
-                self.c.draw_indexed(count, d.instances, 0, 0, 0);
+                self.c.draw_indexed(count, instances, 0, 0, 0);
             }
             Corners::Indirect { indices: None, .. } if s.quads => {
                 let Some((_, at)) = self.ahead.iter().find(|a| a.0 == made).copied() else { return };
@@ -626,7 +660,7 @@ impl Player {
             };
             let t: Vec<String> = p.colors.iter().flatten().chain(&p.depth).map(|t| t.held.number.to_string()).collect();
             let notes = |i: u32| m.notes.get(i as usize).map_or("", |n| n);
-            format!("draw {what} x {} with {} to {}; view {:?} cut {:?}; {:?}; blend {}\n      {}\n    pixels:\n      {}", d.instances, d.pipeline.names(), t.join(" "), s.view.0, s.view.1, s.raster, d.pipeline.blending(), notes(d.vertex), notes(d.pixel)) + &numbers
+            format!("draw {what} x {} with {} to {}; view {:?} cut {:?}; {:?}; blend {}{}\n      {}\n    pixels:\n      {}", d.instances, d.pipeline.names(), t.join(" "), s.view.0, s.view.1, s.raster, d.pipeline.blending(), if switched { "; switched" } else { "" }, notes(d.vertex), notes(d.pixel)) + &numbers
         });
     }
     fn indices(&mut self, b: &Buffer, at: u64, wide: bool) {

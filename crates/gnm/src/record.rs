@@ -144,6 +144,10 @@ pub enum Op {
     Seen { at: usize, end: bool },
     /// Compute work: what comes after needs what came before (the engine says so where it does).
     Barrier,
+    /// Drawing: what was drawn into these targets (bit 6 on: colour targets 0 to 7, bit 14 the depth target) within these bytes of
+    /// memory must be finished, for what reads it after (the engine says so where it reads what it drew). `targets` all ones: all of
+    /// it, for everything.
+    Flush { at: usize, size: usize, targets: u32 },
 }
 
 pub struct Context {
