@@ -108,10 +108,14 @@ pub struct Player {
     /// wait. Whether the depth target was read before the pass began.
     flushed: Vec<*const Held>,
     depth_seen_before: bool,
-    /// Whether the pass under way has a label (for profilers).
+    /// Whether the pass under way has a label (for profilers), and a stretch of its draws with one pipeline (`GPU_LABELS=switches`):
+    /// the programs it has, and what kind they are.
     labelled: bool,
+    switch: Option<(usize, usize, String)>,
     /// `Card::bare` as it was when the list began.
     bare: u8,
+    /// `Card::skip` as it was when the list began (mostly none).
+    skip: Vec<String>,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
     changed: Vec<&'static Held>,
     /// Samples being counted.
@@ -162,7 +166,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, bare: k.bare.load(Relaxed), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -218,6 +222,9 @@ impl Player {
         if self.phase == Phase::Pass {
             self.count(false);
             if std::mem::take(&mut self.labelled) {
+                if self.switch.take().is_some() {
+                    self.c.label_end();
+                }
                 self.c.label_end();
             }
             self.c.end();
@@ -317,10 +324,12 @@ impl Player {
         }
         self.begin(s.colors, s.depth);
     }
-    /// Whether something is left out (for development).
-    fn skips(&self, names: &str) -> bool {
-        let l = self.k.skip.lock();
-        !l.is_empty() && l.iter().any(|s| names.contains(s.as_str()))
+    /// Whether a draw is left out (for development).
+    fn skips(&self, p: &crate::programs::Planned) -> bool {
+        !self.skip.is_empty() && {
+            let names = p.names();
+            self.skip.iter().any(|s| names.contains(s.as_str()))
+        }
     }
 
     // --- Memory -----------------------------------------------------------------------------------------------------------------
@@ -605,7 +614,7 @@ impl Player {
         if s.clears != (None, None) {
             return self.c.clear_targets(&[], s.clears.0, s.clears.1, rect, self.area.2);
         }
-        if self.skips(&d.pipeline.names()) {
+        if self.skips(&d.pipeline) {
             return;
         }
         let Some(pipeline) = d.pipeline.get(self.k.programs) else {
@@ -623,7 +632,11 @@ impl Player {
         if switched {
             told.pipeline = a;
             c.pipeline(pipeline);
+            if self.labelled && switch_labels() {
+                self.label_switch(d.pipeline);
+            }
         }
+        let (c, told) = (&mut self.c, &mut self.told);
         if told.raster != Some(s.raster) {
             c.raster(&s.raster, told.raster.as_ref());
             told.raster = Some(s.raster);
@@ -690,6 +703,29 @@ impl Player {
             format!("draw {what} x {} with {} to {}; view {:?} cut {:?}; {:?}; blend {}{}\n      {}\n    pixels:\n      {}", d.instances, d.pipeline.names(), t.join(" "), s.view.0, s.view.1, s.raster, d.pipeline.blending(), if switched { "; switched" } else { "" }, notes(d.vertex), notes(d.pixel)) + &numbers
         });
     }
+    /// For profilers: a label for each stretch of a pass's draws with one pipeline, saying which of its programs changed and what kind
+    /// the programs before and now are (`k` its pixel program discards, `z` writes depth, `m` writes memory, `e` has its tests early,
+    /// `n` there is none).
+    fn label_switch(&mut self, p: &crate::programs::Planned) {
+        let (v, x) = p.programs();
+        let kind = |x: Option<&'static crate::programs::Program>| -> String {
+            let Some(s) = x.and_then(|x| self.k.programs.translated(x)) else { return "n".into() };
+            let ops = spirv_ops(&s.spirv);
+            let kills = ops.iter().any(|(op, _)| matches!(op, 252 | 4416 | 5380));
+            let early = ops.iter().any(|(op, w)| *op == 16 && w.get(2) == Some(&9));
+            [(kills, 'k'), (s.writes_depth, 'z'), (s.writes_memory, 'm'), (early, 'e')].iter().filter(|f| f.0).map(|f| f.1).collect::<String>() + "."
+        };
+        let now = (v as *const _ as usize, x.map_or(0, |x| x as *const _ as usize), kind(x));
+        let name = match &self.switch {
+            Some((a, b, was)) => format!("pipe {}{} {was}>{} : {} {}", if *a != now.0 { 'V' } else { '-' }, if *b != now.1 { 'P' } else { '-' }, now.2, v.name, x.map_or("-", |x| &x.name)),
+            None => format!("pipe first {} : {} {}", now.2, v.name, x.map_or("-", |x| &x.name)),
+        };
+        if self.switch.is_some() {
+            self.c.label_end();
+        }
+        self.c.label(&name);
+        self.switch = Some(now);
+    }
     fn indices(&mut self, b: &Buffer, at: u64, wide: bool) {
         let x = (b as *const Buffer as usize, at, wide);
         if self.told.index != Some(x) {
@@ -697,4 +733,24 @@ impl Player {
             self.c.index_buffer(b, at, wide);
         }
     }
+}
+
+/// Whether each stretch of draws with one pipeline gets a label of its own (for profilers: GPU_LABELS=switches).
+fn switch_labels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GPU_LABELS").is_ok_and(|v| v == "switches"))
+}
+/// A SPIR-V module's instructions: each one's number and words.
+fn spirv_ops(words: &[u32]) -> Vec<(u32, &[u32])> {
+    let mut l = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            break;
+        }
+        l.push((words[i] & 0xFFFF, &words[i..i + n]));
+        i += n;
+    }
+    l
 }

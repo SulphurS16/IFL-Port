@@ -54,6 +54,11 @@ pub struct Planned {
     better: OnceLock<Option<Pipeline>>,
 }
 impl Planned {
+    /// Its programs (the pixel program's, where there is one).
+    pub fn programs(&self) -> (&'static Program, Option<&'static Program>) {
+        // SAFETY: programs are never freed; the key was made from references to them.
+        unsafe { (&*(self.key.vertex as *const Program), (self.key.pixel as *const Program).as_ref()) }
+    }
     pub fn blending(&self) -> String {
         format!("{:x?} mask {:x}", self.key.blend.iter().take_while(|b| **b != 0).collect::<Vec<_>>(), self.key.mask)
     }

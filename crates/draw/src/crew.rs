@@ -44,17 +44,21 @@ impl Work {
 }
 
 impl Crew {
-    pub fn new(threads: usize) -> Crew {
+    /// `threads` that wait for work, named `name` and a number from 1 (the caller is the crew's first). They come before the
+    /// threads of normal rank, as all do that others wait for.
+    pub fn new(name: &str, threads: usize) -> Crew {
         let shared = Arc::new(Shared::default());
-        for i in 0..threads {
+        for i in 1..=threads {
             let s = shared.clone();
+            let name = format!("{name} {i}");
             std::thread::Builder::new()
-                .name(format!("crew {i}"))
+                .name(name.clone())
                 // (Programs are translated here when a frame needs one first: that takes a deep stack.)
                 .stack_size(16 << 20)
                 .spawn(move || {
+                    sys::thread::set_rank(sys::thread::Rank::First);
                     if let Some(f) = STARTED.get() {
-                        f(&format!("crew {i}"));
+                        f(&name);
                     }
                     let mut seen = 0;
                     loop {
@@ -81,7 +85,7 @@ impl Crew {
         Crew { shared, threads }
     }
 
-    /// Does pieces 0 to `count` - 1, here and on the other threads; back when all are done.
+    /// Does pieces 0 to `count` - 1, here and on the other threads; back when all are done. (One caller at a time.)
     pub fn run(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
         if count <= 1 || self.threads == 0 {
             (0..count).for_each(f);
@@ -115,7 +119,7 @@ mod tests {
     use super::*;
     #[test]
     fn every_piece_once() {
-        let c = Crew::new(4);
+        let c = Crew::new("test", 4);
         for n in [0usize, 1, 2, 7, 1000] {
             let l: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
             c.run(n, &|i| {

@@ -54,6 +54,8 @@ pub struct Card {
     /// Whether what draws only read of memory the card reads across the bus goes along with them, when it is little (`list::carry`;
     /// for comparing: `carry` in a list of steps, IFL_NO_CARRY=1).
     pub carry_on: AtomicBool,
+    /// Every frame made on one thread (for comparisons: IFL_ONE_MAKER=1, `makers` in a list of steps).
+    pub one_maker: AtomicBool,
     /// More of the frames' memory, when that runs out (`Layout::frames`).
     more_frames: fn(usize) -> Option<usize>,
     /// Zeros, for what isn't there.
@@ -69,6 +71,8 @@ pub struct Card {
     strange: Mutex<HashSet<(usize, String)>>,
     jobs: Mutex<VecDeque<Job>>,
     more: Condvar,
+    /// The threads that make big frames with the card's thread, waiting between frames.
+    crew: crew::Crew,
     /// Lists apart from the frames (the engine's compute queue), on the device's second queue where it has one: they don't wait
     /// behind the frames, as on the console. How many were handed over.
     apart_jobs: Mutex<VecDeque<Job>>,
@@ -229,11 +233,6 @@ pub struct Layout {
     pub programs: PathBuf,
 }
 
-/// For comparisons: every frame made on one thread (IFL_ONE_MAKER=1).
-fn one_maker() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("IFL_ONE_MAKER").is_ok())
-}
 /// Frames with at least so many ops are made on several threads.
 const BIG: usize = 2000;
 /// How many threads make a frame: one for each four of the processor's threads, four at most (the game's own threads need the
@@ -294,6 +293,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         records_next: std::sync::atomic::AtomicUsize::new(0),
         records_on: AtomicBool::new(true),
         carry_on: AtomicBool::new(std::env::var_os("IFL_NO_CARRY").is_none()),
+        one_maker: AtomicBool::new(std::env::var_os("IFL_ONE_MAKER").is_some()),
         more_frames: l.frames,
         zeros,
         counters,
@@ -305,6 +305,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         strange: Mutex::default(),
         jobs: Mutex::default(),
         more: Condvar::new(),
+        crew: crew::Crew::new("card's helper", makers() - 1),
         apart_jobs: Mutex::default(),
         apart_more: Condvar::new(),
         apart_handed: AtomicU64::new(0),
@@ -341,8 +342,15 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     k.space.add(both);
     k.space.add(records);
     let start = |name: &str, f: fn(&'static Card)| std::thread::Builder::new().name(name.into()).stack_size(16 << 20).spawn(move || f(k)).map(|_| ()).map_err(|e| e.to_string());
-    start("card", Card::player)?;
-    start("card's marks", |k| k.watcher(gpu::Lane::Main))?;
+    // (The game waits for the frames made here and for their marks: these come first, as the game's own threads do.)
+    start("card", |k| {
+        sys::thread::set_rank(sys::thread::Rank::First);
+        k.player()
+    })?;
+    start("card's marks", |k| {
+        sys::thread::set_rank(sys::thread::Rank::First);
+        k.watcher(gpu::Lane::Main)
+    })?;
     gpu::say(0, &format!("big frames made on {} threads", makers()));
     if g.has_apart() {
         // (The game's main thread waits for this work within its frame: these two come first.)
@@ -503,7 +511,7 @@ impl Card {
             // Big frames are made on several threads, each a stretch of the lists into a recording of its own, all submitted as one.
             // (Each begins with a full wait, so it follows all before it; frames whose steps' times are noted are made on one.)
             let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
-            let several = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && ops >= BIG && makers() > 1 && !one_maker() && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
+            let several = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && ops >= BIG && makers() > 1 && !self.one_maker.load(std::sync::atomic::Ordering::Relaxed) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
             let times = j.frame.as_ref().and_then(|_| self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time)));
             let made = if several { self.make_several(&mut j, &mut nows, times) } else { None };
             let (commands, marks, counts, trail, pictures, asked) = match made {
@@ -733,41 +741,34 @@ impl Card {
         }
         parts.push(from..j.lists.len());
         let slots = [0, 2, 3, 4, 5];
-        let mut taken = j.taken.take();
-        let lists = &j.lists;
-        let id = j.id;
-        let made: Vec<Result<play::Played, String>> = std::thread::scope(|s| {
-            let handles: Vec<_> = parts
-                .iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    let (slot, now, w) = (slots[i], nows[slots[i]], if i == 0 { taken.take() } else { None });
-                    let r = r.clone();
-                    let last = i + 1 == parts.len();
-                    std::thread::Builder::new()
-                        .name(format!("card {i}"))
-                        .spawn_scoped(s, move || {
-                            let mut p = Player::new(self, now, gpu::Lane::Main, id, slot)?;
-                            let c = p.commands();
-                            if let Some((a, _)) = times.filter(|_| i == 0) {
-                                c.note_time(a);
-                            }
-                            if let Some((w, _)) = w {
-                                self.work.record(c, w);
-                            }
-                            for l in &lists[r] {
-                                p.play(l);
-                            }
-                            if let Some((_, b)) = times.filter(|_| last) {
-                                p.commands().note_time(b);
-                            }
-                            Ok(p.finish())
-                        })
-                        .expect("a thread to make commands")
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("a thread making commands failed".into()))).collect()
+        let taken = Mutex::new(j.taken.take());
+        let (lists, id, then) = (&j.lists, j.id, *nows);
+        // (On the threads that wait for it, the card's own included: each stretch is taken by whoever is free.)
+        let made: Vec<Mutex<Option<Result<play::Played, String>>>> = parts.iter().map(|_| Mutex::new(None)).collect();
+        self.crew.run(parts.len(), &|i| {
+            let make = || -> Result<play::Played, String> {
+                let mut p = Player::new(self, then[slots[i]], gpu::Lane::Main, id, slots[i])?;
+                let c = p.commands();
+                if let Some((a, _)) = times.filter(|_| i == 0) {
+                    c.note_time(a);
+                }
+                if i == 0
+                    && let Some((w, _)) = taken.lock().take()
+                {
+                    self.work.record(c, w);
+                }
+                for l in &lists[parts[i].clone()] {
+                    p.play(l);
+                }
+                if let Some((_, b)) = times.filter(|_| i + 1 == parts.len()) {
+                    p.commands().note_time(b);
+                }
+                Ok(p.finish())
+            };
+            let m = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("a thread making commands failed".into()));
+            *made[i].lock() = Some(m);
         });
+        let made = made.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err("a stretch of a frame wasn't made".into())));
         let mut out = (Vec::new(), Vec::new(), Counts::default(), Vec::new(), Vec::new(), Vec::new());
         for (i, m) in made.into_iter().enumerate() {
             match m {
