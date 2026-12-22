@@ -15,7 +15,7 @@
 
 use crate::say;
 use host::ours;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -221,23 +221,56 @@ struct Unit {
 }
 
 /// Everything that goes on in one direction by about the same amount, frame after frame.
+/// A fingerprint of each page (4 KB) of the memory looked through, as it is now.
+fn prints() -> HashMap<u64, u64> {
+    let l = spans();
+    spread(l.len(), |i| {
+        let Some(w) = words(l[i].0, l[i].1) else { return vec![] };
+        w.chunks(512).enumerate().map(|(k, page)| (l[i].0 + k as u64 * 4096, page.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x).wrapping_mul(0x100_0000_01b3).rotate_left(29)))).collect()
+    })
+    .into_iter()
+    .collect()
+}
+
+/// Everything that goes on in one direction by about the same amount, frame after frame. (Only pages that changed over three frames
+/// are copied to compare: what goes on steadily changes every frame, and a copy of all would take gigabytes beside other ports.)
 fn going_on() -> Result<Vec<Unit>, String> {
     enum Stage {
-        Copy,
+        Prints(Option<HashMap<u64, u64>>, BTreeSet<u64>, u32),
+        Copy(Vec<u64>),
         Compare(Vec<(u64, Vec<u64>)>),
         Narrow(Vec<Unit>, u32),
     }
     let found = Arc::new(Mutex::new(Vec::new()));
     let out = found.clone();
-    let mut stage = Stage::Copy;
+    let mut stage = Stage::Prints(None, BTreeSet::new(), 0);
     at_frames(Box::new(move || {
         let t = std::time::Instant::now();
         match &mut stage {
-            Stage::Copy => {
-                let l = spans();
-                let bytes: usize = l.iter().map(|s| s.1).sum();
+            Stage::Prints(last, changed, n) => {
+                let now = prints();
+                if let Some(last) = last {
+                    changed.extend(now.iter().filter(|(p, h)| last.get(p).is_some_and(|x| x != *h)).map(|(p, _)| *p));
+                }
+                *n += 1;
+                if *n == 4 {
+                    say!("steps: {} MB in pages, {} MB of them changed over three frames ({:.0} ms the last look)", now.len() >> 8, changed.len() >> 8, t.elapsed().as_secs_f64() * 1e3);
+                    stage = Stage::Copy(std::mem::take(changed).into_iter().collect());
+                } else {
+                    *last = Some(now);
+                }
+            }
+            Stage::Copy(pages) => {
+                // (Pages side by side go together, up to 4 MB.)
+                let mut l: Vec<(u64, usize)> = Vec::new();
+                for &p in pages.iter() {
+                    match l.last_mut() {
+                        Some((a, n)) if *a + *n as u64 == p && *n < 4 << 20 => *n += 4096,
+                        _ => l.push((p, 4096)),
+                    }
+                }
                 let c = spread(l.len(), |i| words(l[i].0, l[i].1).map(|w| (l[i].0, w)).into_iter().collect());
-                say!("steps: {} MB looked through in {:.0} ms", bytes >> 20, t.elapsed().as_secs_f64() * 1e3);
+                say!("steps: {} MB copied in {:.0} ms", l.iter().map(|x| x.1).sum::<usize>() >> 20, t.elapsed().as_secs_f64() * 1e3);
                 stage = Stage::Compare(c);
             }
             Stage::Compare(c) => {
@@ -465,6 +498,43 @@ pub fn find(how: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Who writes four bytes at `at`, for so many frames: each place in the code once, into the log, with those it was called from. (The
+/// processor itself watches the place, in the threads there are; for test runs only.)
+pub fn writes(at: u64, frames: u32) -> Result<(), String> {
+    static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    fn told(code: u64, word: usize, way: &[u64]) {
+        let mut s = SEEN.lock().unwrap();
+        if s.len() < 24 && !s.contains(&code) {
+            s.push(code);
+            say!("  {} is written by {}, called from {}", place(word as u64), crate::report::place(code), way.iter().take(8).map(|a| crate::report::place(*a)).collect::<Vec<_>>().join(" "));
+        }
+    }
+    SEEN.lock().unwrap().clear();
+    sys::fault::each_write(at as usize, told);
+    let r = frames_pass(frames);
+    sys::fault::each_write(0, told);
+    say!("writes: {} places in the code wrote {} in {frames} frames", SEEN.lock().unwrap().len(), place(at));
+    r
+}
+
+/// The float at `at` at the end of each of so many frames: how far it went a frame and a second of the game's (at the rate pretended),
+/// and in how many frames it changed, into the log.
+pub fn track(at: u64, frames: u32) -> Result<(), String> {
+    let values = follow(&[at & !7], frames as usize)?;
+    let f: Vec<f32> = values.iter().map(|w| f32::from_bits((w >> (8 * (at & 4))) as u32)).collect();
+    let (first, last) = (f[0], f[f.len() - 1]);
+    let changed = f.windows(2).filter(|w| w[0].to_bits() != w[1].to_bits()).count();
+    let a_frame = (last as f64 - first as f64) / frames.max(1) as f64;
+    let rate = pretended().map_or(String::new(), |r| format!(", {} a second of the game's", shown_step(a_frame * r)));
+    say!("track: {}: {first} to {last} in {frames} frames: {} a frame{rate}; changed in {changed} frames", place(at), shown_step(a_frame));
+    Ok(())
+}
+
+/// A step a frame for the answer: small ones as powers of ten.
+fn shown_step(x: f64) -> String {
+    if x != 0.0 && x.abs() < 1e-3 { format!("{x:+.3e}") } else { format!("{x:+.6}") }
+}
+
 /// The search at two pretended rates; the answer goes to `<own folder>/<name>.txt`.
 pub fn search(name: &str, low: u32, high: u32) -> Result<(), String> {
     use std::fmt::Write;
@@ -535,7 +605,7 @@ pub fn search(name: &str, low: u32, high: u32) -> Result<(), String> {
         }
         let some = if matches!(p, Pace::Frame | Pace::FrameInSteps | Pace::Still) { usize::MAX } else { 6 };
         let places: Vec<String> = l.iter().take(some).map(|f| place(f.at)).collect();
-        let _ = writeln!(s, "{} {:+.6} {:+.6} x{} value {:.5} at {}", KINDS[*kind], l[0].low, l[0].high, l.len(), l[0].value, places.join(" "));
+        let _ = writeln!(s, "{} {} {} x{} value {} at {}", KINDS[*kind], shown_step(l[0].low), shown_step(l[0].high), l.len(), shown_step(l[0].value).trim_start_matches('+'), places.join(" "));
     }
     let file = crate::places::own().join(format!("{name}.txt"));
     std::fs::write(&file, s).map_err(|e| e.to_string())?;

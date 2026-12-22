@@ -20,6 +20,8 @@
 //!   frames <n>                     limit <frames a second> (0: none)      follow <n> (the hero's place into the log every n frames; 0: not)
 //!   steps <name> [<low> <high>]    (what goes on by the frame instead of by time, at two pretended rates: <own folder>/<name>.txt)
 //!   find start|fell|rose|same|changed|near [%<within>] <number>...   (a number found by how it changes: into the log)
+//!   writes <place> [<frames>]      (who writes four bytes there: into the log; a place in the program as +<offset>, else in hex)
+//!   track <place> <frames>         (how far the float there goes a frame and a second of the game's: into the log)
 
 use crate::pads::NOW;
 use crate::{display, files, say};
@@ -75,6 +77,8 @@ enum Step {
     Follow(u32),
     Steps(String, u32, u32),
     Find(String),
+    Writes(u64, u32),
+    Track(u64, u32),
     More,
     End,
 }
@@ -133,6 +137,15 @@ fn step(line: &str) -> Result<Step, String> {
         "follow" => Step::Follow(number(1, None)? as u32),
         "steps" => Step::Steps(w.get(1).unwrap_or(&"steps").to_string(), number(2, Some(30.0))? as u32, number(3, Some(120.0))? as u32),
         "find" => Step::Find(rest()),
+        "writes" | "track" => {
+            let t = word(1)?;
+            let at = match t.strip_prefix('+') {
+                Some(o) => u64::from_str_radix(o, 16).map(|o| host::base() as u64 + o),
+                None => u64::from_str_radix(t.trim_start_matches("0x"), 16),
+            };
+            let at = at.map_err(|_| format!("{t} isn't a place"))?;
+            if w[0] == "writes" { Step::Writes(at, number(2, Some(60.0))? as u32) } else { Step::Track(at, number(2, Some(120.0))? as u32) }
+        }
         "more" => Step::More,
         "end" => Step::End,
         other => return Err(format!("{other} isn't a step")),
@@ -177,8 +190,12 @@ fn read(file: &Path, from: usize) -> Result<(usize, Vec<(String, Step)>), String
     let steps = lines.map(|(i, l)| Ok((l.to_string(), step(l).map_err(|e| format!("line {}: {e}", i + 1))?))).collect::<Result<_, String>>()?;
     Ok((all.len(), steps))
 }
-/// Waits until the game's frames reach `until`.
+/// Waits until the game's frames reach `until`. (Not while the game is held: no frame would come.)
 fn frames_until(until: u64) {
+    if display::STILL.load(std::sync::atomic::Ordering::Relaxed) {
+        say!("  the game is held (`stop`): no frames come until `go`");
+        return;
+    }
     while display::frames() < until {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -250,6 +267,16 @@ fn play(line: &str, s: Step) {
         Step::Find(how) => {
             if let Err(e) = crate::steps::find(&how) {
                 say!("find: {e}");
+            }
+        }
+        Step::Writes(at, frames) => {
+            if let Err(e) = crate::steps::writes(at, frames) {
+                say!("writes: {e}");
+            }
+        }
+        Step::Track(at, frames) => {
+            if let Err(e) = crate::steps::track(at, frames) {
+                say!("track: {e}");
             }
         }
         Step::More => {}
