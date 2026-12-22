@@ -162,7 +162,13 @@ pub struct Programs {
     /// Pipelines made for draws' formats; whether draws take them (for comparisons: `formats off` in a list of steps).
     pub better_made: AtomicUsize,
     pub formats_on: std::sync::atomic::AtomicBool,
+    /// Where the programs' formats seen in play are noted, and those noted: made with the others where programs are made ahead in
+    /// processes of their own (`FORMATS`), they are kept for the next start.
+    formats_seen: Mutex<(Option<std::path::PathBuf>, std::collections::HashSet<String>)>,
 }
+
+/// Beside the kept programs: a line for each program and part made for draws' formats, `<name> <front|lines|pixel> <words>`.
+pub const FORMATS: &str = "formats.txt";
 
 const PIXEL_PART: u8 = 0;
 const FRONT_PART: u8 = 1;
@@ -196,6 +202,8 @@ impl Programs {
             group_memory: c.group_memory,
         };
         // (`GPU_COLD`: as if there were nothing.)
+        let seen = folder.filter(|_| std::env::var_os("GPU_COLD").is_none()).map(|f| f.join(FORMATS));
+        let noted = seen.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
         match folder.filter(|_| std::env::var_os("GPU_COLD").is_none()).map(|f| Store::open(g, f)) {
             Some(Ok(Some(s))) => {
                 gpu::say(0, &format!("{} programs are kept from earlier runs", s.programs()));
@@ -227,6 +235,7 @@ impl Programs {
             made: AtomicUsize::new(0),
             better_made: AtomicUsize::new(0),
             formats_on: std::sync::atomic::AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
+            formats_seen: Mutex::new((seen, noted)),
         }));
         // (Some are only there for what is waited for; the others work ahead, behind everybody else's back. Translating goes deep.)
         for i in 0..helpers + helpers.div_ceil(3) {
@@ -510,6 +519,29 @@ impl Programs {
     fn format_values(&self, n: u32) -> Arc<[u32]> {
         self.formats.read().0.get(n as usize).cloned().unwrap_or_else(|| Arc::from([]))
     }
+    /// Notes lines of formats seen (`FORMATS`), each once.
+    fn note_formats<'a>(&self, lines: impl Iterator<Item = &'a String>) {
+        let mut s = self.formats_seen.lock();
+        let new: Vec<&String> = lines.filter(|l| !l.ends_with(' ') && !s.1.contains(*l)).collect();
+        if new.is_empty() {
+            return;
+        }
+        if let Some(f) = s.0.clone() {
+            use std::io::Write;
+            let text: String = new.iter().map(|l| format!("{l}\n")).collect();
+            let _ = std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut x| x.write_all(text.as_bytes()));
+        }
+        s.1.extend(new.into_iter().cloned());
+    }
+    /// Has a program's part of pipelines made for these format words (`front`, `lines` or `pixel`, as `FORMATS` has them).
+    pub fn ready_with(&self, p: &'static Program, part: &str, words: &[u32]) -> bool {
+        let kind = match part {
+            "pixel" => PIXEL_PART,
+            "lines" => LINES_PART,
+            _ => FRONT_PART,
+        };
+        self.g.caps.parts && self.module(p).is_some_and(|m| self.part(m, kind, self.formats_of(words)).is_some())
+    }
     /// A program the game will use soon.
     pub fn soon(&self, p: &'static Program) {
         if p.module.get().is_none() {
@@ -632,6 +664,14 @@ impl Programs {
             (d.vertex_constants, d.pixel_constants) = (&vc, &pc);
             self.g.graphics(&d)
         };
+        if better && r.is_ok() {
+            let words = |w: &[u32]| w.iter().map(|w| format!("{w:x}")).collect::<Vec<_>>().join(" ");
+            let mut l = vec![format!("{} {} {}", v.name, if k.lines { "lines" } else { "front" }, words(&vc))];
+            if let (Some(p), true) = (p, formats[1] != 0) {
+                l.push(format!("{} pixel {}", p.name, words(&pc)));
+            }
+            self.note_formats(l.iter().filter(|_| !vc.is_empty() || formats[1] != 0));
+        }
         r.map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
     }
 }
