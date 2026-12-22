@@ -106,7 +106,10 @@ impl Archive {
             let start = b as u64 * self.block as u64;
             let (skip, put) = ((from.max(start) - start) as usize, (start.max(from) - from) as usize);
             let take = (full - skip).min(want - put);
-            if *n == full && !(data[0] == 0x78 && matches!(data[1], 0x01 | 0x5E | 0x9C | 0xDA)) {
+            // (A block is packed only where that makes it smaller: one as long as it is lies there as it is, whatever its first bytes
+            // look like. Two of `music_a`'s begin as packed data would, 0x78 and one of the usual second bytes, by chance: read as
+            // packed, the game stopped on 2026-12-22 a quarter of an hour into a tour.)
+            if *n == full {
                 to[put..put + take].copy_from_slice(&data[skip..skip + take]);
             } else if skip == 0 && take == full {
                 unpack(data, &mut to[put..put + take])?;
@@ -135,7 +138,9 @@ mod tests {
     fn files_come_out_as_they_went_in() {
         const BLOCK: usize = 0x1_0000;
         let mut seed = 1u32;
-        let noise: Vec<u8> = (0..200_000).map(|_| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) as u8 }).collect();
+        let mut noise: Vec<u8> = (0..200_000).map(|_| { seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345); (seed >> 16) as u8 }).collect();
+        // (A block that can't be packed but begins as packed data does.)
+        noise[BLOCK..BLOCK + 2].copy_from_slice(&[0x78, 0xDA]);
         let even: Vec<u8> = (0..150_000u32).map(|i| (i / 300) as u8).collect();
         let files = [b"Voice/A.wem\nmusic/b.bin".to_vec(), noise.clone(), even.clone()];
         let (mut entries, mut sizes, mut data) = (Vec::new(), Vec::new(), Vec::<u8>::new());
