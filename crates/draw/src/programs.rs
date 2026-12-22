@@ -22,6 +22,8 @@ pub struct Program {
     images: Images,
     shader: OnceLock<Option<Shader>>,
     module: OnceLock<Option<Module>>,
+    /// A vertex program translated for the card's vertex input (`Variant::vertex_input`), where it has inputs.
+    input: OnceLock<Option<Module>>,
     compute: OnceLock<Option<Pipeline>>,
     /// The same program for other kinds of images.
     others: RwLock<Vec<&'static Program>>,
@@ -50,8 +52,13 @@ pub struct Planned {
     key: Key,
     made: OnceLock<Option<Pipeline>>,
     /// The same with the programs made for the draw's formats, once a helper has made it: in the meantime `made` reads them by the
-    /// words in the record while running, which is the same, only slower.
-    better: OnceLock<Option<Pipeline>>,
+    /// words in the record while running, which is the same, only slower. With it whether the card's vertex input gives its vertex
+    /// program the vertex buffers' elements (`Commands::vertex_input`).
+    better: OnceLock<Option<(Pipeline, bool)>>,
+    /// For comparing (`inputs off` in a list of steps): the pipeline for the draw's formats whose vertex program reads its vertices
+    /// itself, made when first asked for.
+    fetching: OnceLock<Option<Pipeline>>,
+    fetching_asked: std::sync::atomic::AtomicBool,
 }
 impl Planned {
     /// Its programs (the pixel program's, where there is one).
@@ -69,15 +76,41 @@ impl Planned {
         format!("{} {}", v.name, p.map_or("-", |p| &p.name))
     }
     /// The pipeline, made now if nobody has begun it; None: it can't be made.
-    pub fn get(&self, p: &Programs) -> Option<&Pipeline> {
-        if let Some(Some(x)) = self.better.get().filter(|_| p.formats_on.load(Relaxed)) {
-            return Some(x);
+    pub fn get(&'static self, p: &Programs) -> Option<&'static Pipeline> {
+        self.get_input(p).map(|x| x.0)
+    }
+    /// The same, and whether its vertex program reads the card's vertex input.
+    pub fn get_input(&'static self, p: &Programs) -> Option<(&'static Pipeline, bool)> {
+        if let Some(Some((x, input))) = self.better.get().filter(|_| p.formats_on.load(Relaxed)) {
+            if !*input || p.inputs_on.load(Relaxed) {
+                return Some((x, *input));
+            }
+            // (For comparing: the same program for the formats, fetching for itself.)
+            return self.fetching(p).map(|x| (x, false));
         }
+        self.plain(p).map(|x| (x, false))
+    }
+    /// The pipeline for the draw's formats whose vertex program reads its vertices itself, once a helper has made it (asked for
+    /// when first wanted); until then the plain one.
+    pub fn fetching(&'static self, p: &Programs) -> Option<&'static Pipeline> {
+        match self.fetching.get() {
+            Some(Some(x)) => return Some(x),
+            Some(None) => {}
+            None => {
+                if !self.fetching_asked.swap(true, Relaxed) {
+                    p.ask(Task::Fetching(self), false);
+                }
+            }
+        }
+        self.plain(p)
+    }
+    /// The pipeline whose vertex program reads its vertices itself.
+    pub fn plain(&self, p: &Programs) -> Option<&Pipeline> {
         if let Some(x) = self.made.get() {
             return x.as_ref();
         }
         let t = std::time::Instant::now();
-        let r = self.made.get_or_init(|| p.make(&self.key, false).map_err(|e| gpu::say(2, &e)).ok()).as_ref();
+        let r = self.made.get_or_init(|| p.make(&self.key, false).map(|x| x.0).map_err(|e| gpu::say(2, &e)).ok()).as_ref();
         p.waited.0.fetch_add(1, Relaxed);
         p.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         r
@@ -130,6 +163,8 @@ enum Task {
     Planned(&'static Planned),
     /// The pipeline for the draw's formats.
     Better(&'static Planned),
+    /// The same, its vertex program reading its vertices itself (for comparing).
+    Fetching(&'static Planned),
     Program(&'static Program),
 }
 
@@ -155,7 +190,7 @@ pub struct Programs {
     parts: RwLock<HashMap<(usize, u8, u32), Arc<Part>>>,
     /// The format words of draws, each list once: by its number (0: the empty one), and the numbers.
     formats: RwLock<(Vec<Arc<[u32]>>, HashMap<Arc<[u32]>, u32>)>,
-    inputs: Mutex<HashMap<Topology, Arc<Part>>>,
+    inputs: Mutex<HashMap<(Topology, bool), Arc<Part>>>,
     outputs: Mutex<HashMap<([Format; 9], [Blend; 8]), Arc<Part>>>,
     /// The part for draws without a pixel program.
     no_pixel: OnceLock<Option<Arc<Part>>>,
@@ -167,6 +202,9 @@ pub struct Programs {
     /// Pipelines made for draws' formats; whether draws take them (for comparisons: `formats off` in a list of steps).
     pub better_made: AtomicUsize,
     pub formats_on: std::sync::atomic::AtomicBool,
+    /// Whether draws take the pipelines for their formats whose vertex program reads the card's vertex input, where there are (for
+    /// comparisons: `inputs off` in a list of steps, IFL_NO_INPUTS=1; the card's vertex input itself: GPU_WITHOUT=vertex_input).
+    pub inputs_on: std::sync::atomic::AtomicBool,
     /// Where the programs' formats seen in play are noted, and those noted: made with the others where programs are made ahead in
     /// processes of their own (`FORMATS`), they are kept for the next start.
     formats_seen: Mutex<(Option<std::path::PathBuf>, std::collections::HashSet<String>)>,
@@ -240,6 +278,7 @@ impl Programs {
             made: AtomicUsize::new(0),
             better_made: AtomicUsize::new(0),
             formats_on: std::sync::atomic::AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
+            inputs_on: std::sync::atomic::AtomicBool::new(std::env::var_os("IFL_NO_INPUTS").is_none()),
             formats_seen: Mutex::new((seen, noted)),
         }));
         // (Some are only there for what is waited for; the others work ahead, behind everybody else's back. Translating goes deep.)
@@ -270,7 +309,10 @@ impl Programs {
             let going = self.going.read();
             match t {
                 Task::Planned(s) => {
-                    s.made.get_or_init(|| self.make(&s.key, false).map_err(|e| gpu::say(2, &e)).ok());
+                    s.made.get_or_init(|| self.make(&s.key, false).map(|x| x.0).map_err(|e| gpu::say(2, &e)).ok());
+                }
+                Task::Fetching(s) => {
+                    s.fetching.get_or_init(|| self.make_as(&s.key, true, false).map(|x| x.0).map_err(|e| gpu::say(2, &e)).ok());
                 }
                 Task::Better(s) => {
                     if s.better.get_or_init(|| self.make(&s.key, true).map_err(|e| gpu::say(2, &e)).ok()).is_some() {
@@ -368,7 +410,7 @@ impl Programs {
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, shader: OnceLock::new(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default() }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, shader: OnceLock::new(), module: OnceLock::new(), input: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default() }));
         l.insert(h, p);
         p
     }
@@ -464,6 +506,25 @@ impl Programs {
     fn module<'a>(&self, p: &'a Program) -> Option<&'a Module> {
         p.module.get_or_init(|| self.g.module(&self.shader(p)?.spirv).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()).as_ref()
     }
+    /// A vertex program translated for the card's vertex input (`Caps::vertex_input`). None: it has no inputs, or the translation
+    /// doesn't number its format words as the plain one does (its pipelines are then made with the plain one).
+    fn input_module<'a>(&self, p: &'a Program) -> Option<&'a Module> {
+        p.input
+            .get_or_init(|| {
+                let plain = self.shader(p)?;
+                if !self.g.caps.vertex_input || p.source.stage != Stage::Vertex || plain.vertex_inputs.is_empty() {
+                    return None;
+                }
+                let v = Variant { images: p.images.clone(), vertex_input: true, ..Default::default() };
+                let s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(1, &format!("program {} for the vertex input can't be translated: {e}", p.name))).ok()?;
+                if s.formats != plain.formats || s.vertex_inputs != plain.vertex_inputs {
+                    gpu::say(1, &format!("program {} for the vertex input names its formats otherwise", p.name));
+                    return None;
+                }
+                self.g.module(&s.spirv).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()
+            })
+            .as_ref()
+    }
     /// A compute program's pipeline; waits for it if it isn't done.
     pub fn compute<'a>(&self, p: &'a Program) -> Option<&'a Pipeline> {
         p.compute
@@ -480,7 +541,7 @@ impl Programs {
         if let Some(m) = self.variants.lock().get(&k) {
             return m.as_ref();
         }
-        let v = Variant { missing_inputs: missing, flip_targets: flip, dual, images: p.images.clone() };
+        let v = Variant { missing_inputs: missing, flip_targets: flip, dual, images: p.images.clone(), vertex_input: false };
         let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok();
         self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
     }
@@ -494,7 +555,7 @@ impl Programs {
         if let Some(p) = l.get(k) {
             return p;
         }
-        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), better: OnceLock::new() }));
+        let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), better: OnceLock::new(), fetching: OnceLock::new(), fetching_asked: Default::default() }));
         l.insert(*k, s);
         drop(l);
         self.ask(Task::Planned(s), true);
@@ -542,10 +603,12 @@ impl Programs {
     pub fn ready_with(&self, p: &'static Program, part: &str, words: &[u32]) -> bool {
         let kind = match part {
             "pixel" => PIXEL_PART,
-            "lines" => LINES_PART,
+            "lines" | "lines-input" => LINES_PART,
             _ => FRONT_PART,
         };
-        self.g.caps.parts && self.module(p).is_some_and(|m| self.part(m, kind, self.formats_of(words)).is_some())
+        // (The vertex program for the card's vertex input, where this card has it; else the plain one, which then serves.)
+        let m = if part.ends_with("input") { self.input_module(p).or_else(|| self.module(p)) } else { self.module(p) };
+        self.g.caps.parts && m.is_some_and(|m| self.part(m, kind, self.formats_of(words)).is_some())
     }
     /// A program the game will use soon.
     pub fn soon(&self, p: &'static Program) {
@@ -580,11 +643,11 @@ impl Programs {
     fn join(&self, d: &PipelineDesc, formats: [u32; 2]) -> Result<Pipeline, String> {
         let input = {
             let mut l = self.inputs.lock();
-            match l.get(&d.topology) {
+            match l.get(&(d.topology, d.vertex_input)) {
                 Some(p) => p.clone(),
                 None => {
-                    let p = Arc::new(self.g.part_input(&PipelineDesc { topology: d.topology, ..Default::default() })?);
-                    l.insert(d.topology, p.clone());
+                    let p = Arc::new(self.g.part_input(&PipelineDesc { topology: d.topology, vertex_input: d.vertex_input, ..Default::default() })?);
+                    l.insert((d.topology, d.vertex_input), p.clone());
                     p
                 }
             }
@@ -613,8 +676,13 @@ impl Programs {
         self.g.join([input, front, pixel, output])
     }
 
-    /// `better`: with the programs made for the draw's formats (`Key::formats`).
-    fn make(&self, k: &Key, better: bool) -> Result<Pipeline, String> {
+    /// `better`: with the programs made for the draw's formats (`Key::formats`), and, where the card can, the vertex program for the
+    /// card's vertex input (then true).
+    fn make(&self, k: &Key, better: bool) -> Result<(Pipeline, bool), String> {
+        self.make_as(k, better, true)
+    }
+    /// `input`: the card's vertex input may give the vertex program its elements.
+    fn make_as(&self, k: &Key, better: bool, input: bool) -> Result<(Pipeline, bool), String> {
         // SAFETY: programs are never freed; the key was made from references to them.
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let none = |p: &Program| format!("program {}: not there", p.name);
@@ -654,6 +722,11 @@ impl Programs {
         // (Formats only for the program as it is: a variant is another translation.)
         let formats = if better { [k.formats[0], if plain_pixel { k.formats[1] } else { 0 }] } else { [0; 2] };
         let (vc, pc) = (self.format_values(formats[0]), self.format_values(formats[1]));
+        // (The card's vertex input reads the elements where the vertex program is made for its formats: those say what it reads.)
+        if better && input && formats[0] != 0 && let Some(m) = self.input_module(v) {
+            d.vertex = Some(m);
+            d.vertex_input = true;
+        }
         // (For development, GPU_STATISTICS=1: what the driver makes of a vertex program with its formats, against without.)
         if better && formats[0] != 0 && self.g.caps.parts && let Some(m) = d.vertex {
             let kind = if d.wireframe { LINES_PART } else { FRONT_PART };
@@ -671,13 +744,14 @@ impl Programs {
         };
         if better && r.is_ok() {
             let words = |w: &[u32]| w.iter().map(|w| format!("{w:x}")).collect::<Vec<_>>().join(" ");
-            let mut l = vec![format!("{} {} {}", v.name, if k.lines { "lines" } else { "front" }, words(&vc))];
+            let part = if k.lines { "lines" } else { "front" };
+            let mut l = vec![format!("{} {part}{} {}", v.name, if d.vertex_input { "-input" } else { "" }, words(&vc))];
             if let (Some(p), true) = (p, formats[1] != 0) {
                 l.push(format!("{} pixel {}", p.name, words(&pc)));
             }
             self.note_formats(l.iter().filter(|_| !vc.is_empty() || formats[1] != 0));
         }
-        r.map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
+        r.map(|x| (x, d.vertex_input)).map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
     }
 }
 

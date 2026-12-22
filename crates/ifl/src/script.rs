@@ -12,6 +12,8 @@
 //!   records card | frames          (for comparing: records of draws in memory the card has itself, or in the frames' memory as before)
 //!   carry on | off                 (for comparing: what draws read of memory the card reads across the bus goes along with them, or not)
 //!   makers one | all               (for comparing: big frames made on one thread, or on all that make them)
+//!   inputs on | off                (for comparing: vertex programs made for their formats read the card's vertex input, or fetch
+//!                                   their vertices themselves)
 //!   look <program> <name> <bright> [<x>,<y> ...]   (a frame's draws with a program: pictures of their targets before and after each,
 //!                                   and in the log what these points hold)
 //!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
@@ -58,6 +60,7 @@ enum Step {
     Records(bool),
     Carry(bool),
     OneMaker(bool),
+    Inputs(bool),
     Look(draw::LookAt),
     Tasks,
     Warp(u64, Option<u64>, u32),
@@ -91,6 +94,7 @@ fn step(line: &str) -> Result<Step, String> {
         "trail" => Step::Trail(word(1)? == "on"),
         "formats" => Step::Formats(word(1)? == "on"),
         "carry" => Step::Carry(word(1)? == "on"),
+        "inputs" => Step::Inputs(word(1)? == "on"),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
         "records" => Step::Records(match word(1)? { "card" => true, "frames" => false, w => return Err(format!("records card or frames, not {w}")) }),
         "empty" => Step::Empty(match word(1)? { "off" => 0, "pixels" => 1, "corners" => 2, w => return Err(format!("empty off, pixels or corners, not {w}")) }),
@@ -197,6 +201,7 @@ fn play(line: &str, s: Step) {
         Step::Formats(on) => drop(draw::card().map(|k| k.programs.formats_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Records(on) => drop(draw::card().map(|k| k.records_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Carry(on) => drop(draw::card().map(|k| k.carry_on.store(on, std::sync::atomic::Ordering::Relaxed))),
+        Step::Inputs(on) => drop(draw::card().map(|k| k.programs.inputs_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::OneMaker(on) => drop(draw::card().map(|k| k.one_maker.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
         Step::Tasks => crate::warp::list(&crate::places::get().own.join("tasks.txt")),

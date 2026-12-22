@@ -242,9 +242,13 @@ pub fn fetch(tr: &mut T) -> R<()> {
         counts[k] = e(tr.b.i_add(u, None, v, first))?;
         tr.set_vreg_raw(r, counts[k])?;
     }
-    for i in tr.program.vertex_inputs.clone() {
+    for (n, i) in tr.program.vertex_inputs.clone().into_iter().enumerate() {
         let at = tr.map.entry(crate::slots::Kind::Vertices, i.semantic).ok_or("a vertex input without a place in the record")?.at as u32;
-        super::memory::vertex(tr, at, counts[0], counts[1], i.vgpr as u32, i.components as u32)?;
+        if tr.spec.vertex_input {
+            super::memory::vertex_input(tr, at, n as u32, i.vgpr as u32, i.components as u32)?;
+        } else {
+            super::memory::vertex(tr, at, counts[0], counts[1], i.vgpr as u32, i.components as u32)?;
+        }
     }
     Ok(())
 }

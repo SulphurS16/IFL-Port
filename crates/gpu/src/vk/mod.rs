@@ -38,6 +38,8 @@ pub struct Gpu {
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
+    /// To set the vertex input while recording (`Caps::vertex_input`).
+    pub(crate) vertex_input: ash::ext::vertex_input_dynamic_state::Device,
     pub(crate) surface: khr::surface::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) debug_dev: Option<ash::ext::debug_utils::Device>,
@@ -279,6 +281,7 @@ impl Gpu {
             let mut f_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
             let mut f_robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
             let mut f_parts = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+            let mut f_input = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
             let mut f_dynamic = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
             let mut f_slopes = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
             let mut f_corners = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
@@ -295,6 +298,9 @@ impl Gpu {
             }
             if dhas(ash::ext::custom_border_color::NAME) {
                 f2 = f2.push_next(&mut f_border);
+            }
+            if dhas(ash::ext::vertex_input_dynamic_state::NAME) {
+                f2 = f2.push_next(&mut f_input);
             }
             let parts = dhas(ash::ext::graphics_pipeline_library::NAME) && dhas(khr::pipeline_library::NAME) && !without("parts");
             if parts {
@@ -425,6 +431,7 @@ impl Gpu {
                     && empty_reads
                     && instance.get_physical_device_queue_family_properties(pdev)[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                     && !without("sparse"),
+                vertex_input: f_input.vertex_input_dynamic_state != 0 && !without("vertex_input"),
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 sparse_binding: caps.sparse as u32,
@@ -473,6 +480,7 @@ impl Gpu {
             let mut w_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default().custom_border_colors(caps.custom_border).custom_border_color_without_format(caps.custom_border);
             let mut w_dynamic = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default().extended_dynamic_state3_depth_clamp_enable(true);
             let mut w_parts = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
+            let mut w_input = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(true);
             let mut names: Vec<*const c_char> = vec![khr::push_descriptor::NAME.as_ptr()];
             for n in [khr::swapchain::NAME, c"VK_KHR_portability_subset"] {
                 if dhas(n) {
@@ -524,6 +532,10 @@ impl Gpu {
             if caps.dynamic_clamp {
                 names.push(ash::ext::extended_dynamic_state3::NAME.as_ptr());
                 info = info.push_next(&mut w_dynamic);
+            }
+            if caps.vertex_input {
+                names.push(ash::ext::vertex_input_dynamic_state::NAME.as_ptr());
+                info = info.push_next(&mut w_input);
             }
             let mut w_slopes = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default().compute_derivative_group_quads(f_slopes.compute_derivative_group_quads != 0).compute_derivative_group_linear(f_slopes.compute_derivative_group_linear != 0);
             if slopes {
@@ -641,6 +653,7 @@ impl Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
+                vertex_input: ash::ext::vertex_input_dynamic_state::Device::new(&instance, &dev),
                 surface: khr::surface::Instance::new(&entry, &instance),
                 debug_dev: (debug.is_some() || labels).then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,

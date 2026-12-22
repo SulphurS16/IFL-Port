@@ -7,7 +7,6 @@ use crate::Card;
 use crate::images::{Held, Target};
 use crate::list::{BufferUse, Corners, Groups, Made, NONE, Run, Set, Stand, Uniform};
 use crate::picture::Picture;
-use crate::programs::Planned;
 use gnm::record::{Op, Place};
 use gpu::{Access, Buffer, Commands, Load, Pass, RasterState, Rect, Submission, Topology, Viewport};
 use std::path::PathBuf;
@@ -31,6 +30,10 @@ enum Phase {
 #[derive(Default, Clone, Copy)]
 struct Told {
     pipeline: usize,
+    /// What the card's vertex input was last told (None: a pipeline without it came since), and the vertex buffers bound: the card's
+    /// buffer, where from, how many bytes.
+    inputs: Option<([gpu::VertexInput; 16], usize)>,
+    vertex_buffers: ([(usize, u64, u64); 16], usize),
     raster: Option<RasterState>,
     view: Option<(Viewport, Rect)>,
     topology: Option<Topology>,
@@ -50,6 +53,9 @@ pub struct Counts {
     pub passes: u32,
     pub waits: u32,
     pub lost: u32,
+    /// Draws whose vertex program read the card's vertex input, and draws that could have but whose vertex buffers it can't read.
+    pub inputs: u32,
+    pub unfit: u32,
     /// Microseconds spent making commands.
     pub making: u32,
     /// Lists that aren't a frame's (compute work): how many, microseconds making them, and microseconds from being handed over
@@ -617,23 +623,57 @@ impl Player {
         if self.skips(&d.pipeline) {
             return;
         }
-        let Some(pipeline) = d.pipeline.get(self.k.programs) else {
+        let Some((mut pipeline, mut input)) = d.pipeline.get_input(self.k.programs) else {
             self.counts.lost += 1;
             return;
         };
+        // (A pipeline whose vertex program reads the card's vertex input needs all its vertex buffers where that can read them; else
+        // the one whose program reads them itself does it.)
+        let vertices = &m.vertices[sets[0].map_or(0..0, |s| s.vertices.0 as usize..s.vertices.1 as usize)];
+        let robust = self.k.g.caps.robust;
+        if input && (vertices.is_empty() || vertices.len() > 16 || !vertices.iter().all(|v| v.fits && (v.buffer.is_some() || robust))) {
+            self.counts.unfit += 1;
+            match d.pipeline.fetching(self.k.programs) {
+                Some(p) => (pipeline, input) = (p, false),
+                None => {
+                    self.counts.lost += 1;
+                    return;
+                }
+            }
+        }
         // (At most ten draws of a frame: their pictures take room.)
         let looks = self.looked.len() < 40 && self.look.as_ref().is_some_and(|l| d.pipeline.names().contains(&l.program));
         if looks {
             self.look(s, "a");
         }
         let (c, told) = (&mut self.c, &mut self.told);
-        let a = d.pipeline as *const Planned as usize;
+        let a = pipeline as *const gpu::Pipeline as usize;
         let switched = told.pipeline != a;
         if switched {
             told.pipeline = a;
             c.pipeline(pipeline);
+            if !input {
+                told.inputs = None;
+            }
             if self.labelled && switch_labels() {
                 self.label_switch(d.pipeline);
+            }
+        }
+        if input {
+            self.counts.inputs += 1;
+            let (c, told) = (&mut self.c, &mut self.told);
+            let n = vertices.len();
+            let mut l = [gpu::VertexInput::default(); 16];
+            l.iter_mut().zip(vertices).for_each(|(x, v)| *x = v.input);
+            if told.inputs.is_none_or(|t| t != (l, n)) {
+                c.vertex_input(&l[..n]);
+                told.inputs = Some((l, n));
+            }
+            let mut b = [(0usize, 0u64, 0u64); 16];
+            b.iter_mut().zip(vertices).for_each(|(x, v)| *x = (v.buffer.map_or(0, |b| b as *const gpu::Buffer as usize), v.offset, v.size));
+            if told.vertex_buffers != (b, n) {
+                c.vertex_buffers(vertices.iter().map(|v| (v.buffer, v.offset, v.size)));
+                told.vertex_buffers = (b, n);
             }
         }
         let (c, told) = (&mut self.c, &mut self.told);

@@ -559,6 +559,7 @@ impl Card {
                 c.passes += counts.passes;
                 c.waits += counts.waits;
                 c.lost += counts.lost;
+                (c.inputs, c.unfit) = (c.inputs + counts.inputs, c.unfit + counts.unfit);
                 c.across.iter_mut().zip(counts.across).for_each(|(a, b)| *a += b);
             }
             {
@@ -778,6 +779,7 @@ impl Card {
                     out.1.extend(p.marks);
                     let c = &mut out.2;
                     (c.draws, c.runs, c.passes, c.waits, c.lost) = (c.draws + p.counts.draws, c.runs + p.counts.runs, c.passes + p.counts.passes, c.waits + p.counts.waits, c.lost + p.counts.lost);
+                    (c.inputs, c.unfit) = (c.inputs + p.counts.inputs, c.unfit + p.counts.unfit);
                     out.5.extend(p.asked);
                 }
                 Err(e) => {

@@ -76,6 +76,29 @@ pub struct Variant {
     pub dual: bool,
     /// Images that are something else than their use suggests (resource number, shape, kind of number).
     pub images: Vec<(u32, Shape, Class)>,
+    /// Vertex programs: the card's vertex input reads the elements of the vertex buffers (the program's `n`th input is attribute `n`,
+    /// read as whole numbers without a sign in channels as wide as the element's, `vertex_format`), not the program itself.
+    pub vertex_input: bool,
+}
+
+/// The format the card's vertex input reads an element of a vertex buffer in for `Variant::vertex_input`, by the data format of its
+/// description (bits 15 to 18 of its last word): channels and their bits, as whole numbers without a sign. Elements of 10, 11 or
+/// 2 bits a channel are read as one word. None: no element (format 0) or one the console doesn't have.
+pub fn vertex_format(dfmt: u32) -> Option<(u8, u8)> {
+    Some(match dfmt {
+        1 => (1, 8),
+        2 => (1, 16),
+        3 => (2, 8),
+        4 => (1, 32),
+        5 => (2, 16),
+        6..=9 => (1, 32),
+        10 => (4, 8),
+        11 => (2, 32),
+        12 => (4, 16),
+        13 => (3, 32),
+        14 => (4, 32),
+        _ => return None,
+    })
 }
 
 pub use emit::ImageUse;
@@ -108,6 +131,8 @@ pub struct Shader {
     pub images: Vec<(u8, ImageUse)>,
     /// For each of its specialization constants, in their order: the record word whose value it may be given (a format word).
     pub formats: Vec<u32>,
+    /// Vertex programs: for each input, in the order of their attributes, where its vertex buffer's description lies in the record.
+    pub vertex_inputs: Vec<u32>,
     pub warnings: Vec<String>,
 }
 

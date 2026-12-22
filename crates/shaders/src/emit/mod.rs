@@ -62,6 +62,8 @@ pub(crate) struct Spec {
     pub wave_mode: u8,
     /// Lane masks read as data are real ballots (workgroups of at most one wave).
     pub wave_ballot: bool,
+    /// Vertex programs: the vertex buffers' elements come from the card's vertex input (`Variant::vertex_input`).
+    pub vertex_input: bool,
 }
 
 /// Clip/cull distances of a vertex shader's extra position exports
@@ -1214,6 +1216,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         cs_rsrc2: 0,
         wave_mode: 1,
         wave_ballot: false,
+        vertex_input: v.vertex_input && p.stage == Stage::Vertex,
     };
     match p.stage {
         Stage::Vertex => s.vs_out_cntl = r(6) & 0x00E0_FFFF,
@@ -1551,6 +1554,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         constants: map.constants.clone(),
         images: tr.shapes.list().into_iter().filter_map(|i| Some((map.slot_of[i.resource as usize]?, i))).collect(),
         formats: std::mem::take(&mut tr.mem.formats),
+        vertex_inputs: if spec.stage == Stage::Vertex { program.vertex_inputs.iter().filter_map(|i| map.entry(Kind::Vertices, i.semantic).map(|e| e.at as u32)).collect() } else { Vec::new() },
         warnings: tr.warnings,
     };
     Ok((out, WaveWant { wanted, cross_lane_reads }))
