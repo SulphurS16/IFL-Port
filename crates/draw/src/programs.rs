@@ -2,6 +2,7 @@
 //! each vertex and pixel program's part is made with it, ahead, and joining them at the first draw takes a fraction of a
 //! millisecond. Elsewhere the whole pipeline is made then.
 
+use crate::quick::QuickMap;
 use crate::store::Store;
 use gpu::{Blend, Format, Gpu, Module, Part, Pipeline, PipelineDesc, Topology};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -138,11 +139,11 @@ pub struct Programs {
     options: Options,
     by_hash: Mutex<HashMap<u64, &'static Program>>,
     /// By where the game keeps its record of them.
-    by_place: RwLock<HashMap<usize, &'static Program>>,
+    by_place: RwLock<QuickMap<usize, &'static Program>>,
     /// The same places in their order, to find those in a stretch of memory.
     places: Mutex<BTreeSet<usize>>,
-    fetches: RwLock<HashMap<usize, &'static Fetch>>,
-    pipelines: RwLock<HashMap<Key, &'static Planned>>,
+    fetches: RwLock<QuickMap<usize, &'static Fetch>>,
+    pipelines: RwLock<QuickMap<Key, &'static Planned>>,
     /// Programs for a special use: with a vertex program that lacks some of their inputs, or with targets of another kind.
     variants: Mutex<HashMap<(usize, u32, u8, bool), &'static Option<Module>>>,
     /// What somebody waits for, and what will be wanted some time.
@@ -154,7 +155,7 @@ pub struct Programs {
     /// Parts of pipelines by module, kind and formats, by topology, by targets and blending.
     parts: RwLock<HashMap<(usize, u8, u32), Arc<Part>>>,
     /// The format words of draws, each list once: by its number (0: the empty one), and the numbers.
-    formats: RwLock<(Vec<Arc<[u32]>>, HashMap<Arc<[u32]>, u32>)>,
+    formats: RwLock<(Vec<Arc<[u32]>>, QuickMap<Arc<[u32]>, u32>)>,
     inputs: Mutex<HashMap<Topology, Arc<Part>>>,
     outputs: Mutex<HashMap<([Format; 9], [Blend; 8]), Arc<Part>>>,
     /// The part for draws without a pixel program.
@@ -166,6 +167,8 @@ pub struct Programs {
     pub made: AtomicUsize,
     /// Pipelines made for draws' formats; whether draws take them (for comparisons: `formats off` in a list of steps).
     pub better_made: AtomicUsize,
+    /// Counts the times programs were forgotten (`changed`): what a list found before holds while it stays the same.
+    pub changes: AtomicU64,
     pub formats_on: std::sync::atomic::AtomicBool,
     /// Where the programs' formats seen in play are noted, and those noted: made with the others where programs are made ahead in
     /// processes of their own (`FORMATS`), they are kept for the next start.
@@ -231,7 +234,7 @@ impl Programs {
             more: Default::default(),
             made_one: Default::default(),
             parts: RwLock::default(),
-            formats: RwLock::new((vec![Arc::from([])], HashMap::new())),
+            formats: RwLock::new((vec![Arc::from([])], QuickMap::default())),
             inputs: Mutex::default(),
             outputs: Mutex::default(),
             no_pixel: OnceLock::new(),
@@ -239,6 +242,7 @@ impl Programs {
             waited: Default::default(),
             made: AtomicUsize::new(0),
             better_made: AtomicUsize::new(0),
+            changes: AtomicU64::new(0),
             formats_on: std::sync::atomic::AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
             formats_seen: Mutex::new((seen, noted)),
         }));
@@ -424,6 +428,8 @@ impl Programs {
     /// Other bytes lie there now than when its programs were read.
     pub fn changed(&self, from: usize, to: usize) {
         let there = |p: &usize| (from..to).contains(p);
+        // (What lists found before holds no more: `changes`.)
+        self.changes.fetch_add(1, Relaxed);
         let gone: Vec<usize> = {
             let mut l = self.places.lock();
             let gone: Vec<usize> = l.range(from..to).copied().collect();

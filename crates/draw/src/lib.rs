@@ -11,6 +11,7 @@ pub mod list;
 pub mod picture;
 pub mod play;
 pub mod programs;
+pub mod quick;
 pub mod space;
 pub mod store;
 pub mod work;
@@ -24,7 +25,7 @@ use crate::work::Work;
 use gpu::{Buffer, Gpu};
 pub use list::{List, Made};
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -67,7 +68,7 @@ pub struct Card {
     counted: &'static Buffer,
     counted_next: AtomicU64,
     own: Own,
-    samplers: RwLock<HashMap<[u32; 4], u32>>,
+    samplers: RwLock<quick::QuickMap<[u32; 4], u32>>,
     strange: Mutex<HashSet<(usize, String)>>,
     jobs: Mutex<VecDeque<Job>>,
     more: Condvar,

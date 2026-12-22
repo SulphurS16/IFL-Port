@@ -121,7 +121,7 @@ impl Made {
 struct Along {
     records: gnm::arena::Piece,
     /// Stretches carried since the list was last handed over, by where they lie, how long and whether as constants: their copies.
-    carried: std::collections::HashMap<(usize, usize, bool), usize>,
+    carried: crate::quick::QuickMap<(usize, usize, bool), usize>,
     /// Copies to make when the list is handed over: from, to, bytes.
     copies: Vec<(usize, usize, usize)>,
     copied: u64,
@@ -206,6 +206,16 @@ pub struct List {
     record: Vec<u32>,
     /// The targets it found last.
     targets: Targets,
+    /// For each stage the program found last by its place, and the fetch program, while programs stay the same
+    /// (`Programs::changes`); for each stage the number of the format words found last.
+    known: Known,
+}
+/// What a list found last (each lookup in the card's tables takes a lock all the game's threads share).
+struct Known {
+    programs: [(usize, Option<&'static Program>); 3],
+    fetch: (usize, Option<&'static crate::programs::Fetch>),
+    seen: u64,
+    formats: [([u32; 16], usize, u32); 3],
 }
 impl Deref for List {
     type Target = Context;
@@ -224,7 +234,7 @@ unsafe impl Send for Made {}
 
 impl List {
     pub fn new(arena: &'static Arena) -> List {
-        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, along: Along::default(), record: Vec::new(), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 } }
+        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, along: Along::default(), record: Vec::new(), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 }, known: Known { programs: [(0, None); 3], fetch: (0, None), seen: u64::MAX, formats: [([0; 16], usize::MAX, 0); 3] } }
     }
     /// As if new.
     pub fn reset(&mut self) {
@@ -278,8 +288,22 @@ impl List {
         if slots.program == 0 {
             return None;
         }
-        // SAFETY: the game's records of programs.
-        let mut p = unsafe { k.programs.of(slots.program) }?;
+        // (What was found before holds while the programs stay the same.)
+        let changes = k.programs.changes.load(std::sync::atomic::Ordering::Relaxed);
+        if self.known.seen != changes {
+            self.known.programs = [(0, None); 3];
+            self.known.fetch = (0, None);
+            self.known.seen = changes;
+        }
+        let mut p = match self.known.programs[s as usize] {
+            (at, Some(p)) if at == slots.program => p,
+            _ => {
+                // SAFETY: the game's records of programs.
+                let p = unsafe { k.programs.of(slots.program) }?;
+                self.known.programs[s as usize] = (slots.program, Some(p));
+                p
+            }
+        };
         let mut shader = k.programs.translated(p)?;
         // Images that are something else than the program suggests.
         let look = |slot: u8, storage: bool| if storage { slots.written.get(slot as usize) } else { slots.read.get(slot as usize) }.map(|w| k.images.look(w, &k.work));
@@ -302,7 +326,16 @@ impl List {
         record.clear();
         record.resize(words, 0);
         record[..4].copy_from_slice(&k.head);
-        let fetch = if s == Stage::Vertex { unsafe { k.programs.fetch(slots.fetch) } } else { None };
+        let fetch = if s != Stage::Vertex {
+            None
+        } else if self.known.fetch.0 == slots.fetch && slots.fetch != 0 {
+            self.known.fetch.1
+        } else {
+            // SAFETY: as for the program.
+            let f = unsafe { k.programs.fetch(slots.fetch) };
+            self.known.fetch = (slots.fetch, f);
+            f
+        };
         // (Memory the card reads across the bus: the game's, but not the card's own, the frame's records nor what both write.)
         let across = |x: &Piece| !x.twin && !std::ptr::eq(x, k.records) && x.from != k.both;
         let buffer = |m: &mut Made, along: &mut Along, d: &gnm::Buffer, writes: bool, loose: bool, what: usize| -> [u32; 4] {
@@ -369,7 +402,15 @@ impl List {
             n if n <= 16 => {
                 let mut w = [0u32; 16];
                 w.iter_mut().zip(&shader.formats).for_each(|(w, &i)| *w = record.get(i as usize).copied().unwrap_or(0));
-                k.programs.formats_of(&w[..n])
+                // (The table of format words only grows: what was found for these words holds.)
+                match &self.known.formats[s as usize] {
+                    (words, len, f) if *len == n && *words == w => *f,
+                    _ => {
+                        let f = k.programs.formats_of(&w[..n]);
+                        self.known.formats[s as usize] = (w, n, f);
+                        f
+                    }
+                }
             }
             _ => k.programs.formats_of(&shader.formats.iter().map(|&i| record.get(i as usize).copied().unwrap_or(0)).collect::<Vec<_>>()),
         };

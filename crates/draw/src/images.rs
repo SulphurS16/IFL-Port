@@ -11,7 +11,7 @@ use gnm::{layout, tiling};
 use gpu::{FormatClass, Gpu, IDENTITY, Image, ImageDesc, ImageKind, Region, Slots, View, ViewDesc, ViewKind, usage};
 use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Shape};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 
@@ -116,9 +116,9 @@ struct All {
 
 pub struct Images {
     g: &'static Gpu,
-    all: Mutex<All>,
+    all: RwLock<All>,
     looks: Box<[AtomicPtr<Look>]>,
-    by_words: RwLock<HashMap<[u32; 7], u32>>,
+    by_words: RwLock<crate::quick::QuickMap<[u32; 7], u32>>,
     /// The same by where their pixels lie.
     by_place: Mutex<BTreeMap<usize, Vec<([u32; 7], u32)>>>,
     /// Numbers of looks being made, each by one thread.
@@ -145,7 +145,7 @@ impl Images {
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, all: Mutex::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0), changes: AtomicU64::new(0) }
+        Images { g, all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0), changes: AtomicU64::new(0) }
     }
 
     /// The number of a T#, for its last word. Nothing is made of it yet.
@@ -245,7 +245,7 @@ impl Images {
         let format = formats::format(f).ok_or_else(|| format!("format {}/{}", f.data(), f.number()))?;
         let at = t.place();
         let deep = t.kind() == kind::D3;
-        let of_depth = if f.data() == 1 { self.all.lock().stencils.get(&at).copied() } else { None };
+        let of_depth = if f.data() == 1 { self.all.read().stencils.get(&at).copied() } else { None };
         let (held, stencil) = match of_depth {
             Some(h) => (h, true),
             None => (self.behind(&t, format, at, k)?, false),
@@ -299,7 +299,7 @@ impl Images {
 
     /// The image a T# shows: one that is there, or a new one with its pixels on their way.
     fn behind(&self, t: &Texture, format: gpu::Format, at: usize, k: &Work) -> Result<&'static Held, String> {
-        let mut all = self.all.lock();
+        let mut all = self.all.write();
         let deep = t.kind() == kind::D3;
         let (w, h, slices, mips) = (t.width(), t.height(), t.slices(), t.mips());
         if let Some(l) = all.images.get(&at) {
@@ -439,7 +439,7 @@ impl Images {
         if order == PLAIN && f.channel(0) != 4 {
             return Err(format!("channels {}{}{}{} of format {}", f.channel(0), f.channel(1), f.channel(2), f.channel(3), f.data()));
         }
-        let mut all = self.all.lock();
+        let mut all = self.all.write();
         let fits = |x: &&'static Held| {
             let d = x.image.desc;
             x.drawn && !x.is_depth() && (d.width, d.height) == (w, h) && d.format.family() == format.family() && d.layers > last && x.order == order
@@ -474,7 +474,7 @@ impl Images {
         let [first, last] = t.slices();
         let at = (t.address() as usize) << 8;
         let stencil = if t.has_stencil() { (t.stencil_address() as usize) << 8 } else { 0 };
-        let mut all = self.all.lock();
+        let mut all = self.all.write();
         let fits = |x: &&'static Held| x.is_depth() && (x.image.desc.width, x.image.desc.height) == (w, h) && x.image.desc.layers > last && (stencil == 0 || x.stencil == stencil);
         let x = match all.images.get(&at).and_then(|l| l.iter().rev().find(|x| fits(x))) {
             Some(x) => *x,
@@ -503,17 +503,17 @@ impl Images {
 
     /// All that is drawn: where it lies, its number, what it is.
     pub fn drawn(&self) -> Vec<(usize, u32, String)> {
-        let all = self.all.lock();
+        let all = self.all.read();
         all.images.iter().flat_map(|(at, l)| l.iter().map(|x| (*at, *x))).filter(|x| x.1.drawn).map(|(at, x)| (at, x.number, format!("{at:x}-{}x{}x{}-{}", x.image.desc.width, x.image.desc.height, x.image.desc.layers, x.image.desc.format.name()))).collect()
     }
     /// The image drawn last at a place, for showing it.
     pub fn at(&self, address: usize) -> Option<&'static Held> {
-        self.all.lock().images.get(&address)?.iter().rev().find(|x| x.drawn).copied()
+        self.all.read().images.get(&address)?.iter().rev().find(|x| x.drawn).copied()
     }
 
     /// The textures from the game's memory that lie in a stretch of it.
     pub fn over(&self, from: usize, to: usize) -> Vec<&'static Held> {
-        let all = self.all.lock();
+        let all = self.all.read();
         all.images.range(from.saturating_sub(all.longest)..to).flat_map(|x| x.1.iter().copied()).filter(|x| x.to > from && !x.drawn).collect()
     }
     /// A texture gets its pixels from the game's memory again: the processor wrote there.
@@ -536,7 +536,7 @@ impl Images {
 
     /// All that lay there is gone, or something else comes.
     pub fn forget(&self, from: usize, to: usize, k: &Work) {
-        let mut all = self.all.lock();
+        let mut all = self.all.write();
         let back = from.saturating_sub(all.longest);
         let mut gone = Vec::new();
         for l in all.images.range_mut(back..to).map(|x| x.1) {
@@ -588,6 +588,6 @@ impl Images {
         }
     }
     pub fn count(&self) -> (usize, usize) {
-        (self.all.lock().images.values().map(|l| l.len()).sum(), self.by_words.read().len())
+        (self.all.read().images.values().map(|l| l.len()).sum(), self.by_words.read().len())
     }
 }
