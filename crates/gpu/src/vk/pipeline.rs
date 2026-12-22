@@ -192,8 +192,7 @@ impl Gpu {
         Ok(Pipeline { gpu: self, raw: self.make(d, None)?, compute: false, parts: vec![] })
     }
 
-    /// The topology, made ready for pipelines to be joined from parts (programs fetch their vertices themselves, or with
-    /// `PipelineDesc::vertex_input` the vertex input is set while recording).
+    /// The topology, made ready for pipelines to be joined from parts (programs fetch their vertices themselves).
     pub fn part_input(&'static self, d: &PipelineDesc) -> Result<Part, String> {
         Ok(Part { gpu: self, raw: self.make(d, Some(Lib::VERTEX_INPUT_INTERFACE))? })
     }
@@ -280,9 +279,6 @@ impl Gpu {
         }
         if self.caps.depth_bounds {
             dynamic.extend([D::DEPTH_BOUNDS_TEST_ENABLE, D::DEPTH_BOUNDS]);
-        }
-        if d.vertex_input && self.caps.vertex_input && has(Lib::VERTEX_INPUT_INTERFACE) {
-            dynamic.push(D::VERTEX_INPUT_EXT);
         }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         let depth = vk_format(d.depth);

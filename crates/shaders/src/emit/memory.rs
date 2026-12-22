@@ -26,10 +26,6 @@ pub struct Memory {
     word: Word,
     /// Reads a formatted element: (address, the description's last word) -> four register values.
     fetch: Option<Word>,
-    /// The same for an element the card's vertex input read: (its channels as whole numbers, the description's last word).
-    convert: Option<Word>,
-    /// The table of `CHANNELS`, once there is one.
-    places: Option<Word>,
     /// The program's own bytes (code and constants), where it reads them by address.
     image: Option<Word>,
     /// Block-local: descriptions already taken apart.
@@ -371,23 +367,6 @@ pub fn vertex(tr: &mut T, at: u32, vertex: Word, instance: Word, first: u32, n: 
     Ok(())
 }
 
-/// An element of a vertex buffer that the card's vertex input read (attribute `location`, `crate::vertex_format`), to the registers a
-/// fetch program fills: what `vertex` gives for it, by the format word of its description (`at`: the description's place).
-pub fn vertex_input(tr: &mut T, at: u32, location: u32, first: u32, n: u32) -> R<()> {
-    let (u, v4u) = (tr.t.u32, tr.t.v4u);
-    let var = tr.input(v4u, None, Some(location));
-    let raw = e(tr.b.load(v4u, None, var, None, []))?;
-    let w3 = record(tr, at + 3)?;
-    let w3 = specialized(tr, Some(at + 3), w3)?;
-    let f = tr.mem.convert.ok_or("the format reader is missing")?;
-    let v = e(tr.b.function_call(v4u, None, f, [raw, w3]))?;
-    for k in 0..n {
-        let x = e(tr.b.composite_extract(u, None, v, [k]))?;
-        tr.set_vreg_raw(first + k, x)?;
-    }
-    Ok(())
-}
-
 /// A buffer's size in bytes (elements count in strides where there is one), no more than 4 GiB - 1.
 fn extent(tr: &mut T, s: &Sharp) -> R<Word> {
     let (u, bt) = (tr.t.u32, tr.t.bool_);
@@ -680,12 +659,8 @@ pub fn functions(tr: &mut T, code: &[Inst]) -> R<()> {
         let words: Vec<Word> = tr.program.image.iter().map(|&w| tr.u(w)).collect();
         tr.mem.image = Some(table(tr, tr.t.u32, words));
     }
-    let vertices = tr.map.record.iter().any(|e| e.kind == Kind::Vertices);
-    if vertices && !tr.spec.vertex_input || code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) && i.op <= 3) {
+    if tr.map.record.iter().any(|e| e.kind == Kind::Vertices) || code.iter().any(|i| matches!(i.enc, Enc::Mubuf | Enc::Mtbuf) && i.op <= 3) {
         tr.mem.fetch = Some(fetch(tr)?);
-    }
-    if vertices && tr.spec.vertex_input {
-        tr.mem.convert = Some(convert(tr)?);
     }
     Ok(())
 }
@@ -734,23 +709,23 @@ fn largest(tr: &mut T, w: Word) -> R<(Word, Word)> {
     Ok((full, e(tr.b.shift_right_logical(u, None, full, o))?))
 }
 
-/// What a format word says, taken apart.
-struct Fmt {
-    dfmt: Word,
-    nfmt: Word,
-    /// 1 or 1.0, as the number format has it; 0.
-    one: Word,
-    zero: Word,
-    uint: Word,
-    sint: Word,
-    is12: Word,
-    /// The element has two, three or four channels of 32 bits; it has channels of 32 bits.
-    two: Word,
-    three: Word,
-    is14: Word,
-    wide: Word,
-}
-fn fmt_of(tr: &mut T, w3: Word) -> R<Fmt> {
+/// uvec4 fetch(uint64 at, uint format): the element at `at` as four register values, by the V#'s data format, number format
+/// and channel order.
+fn fetch(tr: &mut T) -> R<Word> {
+    let (u, f, i, bt, u64t, v4u) = (tr.t.u32, tr.t.f32, tr.t.i32, tr.t.bool_, tr.t.u64, tr.t.v4u);
+    let rows: Vec<Word> = CHANNELS
+        .iter()
+        .map(|r| {
+            let c: Vec<Word> = r.iter().map(|&(o, w)| tr.u(o | w << 8)).collect();
+            tr.b.constant_composite(v4u, c)
+        })
+        .collect();
+    let places = table(tr, v4u, rows);
+    let ft = tr.b.type_function(v4u, [u64t, u]);
+    let id = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::NONE, ft))?;
+    let at = e(tr.b.function_parameter(u64t))?;
+    let w3 = e(tr.b.function_parameter(u))?;
+    e(tr.b.begin_block(None))?;
     let dfmt = bits(tr, w3, 15, 4)?;
     let nfmt = bits(tr, w3, 12, 3)?;
     let (one_f, one_i, zero) = (tr.u(1.0f32.to_bits()), tr.u(1), tr.u(0));
@@ -761,114 +736,18 @@ fn fmt_of(tr: &mut T, w3: Word) -> R<Fmt> {
     let three = or(tr, is13, is14)?;
     let two = or(tr, is11, three)?;
     let wide = or(tr, is4, two)?;
-    Ok(Fmt { dfmt, nfmt, one, zero, uint, sint, is12, two, three, is14, wide })
-}
-/// The table of where each data format has its packed channels (`CHANNELS`).
-fn places(tr: &mut T) -> Word {
-    if let Some(p) = tr.mem.places {
-        return p;
-    }
-    let v4u = tr.t.v4u;
-    let rows: Vec<Word> = CHANNELS
-        .iter()
-        .map(|r| {
-            let c: Vec<Word> = r.iter().map(|&(o, w)| tr.u(o | w << 8)).collect();
-            tr.b.constant_composite(v4u, c)
-        })
-        .collect();
-    let p = table(tr, v4u, rows);
-    tr.mem.places = Some(p);
-    p
-}
-/// The channels of an element of packed channels, from its first word (beginning with the element) and, for 16:16:16:16, its second.
-fn packed(tr: &mut T, f: &Fmt, first: Word, second: Word) -> R<Word> {
-    let (u, fl, i, v4u) = (tr.t.u32, tr.t.f32, tr.t.i32, tr.t.v4u);
-    let places = places(tr);
-    let pt = tr.b.type_pointer(None, StorageClass::Private, v4u);
-    let p = e(tr.b.access_chain(pt, None, places, [f.dfmt]))?;
-    let row = e(tr.b.load(v4u, None, p, None, []))?;
-    let nfmt = f.nfmt;
-    let (unorm, snorm, uscaled, sscaled, snorm_gl) = (is(tr, nfmt, 0)?, is(tr, nfmt, 1)?, is(tr, nfmt, 2)?, is(tr, nfmt, 3)?, is(tr, nfmt, 6)?);
-    let snorm = or(tr, snorm, snorm_gl)?;
-    let mut out = Vec::new();
-    for c in 0..4u32 {
-        let d = e(tr.b.composite_extract(u, None, row, [c]))?;
-        let (off, wid) = (bits(tr, d, 0, 8)?, bits(tr, d, 8, 8)?);
-        let w = if c >= 2 { pick(tr, f.is12, second, first)? } else { first };
-        let raw = e(tr.b.bit_field_u_extract(u, None, w, off, wid))?;
-        let ext = e(tr.b.bit_field_s_extract(u, None, w, off, wid))?;
-        let ext_i = e(tr.b.bitcast(i, None, ext))?;
-        let rf = e(tr.b.convert_u_to_f(fl, None, raw))?;
-        let sf = e(tr.b.convert_s_to_f(fl, None, ext_i))?;
-        // unorm: raw / (2^w - 1); snorm: raw / (2^(w-1) - 1), not below -1.
-        let (full, half) = largest(tr, wid)?;
-        let (full, half) = (e(tr.b.convert_u_to_f(fl, None, full))?, e(tr.b.convert_u_to_f(fl, None, half))?);
-        let un = e(tr.b.f_div(fl, None, rf, full))?;
-        let sn = e(tr.b.f_div(fl, None, sf, half))?;
-        let m1 = tr.f(-1.0);
-        let sn = tr.glsl2(fl, GLOp::NMax, sn, m1)?;
-        // float: 16 bits, or 11 and 10 without a sign (the same exponent: shifted up to a half's place).
-        let (is16, is_11) = (is(tr, wid, 16)?, is(tr, wid, 11)?);
-        let (k4, k5) = (tr.u(4), tr.u(5));
-        let up = pick(tr, is_11, k4, k5)?;
-        let small = e(tr.b.shift_left_logical(u, None, raw, up))?;
-        let h = pick(tr, is16, raw, small)?;
-        let hf = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, h)?;
-        let hf = e(tr.b.composite_extract(fl, None, hf, [0]))?;
-        let mut v = e(tr.b.bitcast(u, None, hf))?;
-        for (c, x) in [(unorm, un), (snorm, sn), (uscaled, rf), (sscaled, sf)] {
-            let xu = e(tr.b.bitcast(u, None, x))?;
-            v = pick(tr, c, xu, v)?;
-        }
-        v = pick(tr, f.uint, raw, v)?;
-        v = pick(tr, f.sint, ext, v)?;
-        let none = is(tr, wid, 0)?;
-        out.push(pick(tr, none, if c == 3 { f.one } else { f.zero }, v)?);
-    }
-    e(tr.b.composite_construct(v4u, None, out))
-}
-/// The four values in the description's channel order: 0 and 1 are constants, 4 to 7 the channels. (Format 0: nothing there, all
-/// zero.)
-fn in_order(tr: &mut T, f: &Fmt, w3: Word, v: Word) -> R<Word> {
-    let (u, bt) = (tr.t.u32, tr.t.bool_);
-    let k3 = tr.u(3);
-    let none = is(tr, f.dfmt, 0)?;
-    let mut out = Vec::new();
-    for c in 0..4 {
-        let s = bits(tr, w3, 3 * c, 3)?;
-        let x = e(tr.b.bitwise_and(u, None, s, k3))?;
-        let x = e(tr.b.vector_extract_dynamic(u, None, v, x))?;
-        let (z, o) = (is(tr, s, 0)?, is(tr, s, 1)?);
-        let x = pick(tr, o, f.one, x)?;
-        let z = e(tr.b.logical_or(bt, None, z, none))?;
-        out.push(pick(tr, z, f.zero, x)?);
-    }
-    e(tr.b.composite_construct(tr.t.v4u, None, out))
-}
-
-/// uvec4 fetch(uint64 at, uint format): the element at `at` as four register values, by the V#'s data format, number format
-/// and channel order.
-fn fetch(tr: &mut T) -> R<Word> {
-    let (u, u64t, v4u) = (tr.t.u32, tr.t.u64, tr.t.v4u);
-    places(tr);
-    let ft = tr.b.type_function(v4u, [u64t, u]);
-    let id = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::NONE, ft))?;
-    let at = e(tr.b.function_parameter(u64t))?;
-    let w3 = e(tr.b.function_parameter(u))?;
-    e(tr.b.begin_block(None))?;
-    let f = fmt_of(tr, w3)?;
     let (b_wide, b_packed, b_end) = (tr.b.id(), tr.b.id(), tr.b.id());
     ok(tr.b.selection_merge(b_end, spirv::SelectionControl::NONE))?;
-    ok(tr.b.branch_conditional(f.wide, b_wide, b_packed, []))?;
+    ok(tr.b.branch_conditional(wide, b_wide, b_packed, []))?;
     // Channels of 32 bits, as they are. (Those the element doesn't have are read from its first word, and dropped.)
     e(tr.b.begin_block(Some(b_wide)))?;
     let mut v = vec![load(tr, at, 0, 1, true)?[0]];
-    for (k, has) in [(1u64, f.two), (2, f.three), (3, f.is14)] {
+    for (k, has) in [(1u64, two), (2, three), (3, is14)] {
         let (w, z) = (k64(tr, 4 * k), k64(tr, 0));
         let by = e(tr.b.select(u64t, None, has, w, z))?;
         let p = e(tr.b.i_add(u64t, None, at, by))?;
         let x = load(tr, p, 0, 1, true)?[0];
-        v.push(pick(tr, has, x, if k == 3 { f.one } else { f.zero })?);
+        v.push(pick(tr, has, x, if k == 3 { one } else { zero })?);
     }
     let wide_v = e(tr.b.composite_construct(v4u, None, v))?;
     ok(tr.b.branch(b_end))?;
@@ -883,54 +762,66 @@ fn fetch(tr: &mut T) -> R<Word> {
     let first = load(tr, word, 0, 1, true)?[0];
     let first = e(tr.b.shift_right_logical(u, None, first, shift))?;
     let (w4, w0) = (k64(tr, 4), k64(tr, 0));
-    let by = e(tr.b.select(u64t, None, f.is12, w4, w0))?;
+    let by = e(tr.b.select(u64t, None, is12, w4, w0))?;
     let p2 = e(tr.b.i_add(u64t, None, word, by))?;
     let second = load(tr, p2, 0, 1, true)?[0];
-    let packed_v = packed(tr, &f, first, second)?;
+    let pt = tr.b.type_pointer(None, StorageClass::Private, v4u);
+    let p = e(tr.b.access_chain(pt, None, places, [dfmt]))?;
+    let row = e(tr.b.load(v4u, None, p, None, []))?;
+    let (unorm, snorm, uscaled, sscaled, snorm_gl) = (is(tr, nfmt, 0)?, is(tr, nfmt, 1)?, is(tr, nfmt, 2)?, is(tr, nfmt, 3)?, is(tr, nfmt, 6)?);
+    let snorm = or(tr, snorm, snorm_gl)?;
+    let mut packed = Vec::new();
+    for c in 0..4u32 {
+        let d = e(tr.b.composite_extract(u, None, row, [c]))?;
+        let (off, wid) = (bits(tr, d, 0, 8)?, bits(tr, d, 8, 8)?);
+        let w = if c >= 2 { pick(tr, is12, second, first)? } else { first };
+        let raw = e(tr.b.bit_field_u_extract(u, None, w, off, wid))?;
+        let ext = e(tr.b.bit_field_s_extract(u, None, w, off, wid))?;
+        let ext_i = e(tr.b.bitcast(i, None, ext))?;
+        let rf = e(tr.b.convert_u_to_f(f, None, raw))?;
+        let sf = e(tr.b.convert_s_to_f(f, None, ext_i))?;
+        // unorm: raw / (2^w - 1); snorm: raw / (2^(w-1) - 1), not below -1.
+        let (full, half) = largest(tr, wid)?;
+        let (full, half) = (e(tr.b.convert_u_to_f(f, None, full))?, e(tr.b.convert_u_to_f(f, None, half))?);
+        let un = e(tr.b.f_div(f, None, rf, full))?;
+        let sn = e(tr.b.f_div(f, None, sf, half))?;
+        let m1 = tr.f(-1.0);
+        let sn = tr.glsl2(f, GLOp::NMax, sn, m1)?;
+        // float: 16 bits, or 11 and 10 without a sign (the same exponent: shifted up to a half's place).
+        let (is16, is_11) = (is(tr, wid, 16)?, is(tr, wid, 11)?);
+        let (k4, k5) = (tr.u(4), tr.u(5));
+        let up = pick(tr, is_11, k4, k5)?;
+        let small = e(tr.b.shift_left_logical(u, None, raw, up))?;
+        let h = pick(tr, is16, raw, small)?;
+        let fl = tr.glsl1(tr.t.v2f, GLOp::UnpackHalf2x16, h)?;
+        let fl = e(tr.b.composite_extract(f, None, fl, [0]))?;
+        let mut v = e(tr.b.bitcast(u, None, fl))?;
+        for (c, x) in [(unorm, un), (snorm, sn), (uscaled, rf), (sscaled, sf)] {
+            let xu = e(tr.b.bitcast(u, None, x))?;
+            v = pick(tr, c, xu, v)?;
+        }
+        v = pick(tr, uint, raw, v)?;
+        v = pick(tr, sint, ext, v)?;
+        let none = is(tr, wid, 0)?;
+        packed.push(pick(tr, none, if c == 3 { one } else { zero }, v)?);
+    }
+    let packed_v = e(tr.b.composite_construct(v4u, None, packed))?;
     ok(tr.b.branch(b_end))?;
     e(tr.b.begin_block(Some(b_end)))?;
     let v = e(tr.b.phi(v4u, None, [(wide_v, b_wide), (packed_v, b_packed)]))?;
-    let r = in_order(tr, &f, w3, v)?;
-    ok(tr.b.ret_value(r))?;
-    ok(tr.b.end_function())?;
-    Ok(id)
-}
-
-/// uvec4 convert(uvec4 raw, uint format): an element the card's vertex input read, its channels as whole numbers of the element's
-/// own widths (`crate::vertex_format`), as four register values: the element's words put together again and read as `fetch` reads
-/// them in memory.
-fn convert(tr: &mut T) -> R<Word> {
-    let (u, v4u) = (tr.t.u32, tr.t.v4u);
-    places(tr);
-    let ft = tr.b.type_function(v4u, [v4u, u]);
-    let id = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::NONE, ft))?;
-    let raw = e(tr.b.function_parameter(v4u))?;
-    let w3 = e(tr.b.function_parameter(u))?;
-    e(tr.b.begin_block(None))?;
-    let f = fmt_of(tr, w3)?;
-    let c: Vec<Word> = (0..4).map(|k| e(tr.b.composite_extract(u, None, raw, [k]))).collect::<R<_>>()?;
-    // Channels of 32 bits, as they are.
-    let wide = vec![c[0], pick(tr, f.two, c[1], f.zero)?, pick(tr, f.three, c[2], f.zero)?, pick(tr, f.is14, c[3], f.one)?];
-    let wide_v = e(tr.b.composite_construct(v4u, None, wide))?;
-    // Packed ones: 8:8, 16:16, 8:8:8:8 and 16:16:16:16 come as channels, the others as their one word.
-    let (k8, k16, k24) = (tr.u(8), tr.u(16), tr.u(24));
-    let shl = |tr: &mut T, x: Word, by: Word| e(tr.b.shift_left_logical(u, None, x, by));
-    let bor = |tr: &mut T, a: Word, b: Word| e(tr.b.bitwise_or(u, None, a, b));
-    let (y8, y16, z16, z24, w16) = (shl(tr, c[1], k8)?, shl(tr, c[1], k16)?, shl(tr, c[2], k16)?, shl(tr, c[3], k24)?, shl(tr, c[3], k16)?);
-    let bytes2 = bor(tr, c[0], y8)?;
-    let shorts2 = bor(tr, c[0], y16)?;
-    let bytes3 = bor(tr, bytes2, z16)?;
-    let bytes4 = bor(tr, bytes3, z24)?;
-    let high = bor(tr, c[2], w16)?;
-    let (is3, is5, is10) = (is(tr, f.dfmt, 3)?, is(tr, f.dfmt, 5)?, is(tr, f.dfmt, 10)?);
-    let shorts = or(tr, is5, f.is12)?;
-    let first = pick(tr, is3, bytes2, c[0])?;
-    let first = pick(tr, shorts, shorts2, first)?;
-    let first = pick(tr, is10, bytes4, first)?;
-    let second = pick(tr, f.is12, high, first)?;
-    let packed_v = packed(tr, &f, first, second)?;
-    let v = e(tr.b.select(v4u, None, f.wide, wide_v, packed_v))?;
-    let r = in_order(tr, &f, w3, v)?;
+    // The channel order: 0 and 1 are constants, 4 to 7 the channels. (Format 0: nothing there, all zero.)
+    let none = is(tr, dfmt, 0)?;
+    let mut out = Vec::new();
+    for c in 0..4 {
+        let s = bits(tr, w3, 3 * c, 3)?;
+        let x = e(tr.b.bitwise_and(u, None, s, k3))?;
+        let x = e(tr.b.vector_extract_dynamic(u, None, v, x))?;
+        let (z, o) = (is(tr, s, 0)?, is(tr, s, 1)?);
+        let x = pick(tr, o, one, x)?;
+        let z = e(tr.b.logical_or(bt, None, z, none))?;
+        out.push(pick(tr, z, zero, x)?);
+    }
+    let r = e(tr.b.composite_construct(v4u, None, out))?;
     ok(tr.b.ret_value(r))?;
     ok(tr.b.end_function())?;
     Ok(id)

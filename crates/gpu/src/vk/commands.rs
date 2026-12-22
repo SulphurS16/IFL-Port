@@ -528,53 +528,6 @@ impl Commands {
         unsafe { self.gpu.push.cmd_push_descriptor_set(self.cmd, p, self.gpu.layout, 1, &w) };
     }
 
-    /// What the card's vertex input reads for each input of the vertex program (pipelines made with `PipelineDesc::vertex_input`).
-    pub fn vertex_input(&mut self, l: &[crate::VertexInput]) {
-        let format = |c: u8, b: u8| {
-            use vk::Format as F;
-            match (b, c) {
-                (8, 1) => F::R8_UINT,
-                (8, 2) => F::R8G8_UINT,
-                (8, 3) => F::R8G8B8_UINT,
-                (8, _) => F::R8G8B8A8_UINT,
-                (16, 1) => F::R16_UINT,
-                (16, 2) => F::R16G16_UINT,
-                (16, 3) => F::R16G16B16_UINT,
-                (16, _) => F::R16G16B16A16_UINT,
-                (_, 1) => F::R32_UINT,
-                (_, 2) => F::R32G32_UINT,
-                (_, 3) => F::R32G32B32_UINT,
-                _ => F::R32G32B32A32_UINT,
-            }
-        };
-        let l = &l[..l.len().min(16)];
-        let mut bindings = [vk::VertexInputBindingDescription2EXT::default(); 16];
-        let mut attributes = [vk::VertexInputAttributeDescription2EXT::default(); 16];
-        for (i, x) in l.iter().enumerate() {
-            bindings[i] = vk::VertexInputBindingDescription2EXT::default().binding(i as u32).stride(x.stride).input_rate(if x.by_instance { vk::VertexInputRate::INSTANCE } else { vk::VertexInputRate::VERTEX }).divisor(1);
-            attributes[i] = vk::VertexInputAttributeDescription2EXT::default().location(i as u32).binding(i as u32).format(format(x.channels, x.bits)).offset(0);
-        }
-        // SAFETY: recording.
-        unsafe { self.gpu.vertex_input.cmd_set_vertex_input(self.cmd, &bindings[..l.len()], &attributes[..l.len()]) };
-    }
-    /// The vertex buffers, from binding 0 on (16 at most): where each begins and how many bytes it has. None: nothing (its elements
-    /// read as zeros, `Caps::robust`).
-    pub fn vertex_buffers(&mut self, l: impl ExactSizeIterator<Item = (Option<&'static Buffer>, u64, u64)>) {
-        let (mut buffers, mut offsets, mut sizes) = ([vk::Buffer::null(); 16], [0u64; 16], [vk::WHOLE_SIZE; 16]);
-        let mut n = 0;
-        for (b, at, size) in l.take(16) {
-            if let Some(b) = b {
-                (buffers[n], offsets[n], sizes[n]) = (b.raw, at, size);
-            }
-            n += 1;
-        }
-        if n == 0 {
-            return;
-        }
-        // SAFETY: recording.
-        unsafe { self.gpu.dev.cmd_bind_vertex_buffers2(self.cmd, 0, &buffers[..n], &offsets[..n], Some(&sizes[..n]), None) };
-    }
-
     pub fn index_buffer(&mut self, b: &Buffer, offset: u64, wide: bool) {
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_bind_index_buffer(self.cmd, b.raw, offset, if wide { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 }) };

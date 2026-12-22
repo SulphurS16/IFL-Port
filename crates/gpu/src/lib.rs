@@ -60,18 +60,6 @@ pub struct Caps {
     pub one_layout: bool,
     /// Buffers may have memory behind some of their pages only, and reads of the others give zeros (`Gpu::wide`).
     pub sparse: bool,
-    /// The card's vertex input is set while recording (`Commands::vertex_input`), for pipelines made with `PipelineDesc::vertex_input`.
-    pub vertex_input: bool,
-}
-
-/// What the card's vertex input reads for one of a vertex program's inputs (attribute `n` from binding `n`, at the beginning of each
-/// element): whole numbers without a sign, `channels` of `bits` each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub struct VertexInput {
-    pub stride: u32,
-    pub by_instance: bool,
-    pub channels: u8,
-    pub bits: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -247,8 +235,6 @@ pub struct PipelineDesc<'a> {
     /// Values for the programs' specialization constants, numbered from 0 (none: they keep their own).
     pub vertex_constants: &'a [u32],
     pub pixel_constants: &'a [u32],
-    /// The vertex input is set while recording (`Caps::vertex_input`, `Commands::vertex_input`).
-    pub vertex_input: bool,
 }
 
 /// The system's steady clock, to relate the device's times to (`Gpu::calibrated`).

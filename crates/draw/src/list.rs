@@ -34,38 +34,6 @@ pub struct Set {
     pub uniforms: (u32, u32),
     pub images: (u32, u32),
     pub buffers: (u32, u32),
-    /// A vertex program's vertex buffers (`Made::vertices`), in the order of its inputs.
-    pub vertices: (u32, u32),
-}
-/// A vertex buffer as the card's vertex input reads it, for one of a vertex program's inputs (`Commands::vertex_input`): where it
-/// lies (None: nowhere, its elements are zeros) and how many bytes of it count.
-#[derive(Clone, Copy)]
-pub struct VertexBinding {
-    pub buffer: Option<&'static gpu::Buffer>,
-    pub offset: u64,
-    pub size: u64,
-    pub input: gpu::VertexInput,
-    /// Its elements lie where the card's vertex input can read them: at multiples of a channel's bytes, no more than 2048 bytes
-    /// apart (as much as every card reads).
-    pub fits: bool,
-}
-impl VertexBinding {
-    /// For a description (the game's) and where the card reads its memory.
-    fn of(d: &gnm::Buffer, place: Option<(&'static gpu::Buffer, u64)>, by_instance: bool) -> VertexBinding {
-        let (stride, records, dfmt) = ((d.0[1] >> 16) & 0x3FFF, d.0[2], (d.0[3] >> 15) & 15);
-        let format = shaders::vertex_format(dfmt);
-        let (channels, bits) = format.unwrap_or((1, 32));
-        let input = gpu::VertexInput { stride, by_instance, channels, bits };
-        match place.filter(|_| records != 0 && format.is_some()) {
-            None => VertexBinding { buffer: None, offset: 0, size: 0, input, fits: true },
-            Some((b, offset)) => {
-                let room = b.size.saturating_sub(offset);
-                let size = if stride == 0 { room } else { (records as u64 * stride as u64).min(room) };
-                let unit = (bits / 8) as u64;
-                VertexBinding { buffer: Some(b), offset, size, input, fits: offset % unit == 0 && stride as u64 % unit == 0 && size != 0 && stride <= 2048 }
-            }
-        }
-    }
 }
 #[derive(Clone, Copy)]
 pub struct Uniform {
@@ -126,7 +94,6 @@ pub struct Made {
     pub uniforms: Vec<Uniform>,
     pub images: Vec<ImageUse>,
     pub buffers: Vec<BufferUse>,
-    pub vertices: Vec<VertexBinding>,
     /// What each set holds, in words: only while the trail is wanted.
     pub notes: Vec<String>,
     /// Bytes its draws and runs read where the card reads across the bus (indices, vertices, buffers, constants), and bytes carried
@@ -143,7 +110,6 @@ impl Made {
         self.uniforms.clear();
         self.images.clear();
         self.buffers.clear();
-        self.vertices.clear();
         self.notes.clear();
         self.across = [0; 5];
     }
@@ -329,8 +295,7 @@ impl List {
             shader = k.programs.translated(p)?;
         }
         let m = &mut self.made;
-        let mut set = Set { uniforms: (m.uniforms.len() as u32, 0), images: (m.images.len() as u32, 0), buffers: (m.buffers.len() as u32, 0), vertices: (m.vertices.len() as u32, 0) };
-        let mut inputs: [(u32, Option<VertexBinding>); 16] = [(u32::MAX, None); 16];
+        let mut set = Set { uniforms: (m.uniforms.len() as u32, 0), images: (m.images.len() as u32, 0), buffers: (m.buffers.len() as u32, 0) };
         // The record.
         let words = shader.record_words.next_multiple_of(4) as usize;
         let mut record = std::mem::take(&mut self.record);
@@ -340,51 +305,46 @@ impl List {
         let fetch = if s == Stage::Vertex { unsafe { k.programs.fetch(slots.fetch) } } else { None };
         // (Memory the card reads across the bus: the game's, but not the card's own, the frame's records nor what both write.)
         let across = |x: &Piece| !x.twin && !std::ptr::eq(x, k.records) && x.from != k.both;
-        // (A buffer's description for the card, and where the card reads it: which buffer of the card's, from where.)
-        let buffer = |m: &mut Made, along: &mut Along, d: &gnm::Buffer, writes: bool, loose: bool, what: usize| -> ([u32; 4], Option<(&'static gpu::Buffer, u64)>) {
+        let buffer = |m: &mut Made, along: &mut Along, d: &gnm::Buffer, writes: bool, loose: bool, what: usize| -> [u32; 4] {
             let (a, n) = (d.address(), d.size());
             let none = [k.head[0], k.head[1] | d.0[1] & 0x3FFF_0000, 0, d.0[3]];
             if a == 0 || n == 0 {
-                return (none, None);
+                return none;
             }
             let Some(x) = k.space.find(a, &k.work) else {
                 k.strange(a, "a buffer");
-                return (none, None);
+                return none;
             };
             if writes && across(x) && k.space.card_writes(a, a + n as usize) {
                 gpu::say(1, &format!("a program writes memory the card reads where it lies ({a:#x}, {n} bytes): it is never carried along"));
             }
-            let carried = if writes { None } else { carry(k, along, x, a, n as usize, false).and_then(|to| k.space.find(to, &k.work).map(|y| (y, to))) };
+            let carried = if writes { None } else { carry(k, along, x, a, n as usize, false).and_then(|to| k.space.find(to, &k.work).map(|y| y.card(to))) };
             if carried.is_none() && across(x) {
                 m.across[what] += n;
             }
-            let (y, at) = carried.unwrap_or((x, a));
-            let card = y.card(at);
+            let card = carried.unwrap_or_else(|| x.card(a));
             m.buffers.push(BufferUse { from: card, to: card + n, writes, loose });
-            (slots::description(d.0, card), Some((&y.buffer, (at - y.from) as u64)))
+            slots::description(d.0, card)
         };
         for e in &shader.record {
             let (i, at) = (e.slot as usize, e.at as usize);
             match e.kind {
                 Kind::Buffer => {
                     let d = gnm::Buffer(slots.read[i][..4].try_into().unwrap());
-                    record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &d, false, false, 2).0);
+                    record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &d, false, false, 2));
                 }
                 Kind::WrittenBuffer => {
                     let d = gnm::Buffer(slots.written[i][..4].try_into().unwrap());
-                    record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &d, true, e.loose, 2).0);
+                    record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &d, true, e.loose, 2));
                 }
-                Kind::Constants => record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &slots.constants[i], false, false, 3).0),
+                Kind::Constants => record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &slots.constants[i], false, false, 3)),
                 Kind::Vertices => {
                     let input = p.source.vertex_inputs.iter().find(|v| v.semantic == e.slot);
                     let f = input.and_then(|v| fetch?.of(v.vgpr)).copied();
                     let (slot, by_instance) = f.map_or((i, false), |f| (f.slot as usize, f.by_instance));
                     let d = slots.vertices.get(slot).copied().unwrap_or_default();
-                    let (w, place) = buffer(m, &mut self.along, &d, false, false, 1);
+                    let w = buffer(m, &mut self.along, &d, false, false, 1);
                     record[at..at + 4].copy_from_slice(&slots::vertices(w, by_instance));
-                    if let Some(x) = inputs.iter_mut().find(|x| x.1.is_none()) {
-                        *x = (at as u32, Some(VertexBinding::of(&d, place, by_instance)));
-                    }
                 }
                 Kind::Image | Kind::WrittenImage => {
                     let writes = e.kind == Kind::WrittenImage;
@@ -464,14 +424,6 @@ impl List {
         set.uniforms.1 = m.uniforms.len() as u32;
         set.images.1 = m.images.len() as u32;
         set.buffers.1 = m.buffers.len() as u32;
-        // (The vertex buffers in the order of the program's inputs, its attributes for the card's vertex input; all or none.)
-        if k.g.caps.vertex_input && !shader.vertex_inputs.is_empty() {
-            let l: Option<Vec<VertexBinding>> = shader.vertex_inputs.iter().map(|at| inputs.iter().find(|x| x.0 == *at).and_then(|x| x.1)).collect();
-            if let Some(l) = l {
-                m.vertices.extend(l);
-            }
-        }
-        set.vertices.1 = m.vertices.len() as u32;
         m.sets.push(set);
         if k.trail.load(std::sync::atomic::Ordering::Relaxed) {
             let mut l = Vec::new();
