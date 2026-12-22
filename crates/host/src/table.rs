@@ -13,6 +13,36 @@ pub struct Replace {
     pub own: Option<&'static AtomicUsize>,
 }
 
+/// One call in the program that goes to ours instead; what it called stays as it is for everyone else. (After other ports of the author's
+/// port, `crates/host/src/table.rs` there, the author's own work; the registers handed on are new here.)
+#[derive(Clone, Copy)]
+pub struct Call {
+    /// Offset of the call.
+    pub at: u32,
+    /// What it calls in the program (checked when it is put in).
+    pub from: u32,
+    pub ours: usize,
+    /// What of the caller's goes to ours besides the call's own arguments: a register of the caller's (its frame, one a call keeps,
+    /// a vector register) copied into one the call leaves free, before ours runs.
+    pub hand: &'static [(Register, Register)],
+}
+/// Registers a call can hand on, and those it can put them in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Register {
+    Rbp,
+    Rbx,
+    R12,
+    R13,
+    R14,
+    R15,
+    Rsi,
+    Rdx,
+    Rcx,
+    R8,
+    R9,
+    Xmm(u8),
+}
+
 /// Functions of the program that ours stand in for: `name: offset, fn(types) -> type, ours;`. Makes `table()`, and for those marked
 /// `also`, whose own function ours go on to, `own::<name>()`.
 #[macro_export]

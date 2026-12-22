@@ -56,6 +56,37 @@ pub fn code_written(at: usize, size: usize) {
     // (x86 sees to it itself.)
     let _ = (at, size);
 }
+pub fn peek(at: usize, to: &mut [u8]) -> bool {
+    let mut p = [0; 2];
+    // SAFETY: the system itself looks whether it can be read: what can't isn't written to the pipe.
+    unsafe {
+        if libc::pipe(p.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let ok = to.chunks_mut(4096).scan(at, |a, c| Some((std::mem::replace(a, *a + c.len()), c))).all(|(a, c)| {
+            libc::write(p[1], a as *const c_void, c.len()) == c.len() as isize && libc::read(p[0], c.as_mut_ptr().cast(), c.len()) == c.len() as isize
+        });
+        libc::close(p[0]);
+        libc::close(p[1]);
+        ok
+    }
+}
+/// (Linux tells it in /proc; elsewhere nothing is listed yet.)
+pub fn writable() -> Vec<(usize, usize)> {
+    let l = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    l.lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            let (range, access) = (w.next()?, w.next()?);
+            if !access.starts_with("rw") {
+                return None;
+            }
+            let (a, b) = range.split_once('-')?;
+            let (a, b) = (usize::from_str_radix(a, 16).ok()?, usize::from_str_radix(b, 16).ok()?);
+            Some((a, b - a))
+        })
+        .collect()
+}
 
 pub fn start(name: &str, stack: usize, run: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
     std::thread::Builder::new().name(name.into()).stack_size(stack).spawn(run).map(drop)

@@ -23,6 +23,7 @@ mod graphics;
 mod log;
 mod look;
 mod memory;
+mod moves;
 mod movies;
 mod packages;
 mod pads;
@@ -31,6 +32,7 @@ mod psarc;
 mod report;
 mod saves;
 mod script;
+mod steps;
 mod system;
 mod targets;
 mod threads;
@@ -168,12 +170,13 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), packages::table(), saves::table(), system::table(), targets::table(), threads::table()].concat();
+    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), packages::table(), saves::table(), steps::table(), system::table(), targets::table(), threads::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }
-    let p = host::load(program, &PROGRAM, &PLACES, &imports, &table, missing).unwrap_or_else(|e| cant_start(&e.to_string()));
-    say!("the program lies at {:#x}; {} functions of ours in it, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
+    let calls = moves::calls();
+    let p = host::load(program, &PROGRAM, &PLACES, &imports, &table, &calls, missing).unwrap_or_else(|e| cant_start(&e.to_string()));
+    say!("the program lies at {:#x}; {} functions of ours in it and {} calls, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), calls.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
 
     // What the program gets to start with: how many words, and the words.
     static WORDS: [usize; 4] = [1, 0, 0, 0];

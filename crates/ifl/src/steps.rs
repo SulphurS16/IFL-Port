@@ -1,0 +1,571 @@
+//! For test runs: pretended frame rates, the hero followed, and what in the game goes on by the frame instead of by time.
+//!
+//! The game's clock goes by real time, but wherever its code adds a fixed amount each frame, that thing runs faster the more frames
+//! there are. `search` finds it by measuring: standing at one place, every number in the game's memory that goes on steadily is
+//! followed at a low and then at a high frame rate, and sorted by whether it keeps its pace by the second or by the frame. `find`
+//! finds a number by how it changes.
+//!
+//! The rates are pretended: each frame lasts exactly so long for the game's clock however long it really took (`pretend`), so what is
+//! measured doesn't depend on what the card manages while other programs use it.
+//!
+//! What it can't see: things that ease towards something (they stand still once there), and what isn't a number that grows.
+//!
+//! After another port of the author's (`crates/iss/src/steps.rs` there, itself after another port of theirs; the author's own work),
+//! made to fit this game: its clock (`docs/ENGINE.md`, Time), its blocks of memory, its hero.
+
+use crate::say;
+use host::ours;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Work for the end of each frame, until it says it is done.
+type Job = Box<dyn FnMut() -> bool + Send>;
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+static DONE: Condvar = Condvar::new();
+static WAITING: AtomicBool = AtomicBool::new(false);
+/// Frames that ended while a job was there.
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// How long each frame lasts for the game's clock, as the bits of a float in seconds; 0: as long as it really took.
+static PRETEND: AtomicU32 = AtomicU32::new(0);
+/// Every so many frames the hero's place into the log (0: not).
+pub static FOLLOW: AtomicU32 = AtomicU32::new(0);
+
+/// The clock's object (`docs/ENGINE.md`, Time): the frame's step at +8, the counter's last reading at +0x1c0.
+const CLOCK: u32 = 0xf297a0;
+/// The hero's object: 0x5af700, which moves characters, asks whether its object is this one.
+const HERO: u32 = 0x1f2a238;
+
+/// The hero's object (0 while there is none).
+pub fn hero() -> u64 {
+    // SAFETY: a word of the program's own data.
+    unsafe { *(host::at(HERO) as *const u64) }
+}
+
+/// The end of a frame, on the game's main thread.
+pub fn frame() {
+    let every = FOLLOW.load(Relaxed);
+    if every != 0 && crate::display::frames().is_multiple_of(every as u64) {
+        let h = hero();
+        if h != 0 {
+            // SAFETY: the game's hero, read between its frames: its place at +0x120, the speed it keeps for the next frame at +0x210.
+            let f = |o: u64| unsafe { ((h + o) as *const f32).read() };
+            // SAFETY: the clock's step, as above.
+            let step = unsafe { (host::at(CLOCK + 8) as *const f32).read() };
+            say!("the hero is at {:.3} {:.3} {:.3}, keeps {:.3} {:.3} {:.3}; the frame {:.6} s", f(0x120), f(0x124), f(0x128), f(0x210), f(0x214), f(0x218), step);
+        }
+    }
+    if !WAITING.load(Acquire) {
+        return;
+    }
+    COUNT.fetch_add(1, Relaxed);
+    let mut g = JOB.lock().unwrap();
+    if g.as_mut().is_some_and(|j| j()) {
+        *g = None;
+        WAITING.store(false, Release);
+        DONE.notify_all();
+    }
+}
+
+fn at_frames(job: Job) -> Result<(), String> {
+    let mut g = JOB.lock().unwrap();
+    *g = Some(job);
+    WAITING.store(true, Release);
+    let mut seen = COUNT.load(Relaxed);
+    while g.is_some() {
+        let (next, t) = DONE.wait_timeout(g, Duration::from_secs(60)).unwrap();
+        g = next;
+        if t.timed_out() && std::mem::replace(&mut seen, COUNT.load(Relaxed)) == COUNT.load(Relaxed) {
+            *g = None;
+            WAITING.store(false, Release);
+            return Err("the game makes no frames".into());
+        }
+    }
+    Ok(())
+}
+
+fn frames_pass(n: u32) -> Result<(), String> {
+    let mut left = n;
+    at_frames(Box::new(move || {
+        left = left.saturating_sub(1);
+        left == 0
+    }))
+}
+
+/// The rate pretended now, if any.
+pub fn pretended() -> Option<f64> {
+    let p = PRETEND.load(Acquire);
+    (p != 0).then(|| 1.0 / f32::from_bits(p) as f64)
+}
+/// Each frame lasts `1/rate` s for the game from now on; 0: as long as it takes.
+pub fn pretend(rate: u32) {
+    PRETEND.store(if rate == 0 { 0 } else { (1.0 / rate.clamp(15, 2000) as f32).to_bits() }, Release);
+}
+
+ours! {
+    clock_update(also): 0x14bd60, fn(*mut u8), clock_update_;
+}
+host::for_game! {
+    fn clock_update_(clock: *mut u8) {
+        clock_update(clock)
+    }
+}
+/// The clock's step is the counter's distance from its last reading (+0x1c0); pretending puts that reading so far back.
+fn clock_update(clock: *mut u8) {
+    let p = PRETEND.load(Acquire);
+    if p != 0 {
+        let back = (f32::from_bits(p) as f64 * sys::counter_frequency() as f64) as u64;
+        // SAFETY: the clock's own object, which this function is handed each frame.
+        unsafe { (clock.add(0x1c0) as *mut u64).write(sys::counter().wrapping_sub(back)) };
+    }
+    own::clock_update()(clock)
+}
+
+/// The ways to read eight bytes as numbers.
+const KINDS: [&str; 6] = ["f32", "f32", "f64", "i32", "i32", "i64"];
+const KIND_AT: [u64; 6] = [0, 4, 0, 0, 4, 0];
+
+fn value(kind: usize, v: u64) -> f64 {
+    let half = (v >> (KIND_AT[kind] * 8)) as u32;
+    match kind {
+        0 | 1 => f32::from_bits(half) as f64,
+        2 => f64::from_bits(v),
+        3 | 4 => half as i32 as f64,
+        _ => v as i64 as f64,
+    }
+}
+
+/// From `a` to `b` in one reading; none when these don't look like such numbers, or it stood still.
+fn step(kind: usize, a: u64, b: u64) -> Option<f64> {
+    let (x, y) = (value(kind, a), value(kind, b));
+    let d = y - x;
+    let fits = |v: f64, lo: f64, hi: f64| v == 0.0 || (lo..hi).contains(&v.abs());
+    let ok = match kind {
+        0 | 1 => fits(x, 1e-7, 1e9) && fits(y, 1e-7, 1e9),
+        2 => fits(x, 1e-9, 1e13) && fits(y, 1e-9, 1e13),
+        _ => d.abs() <= 1e9,
+    };
+    (ok && d != 0.0).then_some(d)
+}
+
+/// The memory to look through: all that may be written but the game's blocks for the card and the frames' memory, in pieces.
+fn spans() -> Vec<(u64, usize)> {
+    let blocks = crate::memory::blocks();
+    let mut out = Vec::new();
+    for (a, n) in sys::memory::writable() {
+        if blocks.iter().any(|&(b, m)| a < b + m && b < a + n) {
+            continue;
+        }
+        let (mut p, to) = (a, a + n);
+        while p < to {
+            let k = (to - p).min(4 << 20);
+            out.push((p as u64, k));
+            p += k;
+        }
+    }
+    out
+}
+
+/// `f` for each of `n` pieces of work on several threads; what each gives, in no order.
+fn spread<R: Send>(n: usize, f: impl Fn(usize) -> Vec<R> + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |x| x.get()).min(16);
+    std::thread::scope(|s| {
+        let l: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        if i >= n {
+                            return out;
+                        }
+                        out.extend(f(i));
+                    }
+                })
+            })
+            .collect();
+        l.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// A piece of memory as eight-byte words, as it is now; none if it was given back meanwhile (other threads, ours and the driver's,
+/// take and give back memory while the game's main thread stands here; others writing only blurs a number).
+fn words(at: u64, bytes: usize) -> Option<Vec<u64>> {
+    let mut b = vec![0u8; bytes & !7];
+    sys::memory::peek(at as usize, &mut b).then(|| b.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect())
+}
+/// Eight bytes at each place (in rising order), read a page at a time; none where the page is gone.
+fn now_all(at: &[u64]) -> Vec<Option<u64>> {
+    let mut out = Vec::with_capacity(at.len());
+    let mut page: Option<(u64, Option<Vec<u64>>)> = None;
+    for &a in at {
+        let p = a & !0xfff;
+        if page.as_ref().is_none_or(|x| x.0 != p) {
+            page = Some((p, words(p, 0x1000)));
+        }
+        out.push(page.as_ref().and_then(|x| x.1.as_ref()).map(|w| w[((a - p) / 8) as usize]));
+    }
+    out
+}
+
+/// Eight bytes that change, and the readings in which they go on steadily so far.
+#[derive(Clone, Copy)]
+struct Unit {
+    at: u64,
+    last: u64,
+    step: [f32; 6],
+    alive: u8,
+}
+
+/// Everything that goes on in one direction by about the same amount, frame after frame.
+fn going_on() -> Result<Vec<Unit>, String> {
+    enum Stage {
+        Copy,
+        Compare(Vec<(u64, Vec<u64>)>),
+        Narrow(Vec<Unit>, u32),
+    }
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let out = found.clone();
+    let mut stage = Stage::Copy;
+    at_frames(Box::new(move || {
+        let t = std::time::Instant::now();
+        match &mut stage {
+            Stage::Copy => {
+                let l = spans();
+                let bytes: usize = l.iter().map(|s| s.1).sum();
+                let c = spread(l.len(), |i| words(l[i].0, l[i].1).map(|w| (l[i].0, w)).into_iter().collect());
+                say!("steps: {} MB looked through in {:.0} ms", bytes >> 20, t.elapsed().as_secs_f64() * 1e3);
+                stage = Stage::Compare(c);
+            }
+            Stage::Compare(c) => {
+                let c = std::mem::take(c);
+                let mut l = spread(c.len(), |i| {
+                    let (at, old) = &c[i];
+                    let mut l = Vec::new();
+                    let Some(new) = words(*at, old.len() * 8) else { return l };
+                    for (k, (&a, &b)) in old.iter().zip(&new).enumerate() {
+                        let at = at + k as u64 * 8;
+                        if a != b {
+                            let mut u = Unit { at, last: b, step: [0.0; 6], alive: 0 };
+                            for k in 0..6 {
+                                if let Some(d) = step(k, a, b) {
+                                    u.step[k] = d as f32;
+                                    u.alive |= 1 << k;
+                                }
+                            }
+                            if u.alive != 0 {
+                                l.push(u);
+                            }
+                        }
+                    }
+                    l
+                });
+                l.sort_unstable_by_key(|u| u.at);
+                say!("steps: {} numbers changed in a frame", l.len());
+                stage = Stage::Narrow(l, 0);
+            }
+            Stage::Narrow(l, n) => {
+                let parts = l.len().div_ceil(1 << 16);
+                let kept = spread(parts, |p| {
+                    let mut kept = Vec::new();
+                    let part = &l[p << 16..((p + 1) << 16).min(l.len())];
+                    let values = now_all(&part.iter().map(|u| u.at).collect::<Vec<_>>());
+                    for (u, b) in part.iter().zip(values) {
+                        let mut u = *u;
+                        let Some(b) = b else { continue };
+                        for k in 0..6 {
+                            if u.alive >> k & 1 != 0 {
+                                match step(k, u.last, b) {
+                                    Some(d) if (0.3..3.4).contains(&(d as f32 / u.step[k])) => u.step[k] = d as f32,
+                                    _ => u.alive &= !(1 << k),
+                                }
+                            }
+                        }
+                        u.last = b;
+                        if u.alive != 0 {
+                            kept.push(u);
+                        }
+                    }
+                    kept
+                });
+                *l = kept;
+                l.sort_unstable_by_key(|u| u.at);
+                *n += 1;
+                if *n == 8 {
+                    say!("steps: {} of them go on steadily", l.len());
+                    *out.lock().unwrap() = std::mem::take(l);
+                    return true;
+                }
+            }
+        }
+        false
+    }))?;
+    Ok(std::mem::take(&mut *found.lock().unwrap()))
+}
+
+/// The numbers' values at the end of each of `frames` frames.
+fn follow(at: &[u64], frames: usize) -> Result<Vec<u64>, String> {
+    let found = Arc::new(Mutex::new(Vec::with_capacity(at.len() * (frames + 1))));
+    let (out, at, n) = (found.clone(), at.to_vec(), at.len());
+    at_frames(Box::new(move || {
+        let mut g = out.lock().unwrap();
+        // (What is gone reads as zero: it stands still from there on, and has no usual step.)
+        g.extend(now_all(&at).into_iter().map(|v| v.unwrap_or(0)));
+        g.len() >= n * (frames + 1)
+    }))?;
+    Ok(std::mem::take(&mut *found.lock().unwrap()))
+}
+
+/// The usual step of one number in one reading; none when it has no usual one.
+fn usual(values: &[u64], n: usize, i: usize, kind: usize) -> Option<f64> {
+    let rows = values.len() / n;
+    let mut d: Vec<f64> = (1..rows).map(|r| value(kind, values[r * n + i]) - value(kind, values[(r - 1) * n + i])).collect();
+    d.sort_by(f64::total_cmp);
+    let m = d[d.len() / 2];
+    if m == 0.0 || !m.is_finite() {
+        return None;
+    }
+    // (Not every float can be met exactly.)
+    let last = value(kind, values[(rows - 1) * n + i]);
+    let grain = if kind < 2 { last.abs() * 1.2e-7 } else { 0.0 };
+    let near = d.iter().filter(|x| (**x - m).abs() <= m.abs() * 0.12 + grain).count();
+    (near * 10 >= d.len() * 6).then_some(m)
+}
+
+/// How far a number went a frame on average, from its first reading to its last.
+fn mean(values: &[u64], n: usize, i: usize, kind: usize) -> f64 {
+    let rows = values.len() / n;
+    (value(kind, values[(rows - 1) * n + i]) - value(kind, values[i])) / (rows - 1) as f64
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Pace {
+    Frame,
+    /// Moves only on some frames, as far each frame on average at both rates.
+    FrameInSteps,
+    /// Moves at the low rate and not at all at the high one: what it adds may be lost to rounding there.
+    Still,
+    Neither,
+    /// Moves only on some frames, but keeps pace with time on average (as what is looked after less often far away).
+    TimeInSteps,
+    Time,
+}
+
+/// A number followed at both rates: its steps a frame there.
+struct Found {
+    at: u64,
+    kind: usize,
+    value: f64,
+    low: f64,
+    high: f64,
+}
+
+/// Numbers found by how they change (`find start`, then `find fell|rose|same|changed|near <numbers>`): first a copy of the memory as
+/// it was, then the places left with their last value.
+enum Seen {
+    Copy(Vec<(u64, Vec<u64>)>),
+    /// Place (bit 0: read as a whole number), last value's bits.
+    Left(Vec<(u64, u32)>),
+}
+static FIND: Mutex<Option<Seen>> = Mutex::new(None);
+
+/// A place for the log: an offset in the program, else the address.
+fn place(a: u64) -> String {
+    let base = host::base() as u64;
+    let size = host::program().size as u64;
+    if (base..base + size).contains(&a) { format!("+{:x}", a - base) } else { format!("{a:x}") }
+}
+
+/// Finds a number by how it changes, between two of the game's frames. `start`: a copy of the game's memory (but the blocks for the
+/// card); then each step keeps the floats that fell, rose, stayed or changed since the last (none that are zero). Tells how many are
+/// left, and the first few with their values.
+pub fn find(how: &str) -> Result<(), String> {
+    // (`near <number>...`: floats within 2 % of one of them, either sign; `near %5 <number>...` within 5 %.)
+    let (within, near): (f64, Vec<f64>) = match how.strip_prefix("near") {
+        Some(l) => {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let within = w.first().and_then(|x| x.strip_prefix('%')).and_then(|x| x.parse::<f64>().ok()).map_or(0.02, |p| p / 100.0);
+            (within, w.iter().filter_map(|x| x.parse::<f64>().ok()).map(f64::abs).collect())
+        }
+        None => (0.02, Vec::new()),
+    };
+    let how = if near.is_empty() { how.to_string() } else { "near".to_string() };
+    let told = Arc::new(Mutex::new(String::new()));
+    let out = told.clone();
+    at_frames(Box::new(move || {
+        // (As floats of a plausible size, and as whole numbers from 1 to a million.)
+        let value = |bits: u32, whole: bool| if whole { Some(bits as i32 as f64).filter(|v| (1.0..1e6).contains(v)) } else { Some(f32::from_bits(bits)).filter(|v| v.is_finite() && (1e-3..1e6).contains(&v.abs())).map(|v| v as f64) };
+        let kept = |old: u32, new: u32, whole: bool| {
+            let (Some(a), Some(b)) = (value(old, whole), value(new, whole)) else { return false };
+            match how.as_str() {
+                "fell" => b < a,
+                "rose" => b > a,
+                "same" => b == a,
+                "near" => !whole && near.iter().any(|n| (b.abs() - n).abs() <= n * within),
+                _ => b != a,
+            }
+        };
+        let mut g = FIND.lock().unwrap();
+        if how == "start" {
+            let l = spans();
+            let c = spread(l.len(), |i| words(l[i].0, l[i].1).map(|w| (l[i].0, w)).into_iter().collect());
+            *out.lock().unwrap() = format!("{} MB kept to compare with", c.iter().map(|x| x.1.len() * 8).sum::<usize>() >> 20);
+            *g = Some(Seen::Copy(c));
+            return true;
+        }
+        let left: Vec<(u64, u32)> = match g.take() {
+            None => {
+                *out.lock().unwrap() = "find start first".into();
+                return true;
+            }
+            Some(Seen::Copy(c)) => spread(c.len(), |i| {
+                let (at, old) = &c[i];
+                let Some(new) = words(*at, old.len() * 8) else { return vec![] };
+                let mut l = Vec::new();
+                for (k, (o, n)) in old.iter().zip(&new).enumerate() {
+                    for half in 0..2 {
+                        let (a, b) = ((o >> (32 * half)) as u32, (n >> (32 * half)) as u32);
+                        for whole in [false, true] {
+                            if kept(a, b, whole) {
+                                l.push((at + k as u64 * 8 + half * 4 + whole as u64, b));
+                            }
+                        }
+                    }
+                }
+                l
+            }),
+            Some(Seen::Left(mut before)) => {
+                before.sort_unstable_by_key(|x| x.0);
+                let now = now_all(&before.iter().map(|x| x.0 & !7).collect::<Vec<_>>());
+                before
+                    .into_iter()
+                    .zip(now)
+                    .filter_map(|((a, old), w)| {
+                        let v = (w? >> (8 * (a & 4))) as u32;
+                        kept(old, v, a & 1 != 0).then_some((a, v))
+                    })
+                    .collect()
+            }
+        };
+        let shown = |a: u64, v: u32| format!("{}={}", place(a & !1), if a & 1 != 0 { format!("{}", v as i32) } else { format!("{}", f32::from_bits(v)) });
+        let some: Vec<String> = left.iter().take(24).map(|&(a, v)| shown(a, v)).collect();
+        *out.lock().unwrap() = format!("{} numbers left: {}", left.len(), some.join(" "));
+        // (When few are left, all of them into `<own folder>/find.txt`.)
+        if left.len() <= 5000 {
+            let all: Vec<String> = left.iter().map(|&(a, v)| shown(a, v)).collect();
+            let _ = std::fs::write(crate::places::own().join("find.txt"), all.join("\n"));
+        }
+        *g = Some(Seen::Left(left));
+        true
+    }))?;
+    say!("find: {}", told.lock().unwrap());
+    Ok(())
+}
+
+/// The search at two pretended rates; the answer goes to `<own folder>/<name>.txt`.
+pub fn search(name: &str, low: u32, high: u32) -> Result<(), String> {
+    use std::fmt::Write;
+    pretend(low);
+    frames_pass(low * 2)?;
+    let units = going_on()?;
+    let at: Vec<u64> = units.iter().map(|u| u.at).collect();
+    if at.is_empty() {
+        pretend(0);
+        return Err("nothing goes on".into());
+    }
+    let a = follow(&at, 40)?;
+    pretend(high);
+    frames_pass(high)?;
+    let b = follow(&at, 160)?;
+    // (Once more at the low rate: what stopped or started meanwhile on its own, a car at a light, isn't taken for the rate's doing.)
+    pretend(low);
+    frames_pass(low)?;
+    let c = follow(&at, 40)?;
+    pretend(0);
+    let more = high as f64 / low as f64;
+    let mut l: Vec<(Pace, Found)> = Vec::new();
+    for (i, u) in units.iter().enumerate() {
+        // (One line for a place: the first reading that holds.)
+        let Some((kind, low)) = (0..6).filter(|k| u.alive >> k & 1 != 0).find_map(|k| usual(&a, at.len(), i, k).map(|m| (k, m))) else { continue };
+        let high = usual(&b, at.len(), i, kind).unwrap_or(0.0);
+        let (ma, mb, mc) = (mean(&a, at.len(), i, kind), mean(&b, at.len(), i, kind), mean(&c, at.len(), i, kind));
+        // (The same at the low rate before and after, or nothing can be said.)
+        let again = usual(&c, at.len(), i, kind).is_some_and(|x| (x / low - 1.0).abs() < 0.12) || (ma != 0.0 && (mc / ma - 1.0).abs() < 0.15);
+        let pace = match high / low {
+            _ if !again => Pace::Neither,
+            x if (x - 1.0).abs() < 0.12 => Pace::Frame,
+            x if (x * more - 1.0).abs() < 0.2 => Pace::Time,
+            _ if ma != 0.0 && mb == 0.0 && b[i] == b[b.len() - at.len() + i] => Pace::Still,
+            _ if ma != 0.0 && (mb / ma * more - 1.0).abs() < 0.25 => Pace::TimeInSteps,
+            _ if ma != 0.0 && (mb / ma - 1.0).abs() < 0.15 => Pace::FrameInSteps,
+            _ => Pace::Neither,
+        };
+        l.push((pace, Found { at: u.at + KIND_AT[kind], kind, value: value(kind, b[b.len() - at.len() + i]), low, high }));
+    }
+    let counts: BTreeMap<Pace, usize> = l.iter().fold(BTreeMap::new(), |mut m, x| {
+        *m.entry(x.0).or_default() += 1;
+        m
+    });
+    let count = |p: Pace| counts.get(&p).copied().unwrap_or(0);
+    let (f, t, n) = (count(Pace::Frame) + count(Pace::FrameInSteps), count(Pace::Time) + count(Pace::TimeInSteps), count(Pace::Neither) + count(Pace::Still));
+    // The same step in the same reading is most likely the same code's doing.
+    let mut groups: BTreeMap<(Pace, usize, String), Vec<Found>> = BTreeMap::new();
+    for (p, f) in l {
+        groups.entry((p, f.kind, format!("{:.2e}", f.low))).or_default().push(f);
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|((p, ..), l)| (*p, std::cmp::Reverse(l.len())));
+    let mut s = format!("At {low}, at {high} and again at {low} frames a second (pretended); only what does the same at {low} both times is sorted. Each line: reading, step a frame at both, how many, a value, where (+offset: in the program).\n");
+    let mut last = None;
+    for ((p, kind, _), l) in &groups {
+        if last != Some(*p) {
+            last = Some(*p);
+            let name = match p {
+                Pace::Frame => "by the frame",
+                Pace::FrameInSteps => "by the frame, on some frames only",
+                Pace::Still => "standing still at the high rate (lost to rounding?)",
+                Pace::Neither => "neither",
+                Pace::TimeInSteps => "by time, on some frames only",
+                Pace::Time => "by time",
+            };
+            let _ = writeln!(s, "\n== {name}: {}", count(*p));
+        }
+        let some = if matches!(p, Pace::Frame | Pace::FrameInSteps | Pace::Still) { usize::MAX } else { 6 };
+        let places: Vec<String> = l.iter().take(some).map(|f| place(f.at)).collect();
+        let _ = writeln!(s, "{} {:+.6} {:+.6} x{} value {:.5} at {}", KINDS[*kind], l[0].low, l[0].high, l.len(), l[0].value, places.join(" "));
+    }
+    let file = crate::places::own().join(format!("{name}.txt"));
+    std::fs::write(&file, s).map_err(|e| e.to_string())?;
+    say!("steps: done: by the frame {f}, by time {t}, neither {n}: {name}.txt");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readings() {
+        let two = |a: f32, b: f32| (b.to_bits() as u64) << 32 | a.to_bits() as u64;
+        // (The high half goes on, the low one stands still.)
+        assert_eq!(step(1, two(1.0, 2.0), two(1.0, 2.5)), Some(0.5));
+        assert_eq!(step(0, two(1.0, 2.0), two(1.0, 2.5)), None);
+        assert_eq!(step(3, 5, 6), Some(1.0));
+        // A counter isn't taken for a float.
+        assert_eq!(step(0, 5, 6), None);
+        assert_eq!(step(2, 1.5f64.to_bits(), 1.75f64.to_bits()), Some(0.25));
+    }
+
+    #[test]
+    fn the_usual_step() {
+        // One number over eleven frames, starting over once.
+        let v: Vec<u64> = (0..11).map(|i| ((i % 7) as f32 * 0.25).to_bits() as u64).collect();
+        assert_eq!(usual(&v, 1, 0, 0), Some(0.25));
+        // No usual step: it jumps about.
+        let v: Vec<u64> = [1.0f32, 3.0, 2.0, 7.0, 6.5, 9.0, 1.0].iter().map(|x| x.to_bits() as u64).collect();
+        assert_eq!(usual(&v, 1, 0, 0), None);
+    }
+}

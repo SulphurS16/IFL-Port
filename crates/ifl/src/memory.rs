@@ -43,6 +43,11 @@ fn room() -> [usize; 3] {
         crate::end(Err("there is no room for its memory"))
     })
 }
+/// The game's two blocks and the frames' memory: where, how long (test runs leave them out when they look through the game's memory).
+pub fn blocks() -> [(usize, usize); 3] {
+    let [near, frames, card] = room();
+    [(near, NEAR), (frames, FRAMES), (card, CARD)]
+}
 /// What the card needs to know of it.
 pub fn layout() -> draw::Layout {
     let [near, frames, card] = room();

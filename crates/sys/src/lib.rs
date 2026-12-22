@@ -50,6 +50,16 @@ pub mod memory {
     pub fn code_written(at: usize, size: usize) {
         own::code_written(at, size)
     }
+    /// Copies what lies at `at` into `to` if all of it can be read now (for looking through the game's memory in test runs: other
+    /// threads may give memory back meanwhile).
+    pub fn peek(at: usize, to: &mut [u8]) -> bool {
+        own::peek(at, to)
+    }
+    /// All of this process's memory that is there and may be read and written as ordinary memory, as it is now: where, how long.
+    /// For looking through the game's memory in test runs.
+    pub fn writable() -> Vec<(usize, usize)> {
+        own::writable()
+    }
 }
 
 /// Libraries in files of their own, loaded while the program runs.

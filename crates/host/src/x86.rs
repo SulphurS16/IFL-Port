@@ -1,7 +1,7 @@
 //! All that writes x86 code: jumps to our functions, the way to the program's own where ours go on with it, the place of the thread's
 //! data, and AMD's SSE4a for processors that don't have it.
 
-use crate::{Error, Replace, Result, broken};
+use crate::{Call, Error, Register, Replace, Result, broken};
 use iced_x86::code_asm::*;
 use iced_x86::{BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionBlock, Mnemonic, OpKind};
 use std::sync::atomic::Ordering::*;
@@ -45,6 +45,34 @@ impl<'a> Writer<'a> {
         self.image[at] = 0xE9;
         self.image[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
         self.image[at + 5..at + len].fill(0xCC);
+        Ok(())
+    }
+
+    /// Has one call go elsewhere: to ours, through a piece near the program that first copies what the caller hands on.
+    pub fn redirect(&mut self, c: &Call) -> Result<()> {
+        let at = c.at as usize;
+        let there = self.image.get(at..at + 5).is_some_and(|i| i[0] == 0xE8 && at as i64 + 5 + i32::from_le_bytes(i[1..5].try_into().unwrap()) as i64 == c.from as i64);
+        if !there {
+            return broken(format!("there is no call of {:#x} at {at:#x}", c.from));
+        }
+        let to = if c.hand.is_empty() {
+            self.hop(c.ours)?
+        } else {
+            let mut a = CodeAssembler::new(64).map_err(no)?;
+            for &(from, to) in c.hand {
+                match (from, to) {
+                    (Register::Xmm(f), Register::Xmm(t)) => a.movaps(xmm(t)?, xmm(f)?).map_err(no)?,
+                    (Register::Xmm(_), _) | (_, Register::Xmm(_)) => return broken(format!("the call at {at:#x} hands a vector to a register for words or the other way")),
+                    (f, t) => a.mov(word(t)?, word(f)?).map_err(no)?,
+                }
+            }
+            a.mov(rax, c.ours as u64).map_err(no)?;
+            a.jmp(rax).map_err(no)?;
+            let code = a.assemble(self.next() as u64).map_err(no)?;
+            self.put(&code)?
+        };
+        let rel = i32::try_from(to as i64 - (self.base + at + 5) as i64).map_err(no)?;
+        self.image[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
         Ok(())
     }
 
@@ -121,6 +149,27 @@ impl<'a> Writer<'a> {
 }
 
 /// The instructions at the start of a function that a jump would write over, and their length.
+/// A register for words, as a call hands it on.
+fn word(r: Register) -> Result<AsmRegister64> {
+    Ok(match r {
+        Register::Rbp => rbp,
+        Register::Rbx => rbx,
+        Register::R12 => r12,
+        Register::R13 => r13,
+        Register::R14 => r14,
+        Register::R15 => r15,
+        Register::Rsi => rsi,
+        Register::Rdx => rdx,
+        Register::Rcx => rcx,
+        Register::R8 => r8,
+        Register::R9 => r9,
+        Register::Xmm(_) => return broken("a vector register isn't one for words"),
+    })
+}
+fn xmm(n: u8) -> Result<AsmRegisterXmm> {
+    [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15].get(n as usize).copied().ok_or(Error::Broken(format!("no vector register {n}")))
+}
+
 fn beginning(code: &[u8], ip: usize) -> Result<(Vec<Instruction>, usize)> {
     let mut d = Decoder::with_ip(64, code, ip as u64, DecoderOptions::NONE);
     let (mut list, mut n) = (Vec::new(), 0);

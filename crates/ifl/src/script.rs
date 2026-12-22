@@ -15,6 +15,11 @@
 //!   look <program> <name> <bright> [<x>,<y> ...]   (a frame's draws with a program: pictures of their targets before and after each,
 //!                                   and in the log what these points hold)
 //!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
+//!   pretend <frames a second>      (each frame lasts so long for the game's clock however long it takes; 0: as long as it takes;
+//!                                   meanwhile every time in seconds here, `wait` and how long `press` holds, is the game's)
+//!   frames <n>                     limit <frames a second> (0: none)      follow <n> (the hero's place into the log every n frames; 0: not)
+//!   steps <name> [<low> <high>]    (what goes on by the frame instead of by time, at two pretended rates: <own folder>/<name>.txt)
+//!   find start|fell|rose|same|changed|near [%<within>] <number>...   (a number found by how it changes: into the log)
 
 use crate::pads::NOW;
 use crate::{display, files, say};
@@ -64,6 +69,12 @@ enum Step {
     Look(draw::LookAt),
     Tasks,
     Warp(u64, Option<u64>, u32),
+    Pretend(u32),
+    Frames(u64),
+    Limit(f64),
+    Follow(u32),
+    Steps(String, u32, u32),
+    Find(String),
     More,
     End,
 }
@@ -116,6 +127,12 @@ fn step(line: &str) -> Result<Step, String> {
             let flags = w.get(3).map(|t| hex(t)).transpose()?.map_or(crate::warp::DEVELOPERS, |f| f as u32);
             Step::Warp(hex(word(1)?)?, checkpoint, flags)
         }
+        "pretend" => Step::Pretend(number(1, None)? as u32),
+        "frames" => Step::Frames(number(1, None)? as u64),
+        "limit" => Step::Limit(number(1, None)?),
+        "follow" => Step::Follow(number(1, None)? as u32),
+        "steps" => Step::Steps(w.get(1).unwrap_or(&"steps").to_string(), number(2, Some(30.0))? as u32, number(3, Some(120.0))? as u32),
+        "find" => Step::Find(rest()),
         "more" => Step::More,
         "end" => Step::End,
         other => return Err(format!("{other} isn't a step")),
@@ -160,8 +177,19 @@ fn read(file: &Path, from: usize) -> Result<(usize, Vec<(String, Step)>), String
     let steps = lines.map(|(i, l)| Ok((l.to_string(), step(l).map_err(|e| format!("line {}: {e}", i + 1))?))).collect::<Result<_, String>>()?;
     Ok((all.len(), steps))
 }
+/// Waits until the game's frames reach `until`.
+fn frames_until(until: u64) {
+    while display::frames() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 fn play(line: &str, s: Step) {
-    let sleep = |n: f64| std::thread::sleep(Duration::from_secs_f64(n.max(0.0)));
+    // (While a rate is pretended, seconds of the game's time: so many frames. Holding a button for real seconds would hold it for a
+    // different time at each rate.)
+    let sleep = |n: f64| match crate::steps::pretended() {
+        Some(rate) => frames_until(display::frames() + (n.max(0.0) * rate).round().max(1.0) as u64),
+        None => std::thread::sleep(Duration::from_secs_f64(n.max(0.0))),
+    };
     if !matches!(s, Step::Wait(_)) {
         say!("step: {line}");
     }
@@ -210,6 +238,20 @@ fn play(line: &str, s: Step) {
         Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
         Step::Tasks => crate::warp::list(&crate::places::get().own.join("tasks.txt")),
         Step::Warp(m, c, f) => crate::warp::to(m, c, f),
+        Step::Pretend(rate) => crate::steps::pretend(rate),
+        Step::Frames(n) => frames_until(display::frames() + n),
+        Step::Limit(rate) => display::LIMIT.store((rate * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed),
+        Step::Follow(n) => crate::steps::FOLLOW.store(n, std::sync::atomic::Ordering::Relaxed),
+        Step::Steps(name, low, high) => {
+            if let Err(e) = crate::steps::search(&name, low, high) {
+                say!("steps: {e}");
+            }
+        }
+        Step::Find(how) => {
+            if let Err(e) = crate::steps::find(&how) {
+                say!("find: {e}");
+            }
+        }
         Step::More => {}
         Step::End => {
             sleep(1.0);

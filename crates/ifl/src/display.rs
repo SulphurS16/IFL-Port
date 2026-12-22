@@ -392,6 +392,7 @@ fn clean(c: usize) {
 /// The end of a frame: says now and then how it goes, and waits where there is a limit.
 fn pace(_d: usize) {
     crate::warp::frame();
+    crate::steps::frame();
     while STILL.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -427,6 +428,9 @@ fn pace(_d: usize) {
             crate::memory::tell();
         }
         crate::memory::check();
+        if let Some(m) = crate::moves::report() {
+            say!("{m}");
+        }
         let (pieces, loudest) = crate::audio::played();
         say!("  sound: {:.1} s so far, the loudest {loudest:.3}", pieces as f64 * 1024.0 / 48_000.0);
         for (at, is, wanted) in c.waits.drain(..) {
