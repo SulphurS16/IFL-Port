@@ -126,6 +126,10 @@ impl Buffer {
     pub fn ptr(&self) -> *mut u8 {
         self.memory.ptr
     }
+    /// Whether it lies on the device and the processor writes it directly.
+    pub fn direct(&self) -> bool {
+        self.gpu.memory.direct(&self.memory)
+    }
 }
 
 /// The table's bindings (what `shaders` expects): images that are read, images that are written (the same numbers), samplers, then

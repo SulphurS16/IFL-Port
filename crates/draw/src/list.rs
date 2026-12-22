@@ -96,6 +96,9 @@ pub struct Made {
     pub buffers: Vec<BufferUse>,
     /// What each set holds, in words: only while the trail is wanted.
     pub notes: Vec<String>,
+    /// Bytes its draws and runs read where the card reads across the bus (indices, vertices, buffers, constants), and bytes carried
+    /// along instead (`carry`).
+    pub across: [u64; 5],
 }
 impl Made {
     pub fn clear(&mut self) {
@@ -108,7 +111,52 @@ impl Made {
         self.images.clear();
         self.buffers.clear();
         self.notes.clear();
+        self.across = [0; 5];
     }
+}
+
+/// What goes along with a list's draws and runs in the frame's records (`crate::RECORDS`): the records, constants put at round
+/// places, and what is carried (`carry`).
+#[derive(Default)]
+struct Along {
+    records: gnm::arena::Piece,
+    /// Stretches carried since the list was last handed over, by where they lie, how long and whether as constants: their copies.
+    carried: std::collections::HashMap<(usize, usize, bool), usize>,
+    /// Copies to make when the list is handed over: from, to, bytes.
+    copies: Vec<(usize, usize, usize)>,
+    copied: u64,
+    frame: u64,
+}
+/// What is carried along with draws at most, of one stretch.
+const CARRIED_MOST: usize = 64 << 10;
+
+/// Memory for a record, until the card has done the frame.
+fn record_memory(c: &mut Context, along: &mut Along, k: &'static Card, size: usize) -> *mut u8 {
+    if k.records_on.load(std::sync::atomic::Ordering::Relaxed) { crate::RECORDS.take(&mut along.records, size, k.uniform_align) } else { c.memory(size, k.uniform_align) }
+}
+/// Bytes a draw or run only reads, where the card finds them. What lies in memory the card reads across the bus (the game's block for
+/// what the processor writes, the frames' memory) would be fetched from there again and again, by every one of its programs at work:
+/// where it is little and no program of the card's ever wrote there, a copy goes along in the frame's records instead, made from the
+/// game's memory when the list is handed over (so as the game left it for the card, as the console's card would have read it).
+/// `constants`: for a uniform buffer (at a round place; else the copy lies as the original does within 256 bytes). None: nothing is
+/// carried, the card reads them where they are.
+fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: usize, constants: bool) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if x.twin || n > CARRIED_MOST || std::ptr::eq(x, k.records) || x.from == k.both || !k.carry_on.load(Relaxed) || !k.records_on.load(Relaxed) || k.space.card_wrote(a, a + n) {
+        return None;
+    }
+    let frame = crate::RECORDS.frame();
+    if along.frame != frame {
+        along.carried.clear();
+        along.frame = frame;
+    }
+    let Along { records, carried, copies, copied, .. } = along;
+    Some(*carried.entry((a, n, constants)).or_insert_with(|| {
+        let to = if constants { crate::RECORDS.take(records, n, k.uniform_align) as usize } else { crate::RECORDS.take(records, n + 256, 256) as usize + a % 256 };
+        copies.push((a, to, n));
+        *copied += n as u64;
+        to
+    }))
 }
 
 /// One of the game's contexts with what was made of it.
@@ -122,6 +170,9 @@ pub struct List {
     stand: u32,
     pipeline: Option<(Key, &'static Planned)>,
     lost: u32,
+    /// What goes along with it in the frame's records, and a record being made.
+    along: Along,
+    record: Vec<u32>,
 }
 impl Deref for List {
     type Target = Context;
@@ -140,7 +191,7 @@ unsafe impl Send for Made {}
 
 impl List {
     pub fn new(arena: &'static Arena) -> List {
-        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0 }
+        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, along: Along::default(), record: Vec::new() }
     }
     /// As if new.
     pub fn reset(&mut self) {
@@ -154,8 +205,23 @@ impl List {
     }
     /// What was written down; the list goes on as things stand. `empty`: memory for what comes next.
     pub fn hand_over(&mut self, mut empty: Made) -> Made {
+        // (What is carried along, as the game left it for the card. Bytes a program of the card's writes are never carried once that
+        // is known; were a copy made of them before, here it shows.)
+        if let Some(k) = crate::card() {
+            for &(from, _, n) in &self.along.copies {
+                if k.space.card_wrote(from, from + n) && k.space.card_wrote_exactly(from, from + n) {
+                    gpu::say(2, &format!("bytes carried along with draws that a program writes: {from:#x}, {n} bytes"));
+                }
+            }
+        }
+        for (from, to, n) in self.along.copies.drain(..) {
+            // SAFETY: the game's memory that draws read, as long as they say; new memory of the frame's records, as large.
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
+        }
+        self.along.carried.clear();
         empty.clear();
         let mut m = std::mem::replace(&mut self.made, empty);
+        m.across[4] += std::mem::take(&mut self.along.copied);
         m.ops = std::mem::replace(&mut self.c.ops, std::mem::take(&mut self.made.ops));
         self.forget();
         m
@@ -199,12 +265,14 @@ impl List {
         let mut set = Set { uniforms: (m.uniforms.len() as u32, 0), images: (m.images.len() as u32, 0), buffers: (m.buffers.len() as u32, 0) };
         // The record.
         let words = shader.record_words.next_multiple_of(4) as usize;
-        let at = self.c.memory(words * 4, k.uniform_align);
-        // SAFETY: new memory of the frame's.
-        let record = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, words) };
+        let mut record = std::mem::take(&mut self.record);
+        record.clear();
+        record.resize(words, 0);
         record[..4].copy_from_slice(&k.head);
         let fetch = if s == Stage::Vertex { unsafe { k.programs.fetch(slots.fetch) } } else { None };
-        let buffer = |m: &mut Made, d: &gnm::Buffer, writes: bool, loose: bool| -> [u32; 4] {
+        // (Memory the card reads across the bus: the game's, but not the card's own, the frame's records nor what both write.)
+        let across = |x: &Piece| !x.twin && !std::ptr::eq(x, k.records) && x.from != k.both;
+        let buffer = |m: &mut Made, along: &mut Along, d: &gnm::Buffer, writes: bool, loose: bool, what: usize| -> [u32; 4] {
             let (a, n) = (d.address(), d.size());
             let none = [k.head[0], k.head[1] | d.0[1] & 0x3FFF_0000, 0, d.0[3]];
             if a == 0 || n == 0 {
@@ -214,7 +282,14 @@ impl List {
                 k.strange(a, "a buffer");
                 return none;
             };
-            let card = x.card(a);
+            if writes && k.space.card_writes(a, a + n as usize) {
+                gpu::say(1, &format!("a program writes memory the card reads where it lies ({a:#x}, {n} bytes): it is never carried along"));
+            }
+            let carried = if writes { None } else { carry(k, along, x, a, n as usize, false).and_then(|to| k.space.find(to, &k.work).map(|y| y.card(to))) };
+            if carried.is_none() && across(x) {
+                m.across[what] += n;
+            }
+            let card = carried.unwrap_or_else(|| x.card(a));
             m.buffers.push(BufferUse { from: card, to: card + n, writes, loose });
             slots::description(d.0, card)
         };
@@ -223,19 +298,19 @@ impl List {
             match e.kind {
                 Kind::Buffer => {
                     let d = gnm::Buffer(slots.read[i][..4].try_into().unwrap());
-                    record[at..at + 4].copy_from_slice(&buffer(m, &d, false, false));
+                    record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &d, false, false, 2));
                 }
                 Kind::WrittenBuffer => {
                     let d = gnm::Buffer(slots.written[i][..4].try_into().unwrap());
-                    record[at..at + 4].copy_from_slice(&buffer(m, &d, true, e.loose));
+                    record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &d, true, e.loose, 2));
                 }
-                Kind::Constants => record[at..at + 4].copy_from_slice(&buffer(m, &slots.constants[i], false, false)),
+                Kind::Constants => record[at..at + 4].copy_from_slice(&buffer(m, &mut self.along, &slots.constants[i], false, false, 3)),
                 Kind::Vertices => {
                     let input = p.source.vertex_inputs.iter().find(|v| v.semantic == e.slot);
                     let f = input.and_then(|v| fetch?.of(v.vgpr)).copied();
                     let (slot, by_instance) = f.map_or((i, false), |f| (f.slot as usize, f.by_instance));
                     let d = slots.vertices.get(slot).copied().unwrap_or_default();
-                    let w = buffer(m, &d, false, false);
+                    let w = buffer(m, &mut self.along, &d, false, false, 1);
                     record[at..at + 4].copy_from_slice(&slots::vertices(w, by_instance));
                 }
                 Kind::Image | Kind::WrittenImage => {
@@ -267,36 +342,48 @@ impl List {
         };
         // Uniform buffers: the record, then the constants.
         let put = |a: usize, n: u64| k.space.find(a, &k.work).map(|p| Uniform { piece: p, at: (a - p.from) as u64, size: n });
-        let Some(r) = put(record.as_ptr() as usize, words as u64 * 4) else {
+        let at = record_memory(&mut self.c, &mut self.along, k, words * 4);
+        // SAFETY: new memory of the frame's records, as large; written at once, never read here.
+        unsafe { std::ptr::copy_nonoverlapping(record.as_ptr(), at as *mut u32, words) };
+        let Some(r) = put(at as usize, words as u64 * 4) else {
             self.lose("a draw or run", "the card can't reach the frame's memory");
             return None;
         };
         m.uniforms.push(r);
         for c in &shader.constants {
             let d = &slots.constants[c.slot as usize & 15 | c.slot as usize & 16];
-            let (mut a, n) = (d.address(), d.size().min(shaders::CONSTANT_BYTES as u64));
+            let (a, n) = (d.address(), d.size().min(shaders::CONSTANT_BYTES as u64));
             let x = if a == 0 || n == 0 {
                 Uniform { piece: k.zeros, at: 0, size: k.zeros.buffer.size }
             } else {
-                if a % k.uniform_align != 0 {
-                    // (The card wants them at round places.)
-                    let to = self.c.memory(n as usize, k.uniform_align);
-                    // SAFETY: the game's constants, as large as they say.
-                    unsafe { std::ptr::copy_nonoverlapping(a as *const u8, to, n as usize) };
-                    a = to as usize;
-                }
-                match put(a, n) {
-                    Some(x) => x,
+                let to = match k.space.find(a, &k.work) {
+                    // Memory the card doesn't know: what the program needs of it goes along with the frame, as it is now.
                     None => {
-                        // (Memory the card doesn't know: what the program needs of it goes along with the frame.)
-                        let to = self.c.memory(n as usize, k.uniform_align);
-                        // SAFETY: as above.
+                        let to = record_memory(&mut self.c, &mut self.along, k, n as usize);
+                        // SAFETY: the game's constants, as large as they say.
                         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, to, n as usize) };
-                        match put(to as usize, n) {
-                            Some(x) => x,
-                            None => continue,
-                        }
+                        to as usize
                     }
+                    Some(x) => match carry(k, &mut self.along, x, a, n as usize, true) {
+                        Some(to) => to,
+                        None if a % k.uniform_align != 0 => {
+                            // (The card wants them at round places.)
+                            let to = record_memory(&mut self.c, &mut self.along, k, n as usize);
+                            // SAFETY: as above.
+                            unsafe { std::ptr::copy_nonoverlapping(a as *const u8, to, n as usize) };
+                            to as usize
+                        }
+                        None => {
+                            if across(x) {
+                                m.across[3] += n;
+                            }
+                            a
+                        }
+                    },
+                };
+                match put(to, n) {
+                    Some(x) => x,
+                    None => continue,
                 }
             };
             m.uniforms.push(x);
@@ -335,6 +422,7 @@ impl List {
             }
             m.notes.push(l.join("\n      "));
         }
+        self.record = record;
         self.bound[s as usize] = Some((p, m.sets.len() as u32 - 1));
         self.bound[s as usize]
     }
@@ -415,7 +503,12 @@ impl List {
         let corners = match shape {
             Shape::Count(0) | Shape::Indices { count: 0, .. } => return,
             Shape::Count(n) => Some(Corners::Count(n)),
-            Shape::Indices { count, at } => find(at).map(|(piece, at)| Corners::Indices { piece, at, count, wide: now.wide_indices }),
+            Shape::Indices { count, at } => find(at).map(|(piece, at)| {
+                if !piece.twin && !std::ptr::eq(piece, k.records) && piece.from != k.both {
+                    self.made.across[0] += count as u64 * if now.wide_indices { 4 } else { 2 } * now.instances.max(1) as u64;
+                }
+                Corners::Indices { piece, at, count, wide: now.wide_indices }
+            }),
             Shape::Indirect { at, indexed } => find(at).and_then(|(piece, at)| {
                 let indices = if indexed { Some(find(now.indices).map(|x| (x.0, x.1, now.wide_indices))?) } else { None };
                 Some(Corners::Indirect { piece, at, indices })

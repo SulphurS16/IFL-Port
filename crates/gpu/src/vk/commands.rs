@@ -667,6 +667,10 @@ impl Commands {
         unsafe { self.gpu.dev.cmd_clear_depth_stencil_image(self.cmd, i.raw, vk::ImageLayout::GENERAL, &v, &r) };
     }
 
+    /// Whether `label` puts anything in the commands (with the checks or GPU_LABELS=1).
+    pub fn labelled(&self) -> bool {
+        self.gpu.debug_dev.is_some()
+    }
     /// Names what follows until `label_end`, for frame debuggers.
     pub fn label(&mut self, name: &str) {
         if let Some(d) = &self.gpu.debug_dev {

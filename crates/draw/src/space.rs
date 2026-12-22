@@ -8,7 +8,7 @@ use crate::work::Work;
 use gpu::{Buffer, Gpu, Wide};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
 
 thread_local! {
     /// Set while a package's things are made ready (`ready` counts that apart).
@@ -61,6 +61,10 @@ pub struct Space {
     pages: Box<[AtomicPtr<Piece>]>,
     /// Those the card reads where they are, by where they begin.
     pieces: Mutex<BTreeMap<usize, &'static Piece>>,
+    /// Pages the card wrote at some time, by its programs: what lies there is never carried along with draws (`List`).
+    written: Box<[AtomicBool]>,
+    /// The stretches themselves, the first few hundred (to find a copy made of bytes a program writes).
+    written_exactly: Mutex<Vec<(usize, usize)>>,
     own: Mutex<Own>,
     /// What the game took its memory in: from, to, in whole pages.
     taken: fn(usize) -> Option<(usize, usize)>,
@@ -99,11 +103,32 @@ impl Space {
         let piece: &'static Piece = Box::leak(Box::new(Piece { from: own.0, to: own.1, buffer, twin: true }));
         let n = (own.1 - own.0).div_ceil(PAGE);
         let backed = vec![wide.is_none(); n];
-        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, twins: AtomicU64::new(0), readied: Default::default() })
+        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, twins: AtomicU64::new(0), readied: Default::default() })
     }
 
     fn region(&self, address: usize) -> Option<&Region> {
         self.regions.iter().find(|r| (r.from..r.to).contains(&address))
+    }
+    /// The card's programs write these bytes. True the first time it is so for memory the card reads where it lies.
+    pub fn card_writes(&self, from: usize, to: usize) -> bool {
+        let Some(r) = self.region(from).filter(|r| !r.own) else { return false };
+        let mut first = false;
+        for i in r.pages(from, to.min(r.to)) {
+            first |= !self.written[i].swap(true, Relaxed);
+        }
+        let mut l = self.written_exactly.lock();
+        if l.len() < 512 && !l.contains(&(from, to)) {
+            l.push((from, to));
+        }
+        first
+    }
+    /// Whether the card's programs were seen writing any of these very bytes.
+    pub fn card_wrote_exactly(&self, from: usize, to: usize) -> bool {
+        self.written_exactly.lock().iter().any(|w| w.0 < to && from < w.1)
+    }
+    /// Whether the card's programs wrote any of these bytes at some time.
+    pub fn card_wrote(&self, from: usize, to: usize) -> bool {
+        self.region(from).is_some_and(|r| r.pages(from, to.min(r.to)).any(|i| self.written[i].load(Relaxed)))
     }
     /// Whether memory there was the console's card's own.
     pub fn own(&self, address: usize) -> bool {

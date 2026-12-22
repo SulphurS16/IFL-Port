@@ -46,6 +46,16 @@ pub struct Card {
     pub uniform_align: usize,
     /// Where the memory lies that both write (`Layout::both`).
     pub both: usize,
+    /// Memory for the records of draws and runs (`RECORDS`), and how much of it was given out.
+    pub records: &'static Piece,
+    records_next: std::sync::atomic::AtomicUsize,
+    /// Whether records go to `RECORDS` (else to the frames' memory, as before 2026-12-22: for comparing, `records` in a list of steps).
+    pub records_on: AtomicBool,
+    /// Whether what draws only read of memory the card reads across the bus goes along with them, when it is little (`list::carry`;
+    /// for comparing: `carry` in a list of steps, IFL_NO_CARRY=1).
+    pub carry_on: AtomicBool,
+    /// More of the frames' memory, when that runs out (`Layout::frames`).
+    more_frames: fn(usize) -> Option<usize>,
     /// Zeros, for what isn't there.
     pub zeros: &'static Piece,
     /// The console's card's own counters.
@@ -185,6 +195,18 @@ pub fn card() -> Option<&'static Card> {
     CARD.get().copied()
 }
 
+/// The records of draws and runs, and constants copied for them, until the card has done the frame (`Card::records`). The processor
+/// only writes them, each at once: lists build a record apart and copy it in.
+pub static RECORDS: gnm::arena::Arena = gnm::arena::Arena::new(records_block);
+/// What `RECORDS` has of memory of its own: the busy city takes some 4 MB a frame for records and a few for what is carried along,
+/// kept for `gnm::arena::KEPT` frames.
+const RECORDS_ROOM: usize = 64 << 20;
+fn records_block(size: usize) -> Option<usize> {
+    let k = card()?;
+    let at = k.records_next.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    if at + size <= k.records.to - k.records.from { Some(k.records.from + at) } else { (k.more_frames)(size) }
+}
+
 /// What the port says of the game's memory.
 pub struct Layout {
     /// Addresses the card will read where they are.
@@ -195,6 +217,8 @@ pub struct Layout {
     pub both: usize,
     /// What the game took memory in: whole pages of `space::PAGE`.
     pub taken: fn(usize) -> Option<(usize, usize)>,
+    /// Blocks of the frames' memory, which the card reads where they lie (for records when `RECORDS`' own memory runs out).
+    pub frames: fn(usize) -> Option<usize>,
     /// The card's time, as the game counts it.
     pub time: fn() -> u64,
     /// Ends everything: the card doesn't answer any more.
@@ -244,7 +268,17 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         let at = b.ptr() as usize;
         Box::leak(Box::new(Piece { from: at, to: at + l.both, buffer: b, twin: false }))
     };
-    let shared: Vec<_> = l.shared.iter().copied().chain([(both.from, both.to)]).collect();
+    // The records of draws and runs and the constants copied for them: written only by the processor, once, and read only by the card,
+    // by every one of its programs at work. In memory the card has itself and the processor writes directly where there is some (it
+    // is read across the bus otherwise, again and again: on 2026-12-22 a quarter of the busy city's frame went into waiting for it).
+    let records: &'static Piece = {
+        let b = g.upload_buffer(RECORDS_ROOM as u64)?;
+        let place = |b: &Buffer| if b.direct() { "in the card's memory" } else { "in the processor's memory, read across the bus" };
+        gpu::say(0, &format!("records of draws: {} MiB {}; what both write: {} MiB {}", RECORDS_ROOM >> 20, place(&b), both.buffer.size >> 20, place(&both.buffer)));
+        let at = b.ptr() as usize;
+        Box::leak(Box::new(Piece { from: at, to: at + RECORDS_ROOM, buffer: b, twin: false }))
+    };
+    let shared: Vec<_> = l.shared.iter().copied().chain([(both.from, both.to), (records.from, records.to)]).collect();
     let a = zeros.buffer.address;
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
@@ -256,6 +290,11 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         head: [a as u32, (a >> 32) as u32, g.table_size() - 1, 0],
         uniform_align: g.caps.uniform_align as usize,
         both: both.from,
+        records,
+        records_next: std::sync::atomic::AtomicUsize::new(0),
+        records_on: AtomicBool::new(true),
+        carry_on: AtomicBool::new(std::env::var_os("IFL_NO_CARRY").is_none()),
+        more_frames: l.frames,
         zeros,
         counters,
         quads,
@@ -300,6 +339,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         ending: AtomicBool::new(false),
     }));
     k.space.add(both);
+    k.space.add(records);
     let start = |name: &str, f: fn(&'static Card)| std::thread::Builder::new().name(name.into()).stack_size(16 << 20).spawn(move || f(k)).map(|_| ()).map_err(|e| e.to_string());
     start("card", Card::player)?;
     start("card's marks", |k| k.watcher(gpu::Lane::Main))?;
@@ -511,6 +551,7 @@ impl Card {
                 c.passes += counts.passes;
                 c.waits += counts.waits;
                 c.lost += counts.lost;
+                c.across.iter_mut().zip(counts.across).for_each(|(a, b)| *a += b);
             }
             {
                 let mut s = self.apart_sent.lock();
@@ -635,6 +676,7 @@ impl Card {
                     {
                         let mut c = self.counts.lock();
                         (c.runs, c.waits, c.lost) = (c.runs + p.counts.runs, c.waits + p.counts.waits, c.lost + p.counts.lost);
+                        c.across.iter_mut().zip(p.counts.across).for_each(|(a, b)| *a += b);
                     }
                     // What it needs that is still on its way on the main queue.
                     let meets = |f: &work::Flying| {

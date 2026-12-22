@@ -214,7 +214,9 @@ impl Gpu {
             }
             let watch = has(ash::ext::debug_utils::NAME) && fault::watching();
             let debug = has(ash::ext::debug_utils::NAME) && validate;
-            if debug || watch {
+            // (For development: labels in the commands, which profilers show, with GPU_LABELS=1.)
+            let labels = has(ash::ext::debug_utils::NAME) && std::env::var_os("GPU_LABELS").is_some();
+            if debug || watch || labels {
                 exts.push(ash::ext::debug_utils::NAME.as_ptr());
             }
             let more: Vec<CString> = extras.map(|e| e.instance()).unwrap_or_default();
@@ -640,7 +642,7 @@ impl Gpu {
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 surface: khr::surface::Instance::new(&entry, &instance),
-                debug_dev: debug.as_ref().map(|_| ash::ext::debug_utils::Device::new(&instance, &dev)),
+                debug_dev: (debug.is_some() || labels).then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
                 memory: memory::Allocator::new(mem_props, true, caps.direct_memory),
                 _entry: entry,

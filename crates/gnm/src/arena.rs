@@ -85,6 +85,10 @@ impl Arena {
         i.cut = 0;
         self.frame.store(f, Ordering::Relaxed);
     }
+    /// The frame being cut (it changes with `next`).
+    pub fn frame(&self) -> u64 {
+        self.frame.load(Ordering::Relaxed)
+    }
     /// Bytes taken in all.
     pub fn size(&self) -> usize {
         self.inner.lock().unwrap().all

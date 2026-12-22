@@ -72,6 +72,12 @@ unsafe impl Send for Allocator {}
 unsafe impl Sync for Allocator {}
 
 impl Allocator {
+    /// Whether this memory lies on the device and the processor writes it directly.
+    pub fn direct(&self, m: &Memory) -> bool {
+        let blocks = self.blocks.lock();
+        let Some(Some(b)) = blocks.get(m.block as usize) else { return false };
+        self.props.memory_types[b.ty as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
+    }
     pub fn new(props: vk::PhysicalDeviceMemoryProperties, addresses: bool, direct: u64) -> Allocator {
         Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, used: Default::default(), direct_used: Default::default() }
     }

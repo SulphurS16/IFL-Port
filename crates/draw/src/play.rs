@@ -72,6 +72,8 @@ pub struct Counts {
     /// them, their marks thread saw that, and wrote their marks; summed over `apart_hopped` of them.
     pub apart_hops: [u64; 6],
     pub apart_hopped: u32,
+    /// Bytes read across the bus and carried along (`Made::across`).
+    pub across: [u64; 5],
 }
 
 /// A stretch of the card's memory a step touches; two loose ones may overlap (a program's own atomic counting).
@@ -106,6 +108,8 @@ pub struct Player {
     /// wait. Whether the depth target was read before the pass began.
     flushed: Vec<*const Held>,
     depth_seen_before: bool,
+    /// Whether the pass under way has a label (for profilers).
+    labelled: bool,
     /// `Card::bare` as it was when the list began.
     bare: u8,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
@@ -158,7 +162,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, bare: k.bare.load(Relaxed), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, bare: k.bare.load(Relaxed), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -213,6 +217,9 @@ impl Player {
     fn end_pass(&mut self) {
         if self.phase == Phase::Pass {
             self.count(false);
+            if std::mem::take(&mut self.labelled) {
+                self.c.label_end();
+            }
             self.c.end();
             self.phase = Phase::Open;
             if std::mem::take(&mut self.wrote) {
@@ -270,6 +277,7 @@ impl Player {
 
     pub fn play(&mut self, m: &Made) {
         self.ahead.clear();
+        self.counts.across.iter_mut().zip(m.across).for_each(|(a, b)| *a += b);
         for (i, op) in m.ops.iter().enumerate() {
             match *op {
                 Op::Draw { made: NONE } | Op::Run { made: NONE } => self.counts.lost += 1,
@@ -445,9 +453,16 @@ impl Player {
             self.c.pipeline(r.pipeline);
         }
         self.uniforms(m, s, true, 0);
+        let label = self.c.labelled();
+        if label {
+            self.c.label(&format!("run {}", r.program.name));
+        }
         match r.groups {
             Groups::Count([x, y, z]) => self.c.dispatch(x, y, z),
             Groups::Indirect(p, at) => self.c.dispatch_indirect(&p.buffer, at),
+        }
+        if label {
+            self.c.label_end();
         }
         self.step_done(|_| format!("run {} {:?}\n      {}", r.program.name, if let Groups::Count(n) = r.groups { Some(n) } else { None }, m.notes.get(r.set as usize).map_or("", |n| n)));
     }
@@ -564,6 +579,14 @@ impl Player {
         if changes {
             self.count_ahead(m, op);
             self.begin(s.colors, s.depth);
+            // (For profilers: the pass named by its size, its targets' formats and its first draw's programs.)
+            if self.c.labelled() {
+                let f = |t: &Target| format!("{:?}", t.format);
+                let targets: Vec<String> = s.colors.iter().flatten().map(|t| f(t)).chain(s.depth.map(|t| format!("depth {}", f(t)))).collect();
+                let name = format!("pass {}x{}x{} {}: {}", self.area.0, self.area.1, self.area.2, targets.join("+"), d.pipeline.names());
+                self.c.label(&name);
+                self.labelled = true;
+            }
         }
         for i in sets.iter().flatten().flat_map(|s| images(s)) {
             (if i.writes { &i.held.written } else { &i.held.read })[self.slot].store(self.now, Relaxed);
