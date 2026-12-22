@@ -127,6 +127,37 @@ struct Along {
     copied: u64,
     frame: u64,
 }
+/// The colour and depth targets a list found last, by their words (depth ones marked), while the table of images stays as it was
+/// (`Images::changes`): so that draws onto the same targets don't all ask the table, which every thread shares.
+struct Targets {
+    kept: [([u32; 17], Option<&'static Target>); TARGETS_KEPT],
+    seen: u64,
+    next: usize,
+}
+const TARGETS_KEPT: usize = 8;
+impl Targets {
+    /// A colour or depth target by its words: as found last, else from the table of images.
+    fn get(&mut self, k: &'static Card, words: &[u32], depth: bool) -> Result<&'static Target, String> {
+        let now = k.images.changes.load(std::sync::atomic::Ordering::Acquire);
+        if now != self.seen {
+            self.kept.iter_mut().for_each(|t| t.0 = [u32::MAX; 17]);
+            self.seen = now;
+        }
+        let mut key = [0u32; 17];
+        key[..words.len()].copy_from_slice(words);
+        key[16] = depth as u32;
+        if let Some(t) = self.kept.iter().find(|t| t.0 == key).and_then(|t| t.1) {
+            return Ok(t);
+        }
+        let t = if depth { k.images.depth(&gnm::Depth(words.try_into().unwrap()), &k.work) } else { k.images.color(&gnm::Color(words.try_into().unwrap()), &k.work) }?;
+        // (What changed in the table meanwhile could have made this one: kept only if nothing did.)
+        if k.images.changes.load(std::sync::atomic::Ordering::Acquire) == now {
+            self.kept[self.next] = (key, Some(t));
+            self.next = (self.next + 1) % TARGETS_KEPT;
+        }
+        Ok(t)
+    }
+}
 /// What is carried along with draws at most, of one stretch.
 const CARRIED_MOST: usize = 64 << 10;
 
@@ -173,6 +204,8 @@ pub struct List {
     /// What goes along with it in the frame's records, and a record being made.
     along: Along,
     record: Vec<u32>,
+    /// The targets it found last.
+    targets: Targets,
 }
 impl Deref for List {
     type Target = Context;
@@ -191,7 +224,7 @@ unsafe impl Send for Made {}
 
 impl List {
     pub fn new(arena: &'static Arena) -> List {
-        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, along: Along::default(), record: Vec::new() }
+        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, along: Along::default(), record: Vec::new(), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 } }
     }
     /// As if new.
     pub fn reset(&mut self) {
@@ -458,7 +491,7 @@ impl List {
                 mask &= !(15 << (4 * i));
                 continue;
             };
-            match k.images.color(c, &k.work) {
+            match self.targets.get(k, &c.0, false) {
                 Ok(t) => {
                     x.colors[i] = Some(t);
                     x.key.colors[i] = t.format;
@@ -467,7 +500,7 @@ impl List {
             }
         }
         if let Some(d) = &s.depth {
-            match k.images.depth(d, &k.work) {
+            match self.targets.get(k, &d.0, true) {
                 Ok(t) => {
                     x.depth = Some(t);
                     x.key.depth = t.format;

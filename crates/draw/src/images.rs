@@ -131,6 +131,8 @@ pub struct Images {
     /// What a T# of nothing leads to.
     nothing: &'static Look,
     pub bytes: AtomicU64,
+    /// Counts each image added to the table or taken out of it: a target found before stands while this is the same (`List`).
+    pub changes: AtomicU64,
 }
 
 fn words7(w: &[u32; 8]) -> [u32; 7] {
@@ -143,7 +145,7 @@ impl Images {
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, all: Mutex::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0) }
+        Images { g, all: Mutex::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0), changes: AtomicU64::new(0) }
     }
 
     /// The number of a T#, for its last word. Nothing is made of it yet.
@@ -351,6 +353,7 @@ impl Images {
     fn add(&self, d: ImageDesc, from: usize, to: usize, stencil: usize, drawn: Option<[u32; 4]>, biased: usize, all: &mut All, k: &Work) -> Result<&'static Held, String> {
         let image: &'static Image = Box::leak(Box::new(self.g.image(&d)?));
         self.bytes.fetch_add(image.bytes(), Relaxed);
+        self.changes.fetch_add(1, Release);
         all.number += 1;
         let (drawn, order) = (drawn.is_some(), drawn.unwrap_or(PLAIN));
         let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, biased, sent: AtomicBool::new(drawn), number: all.number, read: Default::default(), written: Default::default(), targets: Mutex::default() }));
@@ -546,6 +549,9 @@ impl Images {
             });
         }
         all.images.retain(|_, l| !l.is_empty());
+        if !gone.is_empty() {
+            self.changes.fetch_add(1, Release);
+        }
         // (Whoever reads the pixels just now must be done before something else lies there.)
         gone.iter().for_each(|x| self.wait_sent(x));
         // The looks at all that: those that begin there, and those at the images that go.
