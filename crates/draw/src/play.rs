@@ -57,8 +57,9 @@ pub struct Counts {
     pub apart: u32,
     pub apart_making: u64,
     pub apart_done: u64,
-    /// Of those, how many waited for a submission on the main queue.
+    /// Of those, how many waited for a submission on the main queue; in how many submissions they went.
     pub apart_after: u32,
+    pub apart_submissions: u32,
     /// Microseconds from being handed over until submitted.
     pub apart_sent: u64,
     /// Barriers the engine asked for among compute work.
@@ -125,6 +126,10 @@ pub struct Player {
     /// Questions to be given back once the card has done all this.
     asked: Vec<u32>,
     pub marks: Vec<Mark>,
+    /// Marks the card writes itself at the end, into the game's memory it reaches where it lies: where (on the card and in the game's
+    /// memory), the number. Whether it does.
+    on_card: Vec<(&'static Buffer, u64, usize, u32)>,
+    card_marks: bool,
     pub counts: Counts,
     /// Numbers of counted draws with corners in fours, worked out ahead for the pass: the draw, the place in `Card::counted`.
     ahead: Vec<(u32, u64)>,
@@ -166,7 +171,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -194,10 +199,38 @@ impl Player {
         self.send_changed();
         self.outside();
         self.c.barriers();
+        // (A list with marks the card can't write leaves all to the marks' thread: they are seen in their order, as on the console.)
+        if !self.marks.is_empty() {
+            let card: Vec<Mark> = self.on_card.drain(..).map(|(_, _, at, value)| Mark::Number { at, value: value as u64, bytes: 4 }).collect();
+            self.marks.splice(0..0, card);
+        }
+        if !self.on_card.is_empty() {
+            // (All that came before is done, and its writes are where the processor sees them, before a mark says so.)
+            self.c.buffers(Access::All, Access::CopyTo);
+            self.wait(Access::All, Access::Host);
+            self.c.barriers();
+            for (b, at, _, value) in std::mem::take(&mut self.on_card) {
+                self.c.fill_buffer(b, at, 4, value);
+            }
+        }
         self.wait(Access::All, Access::Host);
         self.now += 1;
         self.step_done(|_| "the end".into());
         Played { now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images), commands: self.c.finish() }
+    }
+    /// A number the processor waits for, once the card has done all before it. The card writes it itself where it reaches it (the game's
+    /// memory it reads where it lies), as the console's card did: the processor sees it as soon as it is so, without a thread of ours
+    /// waking for it. (Numbers of 32 bits, which the card writes in one go.)
+    fn mark(&mut self, at: usize, value: u64, bytes: u8) {
+        if self.card_marks && bytes == 4 && !self.k.space.own(at) && let Some(p) = self.k.space.find(at, &self.k.work).filter(|p| !p.twin) {
+            self.on_card.push((&p.buffer, (at - p.from) as u64, at, value as u32));
+            return;
+        }
+        static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if self.card_marks && !TOLD.swap(true, Relaxed) {
+            gpu::say(1, &format!("a mark at {at:#x} ({bytes} bytes) the card doesn't reach: written by the marks' thread"));
+        }
+        self.marks.push(Mark::Number { at, value, bytes });
     }
     /// Notes the card's time behind a step.
     fn step_done(&mut self, what: impl FnOnce(&Self) -> String) {
@@ -290,7 +323,7 @@ impl Player {
                 Op::Draw { made: NONE } | Op::Run { made: NONE } => self.counts.lost += 1,
                 Op::Draw { made } => self.draw(m, i, made),
                 Op::Run { made } => self.run(m, &m.runs[made as usize]),
-                Op::Mark { at, value, bytes } => self.marks.push(Mark::Number { at, value, bytes }),
+                Op::Mark { at, value, bytes } => self.mark(at, value, bytes),
                 Op::Time { at } => self.marks.push(Mark::Time { at }),
                 // (Else what needs what is known from what each step touches.)
                 Op::Wait { .. } => self.send_changed(),

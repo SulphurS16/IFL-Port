@@ -59,6 +59,9 @@ pub struct Gpu {
     garbage: Mutex<VecDeque<(u64, u64, Garbage)>>,
     /// Recordings submitted: on which queue, as which submission.
     free_commands: Mutex<Vec<(Lane, u64, commands::Recorder)>>,
+    /// The last submissions' waits, to be named when the device stops answering: the queue, the number, the other queue's submission
+    /// and the binds it waits for.
+    pub(crate) waits: Mutex<VecDeque<(Lane, u64, u64, u64)>>,
     /// Recordings begun ahead by the cleaner.
     ready_commands: Mutex<Vec<commands::Recorder>>,
     /// Asks the cleaner to look what the device is done with.
@@ -664,6 +667,7 @@ impl Gpu {
                 apart,
                 garbage: Mutex::new(VecDeque::new()),
                 free_commands: Mutex::new(Vec::new()),
+                waits: Mutex::new(VecDeque::new()),
                 ready_commands: Mutex::new(Vec::new()),
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,

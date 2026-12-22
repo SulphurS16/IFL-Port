@@ -175,6 +175,14 @@ impl Gpu {
     }
     /// The same on a queue; first the other queue's submission `after` is waited for (0: none).
     pub fn submit_on(&self, lane: Lane, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>, after: u64) -> Result<u64, String> {
+        self.submit_as(lane, l, wait, signal, after, None)
+    }
+    /// The same with a number of the caller's (higher than the last on that queue; numbers between are left out: who waits for one of
+    /// those is done with this one).
+    pub fn submit_numbered(&self, lane: Lane, l: Vec<Submission>, after: u64, number: u64) -> Result<u64, String> {
+        self.submit_as(lane, l, &[], None, after, Some(number))
+    }
+    fn submit_as(&self, lane: Lane, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>, after: u64, number: Option<u64>) -> Result<u64, String> {
         let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let apart = self.apart.as_ref().filter(|_| lane == Lane::Apart);
@@ -189,7 +197,7 @@ impl Gpu {
             Some(a) => a.queue.lock(),
             None => self.queue.lock(),
         };
-        let n = count.load(Acquire) + 1;
+        let n = number.unwrap_or(0).max(count.load(Acquire) + 1);
         // (Memory put behind buffers has to be there.)
         let bound = self.bound.load(Acquire);
         if bound != 0 {
@@ -208,6 +216,13 @@ impl Gpu {
         err("submit", r)?;
         count.store(n, Release);
         drop(q);
+        {
+            let mut w = self.waits.lock();
+            if w.len() >= 64 {
+                w.pop_front();
+            }
+            w.push_back((if apart.is_some() { Lane::Apart } else { Lane::Main }, n, if other.is_some() { after } else { 0 }, bound));
+        }
         let lane = if apart.is_some() { Lane::Apart } else { Lane::Main };
         let mut g = self.free_commands.lock();
         for mut s in l {

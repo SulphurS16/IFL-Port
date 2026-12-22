@@ -57,6 +57,9 @@ pub struct Card {
     pub carry_on: AtomicBool,
     /// Every frame made on one thread (for comparisons: IFL_ONE_MAKER=1, `makers` in a list of steps).
     pub one_maker: AtomicBool,
+    /// Whether the card writes the marks of lists apart itself, where it reaches them (`play.rs` `mark`), else the marks' thread (for
+    /// comparing: `marks card|thread` in a list of steps, `IFL_THREAD_MARKS=1` from the start).
+    pub card_marks: AtomicBool,
     /// More of the frames' memory, when that runs out (`Layout::frames`).
     more_frames: fn(usize) -> Option<usize>,
     /// Zeros, for what isn't there.
@@ -81,11 +84,15 @@ pub struct Card {
     apart_handed: AtomicU64,
     apart_watched: Mutex<VecDeque<Watched>>,
     apart_watch: Condvar,
-    apart_going: Mutex<()>,
+    /// Held by each of the threads apart while it makes a list (`apart_makers`); taken whole when the program ends. How they share the
+    /// lists (`APART_ALL` and the others; to compare them, `apart all|one|batch|hold` in a list of steps).
+    apart_going: RwLock<()>,
+    pub apart_mode: std::sync::atomic::AtomicU8,
     /// How many lists apart have been submitted: a frame is submitted only after those it waits for (the card would wait as
     /// well, but this way every submission's waits name submissions that are made already).
     apart_sent: Mutex<u64>,
     apart_sent_now: Condvar,
+    apart_turns: Mutex<Turns>,
     /// Lists on the main queue: how many were handed over; which submission each became (dropped once finished); the last one
     /// the card has done.
     main_handed: AtomicU64,
@@ -118,6 +125,10 @@ pub struct Card {
     /// What to do when the card doesn't answer any more.
     lost: fn() -> !,
     own_folder: PathBuf,
+    /// For development (`trace on` in a list of steps): every list apart and every frame, when handed over, and the list's way to the card
+    /// and back, in microseconds on the steady clock (`apart-trace.txt`).
+    pub tracing: AtomicBool,
+    apart_trace: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
     /// The window, where there is one.
     pub window: Mutex<Option<Box<dyn Show>>>,
     /// Held by the card's thread while it makes commands and hands them over; taken for good when the program ends.
@@ -142,14 +153,38 @@ struct Job {
     handed: std::time::Instant,
     /// The same on the system's steady clock (`sys::time`).
     ticks: u64,
-    /// On the main queue: how many lists apart from the frames were handed over before (their submissions are waited for). Apart:
-    /// what waited to be sent when it was handed over, and what was then still on its way in submissions on the main queue.
+    /// On the main queue: how many lists apart from the frames were handed over before (their submissions are waited for). Apart: how
+    /// many lists of the main queue were.
     apart_before: u64,
+    /// What waited to be sent when it was handed over; apart, also what was then still on its way in submissions on the main queue.
     taken: Option<(work::Waiting, Vec<work::Flying>)>,
-    /// On the main queue: its number, counted as they were handed over.
+    /// Its number, counted as they were handed over (on each queue: apart, the submission it becomes).
     id: u64,
     /// The frame these end, and what is done with it.
     frame: Option<Frame>,
+}
+/// The recording of a list apart, made, waiting for its turn to be submitted (`Card::offer`).
+struct Unit {
+    /// The list's number, and how many lists of the main queue were handed over before it.
+    number: u64,
+    main_before: u64,
+    commands: Vec<gpu::Submission>,
+    marks: Vec<Mark>,
+    /// The main queue's submission it waits for (0: none).
+    after: u64,
+    times: Option<(u32, u32)>,
+    trail: Vec<(u32, String)>,
+    /// When it was handed over and taken, on the steady clock; when it was handed over, as an `Instant`.
+    list: (u64, u64),
+    handed: std::time::Instant,
+    made: Vec<Made>,
+    making_us: u64,
+}
+/// Recordings apart that are ready, by their list's number; the number whose turn is next; whether a thread is submitting.
+struct Turns {
+    next: u64,
+    ready: std::collections::BTreeMap<u64, Unit>,
+    submitting: bool,
 }
 /// Where finished frames are shown: called by the card's thread when all of a frame is handed to the card.
 pub trait Show: Send {
@@ -190,8 +225,10 @@ struct Watched {
     /// Questions to be given back.
     asked: Vec<u32>,
     steps: Option<PathBuf>,
-    /// Apart: when it was handed over, its thread took it and it was submitted, on the system's steady clock (else zeros).
-    hops: [u64; 3],
+    /// Apart: its recordings, each with its times on the card, its list's number, when that was handed over and when its thread took it
+    /// (on the system's steady clock); and when they were submitted.
+    parts: Vec<(Option<(u32, u32)>, u64, u64, u64)>,
+    submitted: u64,
 }
 
 static CARD: OnceLock<&'static Card> = OnceLock::new();
@@ -242,6 +279,22 @@ fn makers() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 4))
 }
+
+/// How many threads make lists apart from the frames: the game hands over many at once (the particles', some 27 a frame in the busy
+/// city) and waits for all of them soon after. As many as make a frame, three at most.
+fn apart_makers() -> usize {
+    makers().min(3)
+}
+/// How lists apart go to the card: each in a recording and a submission of its own, made by whichever of the threads apart is free
+/// (`apart_makers`; the default); made by the first thread alone; made by whichever is free, recordings ready at once in one submission;
+/// or so, and while the card hasn't done the last submission of ours what is ready waits (for comparing: `apart all|one|batch|hold` in a
+/// list of steps). Several recordings in one submission made the card itself slower where nothing else drew (on 2026-12-22 the frames
+/// 5 ms on the card against 0.9-1.4 ms, a test run), waiting with them made lists later beside a port that drew all the while
+/// (a test run).
+pub const APART_ALL: u8 = 0;
+pub const APART_ONE: u8 = 1;
+pub const APART_BATCH: u8 = 2;
+pub const APART_HOLD: u8 = 3;
 
 /// Opens the card; from now on lists are drawn.
 pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card, String> {
@@ -295,6 +348,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         records_on: AtomicBool::new(true),
         carry_on: AtomicBool::new(std::env::var_os("IFL_NO_CARRY").is_none()),
         one_maker: AtomicBool::new(std::env::var_os("IFL_ONE_MAKER").is_some()),
+        card_marks: AtomicBool::new(std::env::var_os("IFL_THREAD_MARKS").is_none()),
         more_frames: l.frames,
         zeros,
         counters,
@@ -312,9 +366,11 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         apart_handed: AtomicU64::new(0),
         apart_watched: Mutex::default(),
         apart_watch: Condvar::new(),
-        apart_going: Mutex::default(),
+        apart_going: RwLock::default(),
+        apart_mode: std::sync::atomic::AtomicU8::new(match std::env::var("IFL_APART").as_deref() { Ok("one") => APART_ONE, Ok("batch") => APART_BATCH, Ok("hold") => APART_HOLD, _ => APART_ALL }),
         apart_sent: Mutex::new(0),
         apart_sent_now: Condvar::new(),
+        apart_turns: Mutex::new(Turns { next: 1, ready: std::collections::BTreeMap::new(), submitting: false }),
         main_handed: AtomicU64::new(0),
         opening,
         handing: Mutex::new(()),
@@ -336,6 +392,8 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         calibration: Mutex::new((0, 0, 0)),
         lost: l.lost,
         own_folder: l.folder.clone(),
+        tracing: AtomicBool::new(false),
+        apart_trace: Mutex::new(None),
         window: Mutex::default(),
         going: Mutex::default(),
         ending: AtomicBool::new(false),
@@ -354,11 +412,13 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     })?;
     gpu::say(0, &format!("big frames made on {} threads", makers()));
     if g.has_apart() {
-        // (The game's main thread waits for this work within its frame: these two come first.)
-        start("card apart", |k| {
-            sys::thread::set_rank(sys::thread::Rank::First);
-            k.apart()
-        })?;
+        // (The game's main thread waits for this work within its frame: these come first.)
+        for i in 0..apart_makers() {
+            start(&format!("card apart {i}"), |k| {
+                sys::thread::set_rank(sys::thread::Rank::First);
+                k.apart()
+            })?;
+        }
         start("card's marks apart", |k| {
             sys::thread::set_rank(sys::thread::Rank::First);
             k.watcher(gpu::Lane::Apart)
@@ -369,6 +429,11 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     }
     CARD.set(k).map_err(|_| "the card is open already")?;
     Ok(k)
+}
+
+/// Microseconds on the steady clock.
+fn us(ticks: u64) -> u64 {
+    (ticks as u128 * 1_000_000 / sys::time::per_second() as u128) as u64
 }
 
 /// What the processor can read now of the places a step's text names as `peek <address> <words>` (for development).
@@ -420,12 +485,21 @@ impl Card {
             let needs: Vec<usize> = lists.iter().flat_map(|m| m.images.iter().map(|i| i.held.image as *const gpu::Image as usize)).collect();
             let mut q = self.apart_jobs.lock();
             if let Some(taken) = self.work.take_apart(self.main_done.load(Relaxed), self.g.apart_compute_only(), &needs) {
-                self.apart_handed.fetch_add(1, Relaxed);
-                q.push_back(Job { lists, frame, handed, ticks, apart_before: 0, taken: Some(taken), id: 0 });
+                let n = self.apart_handed.fetch_add(1, Relaxed) + 1;
+                self.trace(|| format!("h {n} {} {} {}", us(ticks), lists.iter().map(|l| l.ops.len()).sum::<usize>(), std::thread::current().name().unwrap_or("?")));
+                // (Its `apart_before`: how many lists of the main queue were handed over before it.)
+                q.push_back(Job { lists, frame, handed, ticks, apart_before: self.main_handed.load(Relaxed), taken: Some(taken), id: n });
                 drop(q);
-                self.apart_more.notify_one();
+                if self.apart_mode.load(Relaxed) == APART_ONE {
+                    self.apart_more.notify_all();
+                } else {
+                    self.apart_more.notify_one();
+                }
                 return;
             }
+        }
+        if let Some(f) = &frame {
+            self.trace(|| format!("f {} {}", f.number, us(ticks)));
         }
         let mut q = self.jobs.lock();
         let id = self.main_handed.fetch_add(1, Relaxed) + 1;
@@ -434,6 +508,27 @@ impl Card {
         q.push_back(Job { lists, frame, handed, ticks, apart_before, taken: Some((w, Vec::new())), id });
         drop(q);
         self.more.notify_one();
+    }
+    /// A line for the trace of the lists apart, where it is wanted.
+    fn trace(&self, line: impl FnOnce() -> String) {
+        if self.tracing.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::io::Write;
+            let mut t = self.apart_trace.lock();
+            if t.is_none() {
+                *t = std::fs::File::create(self.own_folder.join("apart-trace.txt")).ok().map(std::io::BufWriter::new);
+            }
+            if let Some(f) = &mut *t {
+                let _ = writeln!(f, "{}", line());
+            }
+        }
+    }
+    /// Ends the trace (written out).
+    pub fn trace_off(&self) {
+        use std::io::Write;
+        self.tracing.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(f) = &mut *self.apart_trace.lock() {
+            let _ = f.flush();
+        }
     }
     /// The next frame's draws with a program are looked at.
     pub fn look_at(&self, l: LookAt) {
@@ -483,7 +578,7 @@ impl Card {
         let most = std::time::Duration::from_secs(3);
         self.ending.store(true, std::sync::atomic::Ordering::Relaxed);
         let quiet = self.programs.stop(most);
-        match self.going.try_lock_for(most).zip(self.apart_going.try_lock_for(most)) {
+        match self.going.try_lock_for(most).zip(self.apart_going.try_write_for(most)) {
             Some(g) => {
                 std::mem::forget(g);
                 self.g.idle();
@@ -581,7 +676,7 @@ impl Card {
                 Ok(submission) => {
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
-                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), hops: [0; 3] });
+                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), submitted: 0 });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
@@ -643,24 +738,32 @@ impl Card {
         Some((c.1 as f64 + ns * sys::time::per_second() as f64 / 1e9) as u64)
     }
 
-    /// Lists apart from the frames, on the second queue: made and submitted at once.
+    /// Lists apart from the frames, on the second queue: made as they come by several of these threads, each recording offered for
+    /// submission when made and submitted in the order the lists were handed over (`offer`). (Their steps don't look at what the others'
+    /// touched: their order is the engine's barriers.)
     fn apart(&'static self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let first = THREADS.fetch_add(1, Relaxed) == 0;
         let mut now = 1 << 30;
         loop {
-            let j = {
+            let mut j = {
                 let mut q = self.apart_jobs.lock();
                 loop {
                     match q.pop_front() {
-                        Some(j) => break j,
+                        Some(j) if first || self.apart_mode.load(Relaxed) != APART_ONE => break j,
+                        Some(j) => {
+                            q.push_front(j);
+                            self.apart_more.wait_for(&mut q, std::time::Duration::from_millis(100));
+                        }
                         None => self.apart_more.wait(&mut q),
                     }
                 }
             };
             let popped = sys::time::ticks();
-            let _going = self.apart_going.lock();
+            let _going = self.apart_going.read();
             let t = std::time::Instant::now();
-            let (waiting, flying) = j.taken.unwrap_or_default();
-            // (Each list handed over is one submission, so that the frames know which to wait for: even one that failed.)
+            let (waiting, flying) = j.taken.take().unwrap_or_default();
             // (What it sends needs what lists on the main queue still send to the same places: their memory and images.)
             let (sends, sends_images) = waiting.targets();
             let times = self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time));
@@ -700,30 +803,101 @@ impl Card {
                     (vec![p.commands], p.marks, if self.g.finished() < self.opening { after.max(self.opening) } else { after })
                 }
                 Err(e) => {
+                    // (Even a list that failed is submitted, so that the frames know which to wait for.)
                     gpu::say(2, &e);
+                    times.into_iter().flat_map(|(a, b)| [a, b]).for_each(|q| self.g.forget(gpu::Query::Time, q));
                     (Vec::new(), Vec::new(), 0)
                 }
             };
-            let r = self.g.submit_on(gpu::Lane::Apart, commands, &[], None, after);
-            let submitted = sys::time::ticks();
-            *self.apart_sent.lock() += 1;
-            self.apart_sent_now.notify_all();
-            {
-                let mut c = self.counts.lock();
-                c.apart += 1;
-                c.apart_making += t.elapsed().as_micros() as u64;
-                c.apart_after += (after > self.g.finished()) as u32;
-                c.apart_sent += j.handed.elapsed().as_micros() as u64;
-            }
-            match r {
-                Ok(submission) => {
-                    self.apart_watched.lock().push_back(Watched { submission, times, job: 0, handed: j.handed, marks, frame: None, pictures: Vec::new(), steps: (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt"))), trail, asked: Vec::new(), hops: [j.ticks, popped, submitted] });
-                    self.apart_watch.notify_one();
-                }
-                Err(e) => gpu::say(2, &e),
-            }
-            self.empty.lock().extend(j.lists);
+            let times = if commands.is_empty() { None } else { times };
+            self.offer(Some(Unit {
+                number: j.id,
+                main_before: j.apart_before,
+                commands,
+                marks,
+                after,
+                times,
+                trail,
+                list: (j.ticks, popped),
+                handed: j.handed,
+                made: j.lists,
+                making_us: t.elapsed().as_micros() as u64,
+            }));
         }
+    }
+
+    /// A recording of lists apart is ready (None: the card has done a submission of ours). Whoever finds the next one's turn come submits
+    /// it, so recordings go to the card in the order their lists were handed over, and the marks' thread writes the marks in that order.
+    ///
+    /// With `apart batch` and `hold` those after it that are ready go in the same submission: the card begins each submission of ours on
+    /// its own, after a gap of 0.3-0.8 ms when it is busy (seen beside another port, a test run), and the recordings of one
+    /// submission one after the other (but see `APART_ALL`). Only lists handed over between the same two lists of the main queue go
+    /// together: a submission never waits for a list of the main queue that waits for it. With `apart hold`, while the card hasn't done
+    /// the last submission of ours what is ready waits; the marks' thread offers again when a submission is done, so what waits always
+    /// has one on its way to be submitted after it.
+    fn offer(&self, u: Option<Unit>) {
+        let mut t = self.apart_turns.lock();
+        if let Some(u) = u {
+            t.ready.insert(u.number, u);
+        }
+        if t.submitting || self.ending() {
+            return;
+        }
+        t.submitting = true;
+        loop {
+            let next = t.next;
+            let mode = self.apart_mode.load(std::sync::atomic::Ordering::Relaxed);
+            if mode == APART_HOLD && t.ready.contains_key(&next) && self.g.finished_on(gpu::Lane::Apart) < *self.apart_sent.lock() {
+                break;
+            }
+            let Some(first) = t.ready.remove(&next) else { break };
+            let mut run = vec![first];
+            if mode == APART_BATCH || mode == APART_HOLD {
+                while run.len() < 32 {
+                    let k = run.last().unwrap().number + 1;
+                    if !t.ready.get(&k).is_some_and(|u| u.main_before == run[0].main_before) {
+                        break;
+                    }
+                    run.push(t.ready.remove(&k).unwrap());
+                }
+            }
+            t.next = run.last().unwrap().number + 1;
+            drop(t);
+            self.submit_apart(run);
+            t = self.apart_turns.lock();
+        }
+        t.submitting = false;
+    }
+
+    fn submit_apart(&self, mut run: Vec<Unit>) {
+        let last = run.last().unwrap().number;
+        let after = run.iter().map(|u| u.after).max().unwrap_or(0);
+        let commands: Vec<gpu::Submission> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.commands)).collect();
+        let r = self.g.submit_numbered(gpu::Lane::Apart, commands, after, last);
+        let submitted = sys::time::ticks();
+        let lists = run.len();
+        match r {
+            Ok(submission) => {
+                let marks = run.iter_mut().flat_map(|u| std::mem::take(&mut u.marks)).collect();
+                let trail: Vec<(u32, String)> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.trail)).collect();
+                let parts = run.iter().map(|u| (u.times, u.number, u.list.0, u.list.1)).collect();
+                let steps = (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt")));
+                self.apart_watched.lock().push_back(Watched { submission, times: None, job: 0, handed: run[0].handed, marks, frame: None, pictures: Vec::new(), steps, trail, asked: Vec::new(), parts, submitted });
+                self.apart_watch.notify_one();
+            }
+            Err(e) => gpu::say(2, &e),
+        }
+        *self.apart_sent.lock() = last;
+        self.apart_sent_now.notify_all();
+        {
+            let mut c = self.counts.lock();
+            c.apart += lists as u32;
+            c.apart_making += run.iter().map(|u| u.making_us).sum::<u64>();
+            c.apart_after += (after > self.g.finished()) as u32;
+            c.apart_sent += run.iter().map(|u| u.handed.elapsed().as_micros() as u64).sum::<u64>();
+            c.apart_submissions += 1;
+        }
+        self.empty.lock().extend(run.into_iter().flat_map(|u| u.made));
     }
 
     /// A frame's lists made on several threads. None: one of them failed (it is made again on one).
@@ -833,7 +1007,7 @@ impl Card {
             let waited = self.g.wait_on(lane, w.submission);
             let seen = sys::time::ticks();
             if !waited {
-                gpu::say(2, "the card stopped answering");
+                gpu::say(2, &format!("the card stopped answering: {}", self.g.tell_waits(lane, w.submission)));
                 for p in self.space.all() {
                     gpu::say(1, &format!("  {:#x} to {:#x} lies at {:#x}{}", p.from, p.to, p.buffer.address, if p.twin { ", a copy" } else { "" }));
                 }
@@ -850,37 +1024,49 @@ impl Card {
                     Mark::Time { at } => unsafe { std::ptr::write_volatile(at as *mut u64, (self.time)()) },
                 }
             }
-            if w.frame.is_none() {
+            if w.frame.is_none() && w.parts.is_empty() {
                 self.counts.lock().apart_done += w.handed.elapsed().as_micros() as u64;
             }
-            // (Where the time of a list apart went, from being handed over until its marks were written.)
-            if w.hops[0] != 0 {
-                let marked = sys::time::ticks();
-                let card = w.times.and_then(|(a, b)| Some((self.host_ticks(self.g.answer(gpu::Query::Time, a)?)?, self.host_ticks(self.g.answer(gpu::Query::Time, b)?)?)));
-                if let Some((begun, ended)) = card {
-                    let us = |t: u64| (t.saturating_sub(w.hops[0]) as f64 * 1e6 / sys::time::per_second() as f64) as u64;
-                    let mut c = self.counts.lock();
-                    for (s, t) in c.apart_hops.iter_mut().zip([w.hops[1], w.hops[2], begun, ended, seen, marked]) {
+            // (Where the time of the lists apart went, each from being handed over until its marks were written. Each question about the
+            // card's time is answered once: that gives it back.)
+            let marked = sys::time::ticks();
+            let us_card = |s: u64, e: u64| (e.saturating_sub(s) as f64 * self.g.caps.timestamps_ns / 1e3) as u64;
+            for &(times, n, handed, taken) in &w.parts {
+                let answered = times.map(|(a, b)| (self.g.answer(gpu::Query::Time, a), self.g.answer(gpu::Query::Time, b)));
+                let card = match answered {
+                    Some((Some(s), Some(e))) => Some((s, e, self.host_ticks(s), self.host_ticks(e))),
+                    _ => None,
+                };
+                let mut c = self.counts.lock();
+                if let Some((s, e, ..)) = card {
+                    c.card_apart += us_card(s, e);
+                }
+                let us = |t: u64| (t.saturating_sub(handed) as f64 * 1e6 / sys::time::per_second() as f64) as u64;
+                c.apart_done += us(marked);
+                if let Some((_, _, Some(begun), Some(ended))) = card {
+                    for (s, t) in c.apart_hops.iter_mut().zip([taken, w.submitted, begun, ended, seen, marked]) {
                         *s += us(t);
                     }
                     c.apart_hopped += 1;
+                    self.trace(|| format!("d {n} {}", [handed, taken, w.submitted, begun, ended, seen, marked].map(us).map(|x| x.to_string()).join(" ")));
                 }
             }
-            if let Some((a, b)) = w.times {
-                if let (Some(s), Some(e)) = (self.g.answer(gpu::Query::Time, a), self.g.answer(gpu::Query::Time, b)) {
-                    let mut c = self.counts.lock();
-                    let us = (e.saturating_sub(s) as f64 * self.g.caps.timestamps_ns / 1e3) as u64;
-                    if lane == gpu::Lane::Main {
-                        c.card += us;
-                        c.card_frames += 1;
-                    } else {
-                        c.card_apart += us;
-                    }
+            if let Some((a, b)) = w.times
+                && let (Some(s), Some(e)) = (self.g.answer(gpu::Query::Time, a), self.g.answer(gpu::Query::Time, b))
+            {
+                let mut c = self.counts.lock();
+                if lane == gpu::Lane::Main {
+                    c.card += us_card(s, e);
+                    c.card_frames += 1;
+                } else {
+                    c.card_apart += us_card(s, e);
                 }
             }
             if lane == gpu::Lane::Main {
                 self.main_done.fetch_max(w.job, std::sync::atomic::Ordering::Relaxed);
                 self.main_sent.lock().retain(|x| x.0 > w.job);
+            } else if self.apart_mode.load(std::sync::atomic::Ordering::Relaxed) == APART_HOLD {
+                self.offer(None);
             }
             if let Some(f) = w.frame {
                 *self.frames.lock() = f;

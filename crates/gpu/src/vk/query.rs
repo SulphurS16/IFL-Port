@@ -91,6 +91,17 @@ impl Commands {
 }
 
 impl Gpu {
+    /// What a submission waited for, and how far the device has come with each: for the log when it stops answering.
+    pub fn tell_waits(&self, lane: crate::Lane, n: u64) -> String {
+        let w = self.waits.lock().iter().find(|w| w.0 == lane && w.1 == n).copied();
+        // SAFETY: the device's own semaphore.
+        let binds = unsafe { self.dev.get_semaphore_counter_value(self.binds) }.unwrap_or(0);
+        let (main, apart) = (self.finished(), self.finished_on(crate::Lane::Apart));
+        match w {
+            Some((_, _, after, bound)) => format!("it waits for the other queue's submission {after} and binds up to {bound}; done: {main} on the main queue, {apart} apart, binds {binds} of {}", self.bound.load(std::sync::atomic::Ordering::Relaxed)),
+            None => format!("its waits aren't known; done: {main} on the main queue, {apart} apart, binds {binds} of {}", self.bound.load(std::sync::atomic::Ordering::Relaxed)),
+        }
+    }
     /// How many times memory was put behind a buffer so far (`Wide`): every submission after waits until the device did that.
     pub fn binds_made(&self) -> u64 {
         self.bound.load(std::sync::atomic::Ordering::Relaxed)
