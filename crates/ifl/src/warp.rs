@@ -30,7 +30,7 @@ pub fn frame() {
     l.into_iter().for_each(|j| j());
 }
 /// Has the game's main thread do something, and waits for it.
-fn there<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+pub fn there<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     let (tx, rx): (Sender<T>, _) = channel();
     JOBS.lock().unwrap().push(Box::new(move || {
         let _ = tx.send(f());

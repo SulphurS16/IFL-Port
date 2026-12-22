@@ -22,6 +22,8 @@
 //!   find start|fell|rose|same|changed|near [%<within>] <number>...   (a number found by how it changes: into the log)
 //!   writes <place> [<frames>]      (who writes four bytes there: into the log; a place in the program as +<offset>, else in hex)
 //!   track <place> <frames>         (how far the float there goes a frame and a second of the game's: into the log)
+//!   clock                          (the clock's factors that aren't 1 and its pulse of slow motion: into the log)
+//!   upgrade <name>|0x<number> [<flags>]   (gives the hero an upgrade through the game's own setter: its flags and 7, or those given)
 
 use crate::pads::NOW;
 use crate::{display, files, say};
@@ -79,6 +81,8 @@ enum Step {
     Find(String),
     Writes(u64, u32),
     Track(u64, u32),
+    Upgrade(String, Option<u32>),
+    Clock,
     More,
     End,
 }
@@ -146,6 +150,8 @@ fn step(line: &str) -> Result<Step, String> {
             let at = at.map_err(|_| format!("{t} isn't a place"))?;
             if w[0] == "writes" { Step::Writes(at, number(2, Some(60.0))? as u32) } else { Step::Track(at, number(2, Some(120.0))? as u32) }
         }
+        "upgrade" => Step::Upgrade(word(1)?.into(), w.get(2).map(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("{t} isn't a number in hex"))).transpose()?),
+        "clock" => Step::Clock,
         "more" => Step::More,
         "end" => Step::End,
         other => return Err(format!("{other} isn't a step")),
@@ -200,6 +206,16 @@ fn frames_until(until: u64) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+/// Buttons go in or come out; the triggers go all the way with their bits, as a controller's do (the game reads how far they are in).
+fn press(b: u32, down: bool) {
+    let mut n = NOW.lock().unwrap();
+    if down { n.buttons |= b } else { n.buttons &= !b }
+    for (i, bit) in [0x100, 0x200].into_iter().enumerate() {
+        if b & bit != 0 {
+            n.triggers[i] = if down { 255 } else { 0 };
+        }
+    }
+}
 fn play(line: &str, s: Step) {
     // (While a rate is pretended, seconds of the game's time: so many frames. Holding a button for real seconds would hold it for a
     // different time at each rate.)
@@ -213,12 +229,12 @@ fn play(line: &str, s: Step) {
     match s {
         Step::Wait(n) => sleep(n),
         Step::Press(b, n) => {
-            NOW.lock().unwrap().buttons |= b;
+            press(b, true);
             sleep(n);
-            NOW.lock().unwrap().buttons &= !b;
+            press(b, false);
         }
-        Step::Hold(b) => NOW.lock().unwrap().buttons |= b,
-        Step::Let(b) => NOW.lock().unwrap().buttons &= !b,
+        Step::Hold(b) => press(b, true),
+        Step::Let(b) => press(b, false),
         Step::Stick(i, x, y) => {
             let to = |v: f64| (128.0 + v * 127.5).clamp(0.0, 255.0) as u8;
             let mut n = NOW.lock().unwrap();
@@ -279,6 +295,8 @@ fn play(line: &str, s: Step) {
                 say!("track: {e}");
             }
         }
+        Step::Upgrade(name, flags) => crate::upgrades::give(&name, flags),
+        Step::Clock => crate::steps::clock(),
         Step::More => {}
         Step::End => {
             sleep(1.0);

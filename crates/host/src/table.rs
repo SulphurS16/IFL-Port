@@ -26,6 +26,21 @@ pub struct Call {
     /// a vector register) copied into one the call leaves free, before ours runs.
     pub hand: &'static [(Register, Register)],
 }
+/// A few instructions in the program's code that become a call of a function of ours: the call where they began, the rest of their
+/// bytes nothing (`nop`). Ours is reached with every register as those instructions found them and must leave them, and the flags, as
+/// those instructions would have. They must lie in a function that calls others: one that calls nothing may keep things just below the
+/// top of the stack, where the call puts its return address. (After another port of the author's, `crates/host` there, the author's own
+/// work.)
+#[derive(Clone, Copy)]
+pub struct Swap {
+    /// Offset of the first instruction.
+    pub at: u32,
+    /// How many bytes the instructions take, at least 5; nothing in the program may jump in between.
+    pub len: u32,
+    /// The SHA-256 of those bytes as the program has them, so that nothing else is written over.
+    pub sha256: &'static str,
+    pub ours: usize,
+}
 /// Registers a call can hand on, and those it can put them in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Register {

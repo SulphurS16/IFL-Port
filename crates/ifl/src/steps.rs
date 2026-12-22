@@ -52,9 +52,13 @@ pub fn frame() {
         if h != 0 {
             // SAFETY: the game's hero, read between its frames: its place at +0x120, the speed it keeps for the next frame at +0x210.
             let f = |o: u64| unsafe { ((h + o) as *const f32).read() };
-            // SAFETY: the clock's step, as above.
-            let step = unsafe { (host::at(CLOCK + 8) as *const f32).read() };
-            say!("the hero is at {:.3} {:.3} {:.3}, keeps {:.3} {:.3} {:.3}; the frame {:.6} s", f(0x120), f(0x124), f(0x128), f(0x210), f(0x214), f(0x218), step);
+            // SAFETY: the clock's numbers, as above: the frame's step before its factors at 0, clock 0's step at 8 and its factors
+            // together at 0x10; factor 19 (the pulses of slow motion the game's scripts ask for) at 0xa0, 24 (falling) at 0xb4.
+            let c = |o: u32| unsafe { (host::at(CLOCK + o) as *const f32).read() };
+            say!(
+                "the hero is at {:.3} {:.3} {:.3}, keeps {:.3} {:.3} {:.3}; the frame {:.6} s (of {:.6}: slowed to {:.4}, by pulses {:.4}, falling {:.4})",
+                f(0x120), f(0x124), f(0x128), f(0x210), f(0x214), f(0x218), c(8), c(0), c(0x10), c(0xa0), c(0xb4)
+            );
         }
     }
     if !WAITING.load(Acquire) {
@@ -94,6 +98,22 @@ fn frames_pass(n: u32) -> Result<(), String> {
     }))
 }
 
+/// The clock's 28 factors and its pulse of slow motion (strength, then its start, full, end of full and end in 1/1440 s of clock 3), as
+/// they stand: into the log.
+pub fn clock() {
+    let c = host::at(CLOCK);
+    // SAFETY: the game's clock, read between its frames (`frame` runs on its main thread, `clock` from a list's thread: a frame's
+    // worth of change at most, for a look).
+    let f = |o: usize| unsafe { ((c + o) as *const f32).read() };
+    let i = |o: usize| unsafe { ((c + o) as *const i32).read() };
+    let factors: Vec<String> = (0..28).filter(|k| f(0x54 + 4 * k) != 1.0).map(|k| format!("{k}: {}", f(0x54 + 4 * k))).collect();
+    say!(
+        "clock: factors not 1: {}; the pulse {} from {} to {}, {} and {} (clock 3 at {}); clock 0's factors {}",
+        if factors.is_empty() { "none".into() } else { factors.join(", ") },
+        f(0x1a8), i(0x1ac), i(0x1b0), i(0x1b4), i(0x1b8), i(0x34), f(0x10)
+    );
+}
+
 /// The rate pretended now, if any.
 pub fn pretended() -> Option<f64> {
     let p = PRETEND.load(Acquire);
@@ -120,7 +140,9 @@ fn clock_update(clock: *mut u8) {
         // SAFETY: the clock's own object, which this function is handed each frame.
         unsafe { (clock.add(0x1c0) as *mut u64).write(sys::counter().wrapping_sub(back)) };
     }
-    own::clock_update()(clock)
+    let before = crate::ticks::now(clock);
+    own::clock_update()(clock);
+    crate::ticks::clock_moved(before, clock);
 }
 
 /// The ways to read eight bytes as numbers.

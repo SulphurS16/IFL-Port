@@ -8,7 +8,7 @@ mod table;
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
 
-pub use table::{Call, Register, Replace};
+pub use table::{Call, Register, Replace, Swap};
 
 use sce_elf::{Module, reloc};
 use sha2::{Digest, Sha256};
@@ -99,7 +99,7 @@ const NEAR: usize = 1 << 20;
 /// single calls that go to ours.
 /// `missing` is called with the name of a function nobody has, should the program call it. An object nobody has is an error at once: the
 /// program would read whatever stands in its place, and nothing would say so.
-pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], table: &[Replace], calls: &[Call], missing: fn(&str) -> !) -> Result<&'static Program> {
+pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], table: &[Replace], calls: &[Call], swaps: &[Swap], missing: fn(&str) -> !) -> Result<&'static Program> {
     let sum = sha256(&file);
     let m = Module::parse(file).map_err(|e| Error::Unreadable(e.0))?;
     if sum != known.sha256 {
@@ -188,6 +188,9 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
     }
     for c in calls {
         x.redirect(c)?;
+    }
+    for s in swaps {
+        x.swap(s)?;
     }
 
     for p in &m.phdrs {
@@ -292,6 +295,9 @@ impl<'a> Writer<'a> {
         Ok(())
     }
     fn redirect(&mut self, _: &Call) -> Result<()> {
+        Ok(())
+    }
+    fn swap(&mut self, _: &Swap) -> Result<()> {
         Ok(())
     }
 }
