@@ -282,7 +282,7 @@ impl List {
                 k.strange(a, "a buffer");
                 return none;
             };
-            if writes && k.space.card_writes(a, a + n as usize) {
+            if writes && across(x) && k.space.card_writes(a, a + n as usize) {
                 gpu::say(1, &format!("a program writes memory the card reads where it lies ({a:#x}, {n} bytes): it is never carried along"));
             }
             let carried = if writes { None } else { carry(k, along, x, a, n as usize, false).and_then(|to| k.space.find(to, &k.work).map(|y| y.card(to))) };

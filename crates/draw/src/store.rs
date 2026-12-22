@@ -1,6 +1,7 @@
 //! What the driver made of the game's programs, kept on disk: making one takes it a tenth of a second, taking it from here a
-//! thousandth. In a folder for each card with its driver (a new driver makes everything anew, and the old one's folder goes): one file
-//! with the driver's pieces, each once, and for each program the names of those it is made of; and a file that says where all that lies.
+//! thousandth. In a folder for each card with its driver (a new driver makes everything anew; the old one's folder goes once it wasn't
+//! used for two weeks): one file with the driver's pieces, each once, and for each program the names of those it is made of; and a file
+//! that says where all that lies.
 //! Each entry has a sum, so whatever an end in the middle of writing leaves behind is noticed and made again.
 
 use gpu::{Gpu, Keeper};
@@ -14,6 +15,8 @@ use std::path::Path;
 const MOST: u64 = 2 << 30;
 /// Changes when entries are written otherwise.
 const FORM: &str = "3";
+/// A folder of another card or driver not used for so long goes.
+const UNUSED: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
 
 #[derive(Clone, Copy)]
 struct Place {
@@ -61,8 +64,16 @@ impl Store {
         let Some(name) = g.pieces_hold_for() else { return Ok(None) };
         let here = folder.join(format!("{name}-{FORM}"));
         std::fs::create_dir_all(&here).map_err(|e| format!("{}: {e}", here.display()))?;
+        // (Its time says when it was used last.)
+        let _ = std::fs::write(here.join("used"), []);
+        // Other cards' and drivers' folders go once they weren't used for two weeks: a PC may have two cards, a driver may be taken
+        // back, and a tool between the port and the driver (a profiler) is another driver to it. (On 2026-12-22 the folder of the
+        // driver under NVIDIA's profiler took the place of the plain one, 12,333 programs, and the next plain run took it back.)
         for old in std::fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| e.path() != here && e.path().is_dir()) {
-            let _ = std::fs::remove_dir_all(old.path());
+            let used = std::fs::metadata(old.path().join("used")).or_else(|_| std::fs::metadata(old.path())).and_then(|m| m.modified());
+            if used.is_ok_and(|t| t.elapsed().is_ok_and(|e| e > UNUSED)) {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
         }
         Self::open_in(&here).map(Some)
     }
