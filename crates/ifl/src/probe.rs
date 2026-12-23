@@ -199,6 +199,10 @@ pub fn log(every: u32, at: &str, kind: &str, n: u32) {
 
 /// The end of a frame, on the game's main thread: the numbers asked for.
 pub fn frame() {
+    if let Err(e) = far_particles() {
+        say!("particles: {e}");
+        WATCHED.lock().unwrap().0 = 0;
+    }
     let l = LOGGED.lock().unwrap();
     if l.is_empty() {
         return;
@@ -280,10 +284,14 @@ pub fn sources() -> Result<(), String> {
 const PARTICLES: u32 = 0x7f9bfa0;
 /// Every particle system (`particles`): its definition's name (a hash), how many particles it had and has (its constants at +0xe8), how
 /// many are to be born, and what the card counted of the frame before (+0xf0: how many live, the first of their drawn records and how
-/// many of these, the box around them). The fullest first, into the log and `<own folder>/particles<n>.txt`.
+/// many of these, the box around them). The fullest first, into the log and `<own folder>/particles<n>.txt`, the records into
+/// `particles<n>.bin` (`tools/particles.py` looks at them).
 pub fn particles() -> Result<(), String> {
     static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let mut l = there(move || -> Result<Vec<(u32, String)>, String> {
+    let (mut l, records) = there(move || -> Result<(Vec<(u32, String)>, Vec<u8>), String> {
+        // (All records of the last step, 96 bytes each, as they are now.)
+        let mut records = vec![0u8; 0x20000 * 96];
+        sys::memory::peek(word(host::at(PARTICLES) + 0x30)? as usize, &mut records);
         let mut l = Vec::new();
         for table in [0x260usize, 0x290] {
             let at = host::at(PARTICLES) + table;
@@ -300,17 +308,24 @@ pub fn particles() -> Result<(), String> {
                         let b: Vec<f32> = (0..6).map(|i| float(seen + 0x10 + 4 * i)).collect::<Result<_, _>>()?;
                         format!("{} live, {} records from {}, x {:.0}..{:.0} y {:.0}..{:.0} z {:.0}..{:.0}", four(seen + 4)?, four(seen + 0xc)?, four(seen + 8)?, b[0], b[3], b[1], b[4], b[2], b[5])
                     };
+                    // (The programs that let them be born and move them, by their names.)
+                    let named = |at: usize| -> String {
+                        let p = word(s + at).ok().and_then(|p| word(p as usize + 8).ok()).and_then(|p| word(p as usize + 0x30).ok()).unwrap_or(0) as usize;
+                        // SAFETY: the engine's record of a program, as its compute queue is given it.
+                        draw::card().filter(|_| p != 0).and_then(|k| unsafe { k.programs.of(p) }).map_or("-".into(), |p| p.name.clone())
+                    };
+                    let (births, moves) = (named(0xa0), named(0xa8));
                     let flags = four(def + 0x60)?;
                     let live = if seen == 0 { 0 } else { four(seen + 4)? };
                     l.push((live.max(four(own + 4)?), format!(
-                        "{s:x} {:016x} ({table:x}, flags {flags:x}, {} bytes each): had {}, has {}, {} waiting to be born, {} born in all; {counted}",
+                        "{s:x} {:016x} ({table:x}, flags {flags:x}, {} bytes each): had {}, has {}, {} waiting to be born, {} born in all; {counted}; programs {births} {moves}",
                         word(def + 0x18)?, four(def + 0x88)?, four(own + 8)?, four(own + 4)?, four(s + 0x78)? as i32, four(s + 0x84)?
                     )));
                     s = word(s + 0xb0)? as usize;
                 }
             }
         }
-        Ok(l)
+        Ok((l, records))
     })??;
     l.sort_by_key(|x| std::cmp::Reverse(x.0));
     say!("particles: {} systems, {} of them with any", l.len(), l.iter().filter(|x| x.0 > 0).count());
@@ -319,6 +334,82 @@ pub fn particles() -> Result<(), String> {
     }
     let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::write(crate::places::own().join(format!("particles{n}.txt")), l.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n"));
+    let _ = std::fs::write(crate::places::own().join(format!("particles{n}.bin")), records);
+    Ok(())
+}
+
+/// Frames that `particles watch` still looks at, and from how many centimetres on a drawn piece is told.
+static WATCHED: Mutex<(u32, f32, u32)> = Mutex::new((0, 0.0, 0));
+/// Of the frames looked at since it was last told: how many, how many had their order wrong, places out of order and records named twice in
+/// the worst of them.
+static ORDER: Mutex<[usize; 4]> = Mutex::new([0; 4]);
+pub fn watch_particles(frames: u32, far: f32) {
+    *WATCHED.lock().unwrap() = (frames, far, 0);
+}
+/// What the frame's one draw of all glowing particles is made of: for each piece that joins two records (a ribbon's) how far they are
+/// apart, for the others how large they are. The long ones into the log with their system, the records into `<own folder>/far<n>.bin`.
+fn far_particles() -> Result<(), String> {
+    let mut w = WATCHED.lock().unwrap();
+    if w.0 == 0 {
+        return Ok(());
+    }
+    w.0 -= 1;
+    let far = w.1;
+    let m = host::at(PARTICLES);
+    // (The list of what is drawn: its description at +0x24 of the first entry of the table at +0x70, the draw's numbers right behind it.)
+    let order = word(word(m + 0x70)? as usize + 0x24)? as usize & 0xfff_ffff_ffff;
+    let base = word(m + 0x30)? as usize;
+    let drawn = (word(order + 0x100000)? as u32 / 4).min(0x20000) as usize;
+    let (mut list, mut records) = (vec![0u8; drawn * 8], vec![0u8; 0x20000 * 96]);
+    if !sys::memory::peek(order, &mut list) || !sys::memory::peek(base, &mut records) {
+        return Err("the particles' memory can't be read".into());
+    }
+    // (From far to near, each record once: what the card's sort is for.)
+    let (mut wrong, mut last, mut seen) = (0, f32::MAX, vec![false; 0x20000]);
+    let mut twice = 0;
+    for e in list.chunks_exact(8) {
+        let key = f32::from_le_bytes(e[..4].try_into().unwrap());
+        wrong += !(key <= last) as usize;
+        last = key;
+        if let Some(s) = seen.get_mut(u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize) {
+            twice += std::mem::replace(s, true) as usize;
+        }
+    }
+    let mut o = ORDER.lock().unwrap();
+    *o = [o[0] + 1, o[1] + (wrong + twice > 0) as usize, o[2].max(wrong), o[3].max(twice)];
+    if o[0] == 120 {
+        say!("particles: {drawn} drawn; in {} of the last 120 frames their order was wrong, at most {} places and {} records twice", o[1], o[2], o[3]);
+        *o = [0; 4];
+    }
+    drop(o);
+    let int = |r: usize, at: usize| u32::from_le_bytes(records[r * 96 + at..r * 96 + at + 4].try_into().unwrap());
+    let three = |r: usize, at: usize| -> [f32; 3] { std::array::from_fn(|i| f32::from_bits(int(r, at + 4 * i))) };
+    let long = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt();
+    let mut told = Vec::new();
+    for (i, e) in list.chunks_exact(8).enumerate() {
+        let r = u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize;
+        if r >= 0x20000 {
+            told.push((f32::MAX, i, r, 0));
+            continue;
+        }
+        let link = int(r, 0x1c) as usize;
+        let (joined, d) = if link < 0x20000 && link != 0xffff && link != 0 && link < r && r - link < 0x4000 { (link, long(three(r, 0), three(link, 0))) } else { (0, 0.0) };
+        if d > far {
+            told.push((d, i, r, joined));
+        }
+    }
+    if !told.is_empty() {
+        told.sort_by(|a, b| b.0.total_cmp(&a.0));
+        say!("particles: frame {}, {} of {drawn} drawn pieces are longer than {far} cm", crate::display::frames(), told.len());
+        for t in told.iter().take(6) {
+            say!("  {:.0} cm: number {} in the draw, record {} at {:?} joined to {} at {:?}, kind {:#x}", t.0, t.1, t.2, three(t.2.min(0x1ffff), 0), t.3, three(t.3, 0), int(t.2.min(0x1ffff), 0x2c));
+        }
+        if w.2 < 3 {
+            let _ = std::fs::write(crate::places::own().join(format!("far{}.bin", w.2)), &records);
+            let _ = std::fs::write(crate::places::own().join(format!("far{}-order.bin", w.2)), &list);
+            w.2 += 1;
+        }
+    }
     Ok(())
 }
 

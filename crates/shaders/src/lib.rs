@@ -46,7 +46,8 @@ pub const CONSTANT_BYTES: u32 = 64 << 10;
 
 /// Compute programs that move things (a game's particles), by their slots: the list a thing is read from, the list it is written to (those
 /// born in this step are read from there too), and the records for the draws it is appended to. A thing and a record both begin with three
-/// floats, their place. Such a program notes beside each record how far its thing went (`Kind::Moves`).
+/// floats, their place. Such a program notes beside each record how far its thing went (`Kind::Moves`); one that only copies records from
+/// place to place within `into` takes that along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Moves {
     pub before: u8,
@@ -124,6 +125,11 @@ pub struct Shader {
 }
 
 impl Program {
+    /// For the offline checks: how many instructions read or write buffers the lanes hand each other something through, and how many buffers
+    /// are read behind a write without a loop around both (`emit::handed`).
+    pub fn handed(&self) -> Result<(usize, usize), String> {
+        emit::handed_of(self)
+    }
     pub fn translate(&self, o: &Options, v: &Variant) -> Result<Shader, String> {
         emit::translate(self, o, v)
     }

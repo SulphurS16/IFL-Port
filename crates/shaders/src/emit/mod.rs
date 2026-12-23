@@ -10,6 +10,7 @@
 mod alu;
 mod appended;
 mod cfg;
+pub(crate) mod handed;
 mod images;
 mod lanes;
 mod memory;
@@ -175,6 +176,8 @@ pub(crate) struct T<'a> {
     pub wave_seq: Option<Word>,
     pub wave_lane_seq: Option<Word>,
     pub lds_since: [bool; 3],
+    /// Wave mode: whether buffers the lanes hand something through (`Map::handed`) were read, or written, since the last barrier.
+    pub buffers_since: [bool; 2],
     /// Outside wave mode: a barrier where group memory accesses switch between reads and writes, at depth 0 only.
     pub lockstep: bool,
     pub lds_phase: u8,
@@ -633,6 +636,18 @@ impl<'a> T<'a> {
         self.lds_since[kind.min(2)] = true;
         Ok(())
     }
+    /// Wave mode: a barrier before a buffer the lanes hand something to each other through is read where it was written since the last
+    /// barrier, or written where it was read.
+    pub fn buffer_sync(&mut self, ins: &Inst, writes: bool) -> R<()> {
+        if !self.wave || !self.map.handed.contains(&ins.pc) {
+            return Ok(());
+        }
+        if self.buffers_since[!writes as usize] {
+            self.workgroup_barrier()?;
+        }
+        self.buffers_since[writes as usize] = true;
+        Ok(())
+    }
     /// This invocation's index in its subgroup (for cross-lane operations).
     pub fn subgroup_lane(&mut self) -> R<Word> {
         self.b.capability(Capability::GroupNonUniform);
@@ -702,9 +717,12 @@ impl<'a> T<'a> {
 
     pub fn workgroup_barrier(&mut self) -> R<()> {
         let wg = self.u(spirv::Scope::Workgroup as u32);
-        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY).bits());
+        // (Where lanes share buffers those are in order behind it too. The console's lanes of a group sit at one cache.)
+        let buffers = if self.map.shared { spirv::MemorySemantics::UNIFORM_MEMORY } else { spirv::MemorySemantics::empty() };
+        let sem = self.u((spirv::MemorySemantics::ACQUIRE_RELEASE | spirv::MemorySemantics::WORKGROUP_MEMORY | buffers).bits());
         ok(self.b.control_barrier(wg, wg, sem))?;
         self.lds_since = [false; 3];
+        self.buffers_since = [false; 2];
         self.lds_phase = 0;
         Ok(())
     }
@@ -1059,7 +1077,7 @@ fn emit_dispatch_loop(tr: &mut T, code: &[Inst], starts: &BTreeSet<u32>) -> R<()
     for (&(_, id), range) in block_ids.iter().zip(block_ranges(code, starts)) {
         e(tr.b.begin_block(Some(id)))?;
         // (Wave mode: whatever ran before this block may have touched LDS.)
-        tr.lds_since = [true; 3];
+        (tr.lds_since, tr.buffers_since) = ([true; 3], [true; 2]);
         let mut next_pc = PC_EXIT;
         let mut terminated = false;
         for k in range {
@@ -1242,6 +1260,18 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
     s
 }
 
+pub(crate) fn handed_of(p: &Program) -> R<(usize, usize)> {
+    let code = gcn::decode_program(&p.code).map_err(|x| x.0)?;
+    if code.is_empty() || p.stage != Stage::Compute {
+        return Ok((0, 0));
+    }
+    let spec = spec_of(p, &Options::default(), &Variant::default());
+    let plan = gcn::analysis::analyze_ex(&code, spec.user_sgprs, memory::CODE_BASE, false);
+    let map = Map::of(p, &plan, &code)?;
+    let h = handed::find(p, &plan, &code, map.beyond);
+    Ok((h.at.len(), h.behind))
+}
+
 pub fn translate(p: &Program, o: &Options, v: &Variant) -> R<Shader> {
     let code = gcn::decode_program(&p.code).map_err(|x| x.0)?;
     if code.is_empty() {
@@ -1256,7 +1286,14 @@ pub fn translate(p: &Program, o: &Options, v: &Variant) -> R<Shader> {
         map.add(Kind::Moves, m.into);
         map.moves = Some(f);
     }
-    let (out, want) = translate_as(p, o, v, &code, &plan, &map, &spec, false)?;
+    if p.stage == Stage::Compute {
+        map.handed = handed::find(p, &plan, &code, map.beyond).at;
+        let own = code.iter().any(|i| i.name() == "s_barrier") && map.record.iter().any(|e| e.kind == Kind::WrittenBuffer);
+        map.shared = own || !map.handed.is_empty();
+    }
+    // (Handed over between two instructions: only a wave that runs in step does that.)
+    let in_step = !map.handed.is_empty() && wave_capable(&code, &spec);
+    let (out, want) = translate_as(p, o, v, &code, &plan, &map, &spec, in_step)?;
     if !want.wanted {
         return Ok(out);
     }
@@ -1346,6 +1383,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         wave_seq: None,
         wave_lane_seq: None,
         lds_since: [true; 3],
+        buffers_since: [true; 2],
         lockstep: false,
         lds_phase: 0,
         cf_depth: 0,

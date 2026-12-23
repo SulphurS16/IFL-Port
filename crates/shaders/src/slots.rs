@@ -79,6 +79,10 @@ pub(crate) struct Map {
     pub beyond: Option<u16>,
     /// Of a program that moves things: where it does.
     pub moves: Option<crate::emit::moves::Found>,
+    /// The instructions that read or write a buffer the lanes of a group hand something to each other through (`emit::handed`).
+    pub handed: std::collections::BTreeSet<u32>,
+    /// Lanes may read in a buffer what others of the group wrote: in such a buffer, or behind a barrier of the program's own.
+    pub shared: bool,
 }
 
 /// What a word of a description comes from.
@@ -130,7 +134,7 @@ impl Map {
 
     pub fn of(p: &Program, plan: &Plan, code: &[Inst]) -> Result<Map, String> {
         let beyond = p.usage.iter().find(|u| u.kind == usage::EXTENDED).map(|u| u.register as u16);
-        let mut m = Map { record: Vec::new(), words: HEAD, constants: Vec::new(), constants_of: vec![None; plan.resources.len()], slot_of: vec![None; plan.resources.len()], beyond, moves: None };
+        let mut m = Map { record: Vec::new(), words: HEAD, constants: Vec::new(), constants_of: vec![None; plan.resources.len()], slot_of: vec![None; plan.resources.len()], beyond, moves: None, handed: Default::default(), shared: false };
         let appended = crate::emit::appended(plan, code);
         // Constant buffers that only scalar loads read need no description.
         let scalar = |r: usize| code.iter().filter(|i| plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)).all(|i| i.enc == Enc::Smrd);

@@ -89,6 +89,8 @@ pub fn declare(tr: &mut T) -> R<()> {
         tr.b.member_decorate(st, 0, Decoration::Offset, [Operand::LiteralBit32(0)]);
         if !write {
             tr.b.member_decorate(st, 0, Decoration::NonWritable, []);
+        } else if tr.map.shared {
+            tr.b.member_decorate(st, 0, Decoration::Coherent, []);
         }
         let p = tr.b.type_pointer(None, StorageClass::PhysicalStorageBuffer, st);
         if write { tr.mem.write_ptr = p } else { tr.mem.read_ptr = p }
@@ -172,6 +174,10 @@ pub fn first_words(tr: &mut T, at: Word, off: u32, go: Word, n: u32) -> R<Vec<Wo
     let spot = zeros(tr)?;
     let from = e(tr.b.select(tr.t.u64, None, go, first, spot))?;
     load(tr, from, 0, n, true)
+}
+/// `n` words at `at`.
+pub fn words(tr: &mut T, at: Word, n: u32) -> R<Vec<Word>> {
+    load(tr, at, 0, n, true)
 }
 /// A word stored at `at` + 4 * `k`.
 pub fn put(tr: &mut T, at: Word, k: u32, v: Word) -> R<()> {
@@ -443,6 +449,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
     if !typed && matches!(op, 112 | 113) {
         return Ok(()); // (cache writes: the engine's waits order memory)
     }
+    tr.buffer_sync(ins, matches!(op, 4..=7) || !typed && matches!(op, 24 | 26 | 28..=31))?;
     let vd = ins.mem_vdata() as u32;
     let mut vreg = ins.mem_vaddr() as u32;
     let index = if ins.buf_idxen() {
@@ -515,7 +522,7 @@ pub fn buffer(tr: &mut T, ins: &Inst) -> R<()> {
             return tr.set_vreg(vd, x);
         }
         let words = load(tr, from, 0, plain_words(op), true)?;
-        super::moves::read(tr, ins, &words, place, go)?;
+        super::moves::read(tr, ins, &words, place, go, index)?;
         for (k, v) in words.into_iter().enumerate() {
             tr.set_vreg(vd + k as u32, v)?;
         }

@@ -1,6 +1,6 @@
 //! Programs that move things (`Moves`): each lane reads one from a list, moves it, writes it into another and appends records of it for
 //! the draws. Beside each record they note how far its thing went in this step, so that a picture between two frames can show it a part
-//! of that way further.
+//! of that way further. Programs that copy records to other places among them (to bring a ribbon's pieces in order) take the note along.
 
 use super::{R, T, e, ok};
 use crate::program::{Program, usage};
@@ -20,6 +20,8 @@ pub(crate) struct Found {
     pub beside: BTreeSet<u32>,
     pub now: BTreeSet<u32>,
     pub into: BTreeSet<u32>,
+    /// Of a program that copies records: those that read a record's place.
+    pub copied: BTreeSet<u32>,
 }
 
 /// The operand that is nought.
@@ -44,6 +46,10 @@ pub(crate) fn find(p: &Program, plan: &Plan, code: &[Inst], beyond: Option<u16>,
                 f.into.insert(i.pc);
                 continue;
             }
+            (usage::RW_RESOURCE, s) if s == m.into && i.buf_offset() == 0 && matches!(i.op, 14 | 15) => {
+                f.copied.insert(i.pc);
+                continue;
+            }
             _ => continue,
         };
         match i.op {
@@ -62,7 +68,11 @@ pub(crate) fn find(p: &Program, plan: &Plan, code: &[Inst], beyond: Option<u16>,
         }
     }
     f.beside = lists.iter().filter(|l| !l.1).filter_map(|l| l.0).collect();
-    (lists[0].0.is_some() && !f.now.is_empty() && !f.into.is_empty()).then_some(f)
+    let moves = lists[0].0.is_some() && !f.now.is_empty();
+    if moves {
+        f.copied.clear();
+    }
+    ((moves || !f.copied.is_empty() && f.now.is_empty()) && !f.into.is_empty()).then_some(f)
 }
 
 /// What a lane keeps: the place its thing was read with and the one it was written with, whether that has been.
@@ -71,20 +81,28 @@ pub(crate) struct Vars {
     was: [Word; 3],
     now: [Word; 3],
     moved: Word,
+    /// The number of the record whose place was read last.
+    from: Word,
 }
 
 pub(crate) fn declare(tr: &mut T, found: Found) {
     let ty = tr.t.fn_u32;
     let zero = tr.u(0);
     let mut var = |_| tr.b.variable(ty, None, rspirv::spirv::StorageClass::Function, Some(zero));
-    let (was, now, moved) = (std::array::from_fn(&mut var), std::array::from_fn(&mut var), var(0));
-    tr.moves = Some(Vars { found, was, now, moved });
+    let (was, now, moved, from) = (std::array::from_fn(&mut var), std::array::from_fn(&mut var), var(0), var(0));
+    tr.moves = Some(Vars { found, was, now, moved, from });
 }
 
 /// Words of an element were read, at `at` on the card: where they are of its place they are kept, by the lanes at work (`go`).
-pub(crate) fn read(tr: &mut T, ins: &Inst, words: &[Word], at: Word, go: Word) -> R<()> {
+pub(crate) fn read(tr: &mut T, ins: &Inst, words: &[Word], at: Word, go: Word, index: Option<Word>) -> R<()> {
     let Some(v) = &tr.moves else { return Ok(()) };
     let (was, u) = (v.was, tr.t.u32);
+    if let Some(i) = index.filter(|_| v.found.copied.contains(&ins.pc)) {
+        let p = v.from;
+        let old = e(tr.b.load(u, None, p, None, []))?;
+        let new = e(tr.b.select(u, None, go, i, old))?;
+        return ok(tr.b.store(p, new, None, []));
+    }
     let (from, words) = if v.found.read.contains(&ins.pc) {
         (ins.buf_offset() as usize / 4, words.to_vec())
     } else if v.found.beside.contains(&ins.pc) {
@@ -104,7 +122,7 @@ pub(crate) fn read(tr: &mut T, ins: &Inst, words: &[Word], at: Word, go: Word) -
 /// A lane writes words into an element of number `index` (it is at work, and the element is there): its thing's new place, or a record's.
 pub(crate) fn written(tr: &mut T, ins: &Inst, words: &[Word], index: Option<Word>) -> R<()> {
     let Some(v) = &tr.moves else { return Ok(()) };
-    let (u, f) = (tr.t.u32, tr.t.f32);
+    let u = tr.t.u32;
     if v.found.now.contains(&ins.pc) {
         let (now, moved) = (v.now, v.moved);
         for (k, w) in words.iter().enumerate() {
@@ -118,6 +136,24 @@ pub(crate) fn written(tr: &mut T, ins: &Inst, words: &[Word], index: Option<Word
     let (was, now, moved) = (v.was, v.now, v.moved);
     let at = tr.map.record.iter().find(|x| x.kind == Kind::Moves).map(|x| x.at as u32).ok_or("no memory beside the records")?;
     let place = super::memory::beside(tr, at, index, 4)?;
+    if !v_copied(tr) {
+        return way(tr, at, place, was, now, moved);
+    }
+    // (The whole note, its step's number too: what was noted in another step stays old.)
+    let from = tr.moves.as_ref().unwrap().from;
+    let from = e(tr.b.load(u, None, from, None, []))?;
+    let from = super::memory::beside(tr, at, from, 4)?;
+    for (k, w) in super::memory::words(tr, from, 4)?.into_iter().enumerate() {
+        super::memory::put(tr, place, k as u32, w)?;
+    }
+    Ok(())
+}
+fn v_copied(tr: &T) -> bool {
+    tr.moves.as_ref().is_some_and(|v| !v.found.copied.is_empty())
+}
+/// A thing's way, the new place less the old, and the step's number.
+fn way(tr: &mut T, at: u32, place: Word, was: [Word; 3], now: [Word; 3], moved: Word) -> R<()> {
+    let (u, f) = (tr.t.u32, tr.t.f32);
     let zero = tr.u(0);
     let m = e(tr.b.load(u, None, moved, None, []))?;
     let m = e(tr.b.i_not_equal(tr.t.bool_, None, m, zero))?;

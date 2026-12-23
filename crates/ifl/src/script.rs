@@ -29,6 +29,7 @@
 //!                                  (places and arguments as `probe.rs` says: `player+1a308 f` is the hero's neon)
 //!   sources                        (the power sources in the world, nearest first: `source<n>` in a place)
 //!   particles                      (every particle system, the fullest first: into the log and <own folder>/particles<n>.txt)
+//!   particles watch <frames> <cm>  (over so many frames: drawn pieces of ribbons longer than that, into the log)
 //!   objects <table> [<offset>...]  (every object of a class, nearest first: `object<n>` in a place; `log <n> objects+120 f 3` logs each)
 //!   near <metres>                  (the classes of what stands so near the hero, by their tables, the most first)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
@@ -110,6 +111,7 @@ enum Step {
     Log(u32, String, String, u32),
     Sources,
     Particles,
+    WatchParticles(u32, f32),
     Objects(String),
     Near(f32),
     Goto(String, f32, f32),
@@ -215,6 +217,7 @@ fn step(line: &str) -> Result<Step, String> {
             n => Step::Log(n, word(2)?.into(), w.get(3).unwrap_or(&"x").to_string(), number(4, Some(1.0))? as u32),
         },
         "sources" => Step::Sources,
+        "particles" if w.get(1) == Some(&"watch") => Step::WatchParticles(number(2, Some(300.0))? as u32, number(3, Some(300.0))? as f32),
         "particles" => Step::Particles,
         "objects" => Step::Objects(rest()),
         "near" => Step::Near(number(1, Some(30.0))? as f32),
@@ -419,6 +422,7 @@ fn play(line: &str, s: Step) {
             }
         }
         Step::Log(every, at, kind, n) => crate::probe::log(every, &at, &kind, n),
+        Step::WatchParticles(n, far) => crate::probe::watch_particles(n, far),
         Step::Particles => {
             if let Err(e) = crate::probe::particles() {
                 say!("particles: {e}");
