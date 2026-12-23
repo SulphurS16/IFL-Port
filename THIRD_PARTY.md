@@ -14,6 +14,7 @@ Kept as things come in: what, whose, version, license, where it is used, how it 
 | miniz_oxide, with adler2 | 0.8.9 | MIT, Zlib or Apache-2.0; adler2 also 0BSD | `crates/ifl` |
 | FFmpeg, its H.264 decoder alone (`libavcodec`, `libavutil`), unchanged, built by `tools/video.sh` into a library file of its own with a small door of ours (`crates/video/c/video.c`) | 9.1 | LGPL 2.1 or later; the file can be replaced by another build; FFmpeg's license text and where its source is go with the download | `crates/video` |
 | SDL (windows, controllers, sound devices), unchanged, built by `tools/sdl.sh` into its own library file without the parts not used | 3.4.22 | Zlib; its license text goes with the download | `crates/sdl` |
+| AMD FidelityFX FSR 1: the formula of its sharpening step (RCAS), written anew | 1.0 | MIT | `crates/upscale/src/own/sharpen.comp` |
 | windows-sys, with windows-link (Windows); libc, with bitflags (Linux, macOS) | 0.61.2; 0.2.192 | MIT or Apache-2.0 | `crates/sys` |
 
 Fetched by Cargo, versions in `Cargo.lock`. Their license texts are gathered for the first release.

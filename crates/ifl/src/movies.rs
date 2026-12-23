@@ -189,9 +189,12 @@ fn copy(p: &Picture, to: &mut Place) -> Result<(), String> {
 fn forward() -> usize {
     let player = host::at(at::PLAYER);
     let now = player + at::SHOWN + (get::<i32>(player + at::SHOWN_NOW) as usize & 1) * 0x20;
-    let described: usize = get(now + 0x10);
-    // SAFETY: the description of a texture, in the engine's movie object, which stays.
-    if described == 0 { 0 } else { (unsafe { &*(described as *const Texture) }.address() as usize) << 8 }
+    let (described, mut words) = (get::<usize>(now + 0x10), [0u8; 32]);
+    // (It stays there when the movie has gone, and with it what it leads to: so it is looked at with care.)
+    if described == 0 || !sys::memory::peek(described, &mut words) {
+        return 0;
+    }
+    (Texture(std::array::from_fn(|i| u32::from_le_bytes([0, 1, 2, 3].map(|b| words[i * 4 + b])))).address() as usize) << 8
 }
 /// Where in the ring the last frames took their pictures from, with the frame's number.
 static TAKEN: std::sync::Mutex<[(usize, u64); 4]> = std::sync::Mutex::new([(0, 0); 4]);

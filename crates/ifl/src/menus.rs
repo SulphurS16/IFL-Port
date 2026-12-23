@@ -26,8 +26,8 @@ mod at {
     pub const COUNT: usize = 0x290;
     pub const PEGS: usize = 0x504;
     pub const IN_WORLD: usize = 0x596;
-    /// What kinds of world are on, for 0x5cba40, which gives the first that says something: 3 is the title's, until the game's own begins.
-    pub const WORLDS: u32 = 0x81a41a0;
+    /// The name of the world that is on (the engine's kind of text: how many hold it, two bytes, then the text itself).
+    pub const WORLD: u32 = 0x81a41a0;
     /// Of a camera: the picture's width by its height.
     pub const SHAPE: usize = 0x59c;
     /// Of the map: its size in units, which share of the screen's width it is shown as.
@@ -70,6 +70,13 @@ fn map_picture([w, h]: [i32; 2], share: f32, width: f32) -> [i32; 2] {
 /// Where the joints were left that `joints` has moved, by where they stand.
 static LEFT: LazyLock<Mutex<HashMap<usize, Vec<u32>>>> = LazyLock::new(Default::default);
 
+/// Whether the title is on, with its words after "new game" and until the city's scene begins. (The kind of world, 0x5cba40, doesn't tell: the city's is 3
+/// too.)
+fn at_title() -> bool {
+    let name: usize = get(host::at(at::WORLD));
+    // SAFETY: a text of the engine's, with its end.
+    name != 0 && unsafe { std::ffi::CStr::from_ptr((name + 2) as *const std::ffi::c_char) }.to_bytes().eq_ignore_ascii_case(b"world_title")
+}
 /// The angle from top to bottom at which a picture `shape` times as wide as high shows as much from side to side as the PS4's does at `angle`.
 fn as_wide(angle: f32, shape: f32) -> f32 {
     if shape <= 1.78 { angle } else { 2.0 * ((angle * 0.5).tan() * (16.0 / 9.0 / shape)).atan() }
@@ -78,8 +85,7 @@ fn as_wide(angle: f32, shape: f32) -> f32 {
 for_game! {
     /// A camera gets its angle of view, from top to bottom (0x65af10: all of them get it here).
     fn angle(a: f32, camera: usize) {
-        let title = theirs::kind_of_world()(host::at(at::WORLDS)) == 3;
-        own::angle()(if title { as_wide(a, get(camera + at::SHAPE)) } else { a }, camera)
+        own::angle()(if at_title() { as_wide(a, get(camera + at::SHAPE)) } else { a }, camera)
     }
     /// The end of an object's update for a frame (0x526cf0): its joints are in their places in the world, or on the screen. Its animation's
     /// job has put them there, or this function does if only the object itself has moved. What hangs on a joint of a menu goes with it: the
@@ -154,7 +160,6 @@ fn stretch(entry: usize, half: f32) {
     }
 }
 theirs! {
-    kind_of_world: 0x5cba40, fn(usize) -> u32;
     free_targets: 0x381710, fn(usize);
     make_targets: 0x3817d0, fn(usize, i32, i32, i32, *const u32, u32, *const usize, usize, u32, u32);
 }

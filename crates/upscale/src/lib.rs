@@ -26,6 +26,7 @@ macro_rules! complain {
 mod queues;
 pub mod dlss;
 pub mod fsr;
+pub mod sharpen;
 pub mod step;
 pub mod xess;
 

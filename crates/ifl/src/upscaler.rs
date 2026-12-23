@@ -35,7 +35,11 @@ static CHOSEN: Mutex<(u32, Method)> = Mutex::new((0, Method::Off));
 /// What makes the picture from what was drawn now, with its mode.
 pub fn name() -> String {
     let (out, render) = sizes();
-    if on() { CHOSEN.lock().unwrap().1.name_for(render, out) } else { "the game's own".into() }
+    let by = if on() { CHOSEN.lock().unwrap().1.name_for(render, out) } else { "the game's own".into() };
+    match CRISPER.load(Relaxed) {
+        0 => by,
+        n => format!("{by} sharpened {n} %"),
+    }
 }
 
 /// Where the libraries lie: beside the program, or in development in this folder.
@@ -46,6 +50,47 @@ pub fn folders() -> Vec<std::path::PathBuf> {
 /// (Windows' long form of a path isn't taken by every library.)
 fn plain(p: std::path::PathBuf) -> std::path::PathBuf {
     p.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(Into::into).unwrap_or(p)
+}
+
+/// How much crisper the picture is made behind all that, before the interface is drawn over it: in hundredths.
+static CRISPER: AtomicU32 = AtomicU32::new(0);
+/// Whether a step of the port's stands behind or in the place of the game's smoothing.
+static STANDS: AtomicBool = AtomicBool::new(false);
+pub fn sharpen(hundredths: u32) -> Result<(), String> {
+    CRISPER.store(hundredths.min(100), Relaxed);
+    // (With the game's own smoothing at the size shown there is no step yet that could do it.)
+    if hundredths == 0 || STANDS.load(Relaxed) {
+        return Ok(());
+    }
+    let now = CHOSEN.lock().unwrap().1;
+    choose(["off", "dlss", "fsr", "xess"][now as usize])
+}
+/// A step (none: the game's own smoothing stays, as it is), and the sharpening behind it.
+struct Crisper {
+    step: Option<Box<dyn Instead>>,
+    sharpen: Option<upscale::sharpen::Sharpen>,
+}
+impl Crisper {
+    /// None: there is nothing to do.
+    fn behind(k: &'static Card, step: Option<Box<dyn Instead>>) -> Option<Box<dyn Instead>> {
+        if step.is_none() && CRISPER.load(Relaxed) == 0 {
+            return None;
+        }
+        let sharpen = upscale::sharpen::Sharpen::new(k.g).map_err(|e| say!("the picture can't be sharpened: {e}")).ok();
+        Some(Box::new(Crisper { step, sharpen }))
+    }
+}
+impl Instead for Crisper {
+    fn record(&mut self, k: &'static Card, c: &mut gpu::Commands, s: &Found, place: usize, f: &Frame) -> Result<(), String> {
+        if let Some(step) = &mut self.step {
+            step.record(k, c, s, place, f)?;
+        }
+        let by = CRISPER.load(Relaxed);
+        match &mut self.sharpen {
+            Some(x) if by > 0 => x.over(c, s.to.image, by as f32 / 100.0),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Chooses one by its name: `off`, `dlss`, `fsr`, `xess`. It is made on a thread of its own; until then the picture stays the game's.
@@ -84,10 +129,13 @@ pub fn choose(name: &str) -> Result<(), String> {
         let old = match step {
             Some(step) => {
                 ON.store(true, Relaxed);
-                k.put_instead(places(false), Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false })))
+                STANDS.store(true, Relaxed);
+                k.put_instead(places(false), Crisper::behind(k, Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false }))))
             }
             None => {
-                let old = k.put_instead(places(true), Plain::new(k));
+                let own = Crisper::behind(k, Plain::new(k));
+                STANDS.store(own.is_some(), Relaxed);
+                let old = k.put_instead(places(true), own);
                 ON.store(false, Relaxed);
                 old
             }
@@ -111,7 +159,9 @@ fn places(kept: bool) -> Places {
 /// The scene is drawn in another size than what is shown: until an upscaler is chosen, the finished picture is scaled plainly.
 pub fn scaled() {
     if let Some(k) = draw::card() {
-        k.put_instead(places(true), Plain::new(k));
+        let own = Crisper::behind(k, Plain::new(k));
+        STANDS.store(own.is_some(), Relaxed);
+        k.put_instead(places(true), own);
     }
 }
 

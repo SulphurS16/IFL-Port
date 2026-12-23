@@ -1,0 +1,24 @@
+// A picture made crisper: each point is taken away from the four beside it, as far as none of them would leave black or white by it.
+// The formula is that of AMD's FidelityFX FSR 1, its sharpening step RCAS (MIT license, Copyright (c) 2021 Advanced Micro Devices, Inc.), written anew.
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D written[];
+layout(push_constant) uniform Words { uvec2 size; uint from; uint to; float by; };
+
+vec3 at(ivec2 p) { return texelFetch(images[from], clamp(p, ivec2(0), ivec2(size) - 1), 0).rgb; }
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    vec4 here = texelFetch(images[from], p, 0);
+    vec3 a = at(p + ivec2(0, -1)), b = at(p + ivec2(-1, 0)), c = at(p + ivec2(1, 0)), d = at(p + ivec2(0, 1));
+    vec3 lo = min(min(a, b), min(c, d)), hi = max(max(a, b), max(c, d));
+    // (How much of them may be taken away until the darkest is black, or the brightest white.)
+    vec3 black = lo / max(4.0 * hi, 1e-4), white = (1.0 - hi) / min(4.0 * lo - 4.0, -1e-4);
+    vec3 most = max(-black, white);
+    float share = clamp(max(most.r, max(most.g, most.b)), -0.1875, 0.0) * by;
+    imageStore(written[to], p, vec4((share * (a + b + c + d) + here.rgb) / (4.0 * share + 1.0), here.a));
+}

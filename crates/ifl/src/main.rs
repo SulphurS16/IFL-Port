@@ -1,13 +1,13 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
 //!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window] [--no-watch]
-//!       [--size <width>x<height>] [--render <percent>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess]
+//!       [--size <width>x<height>] [--render <percent>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess] [--sharpen <0 to 100>]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
 //!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies] [--helpers <n>] [--programs <folder>]
 //!
 //! `--size`: of the picture, 1920x1080 as on the PS4 if not given; `--render`: how large the scene is drawn for it, each way (100; 67, 58, 50
 //! and 33 are the upscalers' quality, balanced, performance and ultra performance); `--between`: pictures between the game's frames, as many as there is room for, or so many; `--upscale`: in the place of the game's
-//! anti-aliasing (its library lies in the folder `upscalers` beside the program). Both until there are pages for them in the game's menus.
+//! anti-aliasing (its library lies in the folder `upscalers` beside the program). `--sharpen`: the picture made crisper behind that, the interface not. All until there are pages for them in the game's menus.
 //! `--test`: the window stays behind all others, nothing is heard, and no device of the player's is looked at; every picture shown is put
 //! against those around it, and what is wrong with it is kept (`watching.rs`; `--no-watch`: not, for measuring speed).
 //! The lines from the third on are for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
@@ -42,6 +42,7 @@ mod probe;
 mod psarc;
 mod report;
 mod saves;
+mod scenes;
 mod script;
 mod steps;
 mod system;
@@ -81,10 +82,11 @@ struct Wishes {
     programs: Option<PathBuf>,
     between: Option<String>,
     upscale: Option<String>,
+    sharpen: Option<u32>,
     render: Option<f64>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, no_watch: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None, render: None };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, no_watch: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None, sharpen: None, render: None };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -106,6 +108,7 @@ fn wishes() -> Result<Wishes, String> {
             "--render" => w.render = Some(value()?.parse().ok().filter(|p| (25.0..=200.0).contains(p)).ok_or("--render needs a number from 25 to 200")?),
             "--between" => w.between = Some(value()?),
             "--upscale" => w.upscale = Some(value()?),
+            "--sharpen" => w.sharpen = Some(value()?.parse().ok().filter(|n| *n <= 100).ok_or("--sharpen needs a number from 0 to 100")?),
             "--no-card" => w.no_card = true,
             "--check-card" => w.check_card = true,
             "--trail" => w.trail = true,
@@ -185,6 +188,9 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     if let Some(m) = &w.upscale {
         upscaler::choose(m)?;
     }
+    if let Some(n) = w.sharpen {
+        upscaler::sharpen(n)?;
+    }
     Ok(())
 }
 
@@ -220,7 +226,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), saves::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), saves::table(), scenes::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }

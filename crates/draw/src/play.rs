@@ -163,6 +163,7 @@ pub struct Player {
     /// `Card::look` as it was when the lists began, and its pictures.
     look: Option<crate::LookAt>,
     looked: Vec<(Picture, PathBuf, f32, u32)>,
+    picked: Option<crate::picture::Picked>,
 }
 
 /// Samples that are counted between two marks of the game's: where the count goes, the questions so far (a new one for each pass), the
@@ -209,7 +210,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
     }
     /// The frame is to be run again: what of it isn't.
     pub(crate) fn again(&mut self, alone: Option<&std::sync::Arc<crate::again::Once>>) {
@@ -289,6 +290,10 @@ impl Player {
         self.wait(Access::All, Access::Host);
         self.now += 1;
         self.step_done(|_| "the end".into());
+        if let Some(l) = self.picked.take() {
+            *self.k.look.lock() = None;
+            *self.k.picked.lock() = Some(l);
+        }
         let when = self.when;
         let mut parts = std::mem::take(&mut self.done);
         let last = Played { parts: Vec::new(), cut: self.cut, once: self.once, now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images) };
@@ -452,6 +457,23 @@ impl Player {
         for (i, t) in s.colors.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
             let file = l.name.with_file_name(format!("{}-step-{:05}-{when}-{i}.png", l.name.file_name().unwrap_or_default().display(), self.counts.draws));
             self.looked.extend(Picture::ask(self.k.g, &mut self.c, t.held, 0).map(|p| (p, file, l.bright, 1)));
+        }
+        self.begin(s.colors, s.depth);
+    }
+    /// For development: what a point of the draw's targets holds behind it.
+    fn pick(&mut self, s: &Stand, p: &crate::programs::Planned) {
+        let Some((point, file)) = self.look.as_ref().filter(|l| l.program == "*").and_then(|l| Some((*l.points.first()?, l.name.clone()))) else { return };
+        let targets: Vec<_> = s.colors.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t.held))).collect();
+        if targets.is_empty() {
+            return;
+        }
+        if self.picked.is_none() {
+            self.picked = crate::picture::Picked::new(self.k.g, self.job, &file);
+        }
+        self.outside();
+        let what = format!("draw {} with {}, blend {}", self.counts.draws, p.names(), p.blending());
+        if let Some(l) = &mut self.picked {
+            l.take(&mut self.c, &targets, point, &what);
         }
         self.begin(s.colors, s.depth);
     }
@@ -840,6 +862,7 @@ impl Player {
         if looks {
             self.look(s, "b");
         }
+        self.pick(s, d.pipeline);
         self.step_done(|p| {
             let seen = |q: &crate::space::Piece, at: u64, n: usize| if q.twin { String::new() } else { format!(" peek {:#x} {n}", q.from + at as usize) };
             let numbers = if let Corners::Indirect { piece, at, .. } = d.corners { seen(piece, at, 5) } else { String::new() };

@@ -15,6 +15,7 @@
 //!   makers one | all               (for comparing: big frames made on one thread, or on all that make them)
 //!   look <program> <name> <bright> [<x>,<y> ...]   (a frame's draws with a program: pictures of their targets before and after each,
 //!                                   and in the log what these points hold)
+//!   pick <name> <x> <y>            (every draw of the next frame that changes this point of what it draws to: <own folder>/<name>.txt)
 //!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
 //!   pretend <frames a second>      (each frame lasts so long for the game's clock however long it takes; 0: as long as it takes;
 //!                                   meanwhile every time in seconds here, `wait` and how long `press` holds, is the game's)
@@ -43,6 +44,7 @@
 //!   between auto | off | 0 to 3    (pictures between the game's frames: as many as there is room for, none, so many; and for tests
 //!                                  same <name>, keep <name>, with <name>, rules <file>: `between.rs`)
 //!   upscale off | dlss | fsr | xess   (in the place of the game's anti-aliasing: `upscaler.rs`)
+//!   sharpen <0 to 100>            (the picture crisper behind the smoothing or the upscaler, the interface not)
 //!   shows wait | newest | at once  (how frames wait for the display, for comparing)       asleep on | off   (as if it took no pictures)
 //!   mouse <dx> <dy>                (the mouse moves so many counts, right and down more: mouse look, `mouse.rs`)
 
@@ -97,6 +99,7 @@ enum Step {
     Shows(gpu::Present),
     Asleep(bool),
     Upscale(String),
+    Sharpen(u32),
     Between(Vec<String>),
     Cores(sys::cores::Plan),
     Look(draw::LookAt),
@@ -183,6 +186,7 @@ fn step(line: &str) -> Result<Step, String> {
             })
         }
         "upscale" => Step::Upscale(word(1)?.into()),
+        "sharpen" => Step::Sharpen(number(1, None)? as u32),
         "between" => Step::Between(w[1..].iter().map(|x| x.to_string()).collect()),
         "cores" => Step::Cores(cores(word(1)?)?),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
@@ -193,6 +197,10 @@ fn step(line: &str) -> Result<Step, String> {
             let point = |t: &&str| t.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))).ok_or(format!("{t} isn't a point"));
             let points = w.iter().skip(4).map(|t| point(t)).collect::<Result<_, _>>()?;
             Step::Look(draw::LookAt { program: word(1)?.into(), name: crate::places::own().join(word(2)?), bright: number(3, Some(1.0))? as f32, points })
+        }
+        "pick" => {
+            let point = (number(2, None)? as u32, number(3, None)? as u32);
+            Step::Look(draw::LookAt { program: "*".into(), name: crate::places::own().join(word(1)?), bright: 1.0, points: vec![point] })
         }
         "tasks" => Step::Tasks,
         "warp" => {
@@ -389,6 +397,11 @@ fn play(line: &str, s: Step) {
             *display::TELL.lock().unwrap() = Some((name, 0, n));
             while display::TELL.lock().unwrap().is_some() {
                 std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Step::Sharpen(n) => {
+            if let Err(e) = crate::upscaler::sharpen(n) {
+                say!("  {e}");
             }
         }
         Step::Upscale(name) => {

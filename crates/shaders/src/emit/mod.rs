@@ -161,6 +161,8 @@ pub(crate) struct T<'a> {
     builtins: Vec<(BuiltIn, Word)>,
     /// Attributes read at the triangle's corners: inputs of three vec4s.
     pub pervertex: BTreeSet<u32>,
+    /// Conversions to whole numbers that round (`whole_numbers`), by their places.
+    pub whole: BTreeSet<u32>,
     /// BaryCoordNoPerspKHR / BaryCoordKHR input variables.
     pub bary: [Option<Word>; 2],
     pub lds: Option<Word>,
@@ -746,16 +748,39 @@ impl<'a> T<'a> {
     }
 }
 
-/// Pixel inputs read at the triangle's corners (with barycentrics): `v_interp_mov_f32` of P10/P20, or of P0 for an input
-/// that isn't flat. Their `v_interp_p1/p2` interpolate from the corners with the I/J the program passes.
+/// Pixel inputs read at the triangle's corners (with barycentrics): every one that isn't flat, and those of them read raw
+/// (`v_interp_mov_f32` of P10/P20). `v_interp_p1/p2` interpolate from the corners with the I/J the program passes, as the
+/// console does: P0 + I * (P1 - P0) + J * (P2 - P0). The card's own interpolation can miss by the last bit, which the
+/// console's never does for a value the same at all three corners: programs hand over whole numbers that way (an object's
+/// place in the table of light, as a float) and cut them to integers. Then an object has another one's light, or none, and
+/// another one in every frame. (Found in another port of the author's, 2026-12-20.)
 fn pervertex_attrs(code: &[Inst], spec: &Spec, inputs: &[Parameter]) -> BTreeSet<u32> {
     if spec.stage != Stage::Pixel || !spec.barycentric {
         return BTreeSet::new();
     }
     code.iter()
-        .filter(|i| i.enc == Enc::Vintrp && i.op == 2)
-        .filter(|i| inputs.get(i.interp_attr() as usize).is_some_and(|p| i.interp_vsrc() != 2 || !p.flat))
+        .filter(|i| i.enc == Enc::Vintrp)
+        .filter(|i| inputs.get(i.interp_attr() as usize).is_some_and(|p| !p.flat || (i.op == 2 && i.interp_vsrc() != 2)))
         .map(|i| i.interp_attr())
+        .collect()
+}
+
+/// For cards without barycentrics, which interpolate as they do: the places where a program cuts an interpolated number to a whole one just as it came
+/// (`v_cvt_u32_f32`, `v_cvt_i32_f32`). Such a number was a whole one at the corners (155 of the game's programs, all with the number of the object's
+/// light), so what little it is off is made good before it is cut.
+fn whole_numbers(code: &[Inst], spec: &Spec, inputs: &[Parameter]) -> BTreeSet<u32> {
+    if spec.stage != Stage::Pixel || spec.barycentric {
+        return BTreeSet::new();
+    }
+    let cuts = |i: &Inst| matches!((i.enc, i.op), (Enc::Vop1, 7 | 8) | (Enc::Vop3, 0x187 | 0x188)) && i.src(0) >= gcn::OP_VGPR0;
+    code.iter()
+        .enumerate()
+        .filter(|(_, i)| cuts(i))
+        .filter(|(k, i)| {
+            let from = shapes::writer(code, *k, i.src(0)).map(|w| &code[w]);
+            from.is_some_and(|w| w.enc == Enc::Vintrp && w.op == 1 && inputs.get(w.interp_attr() as usize).is_some_and(|p| !p.flat))
+        })
+        .map(|(_, i)| i.pc)
         .collect()
 }
 
@@ -1372,6 +1397,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         in_attrs: HashMap::default(),
         builtins: Vec::new(),
         pervertex: pervertex_attrs(code, spec, &program.pixel_inputs),
+        whole: whole_numbers(code, spec, &program.pixel_inputs),
         bary: [None, None],
         lds: None,
         lds_len: 0,

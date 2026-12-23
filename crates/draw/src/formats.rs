@@ -81,25 +81,66 @@ pub fn sampler(w: &[u32; 4]) -> SamplerDesc {
     }
 }
 
+/// The stencil's operations and values, front and back, from DB_STENCIL_CONTROL and DB_STENCILREFMASK; `own_back`: back faces have operations of their own;
+/// `compares`: whether the test looks at the value at all.
+///
+/// The console compares with one value (the word's first byte) and writes that one, all ones, or a value of the operation's own (its last byte), as each
+/// operation says. A PC's card has one value for both. So it gets the one that is written where the test doesn't look, and the test's where it does; only
+/// where the same bits are compared with one value and written as another there is no way (said once; the game has no such draw).
+/// (After two other ports of the author's. Until 2026-12-23 the test's value was written every time: no mark of an object ever reached the stencil, so
+/// Fetch's hair, whose last draw looks for its own mark, stayed black.)
+fn stencil(ops: u32, refs: u32, own_back: bool, compares: bool) -> ([[u8; 3]; 2], [u8; 3]) {
+    let [test, read, write, own] = refs.to_le_bytes();
+    let (mut written, mut odd): (Option<u8>, bool) = (None, false);
+    // (The words name them: fails, passes, hidden.)
+    let mut face = |w: u32| {
+        [w, w >> 8, w >> 4].map(|v| {
+            let (op, value) = match v & 15 {
+                0 => (0, None),
+                1 => (1, None),
+                2 => (2, Some(0xFF)),
+                3 => (2, Some(test)),
+                4 => (2, Some(own)),
+                // (Up and down to the end, turned round, up and down around: by one here, by the operation's own value there.)
+                v @ 5..=9 => {
+                    odd |= v != 7 && own != 1;
+                    (v as u8 - 2, None)
+                }
+                _ => {
+                    odd = true;
+                    (0, None)
+                }
+            };
+            if let Some(v) = value {
+                odd |= written.is_some_and(|w| (w ^ v) & write != 0);
+                written = Some(v);
+            }
+            op
+        })
+    };
+    let front = face(ops);
+    let back = if own_back { face(ops >> 12) } else { front };
+    let value = match written {
+        None => test,
+        Some(v) if !compares => v,
+        Some(v) => {
+            odd |= (v ^ test) & read & write != 0;
+            test & read | v & write & !read
+        }
+    };
+    if odd {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| gpu::say(1, &format!("a stencil no card of a PC has: operations {ops:#x}, values {refs:#x}")));
+    }
+    ([front, back], [value, read, write])
+}
+
 /// Depth, stencil, culling and bias.
 pub fn raster(s: &State) -> RasterState {
     let d = s.depth_control;
-    let op = |v: u32| match v & 15 {
-        // (Direct3D's order, less one. Ones, adding and and-ing another number aren't there.)
-        0 => 0u8,
-        1 => 1,
-        3 | 4 => 2,
-        5 => 3,
-        6 => 4,
-        7 => 5,
-        8 => 6,
-        9 => 7,
-        _ => 2,
-    };
-    // (The words name them: fails, passes, hidden.)
-    let face = |shift: u32, compare: u32| StencilFace { ops: [op(s.stencil_ops >> shift), op(s.stencil_ops >> (shift + 8)), op(s.stencil_ops >> (shift + 4))], compare: (compare & 7) as u8 };
-    let front = face(0, d >> 8);
-    let refs = s.stencil_refs[0];
+    let own_back = d & 0x80 != 0;
+    let (front, back) = ((d >> 8 & 7) as u8, (if own_back { d >> 20 } else { d >> 8 } & 7) as u8);
+    let (ops, [value, read, write]) = if d & 1 != 0 { stencil(s.stencil_ops, s.stencil_refs[0], own_back, [front, back].iter().any(|c| !matches!(c, 0 | 7))) } else { Default::default() };
     let on = s.raster >> 11 & 3;
     let bias = s.bias[if on & 1 != 0 { 0 } else { 1 }];
     RasterState {
@@ -112,11 +153,11 @@ pub fn raster(s: &State) -> RasterState {
         depth_write: d & 4 != 0,
         depth_compare: Compare::from_index(d >> 4 & 7),
         stencil: d & 1 != 0,
-        stencil_read: (refs >> 8) as u8,
-        stencil_write: (refs >> 16) as u8,
-        front,
-        back: if d & 0x80 != 0 { face(12, d >> 20) } else { front },
-        stencil_ref: refs as u8,
+        stencil_read: read,
+        stencil_write: write,
+        front: StencilFace { ops: ops[0], compare: front },
+        back: StencilFace { ops: ops[1], compare: back },
+        stencil_ref: value,
         depth_bounds: (d & 8 != 0).then_some(s.depth_bounds),
     }
 }
@@ -146,4 +187,24 @@ pub fn topology(kind: u32) -> Option<(Topology, bool)> {
         0x13 => (Topology::Triangles, true),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_stencil_writes() {
+        // The hair's mark: always, writes the operation's own value 8 (0x248dd0). Its last draw: where that is, compared with 0 and taken away.
+        assert_eq!(stencil(0x040, 0x0808_FF00, false, false), ([[0, 0, 2]; 2], [8, 0xFF, 8]));
+        assert_eq!(stencil(0x030, 0x0008_0800, false, true), ([[0, 0, 2]; 2], [0, 8, 8]));
+        // An object's marks among the others, all ones, and the test's own value written.
+        assert_eq!(stencil(0x040, 0x10BF_FF00, false, false).1, [0x10, 0xFF, 0xBF]);
+        assert_eq!(stencil(0x020, 0x00FF_FF00, false, false).1[0], 0xFF);
+        assert_eq!(stencil(0x030, 0x00FF_FF40, false, false).1[0], 0x40);
+        // Compared in some bits, written in others: both fit.
+        assert_eq!(stencil(0x040, 0x2020_1010, false, true).1[0], 0x30);
+        // Back faces with operations of their own.
+        assert_eq!(stencil(0x001_040, 0x0808_FF00, true, false).0, [[0, 0, 2], [1, 0, 0]]);
+    }
 }

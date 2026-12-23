@@ -450,8 +450,10 @@ struct Next {
     handed: u64,
     of: u64,
     view: Vec<u8>,
+    /// The last frames, and by how much the game's clock went on to each of them (seconds; slow motion is in it).
+    steps: [(u64, f32); 4],
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new() });
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0); 4] });
 static CAME: Condvar = Condvar::new();
 /// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
 const PATIENCE: Duration = Duration::from_millis(200);
@@ -468,6 +470,10 @@ host::for_game! {
             let mut n = NEXT.lock().unwrap();
             *WIDER.lock().unwrap() = if share() > 1 { wider(&n.view, &view) } else { [0.0; 2] };
             (n.of, n.view) = (n.handed + 1, view);
+            // SAFETY: a number of the program's own data: clock 0's step (`docs/ENGINE.md`, Time).
+            let step = unsafe { *((host::at(0xf297a0) + 8) as *const f32) };
+            let of = n.of;
+            n.steps[of as usize % 4] = (of, step);
             drop(n);
             CAME.notify_all();
         }
@@ -511,6 +517,28 @@ fn scene_view() -> Vec<u8> {
             camera => std::slice::from_raw_parts(camera as *const u8, VIEW).to_vec(),
         }
     }
+}
+/// How many times as long the game's step to the frame after `frame` is as the one to it was. The camera's way to the next frame is known, but how far
+/// everything else goes until then isn't: only how far it went in its last step. Where frames don't come evenly that is too far or not far enough by as
+/// much as the steps differ (at a frame of the pause menu, which has none: at all).
+fn longer(frame: u64) -> f64 {
+    let n = NEXT.lock().unwrap();
+    let step = |f: u64| Some(n.steps[f as usize % 4]).filter(|s| s.0 == f).map(|s| s.1 as f64);
+    match (step(frame), step(frame + 1)) {
+        (Some(last), Some(next)) if last > 1e-6 => next.max(0.0) / last,
+        _ => 1.0,
+    }
+}
+/// The share of its last step that a thing goes on in a picture `part` of the way to the next frame. (Not so far that a limb which turns would come out
+/// longer than it is.)
+fn share_of_step(part: f64, longer: f64) -> f64 {
+    (part * longer).min(1.5)
+}
+/// Since this was last asked: how many steps of things were compared with the ones before them, and how far off those were as a forecast, as they are and as
+/// long as the clock says (centimetres, summed). Test runs only.
+static FORECAST: Mutex<(u64, f64, f64)> = Mutex::new((0, 0.0, 0.0));
+pub fn forecast() -> (u64, f64, f64) {
+    std::mem::take(&mut *FORECAST.lock().unwrap())
 }
 /// The camera of the frame after `frame`, waited for until then. None: it hasn't come, or that frame has come without one (the game's
 /// clock stands still).
@@ -718,6 +746,8 @@ pub fn step(words: &[&str]) -> Result<(), String> {
 struct Planned {
     to: View,
     part: f64,
+    /// How much further everything else is by then, in shares of its last step (`share_of_step`).
+    on: f64,
     name: String,
     test: bool,
 }
@@ -744,6 +774,8 @@ struct Between {
     bones: Vec<Bones>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
     room: Room,
+    /// How far each thing went in the last frame, by where it was then (for `forecast`).
+    went: QuickMap<(i32, i32, i32), [f32; 3]>,
 }
 
 /// What of one list follows the camera, or may move.
@@ -893,6 +925,29 @@ fn bones(k: &'static Card, m: &Made, s: &Set, p: &mut Part) {
 }
 
 impl Between {
+    /// Holds the steps of this frame's things against the ones before them, as they were and `longer` times as long.
+    fn compare(&mut self, longer: f64) {
+        let near = |p: [f32; 3]| -> (i32, i32, i32) { let k = p.map(|x| (x * 8.0).round() as i32); (k[0], k[1], k[2]) };
+        let bones = self.bones.iter().flat_map(|b| b.now.as_chunks::<3>().0.iter().zip(b.before.as_chunks::<3>().0).step_by(8)).map(|(n, w)| ([0, 1, 2].map(|r| n[r][3]), [0, 1, 2].map(|r| w[r][3])));
+        let things = self.moving.iter().map(|m| ([0, 1, 2].map(|c| m.now[3][c] as f32), [0, 1, 2].map(|c| m.before[3][c] as f32)));
+        let (mut went, mut sum) = (QuickMap::default(), (0u64, 0.0, 0.0));
+        for (now, was) in things.chain(bones) {
+            let step: [f32; 3] = std::array::from_fn(|i| now[i] - was[i]);
+            let far = |by: f64, s: &[f32; 3]| (0..3).map(|i| (step[i] as f64 - by * s[i] as f64).powi(2)).sum::<f64>().sqrt();
+            let size = far(0.0, &step);
+            if !(0.01..100.0).contains(&size) {
+                continue;
+            }
+            if let Some(last) = self.went.get(&near(was)) {
+                sum = (sum.0 + 1, sum.1 + far(1.0, last), sum.2 + far(longer, last));
+            }
+            went.insert(near(now), step);
+        }
+        self.went = went;
+        let mut f = FORECAST.lock().unwrap();
+        *f = (f.0 + sum.0, f.1 + sum.1, f.2 + sum.2);
+    }
+
     /// Gathers what of the frame's constants follows the camera, and what moves by itself: that the frame itself says, by the places and
     /// bones of the frame before that it is given for the step which draws how far everything moved (0x4dafd0 and others).
     fn gather(&mut self, k: &'static Card, lists: &[Made], view: &View, rows: &mut Rows) {
@@ -1083,7 +1138,7 @@ impl Follow for Between {
             self.remembered = Some(view);
             say!("between: frame {}'s camera is kept: {:?} {:?}", f.number, view.eye, view.axes[0]);
         }
-        let planned = |to: View, name: String| Planned { to, part: 0.0, name, test: true };
+        let planned = |to: View, name: String| Planned { to, part: 0.0, on: 0.0, name, test: true };
         if let Some(name) = test.same.take() {
             self.pictures.push(planned(view, format!("{name}-b")));
         }
@@ -1105,6 +1160,9 @@ impl Follow for Between {
         }
         self.gather(k, lists, &view, rows);
         COUNTS[5].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        if crate::watching::on() {
+            self.compare(longer(f.number - 1));
+        }
         let waited = Instant::now();
         let next = next_view(f.number, t + PATIENCE);
         COUNTS[4].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
@@ -1125,10 +1183,11 @@ impl Follow for Between {
             COUNTS[3].fetch_add(1, Relaxed);
             return 0;
         }
+        let longer = longer(f.number);
         for i in 0..n {
             let part = (i + 1) as f64 / (n + 1) as f64;
             let name = test.look.take().map_or(String::new(), |n| format!("{n}-b"));
-            self.pictures.push(Planned { to: view.toward(&next, part), part, name, test: false });
+            self.pictures.push(Planned { to: view.toward(&next, part), part, on: share_of_step(part, longer), name, test: false });
         }
         COUNTS[0].fetch_add(n as u64, Relaxed);
         n
@@ -1136,7 +1195,7 @@ impl Follow for Between {
 
     fn change(&mut self, _k: &'static Card, i: usize, own: bool, out: &mut Changes) -> bool {
         let (Some(view), Some(p)) = (self.view, self.pictures.get(i)) else { return false };
-        let (to, f) = (p.to, p.part);
+        let (to, f, on) = (p.to, p.part, p.on);
         // What it follows: the picture in its place after the frame before, else the frame itself.
         let (before, past) = match &self.past[i] {
             _ if p.test => (to, 0.0),
@@ -1155,18 +1214,18 @@ impl Follow for Between {
         let Some(rays) = view.rays(&to) else { return false };
         // The matrices of what was gathered (`follow_things`): the camera's, then each moving thing's: its way to the picture, its place,
         // its normals, its place before.
-        (out.on, out.most) = (f as f32, FURTHEST);
+        (out.on, out.most) = (on as f32, FURTHEST);
         out.matrices.push(small(&forth));
         for t in &self.moving {
-            let on = t.on(true, f);
-            out.matrices.push(small(&mul(&mul(&back, &on), &new)));
-            out.matrices.push(small(&on));
-            out.matrices.push(small(&four(&part(&t.turn, f))));
+            let at = t.on(true, on);
+            out.matrices.push(small(&mul(&mul(&back, &at), &new)));
+            out.matrices.push(small(&at));
+            out.matrices.push(small(&four(&part(&t.turn, on))));
             out.matrices.push(small(&t.on(false, past)));
         }
         // (Then its way into each map it casts a shadow into.)
         for (n, to, back) in &self.casting {
-            out.matrices.push(small(&within(&self.moving[*n as usize].on(true, f), to, back)));
+            out.matrices.push(small(&within(&self.moving[*n as usize].on(true, on), to, back)));
         }
         let parts: Vec<_> = self.parts.iter().map(|p| p.lock().unwrap()).collect();
         for b in parts.iter().flat_map(|p| &p.blocks) {
@@ -1244,7 +1303,7 @@ impl Follow for Between {
         if f != 0.0 {
             let mut l: Vec<[f32; 4]> = Vec::new();
             for b in &self.bones {
-                let mut on = |from: &[[f32; 4]], f: f32| {
+                let mut further = |from: &[[f32; 4]], f: f32| {
                     l.clear();
                     for (bone, (n, w)) in from.as_chunks::<3>().0.iter().zip(b.now.as_chunks::<3>().0.iter().zip(b.before.as_chunks::<3>().0)) {
                         // (A bone that was put somewhere else stays where it is.)
@@ -1253,7 +1312,7 @@ impl Follow for Between {
                     }
                     l.clone()
                 };
-                let (now, was) = (on(&b.now, f as f32), on(&b.before, past as f32));
+                let (now, was) = (further(&b.now, on as f32), further(&b.before, past as f32));
                 b.to.iter().for_each(|(to, before)| out.rows.add(*to, if *before { &was } else { &now }, None, false));
             }
         }
@@ -1283,6 +1342,17 @@ impl Follow for Between {
 mod tests {
     use super::*;
     const ONE3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    #[test]
+    fn things_go_on_as_long_as_the_next_step() {
+        {
+            let mut n = NEXT.lock().unwrap();
+            n.steps = [(8, 0.010), (9, 0.020), (6, 0.030), (7, 0.0)];
+        }
+        // Twice as long a step: twice as far. The step after a pause says nothing; into a pause nothing goes on.
+        assert!((longer(8) - 2.0).abs() < 1e-6 && longer(7) == 1.0 && longer(6) == 0.0 && longer(9) == 1.0);
+        assert_eq!((share_of_step(0.5, 1.0), share_of_step(0.5, 0.0), share_of_step(0.75, 8.0)), (0.5, 0.0, 1.5));
+    }
 
     #[test]
     fn as_many_as_there_is_room_for() {

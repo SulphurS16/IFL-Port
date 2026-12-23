@@ -59,6 +59,13 @@ impl Cell {
     fn alone(&self) -> f32 {
         (self.foreign_by + self.missing_by) as f32 / POINTS
     }
+    /// By how much the same thing is brighter (darker: below 0) in the picture after it, in 255ths.
+    fn goes_on(&self) -> f32 {
+        if (self.same as f32) < POINTS / 4.0 {
+            return 0.0;
+        }
+        (0..3).map(|c| self.colors[2][c] as f32 - self.colors[1][c] as f32).sum::<f32>() / 3.0 / self.same as f32 * 255.0 / 1023.0
+    }
     /// How much darker (below 0) or brighter the same thing is than in the middle of before and after, in 255ths, less what before and after may differ by.
     fn shade(&self) -> f32 {
         if (self.same as f32) < POINTS / 4.0 {
@@ -87,6 +94,9 @@ pub enum Kind {
     Uneven,
     /// Something there from one picture to the next, or gone, with nothing like it before or after.
     Pop,
+    /// A place in a scene that stands, however small, that doesn't come to rest: a thing whose light goes up and down from picture to picture at random, or
+    /// that is there in one picture and not in the next, again and again (only the game's own frames show it, those between don't).
+    Flicker,
 }
 
 impl Kind {
@@ -99,6 +109,7 @@ impl Kind {
             Kind::Twice => "twice",
             Kind::Uneven => "uneven",
             Kind::Pop => "pop",
+            Kind::Flicker => "flicker",
         }
     }
 }
@@ -116,6 +127,8 @@ pub struct Found {
     pub by: f32,
     pub cells: u32,
     pub at: Area,
+    /// In what part of the last pictures it was so (`Flicker` only; near 1: every other picture is the odd one).
+    pub often: f32,
 }
 
 /// Faults that belong together: the same kind at the same place, one soon after another.
@@ -200,6 +213,43 @@ const SHADE: [f32; 2] = [60.0, 260.0];
 const WIDE: f32 = 12.0;
 /// Pictures without another that end an event.
 const OVER: u64 = 90;
+/// `Kind::Flicker`: over about so many pictures.
+const BACK_BY: f32 = 25.0;
+/// A cell that by so much (255ths a point) shows what both its neighbours don't, or lacks it, in such a part of them.
+const CHANGES: f32 = 2.0;
+const OFTEN: f32 = 0.25;
+/// A cell whose light goes on by so much from one picture to the next, and so far up as well as down a picture on average. (First Light's street, 2026-12-23,
+/// 100 pictures with the camera standing: a pot and two bollards that had other things' light in two of five frames 1.2 to 2.6, everything else below 0.1.)
+const STEP: f32 = 0.8;
+const UP_AND_DOWN: f32 = 0.12;
+/// In such a part of the pictures its light has to go on. (Those had 0.35 to 0.45.)
+const GOES_ON: f32 = 0.2;
+
+/// How restless a cell has been.
+#[derive(Clone, Copy, Debug, Default)]
+struct Restless {
+    /// In what part of the last pictures it was the odd one, and by how much a picture.
+    odd: [f32; 2],
+    /// In what part its light went on, how far up and how far down a picture.
+    steps: [f32; 3],
+}
+impl Restless {
+    fn next(&mut self, odd: f32, step: f32) {
+        let go = |v: &mut f32, to: f32| *v += (to - *v) / BACK_BY;
+        go(&mut self.odd[0], (odd > 0.0) as u32 as f32);
+        go(&mut self.odd[1], odd);
+        go(&mut self.steps[0], (step != 0.0) as u32 as f32);
+        go(&mut self.steps[1], step.max(0.0));
+        go(&mut self.steps[2], (-step).max(0.0));
+    }
+    /// How much it counts, and in what part of the pictures it was so.
+    fn counts(&self) -> (f32, f32) {
+        let odd = if self.odd[0] >= OFTEN { self.odd[1] } else { 0.0 };
+        let both = self.steps[1].min(self.steps[2]);
+        let steps = if both >= UP_AND_DOWN && self.steps[0] >= GOES_ON { 4.0 * both } else { 0.0 };
+        if odd > steps { (odd, self.odd[0]) } else { (steps, if steps > 0.0 { self.steps[0] } else { 0.0 }) }
+    }
+}
 
 /// What was said of a picture and the one after it, for those that come.
 struct Past {
@@ -234,6 +284,7 @@ pub struct Judge {
     uneven: VecDeque<u64>,
     /// Pictures after which another scene began.
     cuts: VecDeque<u64>,
+    restless: Vec<Restless>,
     pub seen: Seen,
 }
 /// Most of a picture new (this share of its cells): another scene.
@@ -241,7 +292,7 @@ const CUT: f32 = 0.4;
 
 impl Judge {
     pub fn new(size: (u32, u32), grid: (u32, u32)) -> Judge {
-        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), cuts: VecDeque::new(), seen: Seen::default() }
+        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), cuts: VecDeque::new(), restless: vec![Restless::default(); (grid.0 * grid.1) as usize], seen: Seen::default() }
     }
 
     /// Events counted so far.
@@ -265,7 +316,7 @@ impl Judge {
         if span > 1 && self.cuts.iter().any(|c| *c + span >= number && *c < number + span) {
             return out;
         }
-        let mut put = |kind, p: &Patch, at: Area| out.push(Found { kind, number, span, by: p.by * scale, cells: p.cells, at });
+        let mut put = |kind, p: &Patch, at: Area| out.push(Found { kind, number, span, by: p.by * scale, cells: p.cells, at, often: 0.0 });
         // Only here, or only here not.
         let v: Vec<f32> = cells.iter().map(|c| c.alone() - 2.5).collect();
         if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= FLASH[far]) {
@@ -306,7 +357,7 @@ impl Judge {
             // (Back, and on again: a camera that shakes does so too, but not once between steps that go on.)
             let earlier = self.past.iter().rev().nth(1).map_or([0.0; 2], |p| p.usual);
             if one_way < 0.0 && long(a).min(long(b)) >= 2.0 * points && earlier[0] * b[0] + earlier[1] * b[1] > 0.0 && long(earlier) >= 1.5 * points {
-                out.push(Found { kind: Kind::Back, number, span, by: long(a) / points, cells: cells.len() as u32, at: [0, 0, self.size.0, self.size.1] });
+                out.push(Found { kind: Kind::Back, number, span, by: long(a) / points, cells: cells.len() as u32, at: [0, 0, self.size.0, self.size.1], often: 0.0 });
             }
             let twice = long(a) <= 0.1 * long(b).min(long(earlier)) && long(b).min(long(earlier)) >= 2.0 * points && earlier[0] * b[0] + earlier[1] * b[1] > 0.0;
             // (A turn that goes on: both steps point the same way, or one is none.)
@@ -322,7 +373,7 @@ impl Judge {
                         self.uneven.pop_front();
                     }
                     if self.uneven.len() >= 5 {
-                        out.push(Found { kind: Kind::Uneven, number, span, by: 100.0 * (usual_part - 0.5).abs(), cells: cells.len() as u32, at: [0, 0, self.size.0, self.size.1] });
+                        out.push(Found { kind: Kind::Uneven, number, span, by: 100.0 * (usual_part - 0.5).abs(), cells: cells.len() as u32, at: [0, 0, self.size.0, self.size.1], often: 0.0 });
                     }
                 }
             }
@@ -345,12 +396,34 @@ impl Judge {
                 let count = |v: bool| l.iter().filter(|x| **x == Some(v)).count();
                 let (stand, go_on) = (count(true), count(false));
                 if twice && stand > 9 * go_on {
-                    out.push(Found { kind: Kind::Twice, number, span, by: long(b) / points, cells: stand as u32, at: [0, 0, self.size.0, self.size.1] });
+                    out.push(Found { kind: Kind::Twice, number, span, by: long(b) / points, cells: stand as u32, at: [0, 0, self.size.0, self.size.1], often: 0.0 });
                 }
                 let v: Vec<f32> = l.iter().map(|x| (*x == Some(true)) as u32 as f32).collect();
                 if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= 6.0 && go_on as f32 * scale >= 60.0) {
-                    out.push(Found { kind: Kind::Behind, number, span, by: p.by * scale, cells: p.cells, at: self.area(p) });
+                    out.push(Found { kind: Kind::Behind, number, span, by: p.by * scale, cells: p.cells, at: self.area(p), often: 0.0 });
                 }
+            }
+        }
+        // Places that don't come to rest, small ones too (a pot, a bollard: two to four cells), while the picture stands and they do.
+        let mut now = vec![false; cells.len()];
+        // (Most of the picture goes on at once, brighter, darker or another one: a fade, a lamp, a cut. Nothing of that says something of a place.)
+        let all_at_once = cells.iter().filter(|c| c.goes_on().abs() > STEP || c.alone() > CHANGES).count() as f32 > 0.3 * cells.len() as f32;
+        for ((r, c), now) in self.restless.iter_mut().zip(cells).zip(&mut now) {
+            let stands = !moves && !all_at_once && long([c.way[0] as f32, c.way[1] as f32]) < 1.5 * points;
+            let odd = c.shade().abs().max(c.alone() - 1.0);
+            let odd = if stands && odd > CHANGES { odd } else { 0.0 };
+            let step = if stands { c.goes_on() } else { 0.0 };
+            let step = if step.abs() > STEP { step } else { 0.0 };
+            *now = odd > 0.0 || step != 0.0;
+            r.next(odd, step);
+        }
+        let v: Vec<f32> = self.restless.iter().map(|r| r.counts().0).collect();
+        for p in patches(&v, grid).iter().take(12) {
+            let l: Vec<usize> = (p.at[1]..=p.at[3]).flat_map(|y| (p.at[0]..=p.at[2]).map(move |x| (y * grid.0 + x) as usize)).filter(|&i| v[i] > 0.0).collect();
+            // (Told with a picture that shows it.)
+            if l.iter().any(|&i| now[i]) {
+                let often = l.iter().map(|&i| self.restless[i].counts().1).fold(0.0, f32::max);
+                out.push(Found { kind: Kind::Flicker, number, span, by: p.by * scale, cells: p.cells, at: self.area(p), often });
             }
         }
         if new.iter().filter(|n| **n > 4.0).count() as f32 >= CUT * new.len() as f32 {
@@ -375,7 +448,7 @@ impl Judge {
                     .collect();
                 if let Some(p) = patches(&v, grid).first().filter(|p| p.by * scale >= 1.5 * FLASH[0]) {
                     // (The grid's pictures: what was new is in the one after.)
-                    let f = Found { kind: Kind::Pop, number: there.number + 1, span, by: p.by * scale, cells: p.cells, at: self.area(p) };
+                    let f = Found { kind: Kind::Pop, number: there.number + 1, span, by: p.by * scale, cells: p.cells, at: self.area(p), often: 0.0 };
                     out.push(f);
                 }
             }
@@ -388,14 +461,19 @@ impl Judge {
     pub fn put(&mut self, f: Found) -> (Event, bool) {
         let touch = |a: &Area, b: &Area| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
         // (Seen in one picture against its neighbours and against those further off: one fault.)
-        if let Some(e) = self.open.iter_mut().find(|e| e.worst.kind == f.kind && touch(&e.at, &f.at) && f.number <= e.last + OVER && f.number + OVER >= e.first) {
+        // (Places that don't come to rest are each one of their own, however near to each other.)
+        let place = f.kind == Kind::Flicker;
+        if let Some(e) = self.open.iter_mut().find(|e| e.worst.kind == f.kind && touch(if place { &e.worst.at } else { &e.at }, &f.at) && f.number <= e.last + OVER && f.number + OVER >= e.first) {
             e.times += (f.number != e.last) as u32;
             (e.first, e.last) = (e.first.min(f.number), e.last.max(f.number));
-            e.at = [e.at[0].min(f.at[0]), e.at[1].min(f.at[1]), e.at[2].max(f.at[2]), e.at[3].max(f.at[3])];
+            if !place {
+                e.at = [e.at[0].min(f.at[0]), e.at[1].min(f.at[1]), e.at[2].max(f.at[2]), e.at[3].max(f.at[3])];
+            }
             let worse = f.by > 2.0 * e.worst.by;
             if worse {
                 e.worst = f;
             }
+            e.worst.often = e.worst.often.max(f.often);
             return (*e, worse);
         }
         self.ids += 1;
@@ -546,6 +624,35 @@ mod tests {
     }
 
     #[test]
+    fn a_small_thing_that_keeps_changing() {
+        // (The light of picture n, in 1023rds.) A pot with another thing's light in some frames; a glare only every other picture has; a lamp that goes out; a man who
+        // walks past; the rest stands.
+        let pot = |n: u64| 300 - [0, 0, 12, 12, 12, 0, 0, 0, 24, 0, 0, 24, 12][(n * 7 % 13) as usize];
+        let cells = |n: u64, way: i16| {
+            let mut l = plain([way, 0]);
+            within(&mut l, [20, 12, 20, 14], |c| c.colors = [n - 1, n, n + 1].map(|n| [1024 * pot(n); 3]));
+            within(&mut l, [5, 5, 6, 5], |c| if n % 2 == 1 { (c.foreign, c.foreign_by) = (300, 1024 * 8) } else { (c.missing, c.missing_by) = (300, 1024 * 8) });
+            within(&mut l, [30, 5, 31, 6], |c| c.colors = [n - 1, n, n + 1].map(|n| [1024 * 300u32.saturating_sub(4 * n as u32).max(100); 3]));
+            within(&mut l, [10, 18, 12, 21], |c| (c.colors, c.way) = ([[1024 * 300; 3], [1024 * 200; 3], [1024 * (200 + 50 * (n % 3) as u32); 3]], [12, 0]));
+            l
+        };
+        let mut j = Judge::new(SIZE, GRID);
+        let l: Vec<Found> = (2..200).flat_map(|n| j.look(n, 1, &cells(n, 0), n % 2 == 0)).filter(|f| f.kind == Kind::Flicker).collect();
+        let at = |f: &Found| (f.at[0] / CELL, f.at[1] / CELL);
+        let mut places: Vec<_> = l.iter().map(at).collect();
+        places.sort();
+        places.dedup();
+        assert!(l[0].number > 4, "{:?}", l[0]);
+        assert_eq!(places, [(5, 5), (20, 12)]);
+        let of = |p| l.iter().filter(|f| at(f) == p).last().unwrap();
+        assert!((0.25..0.8).contains(&of((20, 12)).often) && of((20, 12)).by > 2.0, "{:?}", of((20, 12)));
+        assert!(of((5, 5)).often > 0.95, "every other picture: {:?}", of((5, 5)));
+        // While the camera moves the cells don't hold still: nothing is said.
+        let mut j = Judge::new(SIZE, GRID);
+        assert_eq!((2..150).flat_map(|n| j.look(n, 1, &cells(n, 9), n % 2 == 0)).filter(|f| f.kind == Kind::Flicker).count(), 0);
+    }
+
+    #[test]
     fn a_cut_is_no_flash() {
         // Black, then from picture 10 on another scene, which grows darker at once: against the pictures four before and after it differs from both.
         let whole = |f: fn(&mut Cell)| {
@@ -571,7 +678,7 @@ mod tests {
     #[test]
     fn faults_that_belong_together() {
         let mut j = Judge::new(SIZE, GRID);
-        let f = |number, by, x: u32| Found { kind: Kind::Flash, number, span: 1, by, cells: 9, at: [x, 100, x + 100, 200] };
+        let f = |number, by, x: u32| Found { kind: Kind::Flash, number, span: 1, by, cells: 9, at: [x, 100, x + 100, 200], often: 0.0 };
         assert!(j.put(f(10, 100.0, 0)).1);
         for n in 1..20 {
             assert!(!j.put(f(10 + 2 * n, 110.0, 20)).1);

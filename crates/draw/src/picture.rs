@@ -27,6 +27,60 @@ fn small(v: u32, bits: u32) -> f32 {
     if e == 0 { m as f32 / (1 << bits) as f32 / 16384.0 } else { f32::from_bits((e + 112) << 23 | m << (23 - bits)) }
 }
 
+/// A pixel's numbers (of the formats with halves and of plain bytes).
+fn numbers(format: gpu::Format, p: &[u8]) -> Option<[f32; 4]> {
+    match format.family().0 {
+        9 if format.0 != 11 => Some(std::array::from_fn(|i| half(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]])))),
+        27 => Some(std::array::from_fn(|i| p[i] as f32 / 255.0)),
+        39 => Some([f32::from_le_bytes([p[0], p[1], p[2], p[3]]), 0.0, 0.0, 0.0]),
+        _ => None,
+    }
+}
+
+/// For development: what one point of its targets held after each draw of a frame (`LookAt` with `*` for the program).
+pub struct Picked {
+    pub job: u64,
+    pub file: std::path::PathBuf,
+    b: Buffer,
+    /// What was drawn, the target's number and name, its format; 16 bytes of `b` each.
+    l: Vec<(String, usize, u32, gpu::Format)>,
+}
+impl Picked {
+    const MOST: usize = 1 << 14;
+    pub fn new(g: &'static Gpu, job: u64, file: &Path) -> Option<Picked> {
+        Some(Picked { job, file: file.with_extension("txt"), b: g.readback_buffer(16 * Self::MOST as u64).ok()?, l: Vec::new() })
+    }
+    /// Takes the point of some targets, each with its number; outside of any pass, `what` was drawn just now.
+    pub fn take(&mut self, c: &mut Commands, targets: &[(usize, &Held)], (x, y): (u32, u32), what: &str) {
+        c.buffers(Access::All, Access::CopyFrom);
+        c.barriers();
+        for (i, h) in targets {
+            let d = h.image.desc;
+            if d.width > x && d.height > y && !d.format.is_block() && d.format.bytes() <= 16 && self.l.len() < Self::MOST {
+                c.copy_from_image(h.image, &Region { mip: 0, layer: 0, layers: 1, offset: [x as i32, y as i32, 0], size: [1, 1, 1] }, &self.b, 16 * self.l.len() as u64, false);
+                self.l.push((what.into(), *i, h.image.desc.width, d.format));
+            }
+        }
+        c.buffers(Access::CopyTo, Access::All);
+        c.barriers();
+    }
+    /// The draws that changed it, once the card is done.
+    pub fn text(&self) -> String {
+        use std::fmt::Write;
+        let (mut out, mut last) = (String::new(), std::collections::HashMap::new());
+        for (n, (what, i, width, format)) in self.l.iter().enumerate() {
+            // SAFETY: mapped, and the card is done with it.
+            let now = unsafe { std::slice::from_raw_parts(self.b.ptr().add(16 * n), format.bytes() as usize) };
+            let show = |p: &[u8]| numbers(*format, p).map_or_else(|| format!("{p:02x?}"), |v| format!("{v:.4?}"));
+            let was = last.insert((*i, *width, format.0), now);
+            if was != Some(now) {
+                let _ = writeln!(out, "{what}: target {i} ({width} wide, {}): {} -> {}", format.name(), was.map_or("?".into(), show), show(now));
+            }
+        }
+        out
+    }
+}
+
 impl Picture {
     /// One that was copied already: its rows one after the other in `b`, which the card is done with.
     pub fn of(b: Buffer, width: u32, height: u32, format: gpu::Format) -> Picture {
@@ -55,13 +109,7 @@ impl Picture {
             return None;
         }
         // SAFETY: mapped, and the card is done with it.
-        let p = unsafe { std::slice::from_raw_parts(self.b.ptr().add((y * self.width + x) as usize * size), size) };
-        match self.format.family().0 {
-            9 if self.format.0 != 11 => Some(std::array::from_fn(|i| half(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]])))),
-            27 => Some(std::array::from_fn(|i| p[i] as f32 / 255.0)),
-            39 => Some([f32::from_le_bytes([p[0], p[1], p[2], p[3]]), 0.0, 0.0, 0.0]),
-            _ => None,
-        }
+        numbers(self.format, unsafe { std::slice::from_raw_parts(self.b.ptr().add((y * self.width + x) as usize * size), size) })
     }
     /// The pixels, red to blue; numbers from 0 to 1 as they are (`bright`: what they are multiplied by).
     pub fn pixels(&self, bright: f32) -> Vec<u8> {

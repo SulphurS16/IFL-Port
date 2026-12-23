@@ -26,7 +26,7 @@ use watch::judge::{Event, Found, Judge, Kind, Seen};
 static ON: AtomicBool = AtomicBool::new(false);
 /// Events of each kind whose pictures are kept, the strongest, for each part of a run (`part`), and how many files in all.
 const MOST: usize = 10;
-const MOST_FILES: usize = 300;
+const MOST_FILES: usize = 1000;
 /// Which part of the run this is.
 static PART: AtomicU64 = AtomicU64::new(0);
 /// A new part begins (a list of steps says so by a `say` that begins with `==`: another mission, say): what it shows isn't weighed against what the ones
@@ -338,12 +338,14 @@ fn worth(f: &Found) -> f32 {
         Kind::Uneven => 20.0,
         Kind::Back | Kind::Twice => 2.0,
         Kind::Pop => 45.0,
+        Kind::Flicker => 2.0,
     }
 }
 
 fn line(e: &Event, told: &str) -> String {
     let f = &e.worst;
     let span = if f.span > 1 { ", against those four before and after" } else { "" };
+    let told = if f.often > 0.0 { format!("{told}; it changes in up to {:.0} % of the pictures", 100.0 * f.often) } else { told.to_string() };
     format!("#{} {} of {:.0} ({:.1} times what counts) in {} of the pictures {} to {}, the worst {}, at {} {} to {} {}{span}; {told}", e.id, f.kind.name(), f.by, worth(f), e.times, e.first, e.last, f.number, e.at[0], e.at[1], e.at[2], e.at[3])
 }
 

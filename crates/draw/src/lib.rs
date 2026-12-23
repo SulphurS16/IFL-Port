@@ -131,6 +131,8 @@ pub struct Card {
     /// One frame's draws with a program are looked at one by one (for development).
     pub look: Mutex<Option<LookAt>>,
     look_points: Mutex<Vec<(u32, u32)>>,
+    /// What a point held after each draw of a frame, until the card has done it.
+    picked: Mutex<Option<picture::Picked>>,
     /// Whether each step's time on the card is noted (for development).
     pub trail: AtomicBool,
     /// The card's time and the system's steady clock at one moment, and when that was taken (`host_ticks`).
@@ -227,7 +229,8 @@ pub trait Eye: Send {
     /// `after`: a picture between this frame and the next, so long after it.
     fn see(&mut self, k: &'static Card, picture: &'static images::Held, frame: &Frame, after: Option<std::time::Duration>);
 }
-/// Pictures of what the draws with a program draw to, before and after each; and what some points hold then.
+/// Pictures of what the draws with a program draw to, before and after each; and what some points hold then. With `*` for the program: every draw of the
+/// frame that changes the first of the points, as a list.
 #[derive(Clone, Default)]
 pub struct LookAt {
     pub program: String,
@@ -440,6 +443,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         bare: std::sync::atomic::AtomicU8::new(0),
         look: Mutex::default(),
         look_points: Mutex::default(),
+        picked: Mutex::default(),
         trail: AtomicBool::new(false),
         calibration: Mutex::new((0, 0, 0)),
         lost: l.lost,
@@ -1251,6 +1255,10 @@ impl Card {
             if let Some(f) = w.frame {
                 *self.frames.lock() = f;
                 self.frame_done.notify_all();
+            }
+            if let Some(l) = self.picked.lock().take_if(|l| l.job == w.job && lane == gpu::Lane::Main) {
+                let r = std::fs::write(&l.file, l.text());
+                gpu::say(0, &format!("{}: {}", l.file.display(), r.map_or_else(|e| e.to_string(), |_| "every draw that changed the point".into())));
             }
             let points = self.look_points.lock().clone();
             for (p, file, bright, shrink) in w.pictures {
