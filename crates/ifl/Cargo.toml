@@ -18,4 +18,5 @@ video = { path = "../video" }
 screen = { path = "../screen" }
 sdl = { path = "../sdl" }
 upscale = { path = "../upscale" }
+watch = { path = "../watch" }
 miniz_oxide = "0.8"

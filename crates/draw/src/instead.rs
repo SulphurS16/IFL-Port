@@ -46,6 +46,13 @@ pub struct Found {
     pub to: &'static Held,
     /// The target of the last of the steps, with what that drew where it is kept.
     pub was: &'static Held,
+    /// Where the steps would have left this frame's picture for the next frame's to take for the one before.
+    pub before: Option<&'static Held>,
+}
+/// Another step (None: the game's own again), waiting for a frame's end, and where the one before goes then.
+pub(crate) struct Next {
+    new: Option<(Places, Box<dyn Instead>)>,
+    back: std::sync::mpsc::Sender<Option<Box<dyn Instead>>>,
 }
 /// The step itself.
 pub trait Instead: Send {
@@ -117,10 +124,22 @@ impl Moved {
 
 impl Card {
     /// Puts a step in the place of some of the frame's, from the next frame on; None: the game's own again. What was there before (the card may
-    /// still be at it).
+    /// still be at it). Waits for the end of a frame: one that was begun with a step is ended with it.
     pub fn put_instead(&self, places: Places, step: Option<Box<dyn Instead>>) -> Option<Box<dyn Instead>> {
-        self.instead_on.store(step.is_some(), Relaxed);
-        std::mem::replace(&mut *self.instead.lock(), step.map(|s| (places, s))).map(|x| x.1)
+        let (back, was) = std::sync::mpsc::channel();
+        *self.instead_next.lock() = Some(Next { new: step.map(|s| (places, s)), back });
+        was.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_else(|_| {
+            // (No frames come: at once.)
+            self.instead_changes();
+            was.try_recv().ok().flatten()
+        })
+    }
+    /// A frame is over, the pictures after it too: a change that waits takes effect.
+    pub(crate) fn instead_changes(&self) {
+        let Some(n) = self.instead_next.lock().take() else { return };
+        self.instead_on.store(n.new.is_some(), Relaxed);
+        let was = std::mem::replace(&mut *self.instead.lock(), n.new).map(|x| x.1);
+        let _ = n.back.send(was);
     }
 
     /// Whether a frame has all the step needs: what that is, and its programs. (Looked for from the frame's end: it is one of the last.)
@@ -131,7 +150,7 @@ impl Card {
         let i = self.instead.lock();
         let (p, _) = i.as_ref()?;
         let mut known = Known { out: Vec::new(), at: Vec::new(), kept: p.kept, list: std::ptr::null(), moved: None };
-        let (mut color, mut motion, mut depth, mut was) = (None, None, None, None);
+        let (mut color, mut motion, mut depth, mut was, mut before) = (None, None, None, None, None);
         for m in lists.iter().rev() {
             for d in m.draws.iter().rev() {
                 let Some(s) = m.sets.get(d.pixel as usize).filter(|_| d.pixel != NONE) else { continue };
@@ -150,6 +169,7 @@ impl Card {
                 }
                 if name == p.color.0 {
                     color = color.or(read(p.color.1));
+                    before = before.or(stand.colors[0].map(|c| c.held));
                 }
                 if name == p.motion.0 {
                     motion = motion.or(read(p.motion.1));
@@ -165,7 +185,7 @@ impl Card {
         }
         let was = was?;
         known.moved = p.larger.map(|to| Moved { from: was, to });
-        Some((Found { color: color?, motion: motion?, depth: depth?, to: p.larger.map_or(was, |l| l.color.held), was }, known))
+        Some((Found { color: color?, motion: motion?, depth: depth?, to: p.larger.map_or(was, |l| l.color.held), was, before }, known))
     }
 
     /// The step's commands for a frame or a picture after it.
@@ -173,8 +193,24 @@ impl Card {
         let mut c = self.g.commands()?;
         c.buffers(gpu::Access::All, gpu::Access::All);
         c.barriers();
+        // (The frame's own steps from the next frame on, after a while without them: they take the picture before this one from where they left it
+        // last. Unless this one is put there, the next frame is mixed with one from back then.)
+        let theirs_next = place == 0 && self.instead_next.lock().as_ref().is_some_and(|n| n.new.as_ref().is_none_or(|x| x.0.kept));
         let r = match self.instead.lock().as_mut() {
-            Some((_, step)) => step.record(self, &mut c, s, place, f),
+            Some((places, step)) => {
+                if theirs_next && !places.kept && let Some(before) = s.before {
+                    let (a, b) = (s.color.image.desc, before.image.desc);
+                    let whole = |d: gpu::ImageDesc| gpu::Region { size: [d.width, d.height, 1], layers: 1, ..Default::default() };
+                    if a.format.family() == b.format.family() && (a.width, a.height) == (b.width, b.height) {
+                        c.copy_image(s.color.image, &whole(a), before.image, &whole(b));
+                    } else {
+                        c.blit(s.color.image, &whole(a), before.image, &whole(b), false);
+                    }
+                    c.buffers(gpu::Access::All, gpu::Access::All);
+                    c.barriers();
+                }
+                step.record(self, &mut c, s, place, f)
+            }
             None => Err("the step is gone".into()),
         };
         if let Err(e) = r {

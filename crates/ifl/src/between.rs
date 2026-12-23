@@ -136,6 +136,10 @@ impl View {
         }
         Some(View { axes, eye: v3(0x130), origin: v3(0x420), plain, shift: mul(&inverse(&plain)?, &shifted) })
     }
+    /// Where the camera stands, and the way it looks.
+    pub fn looks(&self) -> ([f64; 3], [f64; 3]) {
+        (self.eye, self.axes[0])
+    }
     /// How far the anti-aliasing shifts the picture: to the right and up, from -1 to 1 over all of it.
     pub fn shifted_by(&self) -> (f64, f64) {
         (self.shift[3][0], self.shift[3][1])
@@ -528,8 +532,8 @@ fn next_view(frame: u64, until: Instant) -> Option<Vec<u8>> {
 /// picture to be shown lies).
 pub fn noted(frame: u64, shown: usize) -> (Vec<u8>, Vec<Wanted>) {
     if !on() {
-        // (An upscaler wants to know the camera.)
-        return if crate::upscaler::on() { (scene_view(), Vec::new()) } else { Default::default() };
+        // (An upscaler wants to know the camera, and so does the watch over the pictures.)
+        return if crate::upscaler::on() || crate::watching::on() { (scene_view(), Vec::new()) } else { Default::default() };
     }
     NEXT.lock().unwrap().handed = frame;
     CAME.notify_all();

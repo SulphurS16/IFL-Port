@@ -144,6 +144,8 @@ pub struct Card {
     apart_trace: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
     /// The window, where there is one.
     pub window: Mutex<Option<Box<dyn Show>>>,
+    /// Who looks at the pictures that are shown (test runs).
+    pub eye: Mutex<Option<Box<dyn Eye>>>,
     /// Pictures between the game's frames: whether frames are made so that they can be run again, who says what changes, what the
     /// pictures keep.
     pub between_on: AtomicBool,
@@ -154,6 +156,7 @@ pub struct Card {
     /// A step of the port's own in the place of some of the frame's (`instead`).
     pub instead_on: AtomicBool,
     instead: Mutex<Option<(instead::Places, Box<dyn instead::Instead>)>>,
+    instead_next: Mutex<Option<instead::Next>>,
     /// Held by the card's thread while it makes commands and hands them over; taken for good when the program ends.
     going: Mutex<()>,
     ending: AtomicBool,
@@ -217,6 +220,12 @@ pub trait Show: Send {
     fn show(&mut self, k: &'static Card, picture: &'static images::Held, after: Option<std::time::Duration>);
     /// Shown since this was last asked: frames, pictures between them, how many of these late; how uneven the steps were (microseconds).
     fn shown(&self) -> (u64, u64, u64, u64);
+}
+/// Looks at the pictures as they are shown, whether there is a window or not: called by the card's thread when all of a picture's work is
+/// handed to the card, before anything that comes after it.
+pub trait Eye: Send {
+    /// `after`: a picture between this frame and the next, so long after it.
+    fn see(&mut self, k: &'static Card, picture: &'static images::Held, frame: &Frame, after: Option<std::time::Duration>);
 }
 /// Pictures of what the draws with a program draw to, before and after each; and what some points hold then.
 #[derive(Clone, Default)]
@@ -438,12 +447,14 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         tracing: AtomicBool::new(false),
         apart_trace: Mutex::new(None),
         window: Mutex::default(),
+        eye: Mutex::default(),
         between_on: AtomicBool::new(false),
         follow: Mutex::default(),
         histories: Mutex::default(),
         written: picture::Writer::default(),
         instead_on: AtomicBool::new(false),
         instead: Mutex::default(),
+        instead_next: Mutex::default(),
         going: Mutex::default(),
         ending: AtomicBool::new(false),
     }));
@@ -689,6 +700,7 @@ impl Card {
             {
                 self.counts.lock().making += t.elapsed().as_micros() as u32;
                 self.play_with_pictures(j, kept, times, found.as_ref().map(|f| f.0));
+                self.instead_changes();
                 continue;
             }
             let made = if several { self.make_several(&mut j, &mut nows, times, known) } else { None };
@@ -761,6 +773,7 @@ impl Card {
                 self.show(f, None);
             }
             if j.frame.is_some() {
+                self.instead_changes();
                 self.work.next();
                 self.g.collect();
             }
@@ -786,7 +799,11 @@ impl Card {
     }
     /// The picture as the card's commands so far leave it, brought to the window.
     fn show(&'static self, f: &Frame, after: Option<std::time::Duration>) {
-        if let Some(at) = f.shown && let Some(w) = &mut *self.window.lock() && let Some(h) = self.images.at(at) {
+        let Some(h) = f.shown.and_then(|at| self.images.at(at)) else { return };
+        if let Some(e) = &mut *self.eye.lock() {
+            e.see(self, h, f, after);
+        }
+        if let Some(w) = &mut *self.window.lock() {
             w.show(self, h, after);
         }
     }

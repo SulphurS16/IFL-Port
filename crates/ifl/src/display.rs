@@ -136,6 +136,8 @@ pub static PICTURES: Mutex<(Vec<u64>, bool)> = Mutex::new((Vec::new(), false));
 pub static STILL: AtomicBool = AtomicBool::new(false);
 /// Pictures of the next frame: the name, whether of every target.
 pub static WANTED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+/// Pictures with all targets of the first frames that have so many draws: their name, how many so far and how many in all, the draws.
+pub static BEGINS: Mutex<Option<(String, u32, u32, usize)>> = Mutex::new(None);
 /// The next frames are written down whole (`constants` in a list of steps): their name, how many so far and how many in all.
 pub static TELL: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
 fn frame_end(number: u64, shown: &Targets, show: bool) -> draw::Frame {
@@ -395,7 +397,16 @@ for_game! {
         theirs::movies_before_frame()(host::at(0x1f60d10));
         match draw::card() {
             Some(k) => {
-                let lists = all.iter().map(|c| of(c + 8)).filter(|l| !l.ops.is_empty()).map(|l| l.hand_over(k.empty())).collect();
+                let lists: Vec<_> = all.iter().map(|c| of(c + 8)).filter(|l| !l.ops.is_empty()).map(|l| l.hand_over(k.empty())).collect();
+                let mut b = BEGINS.lock().unwrap();
+                *b = match b.take() {
+                    Some((name, i, n, least)) if i > 0 || lists.iter().map(|l| l.draws.len()).sum::<usize>() >= least => {
+                        WANTED.lock().unwrap().push((format!("{name}{i}"), true));
+                        (i + 1 < n).then_some((name, i + 1, n, least))
+                    }
+                    b => b,
+                };
+                drop(b);
                 let shown = unsafe { &*((d + at::SHOWN[get::<u32>(d + at::WHICH) as usize & 1]) as *const Targets) };
                 k.hand_over(lists, Some(frame_end(count, shown, flags & 4 != 0)));
                 // (The next frame writes where the one before this did.)

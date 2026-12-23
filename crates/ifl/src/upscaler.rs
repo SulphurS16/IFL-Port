@@ -32,6 +32,12 @@ static FRAME: AtomicU32 = AtomicU32::new(0);
 /// The one chosen last (a slow start of one before mustn't come after it).
 static CHOSEN: Mutex<(u32, Method)> = Mutex::new((0, Method::Off));
 
+/// What makes the picture from what was drawn now, with its mode.
+pub fn name() -> String {
+    let (out, render) = sizes();
+    if on() { CHOSEN.lock().unwrap().1.name_for(render, out) } else { "the game's own".into() }
+}
+
 /// Where the libraries lie: beside the program, or in development in this folder.
 pub fn folders() -> Vec<std::path::PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("upscalers")));
@@ -74,10 +80,17 @@ pub fn choose(name: &str) -> Result<(), String> {
         if step.is_some() {
             say!("{} for pictures of {}x{} from {}x{}, ready after {} ms", method.name_for(render, out), out.0, out.1, render.0, render.1, t.elapsed().as_millis());
         }
-        ON.store(step.is_some(), Relaxed);
+        // (Its frames are drawn a little off and say where their camera is: from before its first to after its last.)
         let old = match step {
-            Some(step) => k.put_instead(places(false), Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false }))),
-            None => k.put_instead(places(true), Plain::new(k)),
+            Some(step) => {
+                ON.store(true, Relaxed);
+                k.put_instead(places(false), Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false })))
+            }
+            None => {
+                let old = k.put_instead(places(true), Plain::new(k));
+                ON.store(false, Relaxed);
+                old
+            }
         };
         drop(chosen);
         // (What it was may still be at work on the card.)

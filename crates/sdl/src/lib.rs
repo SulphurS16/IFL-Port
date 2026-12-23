@@ -204,6 +204,8 @@ pub enum Event {
     Wheel { x: f32, y: f32 },
     PadCame(u32),
     PadWent(u32),
+    /// A button of a controller went down (bit `button` of its `Stand`).
+    PadButton { pad: u32, button: u8 },
     Other,
 }
 /// What happens next, waited for at most so many milliseconds. Only for the thread that started SDL.
@@ -224,6 +226,7 @@ pub fn next(wait: i32) -> Option<Event> {
         0x400 => Event::Mouse { at: (e.get(28), e.get(32)), by: (e.get(36), e.get(40)) },
         k @ (0x401 | 0x402) => Event::Button { number: e.get(24), down: k == 0x401 },
         0x403 => Event::Wheel { x: e.get(24), y: e.get(28) },
+        0x651 => Event::PadButton { pad: e.get(16), button: e.get(20) },
         0x653 => Event::PadCame(e.get(16)),
         0x654 => Event::PadWent(e.get(16)),
         _ => Event::Other,

@@ -30,6 +30,14 @@ mod at {
 }
 const GIVEN_UP: u32 = 0x8082_0012;
 
+/// The last frame a movie was laid over.
+static LAID_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Whether a movie fills the screen now.
+pub fn playing() -> bool {
+    let last = LAID_OVER.load(Relaxed);
+    last > 0 && crate::display::frames() <= last + 3
+}
+
 /// For tests (`--no-movies`): every movie ends before it begins, as if it couldn't be read.
 pub static NONE: AtomicBool = AtomicBool::new(false);
 
@@ -73,6 +81,65 @@ fn put<T>(at: usize, v: T) {
     // SAFETY: as above.
     unsafe { (at as *mut T).write_unaligned(v) }
 }
+/// Where a movie is, by which the engine picks its picture once a frame.
+///
+/// The engine takes the sound's position and evens out its steps over the last ten frames, as long as each frame finds it moved. At the
+/// PS4's 30 frames a second while a movie plays that is so; at 60 and more many frames find it where it was (it goes on a block of sound at a
+/// time), the evening out begins anew each time, and the pictures stay for one, two or three frames as it falls. So here the movie goes with
+/// real time and is only drawn to the sound; and where a picture fits a whole number of frames, each gets as many, as on the console.
+#[derive(Default)]
+struct Clock {
+    begun: bool,
+    /// When it was last asked (seconds), how long a frame lasts as a rule (0: not known yet), where the movie is, where the sound was and for
+    /// how long.
+    last: f64,
+    frame: f64,
+    at: f64,
+    sound: f64,
+    still: f64,
+    /// The picture that is shown (counted from 0), and for how many frames it has been.
+    picture: i64,
+    stay: u32,
+}
+/// How long a movie's picture lasts: 29.97 a second.
+const PICTURE: f64 = 1.0 / 29.97;
+impl Clock {
+    fn at(&mut self, now: f64, sound: f64) -> f64 {
+        let step = now - self.last;
+        self.last = now;
+        // (It begins, or another one does; or nobody asked for a while.)
+        if !self.begun || step > 0.5 || sound + 0.5 < self.at {
+            *self = Clock { begun: true, last: now, frame: 0.0, at: sound, sound, still: 0.0, picture: (sound / PICTURE) as i64, stay: 0 };
+        } else {
+            let step = step.clamp(1e-4, 0.05);
+            self.frame = if self.frame == 0.0 { step } else { self.frame + (step - self.frame) * 0.1 };
+            self.still = if sound == self.sound { self.still + step } else { 0.0 };
+            self.sound = sound;
+            let on = self.at + step;
+            // (The sound stands, or is somewhere else: so is the movie.)
+            self.at = if self.still > 0.1 || (sound - on).abs() > 0.1 { sound } else { on + (sound - on) * (1.0 - (-step / 0.5).exp()) };
+        }
+        let (by, frames) = (self.at - (self.picture + 1) as f64 * PICTURE, if self.frame > 0.0 { PICTURE / self.frame } else { 0.0 });
+        let even = frames.round();
+        // Whether the next one's turn has come (`by`: how long ago its moment was).
+        let next = if even >= 1.0 && (frames - even).abs() < 0.04 * even {
+            // (Two each at 60, until the sound is more than half a frame off, or four milliseconds where frames are shorter.)
+            let off = (0.6 * self.frame).max(0.004);
+            if self.stay >= even as u32 { by > -off } else { by > off }
+        } else {
+            by >= 0.0
+        };
+        if next {
+            self.picture = (self.picture + 1).max((self.at / PICTURE) as i64);
+            self.stay = 0;
+        }
+        self.stay += 1;
+        // (The engine makes the picture's number of it: its middle, so that nothing is lost on the way.)
+        (self.picture as f64 + 0.5) * PICTURE
+    }
+}
+static CLOCK: std::sync::Mutex<Option<(usize, Clock)>> = std::sync::Mutex::new(None);
+
 /// The player ended it, or something went wrong.
 fn over(movie: usize) -> bool {
     matches!(get::<i32>(movie + at::STATE), 5 | 6) || get::<u32>(movie + at::ERROR) == GIVEN_UP
@@ -238,6 +305,15 @@ for_game! {
             }
         }
     }
+    /// Where the movie is, from where its sound is (`Clock`): asked once a frame, for a movie with sound.
+    fn clock(player: usize, sound: f32) -> f32 {
+        let mut c = CLOCK.lock().unwrap();
+        let c = match &mut *c {
+            Some((p, c)) if *p == player => c,
+            c => &mut c.insert((player, Clock::default())).1,
+        };
+        c.at(crate::log::seconds(), sound as f64) as f32
+    }
     /// It isn't needed any more.
     fn close(movie: usize) {
         let d: *mut Decoder = get(movie + at::DECODER);
@@ -253,6 +329,7 @@ for_game! {
     /// rows are drawn out to the edge, on a wider one what doesn't fit is cut off.
     fn over_screen(effect: usize, context: usize, light: usize, color: usize) {
         LAID.set(true);
+        LAID_OVER.store(crate::display::frames(), Relaxed);
         own::over_screen()(effect, context, light, color);
         LAID.set(false);
     }
@@ -282,6 +359,71 @@ ours! {
     open: 0x2f7f00, fn(usize, usize) -> u64, open;
     decode: 0x2f7bb0, fn(usize), decode;
     close (also): 0x2f61c0, fn(usize), close;
+    clock: 0x2fe360, fn(usize, f32) -> f32, clock;
     over_screen (also): 0x4f99e0, fn(usize, usize, usize, usize), over_screen;
     rectangle (also): 0x4e80e0, fn(usize, usize, u32, *const [f32; 4], *const [f32; 4], i32), rectangle;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// For how many frames each picture stays at `rate`, for a minute: the frames come up to `off` seconds early or late, the sound's position goes
+    /// on by blocks of 1024 samples. And how far the movie was from the sound at most, after its first second.
+    fn stays(rate: f64, off: f64) -> (std::collections::BTreeMap<u32, u32>, f64) {
+        let (mut c, mut l, mut last, mut stay, mut far) = (Clock::default(), std::collections::BTreeMap::new(), -1i64, 0, 0f64);
+        for n in 0..(60.0 * rate) as u64 {
+            let wobble = ((n * 7919 % 101) as f64 / 50.0 - 1.0) * off;
+            let now = 5.0 + n as f64 / rate + wobble;
+            let real = now - 5.0 + 0.01;
+            let sound = (real * 48000.0 / 1024.0).floor() * 1024.0 / 48000.0;
+            let picture = (c.at(now, sound) as f32 * 29.97) as i64;
+            assert!(picture >= last, "it never goes back");
+            if picture != last {
+                if last >= 0 {
+                    *l.entry(stay).or_default() += 1;
+                }
+                (last, stay) = (picture, 0);
+            }
+            stay += 1;
+            if real > 1.0 {
+                far = far.max((picture as f64 * PICTURE - real).abs());
+            }
+        }
+        (l, far)
+    }
+
+    #[test]
+    fn a_movies_pictures_come_evenly_at_every_rate() {
+        for (rate, each) in [(30.0, 1), (60.0, 2), (120.0, 4), (240.0, 8)] {
+            let (l, far) = stays(rate, 0.0015);
+            let (even, all) = (l.get(&each).copied().unwrap_or(0), l.values().sum::<u32>());
+            // (At 240 a frame is shorter than the wobble: now and then one more or less.)
+            assert!(all - even <= if rate > 200.0 { 24 } else { 8 } && all > 1780, "at {rate}: {l:?}");
+            assert!(far < 0.06, "at {rate}: {far} s from the sound");
+        }
+        // (Where they don't fit, a frame more or less.)
+        for (rate, low, high) in [(75.0, 2, 3), (144.0, 4, 5), (165.0, 5, 6)] {
+            let (l, far) = stays(rate, 0.0005);
+            assert!(l.iter().filter(|x| !(low..=high).contains(x.0)).map(|x| x.1).sum::<u32>() <= 4, "at {rate}: {l:?}");
+            assert!(far < 0.06, "at {rate}: {far} s from the sound");
+        }
+    }
+
+    #[test]
+    fn a_movie_stands_and_goes_on_with_its_sound() {
+        let mut c = Clock::default();
+        let picture = |c: &mut Clock, now: f64, sound: f64| (c.at(now, sound) as f32 * 29.97) as i64;
+        for n in 0..120 {
+            picture(&mut c, n as f64 / 60.0, n as f64 / 60.0);
+        }
+        // The sound stands for two seconds: so does the movie, at once but for a few pictures.
+        let l: Vec<i64> = (0..120).map(|n| picture(&mut c, 2.0 + n as f64 / 60.0, 2.0)).collect();
+        assert!(l[119] - l[0] <= 4 && l[20] == l[119], "{l:?}");
+        // And goes on with it.
+        let end = (0..60).map(|n| picture(&mut c, 4.0 + n as f64 / 60.0, 2.0 + n as f64 / 60.0)).last().unwrap();
+        assert!((end - 89).abs() <= 2, "{end}");
+        // Another one from its start.
+        assert_eq!(picture(&mut c, 9.0, 0.0), 0);
+    }
 }

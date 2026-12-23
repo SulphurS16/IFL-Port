@@ -28,6 +28,10 @@ fn small(v: u32, bits: u32) -> f32 {
 }
 
 impl Picture {
+    /// One that was copied already: its rows one after the other in `b`, which the card is done with.
+    pub fn of(b: Buffer, width: u32, height: u32, format: gpu::Format) -> Picture {
+        Picture { b, width, height, format }
+    }
     /// Asks for the first level and a layer of an image; outside of any pass, all before it waited for.
     pub fn ask(g: &'static Gpu, c: &mut Commands, h: &Held, layer: u32) -> Option<Picture> {
         let d = h.image.desc;

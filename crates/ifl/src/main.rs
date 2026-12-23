@@ -1,6 +1,6 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
-//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window]
+//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window] [--no-watch]
 //!       [--size <width>x<height>] [--render <percent>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
 //!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies] [--helpers <n>] [--programs <folder>]
@@ -8,7 +8,8 @@
 //! `--size`: of the picture, 1920x1080 as on the PS4 if not given; `--render`: how large the scene is drawn for it, each way (100; 67, 58, 50
 //! and 33 are the upscalers' quality, balanced, performance and ultra performance); `--between`: pictures between the game's frames, as many as there is room for, or so many; `--upscale`: in the place of the game's
 //! anti-aliasing (its library lies in the folder `upscalers` beside the program). Both until there are pages for them in the game's menus.
-//! `--test`: the window stays behind all others, nothing is heard, and no device of the player's is looked at.
+//! `--test`: the window stays behind all others, nothing is heard, and no device of the player's is looked at; every picture shown is put
+//! against those around it, and what is wrong with it is kept (`watching.rs`; `--no-watch`: not, for measuring speed).
 //! The lines from the third on are for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
 //! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`);
 //! programs on the card left out; what the engine draws and leaves out in pictured frames; movies that end at once; how many threads make programs ahead; where those made are kept.
@@ -49,6 +50,7 @@ mod threads;
 mod ticks;
 mod upgrades;
 mod warp;
+mod watching;
 mod window;
 
 use std::path::PathBuf;
@@ -69,6 +71,7 @@ struct Wishes {
     console: bool,
     seconds: Option<u64>,
     no_card: bool,
+    no_watch: bool,
     check_card: bool,
     trail: bool,
     check_memory: bool,
@@ -81,7 +84,7 @@ struct Wishes {
     render: Option<f64>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None, render: None };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, no_watch: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None, render: None };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -92,6 +95,7 @@ fn wishes() -> Result<Wishes, String> {
             "--tell-files" => files::TELL.store(true, std::sync::atomic::Ordering::Relaxed),
             "--test" => window::TEST.store(true, std::sync::atomic::Ordering::Relaxed),
             "--no-window" => window::NONE.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--no-watch" => w.no_watch = true,
             "--limit" => display::LIMIT.store((value()?.parse::<f64>().map_err(|_| "--limit needs a number")? * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed),
             "--size" => {
                 let v = value()?;
@@ -138,6 +142,7 @@ pub fn leave(code: i32) -> ! {
     std::mem::forget(ONE.lock());
     if let Some(k) = draw::card() {
         k.close();
+        watching::finish();
     }
     std::process::exit(code)
 }
@@ -204,6 +209,7 @@ fn main() {
         open_card(&w).unwrap_or_else(|e| cant_start(&e));
     }
     window::open().unwrap_or_else(|e| cant_start(&e));
+    watching::set(window::TEST.load(std::sync::atomic::Ordering::Relaxed) && !w.no_watch);
 
     // (Before any thread of the game's begins; IFL_CORES=all|home|split for comparing, `cores` in a list of steps.)
     say!("{}", sys::cores::settle(std::env::var("IFL_CORES").ok().and_then(|c| script::cores(&c).ok()).unwrap_or(sys::cores::Plan::All)));

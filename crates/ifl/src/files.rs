@@ -152,6 +152,22 @@ static MOUNTED: RwLock<Vec<(i32, String, Arc<Archive>)>> = RwLock::new(Vec::new(
 pub static TELL: AtomicBool = AtomicBool::new(false);
 /// Names of files opened, while a list of steps waits for some.
 pub static SEEN: Mutex<(bool, Vec<String>)> = Mutex::new((false, Vec::new()));
+/// The world and the mission whose files were opened last, for telling where something was seen.
+static WORLD: Mutex<[String; 2]> = Mutex::new([String::new(), String::new()]);
+pub fn world() -> String {
+    let w = WORLD.lock().unwrap();
+    if w[1].is_empty() { w[0].clone() } else { format!("{} {}", w[0], w[1]) }
+}
+fn world_of(name: &str) {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let Some(i) = ["world_", "msn_"].iter().position(|p| last.starts_with(p)) else { return };
+    let mut w = WORLD.lock().unwrap();
+    w[i] = last.split('.').next().unwrap_or(last).into();
+    // (Another world: whatever mission there was went with the one before.)
+    if i == 0 {
+        w[1].clear();
+    }
+}
 
 fn open(name: &str) -> Result<Open, i32> {
     let o = find(name);
@@ -159,6 +175,9 @@ fn open(name: &str) -> Result<Open, i32> {
         let mut s = SEEN.lock().unwrap();
         if s.0 && o.is_ok() {
             s.1.push(name.to_string());
+        }
+        if o.is_ok() {
+            world_of(name);
         }
     }
     if TELL.load(Relaxed) {

@@ -154,6 +154,7 @@ dependencies = [
  "sys",
  "upscale",
  "video",
+ "watch",
 ]
 
 [[package]]
@@ -345,6 +346,13 @@ name = "video"
 version = "0.1.0"
 dependencies = [
  "sys",
+]
+
+[[package]]
+name = "watch"
+version = "0.1.0"
+dependencies = [
+ "gpu",
 ]
 
 [[package]]

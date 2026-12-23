@@ -34,11 +34,13 @@ struct Pads {
     all: Vec<sdl::Pad>,
     /// Which one that is.
     last: u32,
+    /// Buttons that went down since the game last looked: which controller, which bit.
+    new: Vec<(u32, u8)>,
     /// What the game told the controller: motors, light.
     motors: [u8; 2],
     light: Option<[u8; 3]>,
 }
-static PADS: RwLock<Pads> = RwLock::new(Pads { all: Vec::new(), last: 0, motors: [0; 2], light: None });
+static PADS: RwLock<Pads> = RwLock::new(Pads { all: Vec::new(), last: 0, new: Vec::new(), motors: [0; 2], light: None });
 
 /// A controller came or went.
 pub fn device(e: sdl::Event) {
@@ -57,37 +59,64 @@ pub fn device(e: sdl::Event) {
         },
         sdl::Event::PadWent(id) => {
             say!("controller {id} is gone");
-            PADS.write().unwrap().all.retain(|p| p.id != id);
+            let mut l = PADS.write().unwrap();
+            l.all.retain(|p| p.id != id);
+            l.new.retain(|n| n.0 != id);
         }
+        sdl::Event::PadButton { pad, button } if button < 21 => PADS.write().unwrap().new.push((pad, button)),
         _ => {}
     }
 }
-/// Keys held, by their place (USB's numbers, as SDL tells them), and the mouse's buttons held (bit n for button n), as the window
-/// tells them; never in test runs.
-static HELD: Mutex<(Vec<u32>, u8)> = Mutex::new((Vec::new(), 0));
+/// Keys, by their place (USB's numbers, as SDL tells them), and the mouse's buttons (bit n for button n), as the window tells them; never
+/// in test runs: those held, and those that went down since the game last looked. It looks once a frame, and a quick click can be over by
+/// then: it counts as held for that one look.
+#[derive(Clone, Default)]
+struct Held {
+    keys: Vec<u32>,
+    mouse: u8,
+    new_keys: Vec<u32>,
+    new_mouse: u8,
+}
+static HELD: Mutex<Held> = Mutex::new(Held { keys: Vec::new(), mouse: 0, new_keys: Vec::new(), new_mouse: 0 });
+impl Held {
+    fn key(&mut self, code: u32, down: bool) {
+        self.keys.retain(|k| *k != code);
+        if down {
+            self.keys.push(code);
+            self.new_keys.push(code);
+        }
+    }
+    fn button(&mut self, number: u8, down: bool) {
+        match (number, down) {
+            (8.., _) => {}
+            (n, true) => (self.mouse, self.new_mouse) = (self.mouse | 1 << n, self.new_mouse | 1 << n),
+            (n, false) => self.mouse &= !(1 << n),
+        }
+    }
+    /// What is to count for the look the game takes now.
+    fn look(&mut self) -> (Vec<u32>, u8) {
+        let mut keys = std::mem::take(&mut self.new_keys);
+        keys.extend(&self.keys);
+        (keys, self.mouse | std::mem::take(&mut self.new_mouse))
+    }
+}
 /// A key went down or up.
 pub fn key(code: u32, down: bool) {
-    let mut h = HELD.lock().unwrap();
-    h.0.retain(|k| *k != code);
-    if down {
-        h.0.push(code);
-    }
+    HELD.lock().unwrap().key(code, down);
 }
 /// A button of the mouse went down or up (1 left, 2 middle, 3 right).
 pub fn mouse_button(number: u8, down: bool) {
-    let mut h = HELD.lock().unwrap();
-    if number < 8 {
-        if down { h.1 |= 1 << number } else { h.1 &= !(1 << number) }
-    }
+    HELD.lock().unwrap().button(number, down);
 }
 /// The window lost the keyboard: nothing stays held.
 pub fn let_all_go() {
-    *HELD.lock().unwrap() = (Vec::new(), 0);
+    *HELD.lock().unwrap() = Held::default();
 }
 /// The keyboard's buttons in the usual layout of PC games of this kind (to become changeable in the game's options): Space jumps,
-/// Shift is circle (light speed), F melee, T triangle, Q L1, R R2, E the touchpad (draining), Escape the options, the arrows the
-/// directional buttons, and in menus Enter confirms (cross) and Backspace goes back (circle). W, A, S and D are the left stick; the
-/// mouse's right button aims (L2), its left fires (R1), and the mouse itself turns the camera (`mouse.rs`).
+/// Shift is circle (light speed), F melee, T triangle, Q L1 (the stasis blast), R R1 (the heavy attack), E the touchpad (draining), Escape
+/// the options, the arrows the directional buttons, and in menus Enter confirms (cross) and Backspace goes back (circle). W, A, S and D
+/// are the left stick; the mouse's right button aims (L2), its left is the main attack (R2), its middle one the heavy one, and the mouse
+/// itself turns the camera (`mouse.rs`).
 const KEYS: [(u32, u32); 14] = [
     (40, 0x4000),
     (42, 0x2000),
@@ -96,7 +125,7 @@ const KEYS: [(u32, u32); 14] = [
     (9, 0x8000),
     (23, 0x1000),
     (20, 0x400),
-    (21, 0x200),
+    (21, 0x800),
     (8, 0x10_0000),
     (41, 0x8),
     (82, 0x10),
@@ -115,6 +144,9 @@ fn with_keyboard(mut s: Stand, keys: &[u32], mouse: u8) -> Stand {
         s.buttons |= 0x100;
     }
     if mouse & 1 << 1 != 0 {
+        s.buttons |= 0x200;
+    }
+    if mouse & 1 << 2 != 0 {
         s.buttons |= 0x800;
     }
     // (The triggers go all the way with their buttons: the game reads how far they are in.)
@@ -135,14 +167,24 @@ fn with_keyboard(mut s: Stand, keys: &[u32], mouse: u8) -> Stand {
 }
 /// The stand of the controller the player has in hand, with the keyboard and mouse.
 fn devices() -> Stand {
-    let h = HELD.lock().unwrap().clone();
-    with_keyboard(controller(), &h.0, h.1)
+    let (keys, mouse) = HELD.lock().unwrap().look();
+    with_keyboard(controller(), &keys, mouse)
 }
 /// The stand of the controller the player has in hand.
 fn controller() -> Stand {
     sdl::read_pads();
     let mut l = PADS.write().unwrap();
-    let stands: Vec<(u32, sdl::Stand)> = l.all.iter().map(|p| (p.id, p.stand())).collect();
+    let new = std::mem::take(&mut l.new);
+    let stands: Vec<(u32, sdl::Stand)> = l
+        .all
+        .iter()
+        .map(|p| {
+            let mut s = p.stand();
+            // (Pressed and let go since the last look: held for this one.)
+            new.iter().filter(|n| n.0 == p.id).for_each(|n| s.buttons |= 1 << n.1);
+            (p.id, s)
+        })
+        .collect();
     let used = |s: &sdl::Stand| s.buttons != 0 || s.fingers[0].is_some() || s.axes.iter().any(|a| (*a as i32).abs() > 12_000);
     if let Some((id, _)) = stands.iter().find(|(id, s)| *id != l.last && used(s)).filter(|_| !stands.iter().any(|(id, s)| *id == l.last && used(s))) {
         l.last = *id;
@@ -263,9 +305,22 @@ mod tests {
         // (W and D: up and right, as far as the stick reaches its rim.)
         assert_eq!((s.sticks[0], s.sticks[1]), (218, 37));
         let s = with_keyboard(Stand::REST, &[22], 1 << 1);
-        assert_eq!(s.buttons, 0x800);
+        assert_eq!((s.buttons, s.triggers), (0x200, [0, 255]));
         assert_eq!((s.sticks[0], s.sticks[1]), (128, 255));
         let s = with_keyboard(Stand::REST, &[], 0);
         assert_eq!((s.buttons, s.sticks), (0, [128; 4]));
+    }
+    #[test]
+    fn a_quick_click_is_seen_once() {
+        let mut h = Held::default();
+        h.key(44, true);
+        h.key(44, false);
+        h.button(1, true);
+        h.button(1, false);
+        h.button(3, true);
+        assert_eq!(h.look(), (vec![44], 1 << 1 | 1 << 3));
+        assert_eq!(h.look(), (vec![], 1 << 3));
+        h.button(3, false);
+        assert_eq!(h.look(), (vec![], 0));
     }
 }

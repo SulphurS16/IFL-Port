@@ -3,10 +3,17 @@
 
 use crate::say;
 use host::{for_game, ours, theirs};
-use std::sync::atomic::{AtomicU64, Ordering::*};
-use std::time::Instant;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::time::{Duration, Instant};
 
 theirs! {
+    // Whether a load holds the game: the world comes in and the picture is covered.
+    held: 0x5d1180, fn(usize) -> u8;
+    // Takes in what the reading threads have done.
+    news: 0x38bec0, fn(usize);
+    // One step for a package that is under way.
+    step: 0x386e90, fn(usize);
     // Goes through a list of places; less than 0 at its end.
     next_place: 0x6b5840, fn(*mut Places) -> i32;
     // Where a place of a package lies in memory.
@@ -22,11 +29,132 @@ struct Places {
     again: i32,
 }
 
+/// Where the engine keeps the packages under way, and what it needs beside them.
+mod at {
+    pub const WORLD: usize = 0x8187ec0;
+    pub const NEWS: usize = 0x1f7c190;
+    /// Whoever goes through the list below stands in a list of its own, so that a package taken out moves them on.
+    pub const WALKERS: usize = 0x1f7b838;
+    /// Of the packages under way: the first of them, until when their work goes on this frame (on the processor's counter; read by what a
+    /// step does), when it began, whether some wait for something.
+    pub const FIRST: usize = 0x48;
+    pub const UNTIL: usize = 0x58;
+    pub const BEGAN: usize = 0x68;
+    pub const WAITS: usize = 0x70;
+    /// Of a package: the next one.
+    pub const NEXT: usize = 0x28;
+}
+/// Microseconds a frame while a load holds the game (0: as the game has it, for comparing: `slice <milliseconds>` in a list of steps).
+pub static SLICE: AtomicU32 = AtomicU32::new(4_000);
+/// A load that holds the game: when it began, how long its steps took, how long the main thread waited for others in it, how many frames, how long
+/// the last package was under way.
+#[derive(Clone, Copy)]
+struct Load {
+    began: Instant,
+    worked: Duration,
+    waited: Duration,
+    frames: u32,
+    busy_until: Instant,
+}
+thread_local! {
+    static LOAD: Cell<Option<Load>> = const { Cell::new(None) };
+    static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
 /// Programs and textures seen, microseconds spent on finding them, buffers.
 pub static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 // SAFETY: the engine's own lists, as its function has just read them.
 for_game! {
+    /// The main thread's share of the loading, once a frame.
+    ///
+    /// The engine gives it a tenth of a thirtieth of a second (3.3 ms), and nine tenths while a load holds the game, which it waits out in any case,
+    /// under a movie too that goes on long after everything is there: made for 30 frames a second. Here a frame may be 2 ms long. So in play it
+    /// gets a fifth of the time that goes by, as on the PS4 at its 60, in small pieces; and while a load holds the game it works and waits as
+    /// long as something is under way, but lets a frame come through in between.
+    fn stream(under_way: usize) {
+        let get = |at: usize| -> usize { unsafe { (at as *const usize).read() } };
+        let put = |at: usize, v: usize| unsafe { (at as *mut usize).write(v) };
+        let waits = (under_way + at::WAITS) as *mut u8;
+        let held = theirs::held()(host::at(at::WORLD as u32)) != 0;
+        let now = Instant::now();
+        let gone = LAST.replace(Some(now)).map_or(Duration::ZERO, |t| now - t);
+        let slice = match SLICE.load(Relaxed) {
+            0 => Duration::from_micros(if held { 30_000 } else { 3_333 }),
+            us if held => Duration::from_micros(us as u64),
+            _ => (gone / 5).clamp(Duration::from_micros(500), Duration::from_micros(3_333)),
+        };
+        let (as_it_was, frequency) = (SLICE.load(Relaxed) == 0, sys::counter_frequency());
+        let until = sys::counter() + (slice.as_secs_f64() * frequency as f64) as u64;
+        put(under_way + at::UNTIL, until as usize);
+        theirs::news()(host::at(at::NEWS as u32));
+        put(under_way + at::BEGAN, clib::time::running().as_nanos() as usize);
+        let (mut worked, mut waited) = (Duration::ZERO, Duration::ZERO);
+        let (mut any, mut told) = (false, Instant::now());
+        loop {
+            unsafe { waits.write(0) };
+            let t = Instant::now();
+            if get(under_way + at::FIRST) != 0 {
+                any = true;
+                // (Where we are, for whoever takes packages out of the list: where the next one stands, then who walks behind us.)
+                let mut me = std::mem::MaybeUninit::<[usize; 2]>::uninit();
+                let (mine, walkers) = (me.as_mut_ptr() as usize, host::at(at::WALKERS as u32));
+                let mut package = get(under_way + at::FIRST);
+                put(mine, package + at::NEXT);
+                put(mine + 8, get(walkers));
+                put(walkers, mine);
+                while package != 0 {
+                    theirs::step()(package);
+                    if sys::counter() >= until {
+                        break;
+                    }
+                    package = get(get(mine));
+                    put(mine, package + at::NEXT);
+                }
+                // (Out of theirs again, wherever we stand in it by now.)
+                let mut link = walkers;
+                while get(link) != 0 && get(link) != mine {
+                    link = get(link) + 8;
+                }
+                if get(link) != 0 {
+                    put(link, get(mine + 8));
+                }
+            }
+            worked += t.elapsed();
+            let left = get(under_way + at::FIRST) != 0;
+            if sys::counter() >= until || !(as_it_was && held) && !(left && (held || unsafe { waits.read() } != 0)) {
+                break;
+            }
+            // (For what the reading threads do meanwhile. It is soon there: too soon for the system's timers.)
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(20) {
+                std::hint::spin_loop();
+            }
+            std::thread::yield_now();
+            waited += t.elapsed();
+            if held && !as_it_was && told.elapsed() > Duration::from_micros(300) {
+                theirs::news()(host::at(at::NEWS as u32));
+                told = Instant::now();
+            }
+        }
+        put(under_way + at::UNTIL, 0);
+        match (held, LOAD.get()) {
+            (true, l) => {
+                let mut l = l.unwrap_or(Load { began: now, worked: Duration::ZERO, waited: Duration::ZERO, frames: 0, busy_until: now });
+                (l.worked, l.waited, l.frames) = (l.worked + worked, l.waited + waited, l.frames + 1);
+                if any {
+                    l.busy_until = Instant::now();
+                }
+                LOAD.set(Some(l));
+            }
+            (false, Some(l)) => {
+                LOAD.set(None);
+                let s = |d: Duration| d.as_secs_f64();
+                say!("a load held the game for {:.2} s ({} frames), the last package under way until {:.2} s; the main thread worked {:.2} s of it and waited {:.2} s", s(now - l.began), l.frames, s(l.busy_until - l.began), s(l.worked), s(l.waited));
+            }
+            (false, None) => {}
+        }
+    }
     /// `package`: the engine's; `l`: how many kinds of things to put right, each kind with the size of its list, then the lists.
     fn put_right(package: usize, l: *const i32) {
         own::put_right()(package, l);
@@ -118,5 +246,6 @@ fn is_texture(w: &[u32; 8]) -> bool {
     (gnm::words::kind::D1..=gnm::words::kind::SAMPLES_ARRAY).contains(&t.kind()) && t.format().data() != 0 && w[5..] == [0; 3]
 }
 ours! {
+    stream: 0x387420, fn(usize), stream;
     put_right (also): 0x38e260, fn(usize, *const i32), put_right;
 }

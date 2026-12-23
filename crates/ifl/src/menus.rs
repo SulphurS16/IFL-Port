@@ -1,11 +1,13 @@
 //! The menus and the HUD on screens of another shape than the PS4's.
 //!
 //! The engine lays them out in units of which 1080 go to the screen's height, from its middle. What is pegged to an edge stays at that edge
-//! whatever the screen's shape; all else was placed for a screen of 1920 by 1080, and three things count on that:
+//! whatever the screen's shape; all else was placed for a screen of 1920 by 1080, and four things count on that:
 //! - parts of a menu that wait beside the screen, as the pause menu's other pages (2420 units from its middle): a wide screen would show them;
 //! - what covers the screen from edge to edge, as that menu's bars and its shade (2400 units wide): it would stop short of a wide screen's;
 //! - the map's own picture, whose size the engine reckons as a share of 1920 instead of the screen's width: on a wide screen it came out too
-//!   small, with its edges drawn out, on the pause menu's page and in the HUD.
+//!   small, with its edges drawn out, on the pause menu's page and in the HUD;
+//! - the title's scene, whose city is one flat picture as wide as the PS4's screen: there a wide screen shows as much from side to side as
+//!   that one, and less above and below, instead of more at the sides as everywhere else.
 
 use host::{for_game, ours, theirs};
 use std::collections::HashMap;
@@ -24,6 +26,10 @@ mod at {
     pub const COUNT: usize = 0x290;
     pub const PEGS: usize = 0x504;
     pub const IN_WORLD: usize = 0x596;
+    /// What kinds of world are on, for 0x5cba40, which gives the first that says something: 3 is the title's, until the game's own begins.
+    pub const WORLDS: u32 = 0x81a41a0;
+    /// Of a camera: the picture's width by its height.
+    pub const SHAPE: usize = 0x59c;
     /// Of the map: its size in units, which share of the screen's width it is shown as.
     pub const MAP_SIZE: usize = 0x5fc;
     pub const MAP_SHARE: usize = 0x604;
@@ -64,7 +70,17 @@ fn map_picture([w, h]: [i32; 2], share: f32, width: f32) -> [i32; 2] {
 /// Where the joints were left that `joints` has moved, by where they stand.
 static LEFT: LazyLock<Mutex<HashMap<usize, Vec<u32>>>> = LazyLock::new(Default::default);
 
+/// The angle from top to bottom at which a picture `shape` times as wide as high shows as much from side to side as the PS4's does at `angle`.
+fn as_wide(angle: f32, shape: f32) -> f32 {
+    if shape <= 1.78 { angle } else { 2.0 * ((angle * 0.5).tan() * (16.0 / 9.0 / shape)).atan() }
+}
+
 for_game! {
+    /// A camera gets its angle of view, from top to bottom (0x65af10: all of them get it here).
+    fn angle(a: f32, camera: usize) {
+        let title = theirs::kind_of_world()(host::at(at::WORLDS)) == 3;
+        own::angle()(if title { as_wide(a, get(camera + at::SHAPE)) } else { a }, camera)
+    }
     /// The end of an object's update for a frame (0x526cf0): its joints are in their places in the world, or on the screen. Its animation's
     /// job has put them there, or this function does if only the object itself has moved. What hangs on a joint of a menu goes with it: the
     /// pause menu's pages do.
@@ -138,6 +154,7 @@ fn stretch(entry: usize, half: f32) {
     }
 }
 theirs! {
+    kind_of_world: 0x5cba40, fn(usize) -> u32;
     free_targets: 0x381710, fn(usize);
     make_targets: 0x3817d0, fn(usize, i32, i32, i32, *const u32, u32, *const usize, usize, u32, u32);
 }
@@ -145,6 +162,7 @@ ours! {
     joints (also): 0x526cf0, fn(usize), joints;
     shapes (also): 0x636e70, fn(usize, *const [usize; 4]), shapes;
     map_begins: 0x6877e0, fn(usize), map_begins;
+    angle (also): 0x65af10, fn(f32, usize), angle;
 }
 
 #[cfg(test)]
@@ -162,6 +180,13 @@ mod tests {
             assert!((2420.0 * s + farther(2420.0 * s, 1920.0)).abs() - PS4 >= 1920.0);
             assert_eq!(farther(900.0 * s, 1920.0), 0.0);
         }
+    }
+    #[test]
+    fn the_title_is_as_wide_as_on_the_ps4() {
+        let a = 0.75f32;
+        assert_eq!((as_wide(a, 1.6), as_wide(a, 16.0 / 9.0)), (a, a));
+        let half = |a: f32, shape: f32| (a * 0.5).tan() * shape;
+        assert!((half(as_wide(a, 32.0 / 9.0), 32.0 / 9.0) - half(a, 16.0 / 9.0)).abs() < 1e-5);
     }
     #[test]
     fn whole_widths_only() {

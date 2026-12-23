@@ -4,6 +4,7 @@
 //!   wait <seconds>                 press <button>[+<button>...] [<seconds>]     hold <button>...     let <button>...
 //!   left <x> <y>   right <x> <y>   (sticks, -1 to 1, up is 1)                   until <part of a file's name> [<seconds at most>]
 //!   picture <name>                 targets <name> (a picture of every target)    say <text> (with the frame and clock)   end
+//!   begins <name> [<frames>] [<draws>]   (every target of the first 3 frames, or so many, that have 100 draws or more, or so many)
 //!   stop   go                      (the game stands still between two frames, and goes on)
 //!   trail on   trail off           (as `--trail`: pictures get a list of all their frame's steps)
 //!   skip <program>,... | none      (as `--skip`)
@@ -36,6 +37,8 @@
 //!   near <metres>                  (the classes of what stands so near the hero, by their tables, the most first)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
+//!   watch on|off                  (the watch over the pictures shown, on in test runs: `watching.rs`)
+//!   slice <ms>                    (the main thread's share of a load a frame, 0: as the game has it, `packages.rs`)
 //!   between auto | off | 0 to 3    (pictures between the game's frames: as many as there is room for, none, so many; and for tests
 //!                                  same <name>, keep <name>, with <name>, rules <file>: `between.rs`)
 //!   upscale off | dlss | fsr | xess   (in the place of the game's anti-aliasing: `upscaler.rs`)
@@ -76,6 +79,7 @@ enum Step {
     Until(String, f64),
     Drawn(u32, f64),
     Picture(String, bool),
+    Begins(String, u32, usize),
     Say(String),
     Still(bool),
     Trail(bool),
@@ -119,6 +123,8 @@ enum Step {
     Near(f32),
     Goto(String, f32, f32),
     Film(String, u32, u32, u32),
+    Watch(bool),
+    Slice(f64),
     Mouse(f64, f64),
     More,
     End,
@@ -154,6 +160,7 @@ fn step(line: &str) -> Result<Step, String> {
         "drawn" => Step::Drawn(number(1, None)? as u32, number(2, Some(90.0))?),
         "picture" => Step::Picture(rest(), false),
         "targets" => Step::Picture(rest(), true),
+        "begins" => Step::Begins(word(1)?.into(), number(2, Some(3.0))? as u32, number(3, Some(100.0))? as usize),
         "say" => Step::Say(rest()),
         "stop" => Step::Still(true),
         "go" => Step::Still(false),
@@ -227,6 +234,8 @@ fn step(line: &str) -> Result<Step, String> {
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
+        "slice" => Step::Slice(number(1, None)?),
+        "watch" => Step::Watch(matches!(word(1)?, "on")),
         "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
         "more" => Step::More,
         "end" => Step::End,
@@ -356,6 +365,7 @@ fn play(line: &str, s: Step) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        Step::Begins(name, frames, draws) => *display::BEGINS.lock().unwrap() = Some((name, 0, frames, draws)),
         // (With the frame and the game's clock 0 in 1/1440 s, to line a log or a film up with what the list did.)
         Step::Say(text) => say!("{text} (frame {}, clock {})", display::frames(), crate::film::clock()),
         Step::Still(on) => display::STILL.store(on, std::sync::atomic::Ordering::Relaxed),
@@ -464,6 +474,8 @@ fn play(line: &str, s: Step) {
                 say!("goto: {e}");
             }
         }
+        Step::Slice(ms) => crate::packages::SLICE.store((ms * 1e3) as u32, std::sync::atomic::Ordering::Relaxed),
+        Step::Watch(on) => crate::watching::set(on),
         Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),
         Step::Mouse(dx, dy) => crate::mouse::moved(dx, dy),
         Step::More => {}
