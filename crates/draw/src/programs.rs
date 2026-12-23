@@ -21,7 +21,10 @@ pub struct Program {
     pub name: String,
     pub source: Arc<shaders::Program>,
     images: Images,
+    /// Its translation, but for the words: those are the driver's to have, and let go then.
     shader: OnceLock<Option<Shader>>,
+    words: Mutex<Vec<u32>>,
+    /// (Of programs that draw only: their pipelines are made of it again and again. A compute program has one, and is done with it.)
     module: OnceLock<Option<Module>>,
     compute: OnceLock<Option<Pipeline>>,
     /// The same program for other kinds of images.
@@ -388,7 +391,7 @@ impl Programs {
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, shader: OnceLock::new(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default() }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default() }));
         l.insert(h, p);
         p
     }
@@ -479,20 +482,40 @@ impl Programs {
         p.shader
             .get_or_init(|| {
                 let v = Variant { images: p.images.clone(), ..Default::default() };
-                p.source.translate(&self.options, &v).map_err(|e| gpu::say(2, &format!("program {} can't be translated: {e}", p.name))).ok()
+                let mut s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(2, &format!("program {} can't be translated: {e}", p.name))).ok()?;
+                *p.words.lock() = std::mem::take(&mut s.spirv);
+                Some(s)
             })
             .as_ref()
     }
+    /// How long its translation is, in words, before the driver has it.
+    pub fn length(&self, p: &Program) -> usize {
+        self.shader(p).map_or(0, |_| p.words.lock().len())
+    }
+    /// Its translated words, for the driver: nobody else keeps them. (Those of all 11,000 programs are a gigabyte, and the driver holds a copy of its
+    /// own as long as there is a module. Found by another port of the author's in itself first.)
+    fn words(&self, p: &Program) -> Option<Vec<u32>> {
+        self.shader(p)?;
+        let w = std::mem::take(&mut *p.words.lock());
+        if w.is_empty() { self.words_anew(p) } else { Some(w) }
+    }
+    /// The same, translated once more.
+    pub fn words_anew(&self, p: &Program) -> Option<Vec<u32>> {
+        let v = Variant { images: p.images.clone(), ..Default::default() };
+        p.source.translate(&self.options, &v).map(|s| s.spirv).ok()
+    }
     fn module<'a>(&self, p: &'a Program) -> Option<&'a Module> {
-        p.module.get_or_init(|| self.g.module(&self.shader(p)?.spirv).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()).as_ref()
+        p.module.get_or_init(|| self.g.module(&self.words(p)?).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()).as_ref()
     }
     /// A compute program's pipeline; waits for it if it isn't done.
     pub fn compute<'a>(&self, p: &'a Program) -> Option<&'a Pipeline> {
         p.compute
             .get_or_init(|| {
-                let (m, s) = (self.module(p)?, self.shader(p)?);
+                let (w, s) = (self.words(p)?, self.shader(p)?);
+                let m = self.g.module(&w).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()?;
+                drop(w);
                 self.made.fetch_add(1, Relaxed);
-                self.g.compute(m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()
+                self.g.compute(&m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()
             })
             .as_ref()
     }
@@ -581,7 +604,7 @@ impl Programs {
     }
     /// A program the game will use soon.
     pub fn soon(&self, p: &'static Program) {
-        if p.module.get().is_none() {
+        if if p.source.stage == Stage::Compute { p.compute.get().is_none() } else { p.module.get().is_none() } {
             self.ask(Task::Program(p), false);
         }
     }

@@ -370,7 +370,12 @@ fn play(line: &str, s: Step) {
         }
         Step::Begins(name, frames, draws) => *display::BEGINS.lock().unwrap() = Some((name, 0, frames, draws)),
         // (With the frame and the game's clock 0 in 1/1440 s, to line a log or a film up with what the list did.)
-        Step::Say(text) => say!("{text} (frame {}, clock {})", display::frames(), crate::film::clock()),
+        Step::Say(text) => {
+            if text.starts_with("==") {
+                crate::watching::part();
+            }
+            say!("{text} (frame {}, clock {})", display::frames(), crate::film::clock())
+        }
         Step::Still(on) => display::STILL.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Trail(on) => drop(draw::card().map(|k| k.trail.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Skip(l) => drop(draw::card().map(|k| *k.skip.lock() = l)),

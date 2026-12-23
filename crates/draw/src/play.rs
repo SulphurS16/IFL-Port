@@ -860,7 +860,8 @@ impl Player {
         let (v, x) = p.programs();
         let kind = |x: Option<&'static crate::programs::Program>| -> String {
             let Some(s) = x.and_then(|x| self.k.programs.translated(x)) else { return "n".into() };
-            let ops = spirv_ops(&s.spirv);
+            let words = x.and_then(|x| self.k.programs.words_anew(x)).unwrap_or_default();
+            let ops = spirv_ops(&words);
             let kills = ops.iter().any(|(op, _)| matches!(op, 252 | 4416 | 5380));
             let early = ops.iter().any(|(op, w)| *op == 16 && w.get(2) == Some(&9));
             [(kills, 'k'), (s.writes_depth, 'z'), (s.writes_memory, 'm'), (early, 'e')].iter().filter(|f| f.0).map(|f| f.1).collect::<String>() + "."

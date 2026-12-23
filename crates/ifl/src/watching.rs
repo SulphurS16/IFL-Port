@@ -6,7 +6,7 @@
 //! 2560x1440) and always off for players. `watch on|off` in a list of steps.
 //!
 //! Into the run's folder under `watch`: `found.txt`, a line an event and one for each stretch of the same settings, and for each of the
-//! `MOST` strongest events of a kind a picture: the one before, itself and the one after, whole with the place framed, and close up.
+//! `MOST` strongest events of a kind in each part of the run a picture: the one before, itself and the one after, whole with the place framed, and close up.
 //! `tools/watched.py` sums them up at a run's end (`tools/play.sh`).
 //!
 //! `crates/watch` and the way this is built are another port's (`render/watching.rs` there), made to fit this one.
@@ -24,8 +24,16 @@ use std::time::{Duration, Instant};
 use watch::judge::{Event, Found, Judge, Kind, Seen};
 
 static ON: AtomicBool = AtomicBool::new(false);
-/// Events of each kind whose pictures are kept, the strongest.
+/// Events of each kind whose pictures are kept, the strongest, for each part of a run (`part`), and how many files in all.
 const MOST: usize = 10;
+const MOST_FILES: usize = 300;
+/// Which part of the run this is.
+static PART: AtomicU64 = AtomicU64::new(0);
+/// A new part begins (a list of steps says so by a `say` that begins with `==`: another mission, say): what it shows isn't weighed against what the ones
+/// before did.
+pub fn part() {
+    PART.fetch_add(1, Relaxed);
+}
 /// Events that are said in the log too, at most.
 const SAID: u64 = 60;
 /// Pictures of which it is remembered where they were made.
@@ -358,8 +366,8 @@ struct Desk {
     before: u32,
     set: String,
     looked: u64,
-    /// The files kept: their events, how much each is worth, their kinds.
-    kept: Vec<(u32, f32, PathBuf, Kind)>,
+    /// The files kept: their events, how much each is worth, their kinds and parts of the run.
+    kept: Vec<(u32, f32, PathBuf, (Kind, u64))>,
     folder: PathBuf,
     movie: Stays,
 }
@@ -467,16 +475,17 @@ impl Desk {
             k.1 = w;
         } else {
             // (By kind: a power that bursts is stronger than any fault, and takes no fault's place.)
-            let same: Vec<usize> = (0..self.kept.len()).filter(|&i| self.kept[i].3 == f.kind).collect();
-            if same.len() < MOST {
-                self.kept.push((id, w, file.clone(), f.kind));
+            let of = (f.kind, PART.load(Relaxed));
+            let same: Vec<usize> = (0..self.kept.len()).filter(|&i| self.kept[i].3 == of).collect();
+            if same.len() < MOST && self.kept.len() < MOST_FILES {
+                self.kept.push((id, w, file.clone(), of));
             } else {
-                let i = same.into_iter().min_by(|&a, &b| self.kept[a].1.total_cmp(&self.kept[b].1)).unwrap();
+                let Some(i) = same.into_iter().min_by(|&a, &b| self.kept[a].1.total_cmp(&self.kept[b].1)) else { return };
                 if self.kept[i].1 >= w {
                     return;
                 }
                 let _ = std::fs::remove_file(&self.kept[i].2);
-                self.kept[i] = (id, w, file.clone(), f.kind);
+                self.kept[i] = (id, w, file.clone(), of);
             }
         }
         let _ = std::fs::create_dir_all(&self.folder);
