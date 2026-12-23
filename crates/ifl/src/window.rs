@@ -119,6 +119,9 @@ pub fn run(until: impl Fn() -> bool) {
                 // (While in front, the mouse turns the game's camera: `mouse.rs`. Test runs never take it.)
                 if !test {
                     w.relative_mouse(on);
+                    if !on {
+                        pads::let_all_go();
+                    }
                 }
             }
             // Alt and Enter, or F11. (USB's numbers for keys.)
@@ -132,7 +135,14 @@ pub fn run(until: impl Fn() -> bool) {
                     crate::mouse::moved(by.0 as f64, by.1 as f64);
                 }
             }
-            Some(sdl::Event::Button { .. }) => moved = Instant::now(),
+            Some(sdl::Event::Button { number, down }) => {
+                moved = Instant::now();
+                if !test {
+                    pads::mouse_button(number, down);
+                }
+            }
+            // (The keyboard plays as a controller's buttons: `pads.rs`.)
+            Some(sdl::Event::Key { code, down, again: false, .. }) if !test => pads::key(code, down),
             _ => {}
         }
         if let Some(e) = e.filter(|_| !test) {

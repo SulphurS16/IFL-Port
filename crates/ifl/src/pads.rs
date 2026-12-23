@@ -62,8 +62,82 @@ pub fn device(e: sdl::Event) {
         _ => {}
     }
 }
-/// The stand of the controller the player has in hand.
+/// Keys held, by their place (USB's numbers, as SDL tells them), and the mouse's buttons held (bit n for button n), as the window
+/// tells them; never in test runs.
+static HELD: Mutex<(Vec<u32>, u8)> = Mutex::new((Vec::new(), 0));
+/// A key went down or up.
+pub fn key(code: u32, down: bool) {
+    let mut h = HELD.lock().unwrap();
+    h.0.retain(|k| *k != code);
+    if down {
+        h.0.push(code);
+    }
+}
+/// A button of the mouse went down or up (1 left, 2 middle, 3 right).
+pub fn mouse_button(number: u8, down: bool) {
+    let mut h = HELD.lock().unwrap();
+    if number < 8 {
+        if down { h.1 |= 1 << number } else { h.1 &= !(1 << number) }
+    }
+}
+/// The window lost the keyboard: nothing stays held.
+pub fn let_all_go() {
+    *HELD.lock().unwrap() = (Vec::new(), 0);
+}
+/// The keyboard's buttons in the usual layout of PC games of this kind (to become changeable in the game's options): Space jumps,
+/// Shift is circle (light speed), F melee, T triangle, Q L1, R R2, E the touchpad (draining), Escape the options, the arrows the
+/// directional buttons. W, A, S and D are the left stick; the mouse's right button aims (L2), its left fires (R1), and the mouse
+/// itself turns the camera (`mouse.rs`).
+const KEYS: [(u32, u32); 12] = [
+    (44, 0x4000),
+    (225, 0x2000),
+    (9, 0x8000),
+    (23, 0x1000),
+    (20, 0x400),
+    (21, 0x200),
+    (8, 0x10_0000),
+    (41, 0x8),
+    (82, 0x10),
+    (79, 0x20),
+    (81, 0x40),
+    (80, 0x80),
+];
+/// The keyboard and the mouse's buttons, added to a controller's stand (or to none).
+fn with_keyboard(mut s: Stand, keys: &[u32], mouse: u8) -> Stand {
+    for (code, bit) in KEYS {
+        if keys.contains(&code) {
+            s.buttons |= bit;
+        }
+    }
+    if mouse & 1 << 3 != 0 {
+        s.buttons |= 0x100;
+    }
+    if mouse & 1 << 1 != 0 {
+        s.buttons |= 0x800;
+    }
+    // (The triggers go all the way with their buttons: the game reads how far they are in.)
+    for (i, bit) in [0x100, 0x200].into_iter().enumerate() {
+        if s.buttons & bit != 0 {
+            s.triggers[i] = s.triggers[i].max(255);
+        }
+    }
+    let held = |c: u32| keys.contains(&c) as i32;
+    let (x, y) = (held(7) - held(4), held(22) - held(26));
+    if x != 0 || y != 0 {
+        // (Diagonals as far as the stick goes in one direction, as a controller's stick reaches its rim.)
+        let n = if x != 0 && y != 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+        let to = |v: i32| (128.0 + v as f32 * n * 127.5).clamp(0.0, 255.0) as u8;
+        (s.sticks[0], s.sticks[1]) = (to(x), to(y));
+    }
+    s
+}
+/// The stand of the controller the player has in hand, with the keyboard and mouse.
 fn devices() -> Stand {
+    let h = HELD.lock().unwrap().clone();
+    with_keyboard(controller(), &h.0, h.1)
+}
+/// The stand of the controller the player has in hand.
+fn controller() -> Stand {
     sdl::read_pads();
     let mut l = PADS.write().unwrap();
     let stands: Vec<(u32, sdl::Stand)> = l.all.iter().map(|p| (p.id, p.stand())).collect();
@@ -174,4 +248,22 @@ crate::system! {
     scePadOpen, scePadReadState, scePadGetControllerInformation, scePadSetVibration, scePadSetLightBar,
     scePadInit = fine as *const () as usize,
     scePadClose = fine as *const () as usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keys_and_mouse_buttons_press_the_controllers_buttons() {
+        let s = with_keyboard(Stand::REST, &[44, 26, 7], 1 << 3);
+        assert_eq!(s.buttons, 0x4000 | 0x100);
+        assert_eq!(s.triggers, [255, 0]);
+        // (W and D: up and right, as far as the stick reaches its rim.)
+        assert_eq!((s.sticks[0], s.sticks[1]), (218, 37));
+        let s = with_keyboard(Stand::REST, &[22], 1 << 1);
+        assert_eq!(s.buttons, 0x800);
+        assert_eq!((s.sticks[0], s.sticks[1]), (128, 255));
+        let s = with_keyboard(Stand::REST, &[], 0);
+        assert_eq!((s.buttons, s.sticks), (0, [128; 4]));
+    }
 }
