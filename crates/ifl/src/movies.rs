@@ -24,6 +24,13 @@ mod at {
     /// What is read ahead and cut into pictures, and whether that was all.
     pub const DATA: usize = 0x80;
     pub const DATA_ENDS: usize = 0x2639;
+    /// The ring: which picture is wanted next, how many were put into it so far.
+    pub const WANTED: usize = 0x27f0;
+    pub const PUT: usize = 0x27f4;
+    /// Of the player: what a frame is to show, two of them in turn (which movie's size, then where its brightness is described), and which now.
+    pub const PLAYER: u32 = 0x1f60d10;
+    pub const SHOWN: usize = 0x280;
+    pub const SHOWN_NOW: usize = 0x2c0;
     /// Where the console's decoder had its handle: ours stands there.
     pub const DECODER: usize = 0x2670;
     pub const ERROR: usize = 0x26d8;
@@ -178,9 +185,36 @@ fn copy(p: &Picture, to: &mut Place) -> Result<(), String> {
     Ok(())
 }
 
+/// Where in the ring the picture lies that is put forward now.
+fn forward() -> usize {
+    let player = host::at(at::PLAYER);
+    let now = player + at::SHOWN + (get::<i32>(player + at::SHOWN_NOW) as usize & 1) * 0x20;
+    let described: usize = get(now + 0x10);
+    // SAFETY: the description of a texture, in the engine's movie object, which stays.
+    if described == 0 { 0 } else { (unsafe { &*(described as *const Texture) }.address() as usize) << 8 }
+}
+/// Where in the ring the last frames took their pictures from, with the frame's number.
+static TAKEN: std::sync::Mutex<[(usize, u64); 4]> = std::sync::Mutex::new([(0, 0); 4]);
+/// A frame is handed over; only then the player's thread is told, and puts the next picture forward.
+pub fn frame_ends() {
+    let frame = crate::display::frames();
+    TAKEN.lock().unwrap()[frame as usize % 4] = (forward(), frame);
+}
+/// Whether a frame may still take its picture from there: it is put forward, or was for one of the last two. (One is still being made of what was put
+/// forward before the last one ended, and small movies in the world are shown a frame later.)
+fn taken(place: usize) -> bool {
+    let now = crate::display::frames();
+    place == forward() || TAKEN.lock().unwrap().iter().any(|t| t.0 == place && t.1 + 2 >= now)
+}
+
 /// A place in the ring for the next picture, as soon as there is one; None: the movie is over.
-fn room(thread: usize, movie: usize) -> Option<&'static mut Place> {
+///
+/// The engine lets a place be filled again when its picture lies three behind the one that is wanted. When a frame comes late, the one wanted
+/// next lies further on at once, while the one before is still on show: so it was overwritten there by the one ten later, for a frame (at a cut the new
+/// shot, the old one again, the new one).
+fn room(thread: usize, movie: usize) -> Option<Option<&'static mut Place>> {
     let player: usize = get(thread);
+    let mut waited = 0;
     while get::<u8>(thread + at::END) == 0 && !over(movie) {
         // (The first ones are only kept ready until it may begin.)
         if get::<i32>(movie + at::STATE) == 2 && theirs::ring_filled()(movie) != 0 {
@@ -191,8 +225,23 @@ fn room(thread: usize, movie: usize) -> Option<&'static mut Place> {
             theirs::set_state()(player, movie, 3);
         }
         let mut p = std::ptr::null_mut();
+        if theirs::ring_room()(movie, &mut p) == 0 {
+            return None;
+        }
         // SAFETY: a place in the movie's ring, ours until it is handed on.
-        return if theirs::ring_room()(movie, &mut p) != 0 { unsafe { p.as_mut() } } else { None };
+        let place = unsafe { p.as_mut() }?;
+        let (put, wanted) = (get::<u32>(movie + at::PUT), get::<u32>(movie + at::WANTED));
+        // (Never to be shown: the movie is past it already.)
+        if put < wanted {
+            return Some(None);
+        }
+        // (The one that is wanted can't wait for a frame that waits for it.)
+        if put > wanted && taken(place.at) && waited < 200 {
+            waited += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        return Some(Some(place));
     }
     None
 }
@@ -216,7 +265,9 @@ fn hand_on(thread: usize, movie: usize, d: &mut Decoder) -> bool {
             Ok(Next::End) => return false,
             Ok(Next::Picture(p)) => {
                 let Some(to) = room(thread, movie) else { return false };
-                if let Err(e) = copy(&p, to) {
+                if let Some(to) = to
+                    && let Err(e) = copy(&p, to)
+                {
                     say!("a movie's picture: {e}");
                     return false;
                 }

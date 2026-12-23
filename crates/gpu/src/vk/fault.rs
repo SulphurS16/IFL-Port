@@ -80,6 +80,8 @@ pub(crate) struct Fault {
     there: Mutex<BTreeMap<u64, (u64, &'static str)>>,
     gone: Mutex<VecDeque<(u64, u64, &'static str)>>,
     said: AtomicBool,
+    /// Whom to call then (`Gpu::when_lost`).
+    then: std::sync::OnceLock<fn()>,
 }
 
 impl Fault {
@@ -147,10 +149,25 @@ impl Gpu {
         })
     }
     /// The device is lost: says what it knows of it, once.
+    /// What to do once the device is lost: whoever notices it says what is known, then `f` is called on a thread of its own (the one that
+    /// notices it may hold a queue). Nothing that waits for the device's work would ever go on by itself.
+    pub fn when_lost(&self, f: fn()) {
+        let _ = self.fault.then.set(f);
+    }
+    /// For a test of that: as if it were lost now.
+    pub fn as_if_lost(&self) {
+        self.lost();
+    }
     pub(crate) fn lost(&self) {
         if self.fault.said.swap(true, Relaxed) {
             return;
         }
+        self.tell_lost();
+        if let Some(f) = self.fault.then.get().copied() {
+            let _ = std::thread::Builder::new().name("lost".into()).spawn(f);
+        }
+    }
+    fn tell_lost(&self) {
         let Some(get) = self.fault.get else { return gpu_log!(2, "the device is lost; it doesn't say why") };
         let mut n = vk::DeviceFaultCountsEXT::default();
         // SAFETY: the extension's two-step question, with room for as much as it says.

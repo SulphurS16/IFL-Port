@@ -303,6 +303,17 @@ impl Gpu {
             None => self.with_queue(f),
         }
     }
+    /// For a library that uses a queue of the device by itself: `f` runs while nobody else uses `q` (one that isn't known here: any of them).
+    pub fn alone<T>(&self, q: vk::Queue, f: impl FnOnce() -> T) -> T {
+        for l in [Some(&self.queue), self.apart.as_ref().map(|a| &a.queue), self.shows.as_ref()].into_iter().flatten() {
+            let g = l.lock();
+            if *g == q {
+                return f();
+            }
+        }
+        let _all = (self.apart.as_ref().map(|a| a.queue.lock()), self.shows.as_ref().map(|q| q.lock()), self.queue.lock());
+        f()
+    }
     pub(crate) fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let q = self.queue.lock();
         f(*q)

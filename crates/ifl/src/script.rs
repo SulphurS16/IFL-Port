@@ -38,6 +38,7 @@
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
 //!   watch on|off                  (the watch over the pictures shown, on in test runs: `watching.rs`)
+//!   lost                          (as if the card stopped answering now: the port has to end in order, with code 1)
 //!   slice <ms>                    (the main thread's share of a load a frame, 0: as the game has it, `packages.rs`)
 //!   between auto | off | 0 to 3    (pictures between the game's frames: as many as there is room for, none, so many; and for tests
 //!                                  same <name>, keep <name>, with <name>, rules <file>: `between.rs`)
@@ -125,6 +126,7 @@ enum Step {
     Film(String, u32, u32, u32),
     Watch(bool),
     Slice(f64),
+    Lost,
     Mouse(f64, f64),
     More,
     End,
@@ -234,6 +236,7 @@ fn step(line: &str) -> Result<Step, String> {
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
+        "lost" => Step::Lost,
         "slice" => Step::Slice(number(1, None)?),
         "watch" => Step::Watch(matches!(word(1)?, "on")),
         "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
@@ -474,6 +477,7 @@ fn play(line: &str, s: Step) {
                 say!("goto: {e}");
             }
         }
+        Step::Lost => drop(draw::card().map(|k| k.g.as_if_lost())),
         Step::Slice(ms) => crate::packages::SLICE.store((ms * 1e3) as u32, std::sync::atomic::Ordering::Relaxed),
         Step::Watch(on) => crate::watching::set(on),
         Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),

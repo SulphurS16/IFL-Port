@@ -394,6 +394,7 @@ for_game! {
         let mut jobs: Vec<usize> = (0..get::<u32>(d + at::OTHERS_USED) as usize).map(|i| d + at::OTHERS + i * at::OTHERS_SIZE).collect();
         jobs.sort_by_key(|c| (get::<i32>(c + 0xde90), get::<u32>(c + 0xde94), *c));
         let all: Vec<usize> = light.chain([d + at::FIRST]).chain(jobs.iter().copied()).chain([d + at::LAST]).collect();
+        crate::movies::frame_ends();
         theirs::movies_before_frame()(host::at(0x1f60d10));
         match draw::card() {
             Some(k) => {

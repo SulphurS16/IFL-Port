@@ -460,6 +460,11 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     }));
     k.space.add(both);
     k.space.add(records);
+    g.when_lost(|| {
+        if let Some(k) = card() {
+            (k.lost)()
+        }
+    });
     let start = |name: &str, f: fn(&'static Card)| std::thread::Builder::new().name(name.into()).stack_size(16 << 20).spawn(move || f(k)).map(|_| ()).map_err(|e| e.to_string());
     // (The game waits for the frames made here and for their marks: these come first, as the game's own threads do.)
     start("card", |k| {
