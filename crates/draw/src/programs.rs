@@ -79,11 +79,19 @@ impl Planned {
         }
         let t = std::time::Instant::now();
         let r = self.made.get_or_init(|| p.make(&self.key, false).map_err(|e| gpu::say(2, &e)).ok()).as_ref();
+        let waited = t.elapsed().as_micros() as u64;
         p.waited.0.fetch_add(1, Relaxed);
-        p.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        p.waited.1.fetch_add(waited, Relaxed);
+        if waited >= LONG_WAIT {
+            // (What a frame stalled for, so that the store can be given it: a pipeline met in play that nobody had made.)
+            gpu::say(0, &format!("a draw waited {} ms for the pipeline of the programs {} (blending {})", waited / 1000, self.names(), self.blending()));
+        }
         r
     }
 }
+
+/// A wait for something of the programs this long (in microseconds) goes into the log with what it was.
+const LONG_WAIT: u64 = 20_000;
 
 /// What a fetch program does: for each of a vertex program's registers the vertex buffer it is filled from.
 pub struct Fetch {
@@ -318,8 +326,12 @@ impl Programs {
             self.made_one.1.wait(&mut l);
         }
         drop(l);
+        let waited = t.elapsed().as_micros() as u64;
         self.waited.0.fetch_add(1, Relaxed);
-        self.waited.1.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        self.waited.1.fetch_add(waited, Relaxed);
+        if waited >= LONG_WAIT {
+            gpu::say(0, &format!("a draw waited {} ms for the program {} to be made", waited / 1000, p.name));
+        }
         cell.get()?.as_ref()
     }
     /// A program's translation, on any thread.
