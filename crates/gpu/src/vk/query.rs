@@ -76,6 +76,12 @@ impl Commands {
         }
     }
 
+    /// A question is asked once more by a recording that is submitted again: its last answer goes. Not within a pass.
+    pub fn ask_again(&mut self, q: Query, at: u32) {
+        // SAFETY: recording; what asked before is done (the caller waits for it).
+        unsafe { self.gpu().dev.cmd_reset_query_pool(self.raw(), self.gpu().queries.pools[q as usize], at, 1) };
+    }
+
     /// Writes how many samples were counted (64 bits), once that is known. Not within a pass.
     pub fn put_samples(&mut self, at: u32, to: &Buffer, offset: u64) {
         let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;

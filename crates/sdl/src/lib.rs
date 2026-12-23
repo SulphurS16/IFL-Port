@@ -33,6 +33,8 @@ functions! {
     show = "SDL_ShowWindow", fn(Thing) -> bool;
     pixels = "SDL_GetWindowSizeInPixels", fn(Thing, *mut i32, *mut i32) -> bool;
     fullscreen = "SDL_SetWindowFullscreen", fn(Thing, bool) -> bool;
+    display = "SDL_GetDisplayForWindow", fn(Thing) -> u32;
+    display_mode = "SDL_GetCurrentDisplayMode", fn(u32) -> *const DisplayMode;
     properties = "SDL_GetWindowProperties", fn(Thing) -> u32;
     pointer = "SDL_GetPointerProperty", fn(u32, *const c_char, Thing) -> Thing;
     surface = "SDL_Vulkan_CreateSurface", fn(Thing, Thing, *const c_void, *mut u64) -> bool;
@@ -112,7 +114,22 @@ pub struct Window(Thing);
 unsafe impl Send for Window {}
 unsafe impl Sync for Window {}
 
+/// SDL_DisplayMode, as far as it is read here.
+#[repr(C)]
+struct DisplayMode {
+    display: u32,
+    format: u32,
+    size: [i32; 2],
+    density: f32,
+    rate: f32,
+}
+
 impl Window {
+    /// How many pictures a second the display it is on shows (0: not known). By the program's first thread.
+    pub fn rate(self) -> f32 {
+        // SAFETY: SDL's own memory, read at once.
+        unsafe { (sdl().display_mode)((sdl().display)(self.0)).as_ref().map_or(0.0, |m| m.rate) }
+    }
     /// A window for Vulkan that can be resized, not shown yet. `quiet`: it never takes the keyboard and stands in no list of windows.
     pub fn new(title: &str, width: i32, height: i32, quiet: bool) -> Result<Window, String> {
         const HIDDEN: u64 = 8;

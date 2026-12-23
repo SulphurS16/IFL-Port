@@ -16,6 +16,8 @@
 #![allow(non_snake_case)]
 
 mod audio;
+mod between;
+mod upscaler;
 mod compute;
 mod display;
 mod film;
@@ -134,7 +136,11 @@ fn cant_start(why: &str) -> ! {
 /// The graphics card, for all that is drawn.
 fn open_card(w: &Wishes) -> Result<(), String> {
     gpu::set_log(|level, text| say!("card: {}{text}", ["", "", "FAULT: "][level.min(2) as usize]));
-    let g = gpu::Gpu::new(&[], w.check_card, None)?;
+    // (The upscalers' libraries want some things of the device from the start; without them, or where they can't be, nothing changes.)
+    let libraries = upscaler::folders();
+    let extras = (!libraries.is_empty()).then_some(&upscale::Wishes as &dyn gpu::Extras);
+    upscale::set_folders(libraries, places::own().join("ngx"));
+    let g = gpu::Gpu::new(&[], w.check_card, extras)?;
     let helpers = w.helpers.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8));
     let mut l = memory::layout();
     if let Some(p) = &w.programs {
@@ -178,7 +184,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), mouse::table(), movies::table(), packages::table(), saves::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), mouse::table(), movies::table(), packages::table(), saves::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }

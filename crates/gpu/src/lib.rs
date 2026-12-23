@@ -298,7 +298,7 @@ pub enum Load {
 }
 
 /// A part of an image a copy touches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Region {
     pub mip: u32,
     pub layer: u32,

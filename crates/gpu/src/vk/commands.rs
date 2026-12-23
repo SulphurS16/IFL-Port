@@ -5,11 +5,14 @@ use super::resources::{Buffer, Image, View, compare};
 use super::{Gpu, Lane, Pipeline, err};
 use crate::{Access, Load, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
-use std::sync::atomic::Ordering::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 pub(crate) struct Recorder {
     pub pool: vk::CommandPool,
     pub raw: vk::CommandBuffer,
+    /// Begun so that it can be submitted more than once (`Gpu::for_more`).
+    pub more: bool,
 }
 
 pub struct Commands {
@@ -26,9 +29,10 @@ pub struct Commands {
 // SAFETY: a recording moves between threads only as a whole.
 unsafe impl Send for Commands {}
 
-/// A finished recording, to submit once.
+/// A finished recording, to submit once; or one that is kept and submitted several times (`keep`, `again`).
 pub struct Submission {
     r: Option<Recorder>,
+    kept: Option<Arc<Kept>>,
     gpu: &'static Gpu,
     /// Recorded for a family for compute alone.
     compute_only: bool,
@@ -40,6 +44,43 @@ impl Drop for Submission {
         if let Some(r) = self.r.take() {
             self.gpu.free_commands.lock().push((if self.compute_only { Lane::Apart } else { Lane::Main }, 0, r));
         }
+    }
+}
+
+/// A recording of the main queue's that is submitted more than once: given back when nobody holds it any more.
+struct Kept {
+    r: Option<Recorder>,
+    gpu: &'static Gpu,
+    /// The last submission it was part of.
+    last: AtomicU64,
+}
+// SAFETY: a finished recording is only handed to the device.
+unsafe impl Send for Kept {}
+unsafe impl Sync for Kept {}
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(r) = self.r.take() {
+            self.gpu.free_commands.lock().push((Lane::Main, self.last.load(Acquire), r));
+        }
+    }
+}
+impl Submission {
+    /// Kept, to be submitted several times (`again`); as it is if it wasn't begun for that.
+    pub fn keep(mut self) -> Submission {
+        match self.r.take() {
+            Some(r) if r.more && !self.compute_only => Submission { r: None, kept: Some(Arc::new(Kept { r: Some(r), gpu: self.gpu, last: AtomicU64::new(0) })), gpu: self.gpu, compute_only: false },
+            r => {
+                self.r = r;
+                self
+            }
+        }
+    }
+    /// The same recording once more. None: it isn't kept.
+    pub fn again(&self) -> Option<Submission> {
+        Some(Submission { r: None, kept: Some(self.kept.clone()?), gpu: self.gpu, compute_only: false })
+    }
+    fn raw(&self) -> vk::CommandBuffer {
+        self.r.as_ref().or(self.kept.as_ref().and_then(|k| k.r.as_ref())).expect("a recording").raw
     }
 }
 
@@ -106,7 +147,14 @@ impl Gpu {
             let r = self.begin_in(free, a.family)?;
             return Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true });
         }
-        let ready = self.ready_commands.lock().pop();
+        // (Those begun ahead before it was asked for recordings to submit more than once are of no use then.)
+        let ready = self.ready_commands.lock().pop().and_then(|r| {
+            if r.more == self.for_more.load(Relaxed) {
+                return Some(r);
+            }
+            self.free_commands.lock().push((Lane::Main, 0, r));
+            None
+        });
         let r = match ready {
             Some(r) => r,
             None => {
@@ -131,7 +179,7 @@ impl Gpu {
             // (Recordings of the other family are begun again by whoever wants one.)
             let over = x.1 <= done[x.0 as usize] && !(other && x.0 == Lane::Apart);
             if over {
-                free.push(Recorder { pool: x.2.pool, raw: x.2.raw });
+                free.push(Recorder { pool: x.2.pool, raw: x.2.raw, more: false });
             }
             !over
         });
@@ -144,9 +192,10 @@ impl Gpu {
         self.begin_in(free, self.family)
     }
     fn begin_in(&self, free: Option<Recorder>, family: u32) -> Result<Recorder, String> {
+        let more = family == self.family && self.for_more.load(Relaxed);
         // SAFETY: a pool is reset and used only once the device has finished its commands.
         unsafe {
-            let r = match free {
+            let mut r = match free {
                 Some(r) => {
                     err("reset commands", self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::empty()))?;
                     r
@@ -154,10 +203,12 @@ impl Gpu {
                 None => {
                     let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
-                    Recorder { pool, raw }
+                    Recorder { pool, raw, more }
                 }
             };
-            err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))?;
+            r.more = more;
+            let usage = if more { vk::CommandBufferUsageFlags::SIMULTANEOUS_USE } else { vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT };
+            err("begin commands", self.dev.begin_command_buffer(r.raw, &vk::CommandBufferBeginInfo::default().flags(usage)))?;
             let cmd = r.raw;
             // (A family for compute alone has no drawing.)
             let points: &[vk::PipelineBindPoint] = if family == self.family { &[vk::PipelineBindPoint::GRAPHICS, vk::PipelineBindPoint::COMPUTE] } else { &[vk::PipelineBindPoint::COMPUTE] };
@@ -183,7 +234,7 @@ impl Gpu {
         self.submit_as(lane, l, &[], None, after, Some(number))
     }
     fn submit_as(&self, lane: Lane, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>, after: u64, number: Option<u64>) -> Result<u64, String> {
-        let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.r.as_ref().unwrap().raw)).collect();
+        let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.raw())).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let apart = self.apart.as_ref().filter(|_| lane == Lane::Apart);
         let (other, timeline, count) = match (apart, &self.apart) {
@@ -208,7 +259,7 @@ impl Gpu {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
         let info = [vk::SubmitInfo2::default().command_buffer_infos(&infos).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)];
-        // SAFETY: the queue is held; the recordings are finished and submitted once.
+        // SAFETY: the queue is held; the recordings are finished, and submitted once unless they were begun for more.
         let r = unsafe { self.dev.queue_submit2(*q, &info, vk::Fence::null()) };
         if r == Err(vk::Result::ERROR_DEVICE_LOST) {
             self.lost();
@@ -225,12 +276,34 @@ impl Gpu {
         }
         let lane = if apart.is_some() { Lane::Apart } else { Lane::Main };
         let mut g = self.free_commands.lock();
+        let mut kept = Vec::new();
         for mut s in l {
-            g.push((lane, n, s.r.take().unwrap()));
+            match s.r.take() {
+                Some(r) => g.push((lane, n, r)),
+                None => {
+                    if let Some(k) = &s.kept {
+                        k.last.fetch_max(n, AcqRel);
+                    }
+                    kept.push(s);
+                }
+            }
         }
+        // (Whoever holds a kept one last gives it back, which takes the same lock.)
+        drop(g);
+        drop(kept);
         Ok(n)
     }
 
+    /// The queue pictures are handed to the display on.
+    pub(crate) fn with_shows<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
+        match &self.shows {
+            Some(q) => {
+                let q = q.lock();
+                f(*q)
+            }
+            None => self.with_queue(f),
+        }
+    }
     pub(crate) fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let q = self.queue.lock();
         f(*q)
@@ -242,13 +315,14 @@ impl Commands {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take(), gpu: self.gpu, compute_only: self.compute_only }
+        Submission { r: self.r.take(), kept: None, gpu: self.gpu, compute_only: self.compute_only }
     }
 
     pub fn gpu(&self) -> &'static Gpu {
         self.gpu
     }
-    pub(crate) fn raw(&self) -> vk::CommandBuffer {
+    /// For libraries that record for themselves (`upscale`): they leave other pipelines and tables bound.
+    pub fn raw(&self) -> vk::CommandBuffer {
         self.cmd
     }
     /// Runs a compute program of the port's own, with `words` as its constants.
@@ -579,6 +653,21 @@ impl Commands {
 
     // --- Copies (images in CopyFrom and CopyTo) -----------------------------------------------------------------------
 
+    /// Many places at once: from where in `from`, to which buffer and where in it, how many bytes.
+    pub fn copy_places<'b>(&mut self, from: &Buffer, places: impl Iterator<Item = (&'b Buffer, u64, u64, u64)>) {
+        let mut by: Vec<(vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+        for (to, at, offset, size) in places {
+            let c = vk::BufferCopy { src_offset: at, dst_offset: offset, size };
+            match by.iter_mut().find(|b| b.0 == to.raw) {
+                Some(b) => b.1.push(c),
+                None => by.push((to.raw, vec![c])),
+            }
+        }
+        for (to, l) in &by {
+            // SAFETY: recording; the places lie in their buffers and don't meet.
+            unsafe { self.gpu.dev.cmd_copy_buffer(self.cmd, from.raw, *to, l) };
+        }
+    }
     pub fn copy_buffer(&mut self, from: &Buffer, at: u64, to: &Buffer, offset: u64, size: u64) {
         let r = [vk::BufferCopy { src_offset: at, dst_offset: offset, size }];
         // SAFETY: recording.

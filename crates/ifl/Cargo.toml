@@ -17,4 +17,5 @@ sys = { path = "../sys" }
 video = { path = "../video" }
 screen = { path = "../screen" }
 sdl = { path = "../sdl" }
+upscale = { path = "../upscale" }
 miniz_oxide = "0.8"

@@ -52,6 +52,12 @@ mod at {
     pub const LARGEST: usize = 0xdf0f7c;
 }
 const OTHERS: usize = 0xfe;
+/// The size of what is shown, and of the picture the scene is drawn as.
+pub const SIZES: fn() -> ((u32, u32), (u32, u32)) = || {
+    let d = host::at(0x11362d0);
+    let ([a, b], [c, e]) = (get::<[u32; 2]>(d + at::OUT), get::<[u32; 2]>(d + at::RENDER));
+    ((a, b), (c, e))
+};
 
 theirs! {
     context_new: 0x13f200, fn(usize);
@@ -118,6 +124,9 @@ fn frame_end(number: u64, shown: &Targets, show: bool) -> draw::Frame {
     // (A pictured frame's list of steps comes with the pictures asked for by name, not with a film's.)
     let steps = (!pictures.is_empty()).then(|| crate::places::own().join(format!("frame-{number}-steps.txt")));
     pictures.extend(crate::film::wanted(number, (shown.all[0].color.address() as usize) << 8));
+    // (The scene's camera goes with the frame where pictures after it may be made.)
+    let (notes, more) = crate::between::noted(number, (shown.all[0].color.address() as usize) << 8);
+    pictures.extend(more);
     let next = {
         let mut t = TELL.lock().unwrap();
         let name = t.as_ref().map(|(name, i, n)| if *n > 1 { format!("{name}{i}") } else { name.clone() });
@@ -133,7 +142,7 @@ fn frame_end(number: u64, shown: &Targets, show: bool) -> draw::Frame {
         }
         crate::places::own().join(name)
     });
-    draw::Frame { number, shown: show.then_some((shown.all[0].color.address() as usize) << 8), pictures, steps, tell }
+    draw::Frame { number, shown: show.then_some((shown.all[0].color.address() as usize) << 8), pictures, steps, tell, notes }
 }
 fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
     let mut names = std::mem::take(&mut *WANTED.lock().unwrap());
@@ -408,6 +417,20 @@ fn clean(c: usize) {
     theirs::state_new()((c + 0xdeb0) as *mut u32);
 }
 
+/// For the report: pictures between frames.
+fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) -> String {
+    let [made, late, cut, still, waited, gathered] = crate::between::counted();
+    if pictures == 0 && late + cut + still == 0 {
+        return String::new();
+    }
+    let ms = |us: u64, n: u64| us as f64 / 1e3 / n.max(1) as f64;
+    let shown = k.window.lock().as_ref().map_or(String::new(), |w| {
+        let (a, b, late, uneven) = w.shown();
+        format!(", {a} frames and {b} of them shown ({late} late), {:.2} ms uneven", uneven as f64 / 1e3)
+    });
+    format!("; {:.2} pictures between frames ({made} in all), each {:.2} ms on the card, {:.2} ms a frame to make them ({:.2} gathering, {:.2} waiting for the camera); without: {late} no camera, {cut} cut, {still} still{shown}", pictures as f64 / of as f64, ms(card, pictures as u64), ms(following, of), ms(gathered, of), ms(waited, of))
+}
+
 /// The end of a frame: says now and then how it goes, and waits where there is a limit.
 fn pace(_d: usize) {
     crate::warp::frame();
@@ -441,7 +464,7 @@ fn pace(_d: usize) {
             let x = std::mem::take(&mut *k.counts.lock());
             (c.draws, c.runs) = (c.draws + x.draws as u64, c.runs + x.runs as u64);
             let (images, looks) = k.images.count();
-            format!(", {} passes, {} waits, {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers, {} MB sent; {:?} programs and pipelines (in packages {} programs, {} textures and {} buffers, {} ms; buffers made ready {} ms while loading, {} ms when first drawn; still {} and {}; {}), waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms; the card {:.2} ms a frame and {:.2} ms apart; {:.1} lists apart a frame in {:.1} submissions, each {:.2} ms from hand-over to done ({:.2} ms making, sent after {:.2} ms, {} waited for a frame){}", x.passes as u64 / of, x.waits as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), crate::packages::SEEN[0].load(Relaxed), crate::packages::SEEN[1].load(Relaxed), crate::packages::SEEN[3].load(Relaxed), crate::packages::SEEN[2].load(Relaxed) / 1000, k.space.readied[0].load(Relaxed) / 1000, k.space.readied[1].load(Relaxed) / 1000, k.programs.left(), k.ahead.left(), { let [old, new, bad, lost] = k.g.kept_counts(); format!("{old} from disk, {} made ({lost} not kept), {bad} not taken", new + lost) }, k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64, x.card as f64 / 1e3 / x.card_frames.max(1) as f64, x.card_apart as f64 / 1e3 / x.card_frames.max(1) as f64, x.apart as f64 / of as f64, x.apart_submissions as f64 / of as f64, x.apart_done as f64 / 1e3 / x.apart.max(1) as f64, x.apart_making as f64 / 1e3 / x.apart.max(1) as f64, x.apart_sent as f64 / 1e3 / x.apart.max(1) as f64, x.apart_after, if x.apart_hopped == 0 { String::new() } else { let h = x.apart_hops.map(|t| t as f64 / 1e3 / x.apart_hopped as f64); format!("; after hand-over: taken {:.2}, submitted {:.2}, begun on the card {:.2}, ended {:.2}, seen {:.2}, marks written {:.2} ms", h[0], h[1], h[2], h[3], h[4], h[5]) } + &format!("; memory put behind buffers {} times", { static LAST: AtomicU64 = AtomicU64::new(0); let n = k.g.binds_made(); n - LAST.swap(n, Relaxed) }) + &{ let a = x.across.map(|b| b / 1024 / of); format!("; read across the bus a frame: {} KB of indices, {} KB of vertices, {} KB of buffers, {} KB of constants; {} KB carried along instead", a[0], a[1], a[2], a[3], a[4]) })
+            format!(", {} passes, {} waits, {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers, {} MB sent; {:?} programs and pipelines (in packages {} programs, {} textures and {} buffers, {} ms; buffers made ready {} ms while loading, {} ms when first drawn; still {} and {}; {}), waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms; the card {:.2} ms a frame and {:.2} ms apart; {:.1} lists apart a frame in {:.1} submissions, each {:.2} ms from hand-over to done ({:.2} ms making, sent after {:.2} ms, {} waited for a frame){}", x.passes as u64 / of, x.waits as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), crate::packages::SEEN[0].load(Relaxed), crate::packages::SEEN[1].load(Relaxed), crate::packages::SEEN[3].load(Relaxed), crate::packages::SEEN[2].load(Relaxed) / 1000, k.space.readied[0].load(Relaxed) / 1000, k.space.readied[1].load(Relaxed) / 1000, k.programs.left(), k.ahead.left(), { let [old, new, bad, lost] = k.g.kept_counts(); format!("{old} from disk, {} made ({lost} not kept), {bad} not taken", new + lost) }, k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64, x.card as f64 / 1e3 / x.card_frames.max(1) as f64, x.card_apart as f64 / 1e3 / x.card_frames.max(1) as f64, x.apart as f64 / of as f64, x.apart_submissions as f64 / of as f64, x.apart_done as f64 / 1e3 / x.apart.max(1) as f64, x.apart_making as f64 / 1e3 / x.apart.max(1) as f64, x.apart_sent as f64 / 1e3 / x.apart.max(1) as f64, x.apart_after, if x.apart_hopped == 0 { String::new() } else { let h = x.apart_hops.map(|t| t as f64 / 1e3 / x.apart_hopped as f64); format!("; after hand-over: taken {:.2}, submitted {:.2}, begun on the card {:.2}, ended {:.2}, seen {:.2}, marks written {:.2} ms", h[0], h[1], h[2], h[3], h[4], h[5]) } + &format!("; memory put behind buffers {} times", { static LAST: AtomicU64 = AtomicU64::new(0); let n = k.g.binds_made(); n - LAST.swap(n, Relaxed) }) + &{ let a = x.across.map(|b| b / 1024 / of); between(x.between, x.pictures, x.following, of, k) + &format!("; read across the bus a frame: {} KB of indices, {} KB of vertices, {} KB of buffers, {} KB of constants; {} KB carried along instead", a[0], a[1], a[2], a[3], a[4]) })
         });
         say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records{more}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20);
         if crate::files::TELL.load(Relaxed) {
@@ -460,7 +483,8 @@ fn pace(_d: usize) {
     }
     let limit = LIMIT.load(Relaxed);
     if limit > 0 {
-        let step = Duration::from_secs_f64(1e3 / limit as f64);
+        // (The pictures between frames count too.)
+        let step = Duration::from_secs_f64(crate::between::share() as f64 * 1e3 / limit as f64);
         p.next = (p.next + step).max(now - step);
         if p.next > now {
             std::thread::sleep(p.next - now);

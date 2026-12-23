@@ -53,6 +53,16 @@ pub fn wanted(frame: u64, shown: usize) -> Option<draw::Wanted> {
     Some(w)
 }
 
+/// A picture between two frames comes: the same, while the film takes every frame.
+pub fn between(frame: u64, i: usize, part: f64, shown: usize) -> Option<draw::Wanted> {
+    let mut g = FILM.lock().unwrap();
+    let f = g.as_mut().filter(|f| f.every == 1 && f.next == frame + 1)?;
+    // (Named after the frame's own picture.)
+    let n = f.number - 1;
+    f.times += &format!("{n:05}-{} {:.4} {} {:.4}\n", i + 1, frame as f64 + part, clock(), crate::log::seconds());
+    Some((shown, 0, f.dir.join(format!("{n:05}-{}.png", i + 1)), 1.0, f.shrink))
+}
+
 fn finish(f: Option<Film>) {
     if let Some(f) = f {
         if let Err(e) = std::fs::write(f.dir.join("times.txt"), &f.times) {

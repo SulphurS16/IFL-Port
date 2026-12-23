@@ -31,6 +31,8 @@ pub struct Stand {
 /// What one stage finds: its uniform buffers, what it looks at and what it writes.
 #[derive(Clone, Copy, Default)]
 pub struct Set {
+    /// The stage's program.
+    pub program: Option<&'static Program>,
     pub uniforms: (u32, u32),
     pub images: (u32, u32),
     pub buffers: (u32, u32),
@@ -54,6 +56,8 @@ pub struct BufferUse {
     pub writes: bool,
     /// Several such uses need no order among themselves.
     pub loose: bool,
+    /// Bytes from one of its records to the next, as its description says (0: it has none).
+    pub stride: u16,
 }
 #[derive(Clone, Copy)]
 pub enum Corners {
@@ -99,6 +103,8 @@ pub struct Made {
     /// Bytes its draws and runs read where the card reads across the bus (indices, vertices, buffers, constants), and bytes carried
     /// along instead (`carry`).
     pub across: [u64; 5],
+    /// What was carried along: from where in the game's memory, to where in the frame's records, how many bytes.
+    pub carried: Vec<(usize, usize, usize)>,
 }
 impl Made {
     pub fn clear(&mut self) {
@@ -111,6 +117,7 @@ impl Made {
         self.images.clear();
         self.buffers.clear();
         self.notes.clear();
+        self.carried.clear();
         self.across = [0; 5];
     }
 }
@@ -257,10 +264,11 @@ impl List {
                 }
             }
         }
-        for (from, to, n) in self.along.copies.drain(..) {
+        for &(from, to, n) in &self.along.copies {
             // SAFETY: the game's memory that draws read, as long as they say; new memory of the frame's records, as large.
             unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
         }
+        self.made.carried.append(&mut self.along.copies);
         self.along.carried.clear();
         empty.clear();
         let mut m = std::mem::replace(&mut self.made, empty);
@@ -319,7 +327,7 @@ impl List {
             shader = k.programs.translated(p)?;
         }
         let m = &mut self.made;
-        let mut set = Set { uniforms: (m.uniforms.len() as u32, 0), images: (m.images.len() as u32, 0), buffers: (m.buffers.len() as u32, 0) };
+        let mut set = Set { program: Some(p), uniforms: (m.uniforms.len() as u32, 0), images: (m.images.len() as u32, 0), buffers: (m.buffers.len() as u32, 0) };
         // The record.
         let words = shader.record_words.next_multiple_of(4) as usize;
         let mut record = std::mem::take(&mut self.record);
@@ -356,7 +364,7 @@ impl List {
                 m.across[what] += n;
             }
             let card = carried.unwrap_or_else(|| x.card(a));
-            m.buffers.push(BufferUse { from: card, to: card + n, writes, loose });
+            m.buffers.push(BufferUse { from: card, to: card + n, writes, loose, stride: d.stride() as u16 });
             slots::description(d.0, card)
         };
         for e in &shader.record {
@@ -392,7 +400,7 @@ impl List {
                     let a = k.counters.address;
                     record[at..at + 3].copy_from_slice(&[slots.counters, a as u32, (a >> 32) as u32]);
                     let (first, n) = ((slots.counters >> 16) as u64, (slots.counters & 0xFFFF) as u64);
-                    m.buffers.push(BufferUse { from: a + first, to: a + first + n, writes: true, loose: true });
+                    m.buffers.push(BufferUse { from: a + first, to: a + first + n, writes: true, loose: true, stride: 0 });
                 }
             }
         }

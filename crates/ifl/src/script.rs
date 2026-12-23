@@ -32,6 +32,10 @@
 //!   near <metres>                  (the classes of what stands so near the hero, by their tables, the most first)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
+//!   between auto | off | 0 to 3    (pictures between the game's frames: as many as there is room for, none, so many; and for tests
+//!                                  same <name>, keep <name>, with <name>, rules <file>: `between.rs`)
+//!   upscale off | dlss | fsr | xess   (in the place of the game's anti-aliasing: `upscaler.rs`)
+//!   shows wait | newest | at once  (how frames wait for the display, for comparing)
 //!   mouse <dx> <dy>                (the mouse moves so many counts, right and down more: mouse look, `mouse.rs`)
 
 use crate::pads::NOW;
@@ -81,6 +85,9 @@ enum Step {
     Apart(u8),
     Trace(bool),
     Constants(String, u32),
+    Shows(gpu::Present),
+    Upscale(String),
+    Between(Vec<String>),
     Cores(sys::cores::Plan),
     Look(draw::LookAt),
     Tasks,
@@ -149,6 +156,16 @@ fn step(line: &str) -> Result<Step, String> {
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, w => return Err(format!("apart all, one, batch or hold, not {w}")) }),
         "marks" => Step::CardMarks(match word(1)? { "card" => true, "thread" => false, w => return Err(format!("marks card or thread, not {w}")) }),
         "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32),
+        "shows" => {
+            Step::Shows(match w[1..] {
+                ["wait"] => gpu::Present::Wait,
+                ["newest"] => gpu::Present::Newest,
+                ["at", "once"] => gpu::Present::Immediate,
+                _ => return Err("shows wait | newest | at once".into()),
+            })
+        }
+        "upscale" => Step::Upscale(word(1)?.into()),
+        "between" => Step::Between(w[1..].iter().map(|x| x.to_string()).collect()),
         "cores" => Step::Cores(cores(word(1)?)?),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
         "records" => Step::Records(match word(1)? { "card" => true, "frames" => false, w => return Err(format!("records card or frames, not {w}")) }),
@@ -334,6 +351,17 @@ fn play(line: &str, s: Step) {
             *display::TELL.lock().unwrap() = Some((name, 0, n));
             while display::TELL.lock().unwrap().is_some() {
                 std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Step::Upscale(name) => {
+            if let Err(e) = crate::upscaler::choose(&name) {
+                say!("upscale: {e}");
+            }
+        }
+        Step::Shows(how) => *crate::window::MODE.lock().unwrap() = how,
+        Step::Between(words) => {
+            if let Err(e) = crate::between::step(&words.iter().map(String::as_str).collect::<Vec<_>>()) {
+                say!("between: {e}");
             }
         }
         Step::Cores(p) => say!("{}", sys::cores::settle(p)),

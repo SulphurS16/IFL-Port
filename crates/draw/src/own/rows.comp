@@ -1,0 +1,30 @@
+// Rows of four (or three) numbers brought to where the card's programs read them, as they are or multiplied by a matrix (a row times a
+// matrix, as the engine's do): what of a frame changes for a picture after it (`again.rs`).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+// Where to (two words), the first of its rows, and in one word how many (bits 0-7), whether they are of three numbers (bit 8) and by which
+// matrix (from bit 9; 0: none, else its number and one).
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Places { uvec4 at[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rows { vec4 row[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Matrices { mat4 of[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer To { float word[]; };
+layout(push_constant) uniform Words { uvec2 places; uvec2 rows; uvec2 matrices; uint count; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    uvec4 p = Places(places).at[i];
+    To to = To(p.xy);
+    uint n = p.w & 255, wide = (p.w >> 8 & 1) != 0 ? 3 : 4, by = p.w >> 9;
+    for (uint r = 0; r < n; r++) {
+        vec4 v = Rows(rows).row[p.z + r];
+        // (The matrix's rows lie one after another, as this language's columns do: so this is the row times it.)
+        if (by != 0) v = Matrices(matrices).of[by - 1] * v;
+        uint o = r * wide;
+        to.word[o] = v.x;
+        to.word[o + 1] = v.y;
+        to.word[o + 2] = v.z;
+        if (wide == 4) to.word[o + 3] = v.w;
+    }
+}

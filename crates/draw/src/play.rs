@@ -6,6 +6,7 @@
 use crate::Card;
 use crate::images::{Held, Target};
 use crate::list::{BufferUse, Corners, Groups, Made, NONE, Run, Set, Stand, Uniform};
+use crate::instead::{Known, What};
 use crate::picture::Picture;
 use crate::programs::Planned;
 use gnm::record::{Op, Place};
@@ -67,6 +68,11 @@ pub struct Counts {
     /// Microseconds the card took for frames, and for how many.
     pub card: u64,
     pub card_frames: u32,
+    /// Microseconds the card took for pictures between frames, and for how many (`again`).
+    pub between: u64,
+    pub pictures: u32,
+    /// Microseconds the card's thread spent on them (waiting for the next frame's camera included).
+    pub following: u64,
     /// Microseconds the card took for the work apart.
     pub card_apart: u64,
     /// Lists apart: microseconds from being handed over until their thread took them, submitted them, the card began and ended
@@ -75,6 +81,14 @@ pub struct Counts {
     pub apart_hopped: u32,
     /// Bytes read across the bus and carried along (`Made::across`).
     pub across: [u64; 5],
+}
+
+impl Counts {
+    /// What was made for one more stretch of a frame.
+    pub fn add(&mut self, o: &Counts) {
+        (self.draws, self.runs, self.passes, self.waits, self.lost) = (self.draws + o.draws, self.runs + o.runs, self.passes + o.passes, self.waits + o.waits, self.lost + o.lost);
+        self.across.iter_mut().zip(o.across).for_each(|(a, b)| *a += b);
+    }
 }
 
 /// A stretch of the card's memory a step touches; two loose ones may overlap (a program's own atomic counting).
@@ -119,6 +133,8 @@ pub struct Player {
     skip: Vec<String>,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
     changed: Vec<&'static Held>,
+    /// It sent something from memory that is given back afterwards: these commands can't be run again.
+    once: bool,
     /// Samples being counted.
     counting: Option<Counting>,
     /// Counts that go into memory as soon as no pass is open: where to, the questions whose answers together are the count.
@@ -135,6 +151,9 @@ pub struct Player {
     ahead: Vec<(u32, u64)>,
     /// Where the card is, while that is wanted: after each step its time, and what the step was.
     pub trail: Vec<(u32, String)>,
+    /// Where a step of the port's own comes in the place of some of the frame's (`instead`), and the recording up to there once it was met.
+    known: Option<std::sync::Arc<Known>>,
+    before: Option<Submission>,
     /// `Card::look` as it was when the lists began, and its pictures.
     look: Option<crate::LookAt>,
     looked: Vec<(Picture, PathBuf, f32, u32)>,
@@ -150,7 +169,11 @@ struct Counting {
 
 /// What became of some lists.
 pub struct Played {
+    /// What comes before a step of the port's own (`instead`), where these lists have its place; `commands` is what comes after it.
+    pub before: Option<Submission>,
     pub commands: Submission,
+    /// It can't be run again.
+    pub once: bool,
     pub now: u32,
     pub marks: Vec<Mark>,
     pub counts: Counts,
@@ -171,7 +194,25 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), known: None, before: None, look: k.look.lock().clone(), looked: Vec::new() })
+    }
+    /// Leaves out the steps a step of the port's own takes the place of, and cuts the recording there (`Played::before`).
+    pub(crate) fn instead(&mut self, known: Option<&std::sync::Arc<Known>>) {
+        self.known = known.cloned();
+    }
+    /// What was recorded so far is one recording, what follows another.
+    fn cut(&mut self) {
+        self.outside();
+        self.c.barriers();
+        match self.k.g.commands_on(self.lane) {
+            Ok(new) => self.before = Some(std::mem::replace(&mut self.c, new).finish()),
+            Err(e) => return gpu::say(2, &e),
+        }
+        // (The new one knows nothing of what was bound.)
+        (self.told, self.colors, self.depth, self.area) = (Told::default(), [None; 8], None, (0, 0, 0));
+        (self.wrote, self.depth_seen_before) = (false, false);
+        self.flushed.clear();
+        self.now += 1;
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -179,6 +220,7 @@ impl Player {
     }
     fn send_changed(&mut self) {
         if !self.changed.is_empty() {
+            self.once = true;
             let changed = std::mem::take(&mut self.changed);
             for x in &changed {
                 self.k.images.renew(x, &self.k.work);
@@ -216,7 +258,7 @@ impl Player {
         self.wait(Access::All, Access::Host);
         self.now += 1;
         self.step_done(|_| "the end".into());
-        Played { now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images), commands: self.c.finish() }
+        Played { before: self.before.take(), once: self.once, now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images), commands: self.c.finish() }
     }
     /// A number the processor waits for, once the card has done all before it. The card writes it itself where it reaches it (the game's
     /// memory it reads where it lies), as the console's card did: the processor sees it as soon as it is so, without a thread of ours
@@ -321,7 +363,12 @@ impl Player {
         for (i, op) in m.ops.iter().enumerate() {
             match *op {
                 Op::Draw { made: NONE } | Op::Run { made: NONE } => self.counts.lost += 1,
-                Op::Draw { made } => self.draw(m, i, made),
+                Op::Draw { made } => match self.known.as_ref().map_or(What::Drawn, |k| k.what(m, m.draws[made as usize].pixel)) {
+                    What::Drawn => self.draw(m, i, made),
+                    What::LeftOut => {}
+                    What::Here if self.before.is_none() => self.cut(),
+                    What::Here => {}
+                },
                 Op::Run { made } => self.run(m, &m.runs[made as usize]),
                 Op::Mark { at, value, bytes } => self.mark(at, value, bytes),
                 Op::Time { at } => self.marks.push(Mark::Time { at }),
@@ -435,7 +482,7 @@ impl Player {
         };
         let n = size as u64 & !3;
         // (Copies and fills are done before what follows them, as the console's are, on either queue.)
-        self.step_as(&[BufferUse { from: a.address + f, to: a.address + f + n, writes: false, loose: false }, BufferUse { from: b.address + at, to: b.address + at + n, writes: true, loose: false }], true);
+        self.step_as(&[BufferUse { from: a.address + f, to: a.address + f + n, writes: false, loose: false, stride: 0 }, BufferUse { from: b.address + at, to: b.address + at + n, writes: true, loose: false, stride: 0 }], true);
         self.c.barriers();
         self.c.copy_buffer(a, f, b, at, n);
         if self.lane == gpu::Lane::Apart {
@@ -448,7 +495,7 @@ impl Player {
             self.counts.lost += 1;
             return;
         };
-        self.step_as(&[BufferUse { from: b.address + at, to: b.address + at + size as u64, writes: true, loose: false }], true);
+        self.step_as(&[BufferUse { from: b.address + at, to: b.address + at + size as u64, writes: true, loose: false, stride: 0 }], true);
         self.c.barriers();
         self.c.fill_buffer(b, at, size as u64, value);
         if self.lane == gpu::Lane::Apart {
@@ -480,7 +527,7 @@ impl Player {
         self.step(&m.buffers[s.buffers.0 as usize..s.buffers.1 as usize]);
         if let Groups::Indirect(p, at) = r.groups {
             let a = p.buffer.address + at;
-            self.step(&[BufferUse { from: a, to: a + 12, writes: false, loose: false }]);
+            self.step(&[BufferUse { from: a, to: a + 12, writes: false, loose: false, stride: 0 }]);
         }
         for i in images {
             (if i.writes { &i.held.written } else { &i.held.read })[self.slot].store(self.now, Relaxed);

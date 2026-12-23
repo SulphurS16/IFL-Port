@@ -3,10 +3,12 @@
 //! The game's threads write lists (`list`): while they ask for a draw, everything it needs is found and noted. A thread of ours makes
 //! commands of the lists in their order (`play`) and hands them to the card; another tells the processor what the card has finished.
 
+pub mod again;
 pub mod ahead;
 pub mod crew;
 pub mod formats;
 pub mod images;
+pub mod instead;
 pub mod list;
 pub mod picture;
 pub mod play;
@@ -29,6 +31,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// How many shapes of four corners without indices a draw can have.
@@ -113,6 +116,8 @@ pub struct Card {
     pub last_draws: std::sync::atomic::AtomicU32,
     frame_done: Condvar,
     pub counts: Mutex<Counts>,
+    /// The card's time so far, in nanoseconds: on frames, on pictures between them; and how many of each there were.
+    pub worked: [AtomicU64; 4],
     time: fn() -> u64,
     /// Programs whose draws and runs are left out, by their names (for development).
     pub skip: Mutex<Vec<String>>,
@@ -134,6 +139,14 @@ pub struct Card {
     apart_trace: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
     /// The window, where there is one.
     pub window: Mutex<Option<Box<dyn Show>>>,
+    /// Pictures between the game's frames: whether frames are made so that they can be run again, who says what changes, what the
+    /// pictures keep.
+    pub between_on: AtomicBool,
+    pub follow: Mutex<Option<Box<dyn again::Follow>>>,
+    histories: Mutex<again::Histories>,
+    /// A step of the port's own in the place of some of the frame's (`instead`).
+    pub instead_on: AtomicBool,
+    instead: Mutex<Option<(instead::Places, Box<dyn instead::Instead>)>>,
     /// Held by the card's thread while it makes commands and hands them over; taken for good when the program ends.
     going: Mutex<()>,
     ending: AtomicBool,
@@ -142,12 +155,13 @@ pub struct Card {
 /// The port's own programs (`src/own`, compiled by tools/own-programs.sh).
 struct Own {
     quads: gpu::Pipeline,
+    rows: gpu::Pipeline,
 }
 impl Own {
     fn new(g: &'static Gpu) -> Result<Own, String> {
         let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
         let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
-        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))? })
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))? })
     }
 }
 
@@ -191,7 +205,10 @@ struct Turns {
 }
 /// Where finished frames are shown: called by the card's thread when all of a frame is handed to the card.
 pub trait Show: Send {
-    fn show(&mut self, k: &'static Card, picture: &'static images::Held);
+    /// `after`: a picture between two frames, to be shown so long after the frame.
+    fn show(&mut self, k: &'static Card, picture: &'static images::Held, after: Option<std::time::Duration>);
+    /// Shown since this was last asked: frames, pictures between them, how many of these late; how uneven the steps were (microseconds).
+    fn shown(&self) -> (u64, u64, u64, u64);
 }
 /// Pictures of what the draws with a program draw to, before and after each; and what some points hold then.
 #[derive(Clone, Default)]
@@ -216,6 +233,8 @@ pub struct Frame {
     pub steps: Option<PathBuf>,
     /// Files for everything its draws and runs were given (`tell.rs`).
     pub tell: Option<PathBuf>,
+    /// What whoever knows the game wants to know of the frame when pictures after it are made (`again::Follow`).
+    pub notes: Vec<u8>,
 }
 struct Watched {
     submission: u64,
@@ -226,6 +245,8 @@ struct Watched {
     handed: std::time::Instant,
     marks: Vec<Mark>,
     frame: Option<u64>,
+    /// A picture between two frames.
+    between: bool,
     pictures: Vec<(Picture, PathBuf, f32, u32)>,
     trail: Vec<(u32, String)>,
     /// Questions to be given back.
@@ -286,17 +307,19 @@ fn makers() -> usize {
     *N.get_or_init(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 4))
 }
 
+/// The slots (`play::SLOTS`) of a frame's stretches made at once.
+const STRETCHES: [usize; 5] = [0, 2, 3, 4, 5];
+
 /// How many threads make lists apart from the frames: the game hands over many at once (the particles', some 27 a frame in the busy
 /// city) and waits for all of them soon after. As many as make a frame, three at most.
 fn apart_makers() -> usize {
     makers().min(3)
 }
-/// How lists apart go to the card: each in a recording and a submission of its own, made by whichever of the threads apart is free
-/// (`apart_makers`; the default); made by the first thread alone; made by whichever is free, recordings ready at once in one submission;
-/// or so, and while the card hasn't done the last submission of ours what is ready waits (for comparing: `apart all|one|batch|hold` in a
-/// list of steps). Several recordings in one submission made the card itself slower where nothing else drew (on 2026-12-22 the frames
-/// 5 ms on the card against 0.9-1.4 ms, a test run), waiting with them made lists later beside a port that drew all the while
-/// (a test run).
+/// How lists apart go to the card: made by whichever of the threads apart is free (`apart_makers`), recordings ready at once in one submission
+/// (the default); each in a submission of its own; made by the first thread alone; or as the default, but while the card hasn't done the
+/// last submission of ours what is ready waits (for comparing: `apart batch|all|one|hold` in a list of steps). On 2026-12-22 several
+/// recordings in one submission seemed to make the card itself slower where nothing else drew (a test run); measured again in turns of
+/// ten seconds on the 23rd (a test run) they didn't, and frames came 0.57 ms sooner (the median of six rounds, quicker in five).
 pub const APART_ALL: u8 = 0;
 pub const APART_ONE: u8 = 1;
 pub const APART_BATCH: u8 = 2;
@@ -373,7 +396,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         apart_watched: Mutex::default(),
         apart_watch: Condvar::new(),
         apart_going: RwLock::default(),
-        apart_mode: std::sync::atomic::AtomicU8::new(match std::env::var("IFL_APART").as_deref() { Ok("one") => APART_ONE, Ok("batch") => APART_BATCH, Ok("hold") => APART_HOLD, _ => APART_ALL }),
+        apart_mode: std::sync::atomic::AtomicU8::new(match std::env::var("IFL_APART").as_deref() { Ok("one") => APART_ONE, Ok("all") => APART_ALL, Ok("hold") => APART_HOLD, _ => APART_BATCH }),
         apart_sent: Mutex::new(0),
         apart_sent_now: Condvar::new(),
         apart_turns: Mutex::new(Turns { next: 1, ready: std::collections::BTreeMap::new(), submitting: false }),
@@ -390,6 +413,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         last_draws: std::sync::atomic::AtomicU32::new(0),
         frame_done: Condvar::new(),
         counts: Mutex::default(),
+        worked: Default::default(),
         time: l.time,
         skip: Mutex::default(),
         bare: std::sync::atomic::AtomicU8::new(0),
@@ -402,6 +426,11 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         tracing: AtomicBool::new(false),
         apart_trace: Mutex::new(None),
         window: Mutex::default(),
+        between_on: AtomicBool::new(false),
+        follow: Mutex::default(),
+        histories: Mutex::default(),
+        instead_on: AtomicBool::new(false),
+        instead: Mutex::default(),
         going: Mutex::default(),
         ending: AtomicBool::new(false),
     }));
@@ -630,8 +659,20 @@ impl Card {
             let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
             let several = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && ops >= BIG && makers() > 1 && !self.one_maker.load(std::sync::atomic::Ordering::Relaxed) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
             let times = j.frame.as_ref().and_then(|_| self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time)));
-            let made = if several { self.make_several(&mut j, &mut nows, times) } else { None };
-            let (commands, marks, counts, trail, pictures, asked) = match made {
+            // (What a step of the port's own finds in the frame, and where it comes.)
+            let found = j.frame.as_ref().and_then(|_| self.instead_in(&j.lists)).map(|(f, k)| (f, Arc::new(k)));
+            let known = found.as_ref().map(|f| &f.1);
+            let whole = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
+            if whole
+                && self.between_on.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(kept) = self.make_kept(&mut j, &mut nows, times, known)
+            {
+                self.counts.lock().making += t.elapsed().as_micros() as u32;
+                self.play_with_pictures(j, kept, times, found.as_ref().map(|f| f.0));
+                continue;
+            }
+            let made = if several { self.make_several(&mut j, &mut nows, times, known) } else { None };
+            let (mut commands, cut, marks, counts, trail, pictures, asked) = match made {
                 Some(m) => m,
                 None => {
                     let mut p = match Player::new(self, nows[0], gpu::Lane::Main, j.id, 0) {
@@ -641,6 +682,7 @@ impl Card {
                             continue;
                         }
                     };
+                    p.instead(known);
                     if let Some((a, _)) = times {
                         p.commands().note_time(a);
                     }
@@ -660,30 +702,24 @@ impl Card {
                             None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
                         }
                     }
-                    let play::Played { commands, now: n, marks, counts, trail, looked, asked, .. } = p.finish();
+                    let play::Played { before, commands, now: n, marks, counts, trail, looked, asked, .. } = p.finish();
                     if !looked.is_empty() {
                         *self.look.lock() = None;
                     }
                     pictures.extend(looked);
                     nows[0] = n;
-                    (vec![commands], marks, counts, trail, pictures, asked)
+                    let cut = before.is_some().then_some(1);
+                    (before.into_iter().chain([commands]).collect(), cut, marks, counts, trail, pictures, asked)
                 }
             };
-            {
-                let mut c = self.counts.lock();
-                c.draws += counts.draws;
-                c.runs += counts.runs;
-                c.passes += counts.passes;
-                c.waits += counts.waits;
-                c.lost += counts.lost;
-                c.across.iter_mut().zip(counts.across).for_each(|(a, b)| *a += b);
-            }
-            {
-                let mut s = self.apart_sent.lock();
-                while *s < j.apart_before && !self.ending() {
-                    self.apart_sent_now.wait_for(&mut s, std::time::Duration::from_millis(100));
+            if let (Some(at), Some((f, _)), Some(frame)) = (cut, &found, &j.frame) {
+                match self.instead_of(f, 0, frame) {
+                    Ok(c) => commands.insert(at, c),
+                    Err(e) => gpu::say(2, &e),
                 }
             }
+            self.count(&counts);
+            self.wait_for_apart(j.apart_before);
             let r = self.g.submit_on(gpu::Lane::Main, commands, &[], None, j.apart_before);
             {
                 let mut c = self.counts.lock();
@@ -697,19 +733,42 @@ impl Card {
                 Ok(submission) => {
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
-                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), submitted: 0 });
+                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), submitted: 0 });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
             }
-            if let Some(at) = j.frame.as_ref().and_then(|f| f.shown) && let Some(w) = &mut *self.window.lock() && let Some(h) = self.images.at(at) {
-                w.show(self, h);
+            if let Some(f) = &j.frame {
+                self.show(f, None);
             }
             if j.frame.is_some() {
                 self.work.next();
                 self.g.collect();
             }
             self.empty.lock().extend(j.lists);
+        }
+    }
+
+    fn count(&self, counts: &Counts) {
+        let mut c = self.counts.lock();
+        c.draws += counts.draws;
+        c.runs += counts.runs;
+        c.passes += counts.passes;
+        c.waits += counts.waits;
+        c.lost += counts.lost;
+        c.across.iter_mut().zip(counts.across).for_each(|(a, b)| *a += b);
+    }
+    /// Waits until the lists apart up to `n` are submitted.
+    fn wait_for_apart(&self, n: u64) {
+        let mut s = self.apart_sent.lock();
+        while *s < n && !self.ending() {
+            self.apart_sent_now.wait_for(&mut s, std::time::Duration::from_millis(100));
+        }
+    }
+    /// The picture as the card's commands so far leave it, brought to the window.
+    fn show(&'static self, f: &Frame, after: Option<std::time::Duration>) {
+        if let Some(at) = f.shown && let Some(w) = &mut *self.window.lock() && let Some(h) = self.images.at(at) {
+            w.show(self, h, after);
         }
     }
 
@@ -903,7 +962,7 @@ impl Card {
                 let trail: Vec<(u32, String)> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.trail)).collect();
                 let parts = run.iter().map(|u| (u.times, u.number, u.list.0, u.list.1)).collect();
                 let steps = (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt")));
-                self.apart_watched.lock().push_back(Watched { submission, times: None, job: 0, handed: run[0].handed, marks, frame: None, pictures: Vec::new(), steps, trail, asked: Vec::new(), parts, submitted });
+                self.apart_watched.lock().push_back(Watched { submission, times: None, job: 0, handed: run[0].handed, marks, frame: None, between: false, pictures: Vec::new(), steps, trail, asked: Vec::new(), parts, submitted });
                 self.apart_watch.notify_one();
             }
             Err(e) => gpu::say(2, &e),
@@ -921,9 +980,89 @@ impl Card {
         self.empty.lock().extend(run.into_iter().flat_map(|u| u.made));
     }
 
+    /// A frame's lists made on several threads, each stretch in a recording that can be submitted again (`again`), what is done once in
+    /// recordings around them. None: it can't be (it is made as others are).
+    fn make_kept(&'static self, j: &mut Job, nows: &mut [u32; play::SLOTS], times: Option<(u32, u32)>, known: Option<&Arc<instead::Known>>) -> Option<again::Kept> {
+        let taken = j.taken.take();
+        let mut head = self.g.commands().ok()?;
+        if let Some((a, _)) = times {
+            head.note_time(a);
+        }
+        if let Some((w, f)) = taken {
+            self.work.record(&mut head, w);
+            j.taken = Some((work::Waiting::default(), f));
+        }
+        let head = head.finish();
+        let Some(made) = self.make_stretches(j, nows, None, known) else {
+            // (What waited to be sent goes all the same.)
+            let _ = self.g.submit(vec![head], &[], None).map_err(|e| gpu::say(2, &e));
+            return None;
+        };
+        let mut p = Player::new(self, nows[0], gpu::Lane::Main, j.id, 0).ok()?;
+        if let Some((_, b)) = times {
+            p.commands().note_time(b);
+        }
+        let mut pictures = Vec::new();
+        for (at, layer, file, bright, shrink) in j.frame.iter().flat_map(|f| &f.pictures) {
+            match self.images.at(*at) {
+                Some(h) => pictures.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright, *shrink))),
+                None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
+            }
+        }
+        let tail = p.finish();
+        nows[0] = tail.now;
+        let mut k = again::Kept { head, parts: Vec::new(), cut: None, again: true, tail: tail.commands, marks: Vec::new(), counts: Counts::default(), asked: Vec::new(), pictures };
+        for (i, m) in made.into_iter().enumerate() {
+            nows[STRETCHES[i]] = nows[STRETCHES[i]].max(m.now);
+            k.again &= !m.once;
+            if let Some(b) = m.before {
+                k.parts.push(b.keep());
+                k.cut = Some(k.parts.len());
+            }
+            k.parts.push(m.commands.keep());
+            k.marks.extend(m.marks);
+            k.asked.extend(m.asked);
+            k.counts.add(&m.counts);
+        }
+        k.again &= k.parts.iter().all(|p| p.again().is_some());
+        Some(k)
+    }
+
     /// A frame's lists made on several threads. None: one of them failed (it is made again on one).
     #[allow(clippy::type_complexity)]
-    fn make_several(&'static self, j: &mut Job, nows: &mut [u32; play::SLOTS], times: Option<(u32, u32)>) -> Option<(Vec<gpu::Submission>, Vec<Mark>, Counts, Vec<(u32, String)>, Vec<(Picture, PathBuf, f32, u32)>, Vec<u32>)> {
+    fn make_several(&'static self, j: &mut Job, nows: &mut [u32; play::SLOTS], times: Option<(u32, u32)>, known: Option<&Arc<instead::Known>>) -> Option<(Vec<gpu::Submission>, Option<usize>, Vec<Mark>, Counts, Vec<(u32, String)>, Vec<(Picture, PathBuf, f32, u32)>, Vec<u32>)> {
+        let made = self.make_stretches(j, nows, times, known)?;
+        let mut out = (Vec::new(), None, Vec::new(), Counts::default(), Vec::new(), Vec::new(), Vec::new());
+        for (i, p) in made.into_iter().enumerate() {
+            nows[STRETCHES[i]] = p.now;
+            if let Some(b) = p.before {
+                out.0.push(b);
+                out.1 = Some(out.0.len());
+            }
+            out.0.push(p.commands);
+            out.2.extend(p.marks);
+            out.3.add(&p.counts);
+            out.6.extend(p.asked);
+        }
+        // Pictures of the frame, in a recording behind.
+        if let Some(f) = j.frame.as_ref().filter(|f| !f.pictures.is_empty()) {
+            let mut p = Player::new(self, nows[0], gpu::Lane::Main, j.id, 0).ok()?;
+            for (at, layer, file, bright, shrink) in &f.pictures {
+                match self.images.at(*at) {
+                    Some(h) => out.5.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright, *shrink))),
+                    None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
+                }
+            }
+            let done = p.finish();
+            nows[0] = done.now;
+            out.0.push(done.commands);
+        }
+        Some(out)
+    }
+
+    /// The stretches of a frame's lists, each made by whichever of the makers is free, in their order. `times`: the card's time at the
+    /// beginning of the first and the end of the last is noted.
+    fn make_stretches(&'static self, j: &mut Job, nows: &[u32; play::SLOTS], times: Option<(u32, u32)>, known: Option<&Arc<instead::Known>>) -> Option<Vec<play::Played>> {
         // Stretches of about the same number of ops, in order.
         let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
         let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
@@ -936,7 +1075,7 @@ impl Card {
             }
         }
         parts.push(from..j.lists.len());
-        let slots = [0, 2, 3, 4, 5];
+        let slots = STRETCHES;
         let taken = Mutex::new(j.taken.take());
         let (lists, id, then) = (&j.lists, j.id, *nows);
         // (On the threads that wait for it, the card's own included: each stretch is taken by whoever is free.)
@@ -944,6 +1083,7 @@ impl Card {
         self.crew.run(parts.len(), &|i| {
             let make = || -> Result<play::Played, String> {
                 let mut p = Player::new(self, then[slots[i]], gpu::Lane::Main, id, slots[i])?;
+                p.instead(known);
                 let c = p.commands();
                 if let Some((a, _)) = times.filter(|_| i == 0) {
                     c.note_time(a);
@@ -964,38 +1104,8 @@ impl Card {
             let m = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("a thread making commands failed".into()));
             *made[i].lock() = Some(m);
         });
-        let made = made.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err("a stretch of a frame wasn't made".into())));
-        let mut out = (Vec::new(), Vec::new(), Counts::default(), Vec::new(), Vec::new(), Vec::new());
-        for (i, m) in made.into_iter().enumerate() {
-            match m {
-                Ok(p) => {
-                    nows[slots[i]] = p.now;
-                    out.0.push(p.commands);
-                    out.1.extend(p.marks);
-                    let c = &mut out.2;
-                    (c.draws, c.runs, c.passes, c.waits, c.lost) = (c.draws + p.counts.draws, c.runs + p.counts.runs, c.passes + p.counts.passes, c.waits + p.counts.waits, c.lost + p.counts.lost);
-                    out.5.extend(p.asked);
-                }
-                Err(e) => {
-                    gpu::say(2, &e);
-                    return None;
-                }
-            }
-        }
-        // Pictures of the frame, in a recording behind.
-        if let Some(f) = j.frame.as_ref().filter(|f| !f.pictures.is_empty()) {
-            let mut p = Player::new(self, nows[0], gpu::Lane::Main, id, 0).ok()?;
-            for (at, layer, file, bright, shrink) in &f.pictures {
-                match self.images.at(*at) {
-                    Some(h) => out.4.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright, *shrink))),
-                    None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
-                }
-            }
-            let done = p.finish();
-            nows[0] = done.now;
-            out.0.push(done.commands);
-        }
-        Some(out)
+        let l: Result<Vec<play::Played>, String> = made.into_iter().map(|m| m.into_inner().unwrap_or_else(|| Err("a stretch of a frame wasn't made".into()))).collect();
+        l.map_err(|e| gpu::say(2, &e)).ok()
     }
 
     /// The submission the main queue's list `job` became, waiting until it is made (lists handed over before don't wait for what
@@ -1075,8 +1185,16 @@ impl Card {
             if let Some((a, b)) = w.times
                 && let (Some(s), Some(e)) = (self.g.answer(gpu::Query::Time, a), self.g.answer(gpu::Query::Time, b))
             {
-                let mut c = self.counts.lock();
                 if lane == gpu::Lane::Main {
+                    let ns = (e.saturating_sub(s) as f64 * self.g.caps.timestamps_ns) as u64;
+                    self.worked[w.between as usize].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                    self.worked[2 + w.between as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let mut c = self.counts.lock();
+                if w.between {
+                    c.between += us_card(s, e);
+                    c.pictures += 1;
+                } else if lane == gpu::Lane::Main {
                     c.card += us_card(s, e);
                     c.card_frames += 1;
                 } else {

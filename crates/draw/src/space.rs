@@ -150,6 +150,12 @@ impl Space {
     fn put(&self, r: &Region, p: &'static Piece) {
         self.pages[r.pages(p.from, p.to)].iter().for_each(|x| x.store(p as *const Piece as *mut Piece, Release));
     }
+    /// The game's address (or the frame's records') the card has at one of its own.
+    pub fn host(&self, card: u64) -> Option<usize> {
+        let l = self.pieces.lock();
+        let p = l.values().find(|p| (p.buffer.address..p.buffer.address + (p.to - p.from) as u64).contains(&card))?;
+        Some(p.from + (card - p.buffer.address) as usize)
+    }
     /// All pieces the card reads where they are.
     pub fn all(&self) -> Vec<&'static Piece> {
         self.pieces.lock().values().copied().chain([self.own.lock().piece]).collect()

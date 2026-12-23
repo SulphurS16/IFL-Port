@@ -1,0 +1,180 @@
+//! NVIDIA's DLSS, AMD's FSR and Intel's XeSS in the place of the game's own anti-aliasing (`draw::instead`, `upscale`).
+//!
+//! The game smooths edges in the finished picture (SMAA, with the frame before; six steps). An upscaler takes the same picture from before
+//! them, with how far each point moved and the scene's depth, which the game has as it needs them: motion in parts of the picture, now
+//! less before, exact for all that stands still and all that moves; depth reversed, with an endless far plane.
+//!
+//! **Where within a point the picture is drawn** changes from frame to frame: the game's own two places a quarter of a point apart become a longer row of
+//! places all over it, set where the game sets its own (0x51c840), so everything the game works out from the camera has it.
+//!
+//! The pictures between the game's frames (`between.rs`) get theirs from instances of their own, each of which sees one picture a frame, as the
+//! game's own does.
+
+use crate::between::{CUT, View};
+use crate::display::SIZES;
+use crate::say;
+use draw::instead::{Found, Instead, Places};
+use draw::{Card, Frame};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::time::Instant;
+use upscale::Method;
+use upscale::step::{Ask, Step};
+
+/// An upscaler is at work: the pictures are shifted for it.
+static ON: AtomicBool = AtomicBool::new(false);
+pub fn on() -> bool {
+    ON.load(Relaxed)
+}
+/// How many places within a point there are before they begin again.
+static PHASES: AtomicU32 = AtomicU32::new(8);
+static FRAME: AtomicU32 = AtomicU32::new(0);
+/// The one chosen last (a slow start of one before mustn't come after it).
+static CHOSEN: Mutex<(u32, Method)> = Mutex::new((0, Method::Off));
+
+/// Where the libraries lie: beside the program, or in development in this folder.
+pub fn folders() -> Vec<std::path::PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("upscalers")));
+    beside.into_iter().chain(["local/upscalers".into()]).filter(|p: &std::path::PathBuf| p.is_dir()).filter_map(|p| p.canonicalize().ok()).map(plain).collect()
+}
+/// (Windows' long form of a path isn't taken by every library.)
+fn plain(p: std::path::PathBuf) -> std::path::PathBuf {
+    p.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(Into::into).unwrap_or(p)
+}
+
+/// Chooses one by its name: `off`, `dlss`, `fsr`, `xess`. It is made on a thread of its own; until then the picture stays the game's.
+pub fn choose(name: &str) -> Result<(), String> {
+    let method = Method::parse(name).ok_or_else(|| format!("{name}? (off, dlss, fsr, xess)"))?;
+    let k = draw::card().ok_or("there is no card")?;
+    let turn = {
+        let mut c = CHOSEN.lock().unwrap();
+        *c = (c.0 + 1, method);
+        c.0
+    };
+    let make = move || {
+        let t = Instant::now();
+        let (out, render) = SIZES();
+        let step = match method {
+            Method::Off => None,
+            m => match Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0) {
+                Ok(s) => Some(s),
+                Err(e) => return say!("{}: {e}", m.vendor_name()),
+            },
+        };
+        let chosen = CHOSEN.lock().unwrap();
+        if chosen.0 != turn {
+            return;
+        }
+        let ratio = out.0 as f32 / render.0.max(1) as f32;
+        PHASES.store((8.0 * ratio * ratio).ceil() as u32, Relaxed);
+        if step.is_some() {
+            say!("{} for pictures of {}x{} from {}x{}, ready after {} ms", method.name_for(render, out), out.0, out.1, render.0, render.1, t.elapsed().as_millis());
+        }
+        ON.store(step.is_some(), Relaxed);
+        let places = Places { out: vec!["3ddf85b3b5b529b7", "e6b8894ecd195846", "0a1257b1a0d96422"], at: "5ec50125440a821e", color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1) };
+        let old = k.put_instead(places, step.map(|step| Box::new(InPlace { step, last: None, dt: 16.7, said: false }) as Box<dyn Instead>));
+        drop(chosen);
+        // (What it was may still be at work on the card.)
+        if old.is_some() {
+            k.g.wait(k.g.next_submission() - 1);
+        }
+    };
+    std::thread::Builder::new().name("upscaler".into()).spawn(make).map(drop).map_err(|e| e.to_string())
+}
+
+host::ours! {
+    shift(also): 0x51c840, fn(usize), shift_;
+}
+host::theirs! {
+    view_part: 0x65c250, fn(usize, *const [f32; 4]);
+}
+host::for_game! {
+    /// Where within a point the frame is drawn: the game's choice, or the upscaler's next place.
+    fn shift_(o: usize) {
+        own::shift()(o);
+        if on() {
+            let (_, render) = SIZES();
+            let (x, y) = place(FRAME.fetch_add(1, Relaxed) % PHASES.load(Relaxed).max(1));
+            let (dx, dy) = (-2.0 * x / render.0 as f32, 2.0 * y / render.1 as f32);
+            // SAFETY: as the game's own function does it: it smooths with the frame before (in some scenes it doesn't: here it always does, for
+            // the motion the upscaler needs), and the part of the picture its view shows.
+            unsafe {
+                *(host::at(0xe9c829) as *mut u8) = 1;
+                *((o + 0x1d4a0) as *mut u32) = 0;
+                let view = *(host::at(0x81a41f8) as *const usize);
+                if view != 0 {
+                    theirs::view_part()(view, &[-1.0 + dx, -1.0 + dy, 1.0 + dx, 1.0 + dy]);
+                }
+            }
+        }
+    }
+}
+/// Place `i` within a point, from its middle, to the right and down: spread evenly however many are used (Halton's row of 2 and 3).
+fn place(i: u32) -> (f32, f32) {
+    let row = |b: u32| {
+        let (mut f, mut r, mut n) = (1.0, 0.0, i + 1);
+        while n > 0 {
+            f /= b as f32;
+            r += f * (n % b) as f32;
+            n /= b;
+        }
+        r - 0.5
+    };
+    (row(2), row(3))
+}
+
+struct InPlace {
+    step: Step,
+    last: Option<Instant>,
+    dt: f32,
+    said: bool,
+}
+impl Instead for InPlace {
+    fn record(&mut self, _k: &'static Card, c: &mut gpu::Commands, s: &Found, place: usize, f: &Frame) -> Result<(), String> {
+        let view = View::read(&f.notes).ok_or("the frame says nothing of its camera")?;
+        let word = |at: usize| f.notes[at..at + 4].try_into().map(f32::from_le_bytes).unwrap();
+        let size = s.color.image.desc;
+        if place == 0 {
+            let now = Instant::now();
+            self.dt = self.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0);
+            self.last = Some(now);
+        }
+        // (The game has centimetres. Its motion is where a point is less where it was, in parts of the picture.)
+        let (x, y) = view.shifted_by();
+        let ask = Ask {
+            color: s.color.image,
+            motion: s.motion.image,
+            mv_scale: (-(size.width as f32), -(size.height as f32)),
+            depth: s.depth.image,
+            to: s.to.image,
+            place,
+            frame: f.number,
+            jitter: ((x * size.width as f64 / 2.0) as f32, (-y * size.height as f64 / 2.0) as f32),
+            cut: i32::from_le_bytes(f.notes[CUT..CUT + 4].try_into().unwrap()) != 0,
+            dt_ms: self.dt,
+            near: word(0x584) / 100.0,
+            far: word(0x588) / 100.0,
+            fov_y: 2.0 * word(0x5a4).atan(),
+        };
+        if !std::mem::replace(&mut self.said, true) {
+            say!("{} makes the picture: near {} m, {:.1} degrees high, drawn {:.3} {:.3} points off", self.step.method.name(), ask.near, ask.fov_y.to_degrees(), ask.jitter.0, ask.jitter.1);
+        }
+        self.step.record(c, &ask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn places_within_a_point_are_spread_and_even() {
+        let l: Vec<_> = (0..8).map(super::place).collect();
+        assert!(l.iter().all(|p| p.0.abs() < 0.5 && p.1.abs() < 0.5));
+        let mean = l.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 / 8.0, a.1 + p.1 / 8.0));
+        assert!(mean.0.abs() < 0.07 && mean.1.abs() < 0.07, "{mean:?}");
+        // (No two in the same eighth from left to right.)
+        let mut e: Vec<i32> = l.iter().map(|p| ((p.0 + 0.5) * 8.0) as i32).collect();
+        e.sort_unstable();
+        e.dedup();
+        assert!(e.len() >= 7, "{e:?}");
+    }
+}

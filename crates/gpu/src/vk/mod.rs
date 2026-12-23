@@ -26,7 +26,7 @@ use ash::{khr, vk};
 use parking_lot::{Condvar, Mutex};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 /// The device. Made once and kept for the program's life, so everything holds a plain reference to it.
 pub struct Gpu {
@@ -42,6 +42,8 @@ pub struct Gpu {
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) debug_dev: Option<ash::ext::debug_utils::Device>,
     queue: Mutex<vk::Queue>,
+    /// A queue of the same family that only hands pictures to the display, where there is one to spare.
+    shows: Option<Mutex<vk::Queue>>,
     pub(crate) family: u32,
     pub caps: Caps,
     pub(crate) memory: memory::Allocator,
@@ -64,6 +66,8 @@ pub struct Gpu {
     pub(crate) waits: Mutex<VecDeque<(Lane, u64, u64, u64)>>,
     /// Recordings begun ahead by the cleaner.
     ready_commands: Mutex<Vec<commands::Recorder>>,
+    /// Recordings of the main queue are begun so that they can be submitted more than once (`Submission::keep`).
+    pub for_more: AtomicBool,
     /// Asks the cleaner to look what the device is done with.
     clean: (Mutex<bool>, Condvar),
     pub(crate) fault: fault::Fault,
@@ -508,12 +512,15 @@ impl Gpu {
             let two = apart_family == Some(family);
             // (The game waits for the work apart within its frame, as soon as the next frame begins: that queue comes first.)
             let main_prio = if apart_family.is_some() && !without("priority") { 0.5f32 } else { 1.0 };
-            let prio = [main_prio, 1.0f32];
-            let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..if two { 2 } else { 1 }])];
+            let prio = [main_prio, 1.0f32, 1.0];
+            // (One more only to hand pictures to the display, where the family has one to spare: that may wait for the display.)
+            let shows = 1 + two as u32;
+            let shows = (families[family as usize].queue_count > shows && !without("show_queue")).then_some(shows);
+            let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..1 + two as usize + shows.is_some() as usize])];
             // (A global priority above other programs' was tried, VK_KHR_global_priority: with RivaTuner's layer, which many players
             // have, the loader then fails while the device is made. The priority among this device's queues is enough.)
             if let Some(f) = apart_family.filter(|f| *f != family) {
-                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[1..]));
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[1..2]));
             }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
@@ -605,6 +612,7 @@ impl Gpu {
             let info = info.enabled_extension_names(&names);
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
             let queue = dev.get_device_queue(family, 0);
+            let shows = shows.map(|i| Mutex::new(dev.get_device_queue(family, i)));
             let apart = match apart_family {
                 Some(f) => {
                     let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -653,6 +661,7 @@ impl Gpu {
                 pdev,
                 dev,
                 queue: Mutex::new(queue),
+                shows,
                 family,
                 caps,
                 table,
@@ -669,6 +678,7 @@ impl Gpu {
                 free_commands: Mutex::new(Vec::new()),
                 waits: Mutex::new(VecDeque::new()),
                 ready_commands: Mutex::new(Vec::new()),
+                for_more: AtomicBool::new(false),
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
                 binds: behind,
@@ -734,6 +744,7 @@ impl Gpu {
     pub fn idle(&self) {
         // SAFETY: all queues are held.
         let _apart = self.apart.as_ref().map(|a| a.queue.lock());
+        let _shows = self.shows.as_ref().map(|q| q.lock());
         let _ = self.with_queue(|_| unsafe { self.dev.device_wait_idle() });
     }
 

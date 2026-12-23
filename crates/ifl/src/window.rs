@@ -6,7 +6,7 @@ use draw::{Card, Show};
 use gpu::{IDENTITY, Present, Slots, View, ViewDesc, ViewKind, usage};
 use screen::window::Shown;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// For tests: behind all other windows, without a sound, and no device of the player's is looked at.
@@ -16,6 +16,14 @@ pub static NONE: AtomicBool = AtomicBool::new(false);
 /// The window has the keyboard.
 pub static IN_FRONT: AtomicBool = AtomicBool::new(false);
 static WINDOW: OnceLock<sdl::Window> = OnceLock::new();
+
+/// Pictures a second of the display the window is on, in thousandths (0: not known).
+static RATE: AtomicU32 = AtomicU32::new(0);
+/// The most pictures a second the window can show, where frames wait for the display.
+pub fn rate() -> Option<f64> {
+    WINDOW.get().filter(|_| *MODE.lock().unwrap() == Present::Wait)?;
+    Some(RATE.load(Relaxed)).filter(|r| *r > 0).map(|r| r as f64 / 1e3)
+}
 
 fn size() -> (u32, u32) {
     WINDOW.get().map_or((0, 0), |w| w.size())
@@ -45,7 +53,7 @@ pub fn open() -> Result<(), String> {
     let Some(k) = draw::card() else { return Ok(()) };
     let surface = k.g.surface(w.surface(k.g.instance())?)?;
     let window = screen::Window::new(k.g, surface, size, Present::Wait, false)?;
-    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false }));
+    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now() }));
     if test {
         sys::window_behind(w.handle());
     }
@@ -62,7 +70,11 @@ struct Frames {
     /// The game's pictures that are shown, each as the window's program reads it.
     seen: Vec<(u32, Slots, View)>,
     told: bool,
+    /// When the last frame was drawn.
+    last: Instant,
 }
+/// How frames wait for the display (`shows` in a list of steps, to compare).
+pub static MODE: std::sync::Mutex<Present> = std::sync::Mutex::new(Present::Wait);
 impl Frames {
     fn number(&mut self, k: &'static Card, h: &'static Held) -> Result<u32, String> {
         if let Some(s) = self.seen.iter().find(|s| s.0 == h.number) {
@@ -81,12 +93,24 @@ impl Frames {
     }
 }
 impl Show for Frames {
-    fn show(&mut self, k: &'static Card, h: &'static Held) {
+    fn show(&mut self, k: &'static Card, h: &'static Held, after: Option<Duration>) {
         let d = h.image.desc;
-        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &screen::Look::default()));
+        self.window.set(*MODE.lock().unwrap(), false, if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 });
+        // (A picture between two frames has its moment after the frame's.)
+        let when = match after {
+            None => {
+                self.last = Instant::now();
+                self.last
+            }
+            Some(d) => self.last + d,
+        };
+        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &screen::Look::default(), when, after.is_some()));
         if let Err(e) = r && !std::mem::replace(&mut self.told, true) {
             say!("the window: {e}");
         }
+    }
+    fn shown(&self) -> (u64, u64, u64, u64) {
+        self.window.shown()
     }
 }
 
@@ -106,8 +130,17 @@ pub fn run(until: impl Fn() -> bool) {
     let test = TEST.load(Relaxed);
     let mut full = false;
     let (mut moved, mut shows) = (Instant::now(), true);
+    let mut asked: Option<Instant> = None;
     while !until() {
         let e = sdl::next(50);
+        // (The window may go to another display, and that to another rate.)
+        if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+            asked = Some(Instant::now());
+            let now = (w.rate() * 1e3) as u32;
+            if RATE.swap(now, Relaxed) != now {
+                say!("the display shows {:.2} pictures a second", now as f64 / 1e3);
+            }
+        }
         match e {
             Some(sdl::Event::Quit) => {
                 say!("the window is closed");
