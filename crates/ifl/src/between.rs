@@ -219,6 +219,8 @@ enum How {
     Directions(usize),
     /// Four rows, something fixed times the way to the picture.
     To,
+    /// The same, of the shape by which the card counts how much of a lamp is seen: it goes along with its lamp (`Lamp`).
+    Lamp,
 }
 /// By program (none: every one), slot and size: from which byte, how.
 struct Rule {
@@ -253,8 +255,8 @@ const RULES: &[Rule] = &[
     of("0f91cbadbd07d886", 0, 5584, 0, How::Ahead),
     of("0f91cbadbd07d886", 0, 5584, 32, How::Back),
     of("0f91cbadbd07d886", 0, 5584, 304, How::Directions(330)),
-    // Glows and stars.
-    of("8b673dd9373b4d62", 12, 64, 0, How::To),
+    // Lamps, for how much of them is seen (0x233df0).
+    of("8b673dd9373b4d62", 12, 64, 0, How::Lamp),
     // The fog against its last picture, the motion of all that stands still.
     of("da16a211298f5122", 12, 96, 0, How::Before { shifted: true }),
     of("23f973f6b4ea90b1", 12, 112, 0, How::Before { shifted: false }),
@@ -337,6 +339,64 @@ struct Bones {
     to: Vec<(u64, bool)>,
 }
 
+/// A lamp with a glare. The card counts how much is seen of a small shape in its place, and by that the glare is as bright (0x1c2370): so the shape has to
+/// go along with what the lamp hangs on. Left where the frame had it, it was inside the front of a car that came nearer, and the glare went out in every
+/// picture between.
+struct Lamp {
+    /// Where the card reads its shape's way to the picture.
+    to: u64,
+    /// The shape in the world (its axes as long as it is large; a mirror's upside down), its place last.
+    shape: M4,
+    /// Where it is on the picture, as the glare's record says it (from 0 to 1, down).
+    at: [f64; 2],
+    way: Way,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way {
+    /// It stands (or nothing is known of it).
+    Stands,
+    /// It hangs on the thing with this number (`Between::moving`); the mirrored one of such a lamp.
+    With(u32, bool),
+    /// It went so far in the frame's step.
+    Step(V3),
+}
+/// The glares of a pass over the picture (`6deab5003f63df59`): for each a place on the picture, its size and colour, 24 bytes.
+struct Glare {
+    at: usize,
+    to: u64,
+    count: usize,
+}
+const GLARES: &str = "6deab5003f63df59";
+/// Where a point of the scene is on the picture, from 0 to 1, down. None: behind the camera.
+fn on_picture(p: &V3, way: &M4) -> Option<[f64; 2]> {
+    let c: [f64; 4] = std::array::from_fn(|c| (0..3).map(|k| p[k] * way[k][c]).sum::<f64>() + way[3][c]);
+    (c[3] > 1e-3).then(|| [0.5 + 0.5 * c[0] / c[3], 0.5 - 0.5 * c[1] / c[3]])
+}
+fn apart(a: &V3, b: &V3) -> f64 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt()
+}
+fn changed(p: &V3, by: &M4) -> V3 {
+    std::array::from_fn(|c| (0..3).map(|k| p[k] * by[k][c]).sum::<f64>() + by[3][c])
+}
+/// How a lamp at `p` got there: `before` are the places of the frame before's lamps.
+fn way_of(p: &V3, before: &[V3], moving: &[Moving]) -> Way {
+    let near = |q: &V3| before.iter().map(|b| apart(b, q)).fold(f64::MAX, f64::min);
+    if near(p) < 0.3 {
+        return Way::Stands;
+    }
+    // (What hangs on a thing was where that thing's step came from.)
+    let with = moving.iter().enumerate().filter(|(_, m)| apart(&[m.now[3][0], m.now[3][1], m.now[3][2]], p) < 600.0);
+    let with = with.map(|(n, m)| (n, near(&changed(p, &m.on(true, -1.0))))).filter(|x| x.1 < 3.0).min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((n, _)) = with {
+        return Way::With(n as u32, false);
+    }
+    // (A torch in somebody's hand: a person isn't one thing.)
+    match before.iter().min_by(|a, b| apart(a, p).total_cmp(&apart(b, p))) {
+        Some(b) if apart(b, p) < 60.0 => Way::Step(std::array::from_fn(|i| p[i] - b[i])),
+        _ => Way::Stands,
+    }
+}
+
 /// The way of a thing into a map of shadows (four rows): where the game has it, where the card reads it. Whose map, and what thing, is
 /// found by the lights' matrices.
 struct Cast {
@@ -357,6 +417,8 @@ struct Part {
     /// Two lots of bones one draw reads (from where in the game's memory, how many bytes); one that a draw reads alone.
     pairs: Vec<(usize, usize, usize)>,
     singles: Vec<usize>,
+    lamps: Vec<Lamp>,
+    glares: Vec<Glare>,
     seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<draw::quick::Quick>>,
     /// Bytes carried along: from where in the game's memory, by where they went.
     from: QuickMap<usize, usize>,
@@ -369,6 +431,8 @@ impl Part {
         self.maps.clear();
         self.pairs.clear();
         self.singles.clear();
+        self.lamps.clear();
+        self.glares.clear();
     }
 }
 
@@ -771,6 +835,11 @@ struct Between {
     moving: Vec<Moving>,
     /// Things that move, in the maps they cast their shadows into: the thing's number, the light's matrix and the way back from it.
     casting: Vec<(u32, M4, M4)>,
+    /// Lamps with glares, and the glares' records: of each the words as the frame has them and which lamp's it is.
+    lamps: Vec<Lamp>,
+    glares: Vec<(u64, Vec<([f32; 6], Option<u32>)>)>,
+    /// Where the lamps were in a frame, in the world.
+    lamps_were: (u64, Vec<V3>),
     bones: Vec<Bones>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
     room: Room,
@@ -808,6 +877,15 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
                 }
             }
             for r in mine {
+                if r.how == How::Lamp {
+                    let way = m4(words);
+                    let shape = mul(&way, &scene.back);
+                    if affine(&shape) && way[3][3] > 1e-3 {
+                        let at = [0.5 + 0.5 * way[3][0] / way[3][3], 0.5 - 0.5 * way[3][1] / way[3][3]];
+                        p.lamps.push(Lamp { to: card, shape, at, way: Way::Stands });
+                    }
+                    continue;
+                }
                 if r.how == How::Thing {
                     let w = &words[44..60];
                     if let Some(place) = placed(w, &scene.back) {
@@ -834,6 +912,12 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
         }
         instances(k, m, s, scene, p);
         bones(k, m, s, p);
+        if program.name == GLARES {
+            for b in m.buffers[s.buffers.0 as usize..s.buffers.1 as usize].iter().filter(|b| b.stride == 24 && !b.writes) {
+                let Some(to) = k.space.host(b.from) else { continue };
+                p.glares.push(Glare { at: p.from.get(&to).copied().unwrap_or(to), to: b.from, count: (b.to - b.from) as usize / 24 });
+            }
+        }
     }
 }
 
@@ -979,6 +1063,62 @@ impl Between {
         drop(tried);
         self.follow_things(rows);
         self.follow_bones(k, lists);
+        self.follow_lamps(view);
+    }
+
+    /// The lamps with glares: how each goes on, and which record is whose.
+    fn follow_lamps(&mut self, view: &View) {
+        let (mut lamps, mut glares): (Vec<Lamp>, Vec<Glare>) = Default::default();
+        for p in &self.parts {
+            let mut p = p.lock().unwrap();
+            lamps.append(&mut p.lamps);
+            glares.append(&mut p.glares);
+        }
+        // (From the frame's origin, as everything here.)
+        let (of, were) = std::mem::take(&mut self.lamps_were);
+        let before: Vec<V3> = if of + 1 == self.frame { were.iter().map(|p| std::array::from_fn(|i| p[i] - view.origin[i])).collect() } else { Vec::new() };
+        let place = |l: &Lamp| -> V3 { [l.shape[3][0], l.shape[3][1], l.shape[3][2]] };
+        // (A mirror's has the third axis the other way round, and stands as far below what mirrors it as the lamp above.)
+        let mirrored = |l: &Lamp| l.shape[2][2] < 0.0;
+        for l in lamps.iter_mut().filter(|l| !mirrored(l)) {
+            l.way = way_of(&place(l), &before, &self.moving);
+        }
+        for i in (0..lamps.len()).filter(|&i| mirrored(&lamps[i])).collect::<Vec<_>>() {
+            let p = place(&lamps[i]);
+            let whose = lamps.iter().find(|l| !mirrored(l) && (place(l)[0] - p[0]).hypot(place(l)[1] - p[1]) < 0.5).map(|l| (l.way, place(l)));
+            lamps[i].way = match whose {
+                Some((Way::With(n, _), _)) => Way::With(n, true),
+                Some((Way::Step(s), _)) => Way::Step([s[0], s[1], -s[2]]),
+                _ => Way::Stands,
+            };
+        }
+        self.lamps_were = (self.frame, lamps.iter().filter(|l| !mirrored(l)).map(|l| std::array::from_fn(|i| l.shape[3][i] + view.origin[i])).collect());
+        self.glares.clear();
+        for g in &glares {
+            // SAFETY: the game's records, which stay as they are until the frame's last picture is done.
+            let records = unsafe { std::slice::from_raw_parts(g.at as *const [f32; 6], g.count) };
+            let whose = |r: &[f32; 6]| {
+                let off = |l: &Lamp| (l.at[0] - r[0] as f64).hypot(l.at[1] - r[1] as f64);
+                lamps.iter().enumerate().map(|(n, l)| (n as u32, off(l))).filter(|x| x.1 < 1e-3).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0)
+            };
+            self.glares.push((g.to, records.iter().map(|r| (*r, whose(r))).collect()));
+        }
+        self.lamps = lamps;
+    }
+    /// Where a lamp is, a part `on` of its step further.
+    fn lamp_at(&self, l: &Lamp, on: f64) -> V3 {
+        let p: V3 = [l.shape[3][0], l.shape[3][1], l.shape[3][2]];
+        match l.way {
+            Way::Stands => p,
+            Way::Step(s) => std::array::from_fn(|i| p[i] + on * s[i]),
+            Way::With(n, false) => changed(&p, &self.moving[n as usize].on(true, on)),
+            // (Its own lamp's way, up and down the other way round: from what the thing's own place does, a turn aside.)
+            Way::With(n, true) => {
+                let m = &self.moving[n as usize];
+                let s: V3 = std::array::from_fn(|i| m.now[3][i] - m.before[3][i]);
+                [p[0] + on * s[0], p[1] + on * s[1], p[2] - on * s[2]]
+            }
+        }
     }
 
     fn follow_things(&mut self, rows: &mut Rows) {
@@ -1287,8 +1427,8 @@ impl Follow for Between {
                         (0..3).for_each(|c| w[4 * r + c] = (new[c] * by) as f32);
                     }
                 }
-                // (Gathered: `Thing`.)
-                How::Thing => continue,
+                // (Gathered: `Thing`, `Lamp`.)
+                How::Thing | How::Lamp => continue,
             }
             if w.iter().any(|x| !x.is_finite()) {
                 // (Never into the card's programs: the frame's own is nearer the truth.)
@@ -1299,6 +1439,31 @@ impl Follow for Between {
             if w != b.was || i > 0 {
                 out.rows.add(b.to, w.as_chunks::<4>().0, None, false);
             }
+        }
+        // Lamps and their glares.
+        let places: Vec<V3> = self.lamps.iter().map(|l| self.lamp_at(l, on)).collect();
+        for (l, p) in self.lamps.iter().zip(&places) {
+            let mut m = l.shape;
+            m[3][..3].copy_from_slice(p);
+            out.rows.add(l.to, &small(&mul(&m, &new)), None, false);
+        }
+        for (at, records) in &self.glares {
+            let rows: Vec<[f32; 4]> = records
+                .iter()
+                .flat_map(|(r, whose)| {
+                    let mut r = *r;
+                    if let Some(n) = *whose
+                        && let Some([x, y]) = on_picture(&places[n as usize], &new)
+                    {
+                        // (As large as it is near.)
+                        let (l, eye) = (&self.lamps[n as usize].shape[3], |v: &View| -> V3 { std::array::from_fn(|i| v.eye[i] - v.origin[i]) });
+                        let nearer = apart(&[l[0], l[1], l[2]], &eye(&view)) / apart(&places[n as usize], &eye(&to)).max(1.0);
+                        (r[0], r[1], r[2]) = (x as f32, y as f32, r[2] * nearer as f32);
+                    }
+                    [[r[0], r[1], r[2], 0.0], [r[3], r[4], r[5], 0.0]]
+                })
+                .collect();
+            out.rows.add(*at, &rows, None, true);
         }
         if f != 0.0 {
             let mut l: Vec<[f32; 4]> = Vec::new();
@@ -1342,6 +1507,29 @@ impl Follow for Between {
 mod tests {
     use super::*;
     const ONE3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    #[test]
+    fn a_lamp_goes_with_its_car() {
+        // A car that turns a little on its way, its two lamps, and a street lamp beside it.
+        let car = |a: f64, at: V3| -> M4 { [[a.cos(), a.sin(), 0.0, 0.0], [-a.sin(), a.cos(), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [at[0], at[1], at[2], 1.0]] };
+        let (was, now, next) = (car(0.10, [0.0, 0.0, 30.0]), car(0.12, [40.0, 5.0, 30.0]), car(0.14, [80.0, 10.0, 30.0]));
+        let lamps: [V3; 2] = [[200.0, 70.0, 40.0], [200.0, -70.0, 40.0]];
+        let moving = [Moving::new(now, was).unwrap()];
+        let street = [300.0, 90.0, 400.0];
+        let before: Vec<V3> = lamps.iter().map(|l| changed(l, &was)).chain([street]).collect();
+        assert_eq!(way_of(&street, &before, &moving), Way::Stands);
+        for l in &lamps {
+            assert_eq!(way_of(&changed(l, &now), &before, &moving), Way::With(0, false));
+            let there = changed(&changed(l, &now), &moving[0].on(true, 1.0));
+            assert!(apart(&there, &changed(l, &next)) < 0.2, "{there:?}");
+        }
+        // One nobody knows of stands; one in a hand goes on as it went.
+        assert_eq!(way_of(&[900.0, 0.0, 0.0], &before, &moving), Way::Stands);
+        assert_eq!(way_of(&[1000.0, 3.0, 0.0], &[[1000.0, 0.0, 0.0]], &[]), Way::Step([0.0, 3.0, 0.0]));
+        // On the picture: the middle, and right above it.
+        let way = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0; 4]];
+        assert_eq!((on_picture(&[0.0, 0.0, 5.0], &way), on_picture(&[1.0, 2.5, 5.0], &way), on_picture(&[0.0, 0.0, -5.0], &way)), (Some([0.5, 0.5]), Some([0.6, 0.25]), None));
+    }
 
     #[test]
     fn things_go_on_as_long_as_the_next_step() {

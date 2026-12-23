@@ -242,6 +242,7 @@ impl Card {
         // (Descriptions of all there is, which some programs are given, say nothing of what they touch.)
         const WHOLE: u64 = 64 << 20;
         let mut written: Vec<(u64, u64)> = Vec::new();
+        let (tell, mut told) = (self.trail.load(std::sync::atomic::Ordering::Relaxed), Vec::new());
         let meets = |a: (u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
         for m in lists {
             for (i, op) in m.ops.iter().enumerate() {
@@ -253,12 +254,18 @@ impl Card {
                 let l = || m.buffers[s.buffers.0 as usize..s.buffers.1 as usize].iter().filter(|b| b.to - b.from < WHOLE);
                 let in_place = l().filter(|w| w.writes).any(|w| l().any(|r| !r.writes && meets((r.from, r.to), (w.from, w.to))) && !written.iter().any(|x| meets(*x, (w.from, w.to))));
                 if in_place {
+                    if tell {
+                        told.push(format!("{} on {}", s.program.map_or("?", |p| p.name.as_str()), l().filter(|b| b.writes).map(|b| format!("{:#x}+{:#x}", b.from, b.to - b.from)).collect::<Vec<_>>().join(" ")));
+                    }
                     // (What it leaves there isn't new for the next one that works on the same bytes in place: that is kept back too.)
                     once.insert((m as *const Made as usize, i));
                 } else {
                     written.extend(l().filter(|w| w.writes).map(|w| (w.from, w.to)));
                 }
             }
+        }
+        if tell {
+            gpu::say(0, &format!("left out of the pictures between: {}", if told.is_empty() { "nothing".into() } else { told.join("; ") }));
         }
         once
     }
