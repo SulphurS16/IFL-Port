@@ -1,11 +1,14 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
 //!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window]
+//!       [--size <width>x<height>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
 //!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies] [--helpers <n>] [--programs <folder>]
 //!
+//! `--size`: of the picture, 1920x1080 as on the PS4 if not given; `--between`: pictures between the game's frames, as many as there is room for, or so many; `--upscale`: in the place of the game's
+//! anti-aliasing (its library lies in the folder `upscalers` beside the program). Both until there are pages for them in the game's menus.
 //! `--test`: the window stays behind all others, nothing is heard, and no device of the player's is looked at.
-//! The second line is for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
+//! The lines from the third on are for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
 //! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`);
 //! programs on the card left out; what the engine draws and leaves out in pictured frames; movies that end at once; how many threads make programs ahead; where those made are kept.
 //!
@@ -71,9 +74,11 @@ struct Wishes {
     skip: Vec<String>,
     helpers: Option<usize>,
     programs: Option<PathBuf>,
+    between: Option<String>,
+    upscale: Option<String>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -85,6 +90,14 @@ fn wishes() -> Result<Wishes, String> {
             "--test" => window::TEST.store(true, std::sync::atomic::Ordering::Relaxed),
             "--no-window" => window::NONE.store(true, std::sync::atomic::Ordering::Relaxed),
             "--limit" => display::LIMIT.store((value()?.parse::<f64>().map_err(|_| "--limit needs a number")? * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed),
+            "--size" => {
+                let v = value()?;
+                let size = v.split_once('x').and_then(|(a, b)| Some([a.parse().ok()?, b.parse().ok()?])).filter(|s: &[u32; 2]| s.iter().all(|n| (320..=16384).contains(n) && n % 2 == 0));
+                let size = size.ok_or("--size needs a width and a height, as 2560x1440")?;
+                *display::WISHED.lock().unwrap() = (size, size);
+            }
+            "--between" => w.between = Some(value()?),
+            "--upscale" => w.upscale = Some(value()?),
             "--no-card" => w.no_card = true,
             "--check-card" => w.check_card = true,
             "--trail" => w.trail = true,
@@ -150,6 +163,12 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
     k.work.check.on.store(w.check_memory, std::sync::atomic::Ordering::Relaxed);
+    if let Some(n) = &w.between {
+        between::step(&[n])?;
+    }
+    if let Some(m) = &w.upscale {
+        upscaler::choose(m)?;
+    }
     Ok(())
 }
 

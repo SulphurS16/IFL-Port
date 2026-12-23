@@ -144,6 +144,8 @@ pub struct Card {
     pub between_on: AtomicBool,
     pub follow: Mutex<Option<Box<dyn again::Follow>>>,
     histories: Mutex<again::Histories>,
+    /// Pictures on their way into files.
+    written: picture::Writer,
     /// A step of the port's own in the place of some of the frame's (`instead`).
     pub instead_on: AtomicBool,
     instead: Mutex<Option<(instead::Places, Box<dyn instead::Instead>)>>,
@@ -429,6 +431,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         between_on: AtomicBool::new(false),
         follow: Mutex::default(),
         histories: Mutex::default(),
+        written: picture::Writer::default(),
         instead_on: AtomicBool::new(false),
         instead: Mutex::default(),
         going: Mutex::default(),
@@ -622,6 +625,7 @@ impl Card {
         let most = std::time::Duration::from_secs(3);
         self.ending.store(true, std::sync::atomic::Ordering::Relaxed);
         let quiet = self.programs.stop(most);
+        self.written.done(std::time::Duration::from_secs(10));
         match self.going.try_lock_for(most).zip(self.apart_going.try_write_for(most)) {
             Some(g) => {
                 std::mem::forget(g);
@@ -1216,9 +1220,7 @@ impl Card {
                 for (x, y) in points.iter().filter(|_| file.to_string_lossy().contains("-step-")) {
                     gpu::say(0, &format!("{} at {x} {y}: {:?}", file.file_name().unwrap_or_default().display(), p.at(*x, *y)));
                 }
-                if let Err(e) = p.write(&file, bright, shrink) {
-                    gpu::say(1, &format!("{}: {e}", file.display()));
-                }
+                self.written.write(p, file, bright, shrink);
             }
         }
     }

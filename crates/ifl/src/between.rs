@@ -419,12 +419,11 @@ struct Next {
     handed: u64,
     of: u64,
     view: Vec<u8>,
-    came: Option<Instant>,
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), came: None });
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new() });
 static CAME: Condvar = Condvar::new();
-/// This long after a frame its pictures are given up when the next frame's camera hasn't come.
-const PATIENCE: Duration = Duration::from_millis(50);
+/// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
+const PATIENCE: Duration = Duration::from_millis(200);
 
 host::ours! {
     cameras(also): 0x649df0, fn(usize), cameras_;
@@ -436,10 +435,41 @@ host::for_game! {
         if on() {
             let view = scene_view();
             let mut n = NEXT.lock().unwrap();
-            (n.of, n.view, n.came) = (n.handed + 1, view, Some(Instant::now()));
+            *WIDER.lock().unwrap() = if share() > 1 { wider(&n.view, &view) } else { [0.0; 2] };
+            (n.of, n.view) = (n.handed + 1, view);
             drop(n);
             CAME.notify_all();
         }
+    }
+}
+/// How much further to each side the engine looks for what a frame shows (parts of half the picture), so that nothing is missing along the
+/// edge that the pictures after it turn to: the next camera isn't known yet, so it is taken to go on as it went, somewhat faster.
+static WIDER: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+fn wider(last: &[u8], now: &[u8]) -> [f32; 2] {
+    let (Some(l), Some(n)) = (View::read(last), View::read(now)) else { return [0.0; 2] };
+    if !n.follows(&l) {
+        return [0.0; 2];
+    }
+    let far = (0..3).map(|i| (n.eye[i] - l.eye[i]).powi(2)).sum::<f64>().sqrt();
+    let cos = ((0..3).map(|i| (0..3).map(|k| n.axes[i][k] * l.axes[i][k]).sum::<f64>()).sum::<f64>() - 1.0) / 2.0;
+    // (Something two metres away goes by at the side as fast as the way says.)
+    let more = 0.3f64.to_radians() + 1.25 * cos.clamp(-1.0, 1.0).acos() + (far / 200.0).atan();
+    [0x5a0, 0x5a4].map(|at| {
+        let half = f32::from_le_bytes(now[at..at + 4].try_into().unwrap()) as f64;
+        (((half.atan() + more).min(1.45).tan() / half.max(1e-3)) - 1.0).clamp(0.0, 1.0) as f32
+    })
+}
+/// Lets the engine make the planes it looks for things by (from the part of the picture at +0x5bc of the view, all of it as a rule) that much
+/// further out.
+pub fn looking_wider(view: usize, planes: impl FnOnce()) {
+    let by = *WIDER.lock().unwrap();
+    // SAFETY: the engine's view, on the main thread, which made it and uses it next.
+    unsafe {
+        let part = (view + 0x5bc) as *mut [f32; 4];
+        let was = part.read_unaligned();
+        part.write_unaligned([was[0] - by[0], was[1] - by[1], was[2] + by[0], was[3] + by[1]]);
+        planes();
+        part.write_unaligned(was);
     }
 }
 fn scene_view() -> Vec<u8> {

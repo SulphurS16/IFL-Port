@@ -52,6 +52,8 @@ mod at {
     pub const LARGEST: usize = 0xdf0f7c;
 }
 const OTHERS: usize = 0xfe;
+/// The sizes to begin with: of what is shown, and of the picture the scene is drawn as. (All else the engine works out from these two.)
+pub static WISHED: Mutex<([u32; 2], [u32; 2])> = Mutex::new(([1920, 1080], [1920, 1080]));
 /// The size of what is shown, and of the picture the scene is drawn as.
 pub const SIZES: fn() -> ((u32, u32), (u32, u32)) = || {
     let d = host::at(0x11362d0);
@@ -201,7 +203,7 @@ fn gamma(d: usize) {
 for_game! {
     /// The sizes everything else goes by.
     fn open(d: usize) {
-        let (out, render) = ([1920u32, 1080], [1920u32, 1080]);
+        let (out, render) = *WISHED.lock().unwrap();
         put(d + at::OUT, out);
         put(d + at::RENDER, render);
         put(d + at::LARGER, 0u8);

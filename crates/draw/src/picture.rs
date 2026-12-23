@@ -2,6 +2,7 @@
 
 use crate::images::Held;
 use gpu::{Access, Buffer, Commands, Gpu, Region};
+use parking_lot::{Condvar, Mutex};
 use std::path::Path;
 
 /// An image on its way back to the processor.
@@ -150,4 +151,66 @@ pub fn png(to: &Path, width: u32, height: u32, rgb: &[u8]) -> std::io::Result<()
     part(b"IDAT", &z);
     part(b"IEND", &[]);
     std::fs::write(to, out)
+}
+
+/// Pictures are put into files by threads of their own, so that what is filmed runs as it would without (`PEOPLE` at a time; those that wait
+/// are bytes in memory: with too many of them the caller waits too).
+#[derive(Default)]
+pub struct Writer {
+    waiting: std::sync::Arc<(Mutex<Waiting>, Condvar)>,
+}
+#[derive(Default)]
+struct Waiting {
+    pictures: std::collections::VecDeque<(Picture, std::path::PathBuf, f32, u32)>,
+    threads: usize,
+    at_work: usize,
+}
+const PEOPLE: usize = 4;
+const MOST: usize = 96;
+impl Writer {
+    pub fn write(&self, p: Picture, file: std::path::PathBuf, bright: f32, shrink: u32) {
+        let mut w = self.waiting.0.lock();
+        while w.pictures.len() >= MOST {
+            self.waiting.1.wait(&mut w);
+        }
+        w.pictures.push_back((p, file, bright, shrink));
+        if w.threads < PEOPLE {
+            w.threads += 1;
+            let l = self.waiting.clone();
+            let _ = std::thread::Builder::new().name("pictures".into()).spawn(move || {
+                sys::cores::mine(sys::cores::Side::Away);
+                loop {
+                    let (p, file, bright, shrink) = {
+                        let mut w = l.0.lock();
+                        loop {
+                            match w.pictures.pop_front() {
+                                Some(x) => {
+                                    w.at_work += 1;
+                                    break x;
+                                }
+                                None => l.1.wait(&mut w),
+                            }
+                        }
+                    };
+                    if let Err(e) = p.write(&file, bright, shrink) {
+                        gpu::say(1, &format!("{}: {e}", file.display()));
+                    }
+                    l.0.lock().at_work -= 1;
+                    l.1.notify_all();
+                }
+            });
+        }
+        drop(w);
+        self.waiting.1.notify_all();
+    }
+    /// Waits until all are written, so long at most.
+    pub fn done(&self, most: std::time::Duration) {
+        let until = std::time::Instant::now() + most;
+        let mut w = self.waiting.0.lock();
+        while w.at_work > 0 || !w.pictures.is_empty() {
+            if self.waiting.1.wait_until(&mut w, until).timed_out() {
+                return;
+            }
+        }
+    }
 }

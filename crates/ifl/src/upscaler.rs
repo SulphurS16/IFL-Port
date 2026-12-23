@@ -10,7 +10,7 @@
 //! The pictures between the game's frames (`between.rs`) get theirs from instances of their own, each of which sees one picture a frame, as the
 //! game's own does.
 
-use crate::between::{CUT, View};
+use crate::between::{self, CUT, View};
 use crate::display::SIZES;
 use crate::say;
 use draw::instead::{Found, Instead, Places};
@@ -52,6 +52,10 @@ pub fn choose(name: &str) -> Result<(), String> {
         c.0
     };
     let make = move || {
+        // (Before the engine has opened its display there are no sizes.)
+        while SIZES().0.0 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         let t = Instant::now();
         let (out, render) = SIZES();
         let step = match method {
@@ -92,20 +96,23 @@ host::for_game! {
     /// Where within a point the frame is drawn: the game's choice, or the upscaler's next place.
     fn shift_(o: usize) {
         own::shift()(o);
-        if on() {
-            let (_, render) = SIZES();
-            let (x, y) = place(FRAME.fetch_add(1, Relaxed) % PHASES.load(Relaxed).max(1));
-            let (dx, dy) = (-2.0 * x / render.0 as f32, 2.0 * y / render.1 as f32);
-            // SAFETY: as the game's own function does it: it smooths with the frame before (in some scenes it doesn't: here it always does, for
-            // the motion the upscaler needs), and the part of the picture its view shows.
-            unsafe {
+        // SAFETY: as the game's own function does it: that it smooths with the frame before (in some scenes it doesn't: here it always does, for
+        // the motion the upscaler needs), and the part of the picture its view shows.
+        unsafe {
+            let view = *(host::at(0x81a41f8) as *const usize);
+            if view == 0 || !on() && between::share() <= 1 {
+                return;
+            }
+            let mut part = ((view + 0x5ac) as *const [f32; 4]).read_unaligned();
+            if on() {
+                let (_, render) = SIZES();
+                let (x, y) = place(FRAME.fetch_add(1, Relaxed) % PHASES.load(Relaxed).max(1));
+                let (dx, dy) = (-2.0 * x / render.0 as f32, 2.0 * y / render.1 as f32);
                 *(host::at(0xe9c829) as *mut u8) = 1;
                 *((o + 0x1d4a0) as *mut u32) = 0;
-                let view = *(host::at(0x81a41f8) as *const usize);
-                if view != 0 {
-                    theirs::view_part()(view, &[-1.0 + dx, -1.0 + dy, 1.0 + dx, 1.0 + dy]);
-                }
+                part = [-1.0 + dx, -1.0 + dy, 1.0 + dx, 1.0 + dy];
             }
+            between::looking_wider(view, || theirs::view_part()(view, &part));
         }
     }
 }
