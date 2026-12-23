@@ -129,11 +129,12 @@ fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
         crate::look::end(name);
     }
     for (name, all) in names {
-        l.push(((shown.all[0].color.address() as usize) << 8, 0, file(format!("{name}.png")), 1.0));
+        l.push(((shown.all[0].color.address() as usize) << 8, 0, file(format!("{name}.png")), 1.0, 1));
         if let Some(k) = draw::card().filter(|_| all) {
-            l.extend(k.images.drawn().into_iter().map(|(at, n, what)| (at, 0, file(format!("{name}-{n:03}-{what}.png")), 1.0)));
+            l.extend(k.images.drawn().into_iter().map(|(at, n, what)| (at, 0, file(format!("{name}-{n:03}-{what}.png")), 1.0, 1)));
         }
     }
+    l.extend(crate::film::wanted(frame, (shown.all[0].color.address() as usize) << 8));
     l
 }
 
@@ -392,6 +393,7 @@ fn clean(c: usize) {
 /// The end of a frame: says now and then how it goes, and waits where there is a limit.
 fn pace(_d: usize) {
     crate::warp::frame();
+    crate::probe::frame();
     crate::steps::frame();
     while STILL.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(5));

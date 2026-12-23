@@ -18,6 +18,7 @@
 mod audio;
 mod compute;
 mod display;
+mod film;
 mod files;
 mod graphics;
 mod log;
@@ -28,6 +29,7 @@ mod movies;
 mod packages;
 mod pads;
 mod places;
+mod probe;
 mod psarc;
 mod report;
 mod saves;

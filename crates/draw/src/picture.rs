@@ -94,8 +94,24 @@ impl Picture {
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
-    pub fn write(&self, to: &Path, bright: f32) -> std::io::Result<()> {
-        png(to, self.width, self.height, &self.pixels(bright))
+    /// Into a PNG file; `shrink` pixels each way become one (their mean), for films.
+    pub fn write(&self, to: &Path, bright: f32, shrink: u32) -> std::io::Result<()> {
+        let all = self.pixels(bright);
+        let k = shrink.max(1) as usize;
+        if k == 1 {
+            return png(to, self.width, self.height, &all);
+        }
+        let (w, h, row) = (self.width as usize / k, self.height as usize / k, self.width as usize * 3);
+        let mut out = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..3 {
+                    let s: usize = (0..k).flat_map(|dy| (0..k).map(move |dx| (y * k + dy) * row + (x * k + dx) * 3 + c)).map(|i| all[i] as usize).sum();
+                    out.push(((s + k * k / 2) / (k * k)) as u8);
+                }
+            }
+        }
+        png(to, w as u32, h as u32, &out)
     }
 }
 

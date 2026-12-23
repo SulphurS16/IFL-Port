@@ -3,7 +3,7 @@
 //!
 //!   wait <seconds>                 press <button>[+<button>...] [<seconds>]     hold <button>...     let <button>...
 //!   left <x> <y>   right <x> <y>   (sticks, -1 to 1, up is 1)                   until <part of a file's name> [<seconds at most>]
-//!   picture <name>                 targets <name> (a picture of every target)    say <text>           end
+//!   picture <name>                 targets <name> (a picture of every target)    say <text> (with the frame and clock)   end
 //!   stop   go                      (the game stands still between two frames, and goes on)
 //!   trail on   trail off           (as `--trail`: pictures get a list of all their frame's steps)
 //!   skip <program>,... | none      (as `--skip`)
@@ -24,6 +24,13 @@
 //!   track <place> <frames>         (how far the float there goes a frame and a second of the game's: into the log)
 //!   clock                          (the clock's factors that aren't 1 and its pulse of slow motion: into the log)
 //!   upgrade <name>|0x<number> [<flags>]   (gives the hero an upgrade through the game's own setter: its flags and 7, or those given)
+//!   peek <place> [x|q|d|f|b|s] [<how many>]     poke <place> <kind> <values>...     call <function> <arguments>...
+//!   log <every n frames> <place> [<kind>] [<how many>]   (into the log with the frame and the game's clock; `log 0`: no more)
+//!                                  (places and arguments as `probe.rs` says: `player+1a308 f` is the hero's neon)
+//!   sources                        (the power sources in the world, nearest first: `source<n>` in a place)
+//!   objects <table> [<offset>...]  (every object of a class, nearest first: `object<n>` in a place)
+//!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
+//!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
 
 use crate::pads::NOW;
 use crate::{display, files, say};
@@ -83,6 +90,14 @@ enum Step {
     Track(u64, u32),
     Upgrade(String, Option<u32>),
     Clock,
+    Peek(String, String, u32),
+    Poke(String, String, Vec<String>),
+    Call(String, Vec<String>),
+    Log(u32, String, String, u32),
+    Sources,
+    Objects(String),
+    Goto(String, f32, f32),
+    Film(String, u32, u32, u32),
     More,
     End,
 }
@@ -152,6 +167,17 @@ fn step(line: &str) -> Result<Step, String> {
         }
         "upgrade" => Step::Upgrade(word(1)?.into(), w.get(2).map(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("{t} isn't a number in hex"))).transpose()?),
         "clock" => Step::Clock,
+        "peek" => Step::Peek(word(1)?.into(), w.get(2).unwrap_or(&"x").to_string(), number(3, Some(1.0))? as u32),
+        "poke" => Step::Poke(word(1)?.into(), word(2)?.into(), w[3..].iter().map(|x| x.to_string()).collect()),
+        "call" => Step::Call(word(1)?.into(), w[2..].iter().map(|x| x.to_string()).collect()),
+        "log" => match number(1, None)? as u32 {
+            0 => Step::Log(0, String::new(), String::new(), 0),
+            n => Step::Log(n, word(2)?.into(), w.get(3).unwrap_or(&"x").to_string(), number(4, Some(1.0))? as u32),
+        },
+        "sources" => Step::Sources,
+        "objects" => Step::Objects(rest()),
+        "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
+        "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
         "more" => Step::More,
         "end" => Step::End,
         other => return Err(format!("{other} isn't a step")),
@@ -256,7 +282,8 @@ fn play(line: &str, s: Step) {
             files::SEEN.lock().unwrap().1.clear();
         }
         Step::Picture(name, all) => display::WANTED.lock().unwrap().push((name, all)),
-        Step::Say(text) => say!("{text}"),
+        // (With the frame and the game's clock 0 in 1/1440 s, to line a log or a film up with what the list did.)
+        Step::Say(text) => say!("{text} (frame {}, clock {})", display::frames(), crate::film::clock()),
         Step::Still(on) => display::STILL.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Trail(on) => drop(draw::card().map(|k| k.trail.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Skip(l) => drop(draw::card().map(|k| *k.skip.lock() = l)),
@@ -297,8 +324,41 @@ fn play(line: &str, s: Step) {
         }
         Step::Upgrade(name, flags) => crate::upgrades::give(&name, flags),
         Step::Clock => crate::steps::clock(),
+        Step::Peek(at, kind, n) => {
+            if let Err(e) = crate::probe::peek(&at, &kind, n) {
+                say!("peek: {e}");
+            }
+        }
+        Step::Poke(at, kind, values) => {
+            if let Err(e) = crate::probe::poke(&at, &kind, &values.iter().map(String::as_str).collect::<Vec<_>>()) {
+                say!("poke: {e}");
+            }
+        }
+        Step::Call(f, args) => {
+            if let Err(e) = crate::probe::call(&f, &args.iter().map(String::as_str).collect::<Vec<_>>()) {
+                say!("call: {e}");
+            }
+        }
+        Step::Log(every, at, kind, n) => crate::probe::log(every, &at, &kind, n),
+        Step::Sources => {
+            if let Err(e) = crate::probe::sources() {
+                say!("sources: {e}");
+            }
+        }
+        Step::Objects(how) => {
+            if let Err(e) = crate::steps::objects(&how) {
+                say!("objects: {e}");
+            }
+        }
+        Step::Goto(at, ahead, up) => {
+            if let Err(e) = crate::probe::goto(&at, ahead, up) {
+                say!("goto: {e}");
+            }
+        }
+        Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),
         Step::More => {}
         Step::End => {
+            crate::film::done();
             sleep(1.0);
             say!("the steps are over");
             crate::leave(0);

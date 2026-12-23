@@ -137,7 +137,7 @@ pub struct Player {
     pub trail: Vec<(u32, String)>,
     /// `Card::look` as it was when the lists began, and its pictures.
     look: Option<crate::LookAt>,
-    looked: Vec<(Picture, PathBuf, f32)>,
+    looked: Vec<(Picture, PathBuf, f32, u32)>,
 }
 
 /// Samples that are counted between two marks of the game's: where the count goes, the questions so far (a new one for each pass), the
@@ -155,7 +155,7 @@ pub struct Played {
     pub marks: Vec<Mark>,
     pub counts: Counts,
     pub trail: Vec<(u32, String)>,
-    pub looked: Vec<(Picture, PathBuf, f32)>,
+    pub looked: Vec<(Picture, PathBuf, f32, u32)>,
     /// Questions that are free again once the card is done.
     pub asked: Vec<u32>,
     /// For the other queue: what its steps touched.
@@ -353,7 +353,7 @@ impl Player {
         self.outside();
         for (i, t) in s.colors.iter().enumerate().filter_map(|(i, t)| t.map(|t| (i, t))) {
             let file = l.name.with_file_name(format!("{}-step-{:05}-{when}-{i}.png", l.name.file_name().unwrap_or_default().display(), self.counts.draws));
-            self.looked.extend(Picture::ask(self.k.g, &mut self.c, t.held, 0).map(|p| (p, file, l.bright)));
+            self.looked.extend(Picture::ask(self.k.g, &mut self.c, t.held, 0).map(|p| (p, file, l.bright, 1)));
         }
         self.begin(s.colors, s.depth);
     }

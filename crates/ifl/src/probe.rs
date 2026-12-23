@@ -1,0 +1,318 @@
+//! For test runs: reads and writes the game's numbers, calls its functions, lists its power sources and puts the hero beside things,
+//! on its main thread between two frames.
+//!
+//! A place is the program's offset in hex (or an address, where it is too large for one), then steps: `+2dc`, `-8`, and `*` for "what
+//! stands there is the next address": `1f2a240*+1a308` is what the code reads as `*(*(base + 0x1f2a240) + 0x1a308)`. A name may stand
+//! first: `hero` (the hero's object), `player` (the object of the hero's states: the neon reserve at +0x1a308 and as much as it can
+//! hold at +0x1a310, the recovery after a hit), `source<n>` (the nth nearest power source of the last `sources`), `object<n>` (the nth
+//! nearest object of the last `objects`).
+//!
+//! After another port of the author's (`crates/iss/src/probe.rs` there, the author's own work), made to fit this game's places.
+
+use crate::say;
+use crate::warp::there;
+use host::game_fn;
+use std::sync::Mutex;
+
+/// The object of the hero's states: the game's own pointer to it, beside the hero's (0x2c2d92 reads it to fill the reserve).
+const PLAYER: u32 = 0x1f2a240;
+/// The power sources of the objects in the world: their manager (0x46d9a0 hands it to 0x46c590, which puts an object's sources in its
+/// list), the first of the list at +0x58, the last at +0x60.
+const SOURCES: u32 = 0x7f963f0;
+
+/// The object of the hero's states (0 while there is none).
+pub fn player() -> u64 {
+    // SAFETY: a word of the program's own data.
+    unsafe { *(host::at(PLAYER) as *const u64) }
+}
+
+fn word(at: usize) -> Result<u64, String> {
+    let mut b = [0; 8];
+    if sys::memory::peek(at, &mut b) { Ok(u64::from_le_bytes(b)) } else { Err(format!("nothing lies at {at:#x}")) }
+}
+fn float(at: usize) -> Result<f32, String> {
+    let mut b = [0; 4];
+    if sys::memory::peek(at, &mut b) { Ok(f32::from_le_bytes(b)) } else { Err(format!("nothing lies at {at:#x}")) }
+}
+
+/// The address a place names now.
+pub fn place(text: &str) -> Result<usize, String> {
+    let mut at = 0usize;
+    let mut rest = text;
+    let numbered = |r: &str| {
+        let n = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+        (r[..n].parse::<usize>().unwrap_or(0), n)
+    };
+    if let Some(r) = rest.strip_prefix("player") {
+        at = player() as usize;
+        if at == 0 {
+            return Err("the hero's states aren't there".into());
+        }
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("hero") {
+        at = crate::steps::hero() as usize;
+        if at == 0 {
+            return Err("the hero isn't in the world".into());
+        }
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("source") {
+        let (k, n) = numbered(r);
+        at = FOUND_SOURCES.lock().unwrap().get(k).ok_or("`sources` didn't find so many")?.0 as usize;
+        rest = &r[n..];
+    } else if let Some(r) = rest.strip_prefix("object") {
+        let (k, n) = numbered(r);
+        at = *crate::steps::FOUND.lock().unwrap().get(k).ok_or("`objects` didn't find so many")? as usize;
+        rest = &r[n..];
+    }
+    let mut sign = 1isize;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('*') {
+            at = word(at)? as usize;
+            rest = r;
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix(['+', '-']) {
+            sign = if rest.starts_with('-') { -1 } else { 1 };
+            rest = r;
+            continue;
+        }
+        let n = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
+        let v = usize::from_str_radix(&rest[..n], 16).map_err(|_| format!("{text} is no place"))?;
+        at = if at == 0 && v < 0x900_0000 { host::at(v as u32) } else { at.wrapping_add_signed(sign * v as isize) };
+        rest = &rest[n..];
+    }
+    Ok(at)
+}
+
+/// What stands at a place. Kinds: x (32 bits in hex), q (64), d (a whole number with a sign), f (a float), b (bytes), s (text).
+fn read(at: &str, kind: &str, n: u32) -> Result<String, String> {
+    let a = place(at)?;
+    if kind == "s" {
+        let mut t = vec![];
+        while t.len() < 400 {
+            let w = word(a + t.len())?.to_le_bytes();
+            let end = w.iter().position(|b| *b == 0);
+            t.extend(&w[..end.unwrap_or(8)]);
+            if end.is_some() {
+                break;
+            }
+        }
+        return Ok(format!("{:?}", String::from_utf8_lossy(&t)));
+    }
+    let size = match kind {
+        "q" => 8,
+        "b" => 1,
+        _ => 4,
+    };
+    let mut b = vec![0; size * n.max(1) as usize];
+    if !sys::memory::peek(a, &mut b) {
+        return Err(format!("nothing lies at {a:#x}"));
+    }
+    let one = |c: &[u8]| match kind {
+        "q" => format!("{:x}", u64::from_le_bytes(c.try_into().unwrap())),
+        "b" => format!("{:02x}", c[0]),
+        "f" => format!("{}", f32::from_le_bytes(c.try_into().unwrap())),
+        "d" => format!("{}", i32::from_le_bytes(c.try_into().unwrap())),
+        _ => format!("{:x}", u32::from_le_bytes(c.try_into().unwrap())),
+    };
+    Ok(b.chunks(size).map(one).collect::<Vec<_>>().join(" "))
+}
+
+/// `peek <place> [<kind>] [<how many>]`: into the log.
+pub fn peek(at: &str, kind: &str, n: u32) -> Result<(), String> {
+    let (a, k) = (at.to_string(), kind.to_string());
+    let v = there(move || read(&a, &k, n))??;
+    say!("{at} = {v}");
+    Ok(())
+}
+
+/// `poke <place> <kind> <values>...`: written there, on the game's main thread.
+pub fn poke(at: &str, kind: &str, values: &[&str]) -> Result<(), String> {
+    let mut b = vec![];
+    for v in values {
+        let hex = || u64::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| format!("{v} isn't a number"));
+        match kind {
+            "f" => b.extend(v.parse::<f32>().map_err(|e| e.to_string())?.to_le_bytes()),
+            "d" => b.extend(v.parse::<i32>().map_err(|e| e.to_string())?.to_le_bytes()),
+            "b" => b.push(hex()? as u8),
+            "q" => b.extend(hex()?.to_le_bytes()),
+            _ => b.extend((hex()? as u32).to_le_bytes()),
+        }
+    }
+    let t = at.to_string();
+    there(move || -> Result<(), String> {
+        let a = place(&t)?;
+        let mut was = vec![0; b.len()];
+        if !sys::memory::peek(a, &mut was) {
+            return Err(format!("nothing lies at {a:#x}"));
+        }
+        // SAFETY: memory of the game's, just looked at, written on the thread that uses it between two frames.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), a as *mut u8, b.len()) };
+        Ok(())
+    })?
+}
+
+/// Places whose numbers go into the log every so many frames: how often, the place, the kind, how many.
+static LOGGED: Mutex<Vec<(u32, String, String, u32)>> = Mutex::new(Vec::new());
+
+/// `log <every> <place> [<kind>] [<how many>]`: what stands there into the log every so many frames, with the frame and the game's clock
+/// 0 then (1/1440 s); `log 0`: no more.
+pub fn log(every: u32, at: &str, kind: &str, n: u32) {
+    let mut l = LOGGED.lock().unwrap();
+    if every == 0 { l.clear() } else { l.push((every, at.into(), kind.into(), n)) }
+}
+
+/// The end of a frame, on the game's main thread: the numbers asked for.
+pub fn frame() {
+    let l = LOGGED.lock().unwrap();
+    if l.is_empty() {
+        return;
+    }
+    let n = crate::display::frames();
+    // SAFETY: a word of the program's own data: the game's clock 0 (`docs/ENGINE.md`, Time).
+    let now = unsafe { *((host::at(0xf297a0) + 4) as *const i32) };
+    for (every, at, kind, count) in l.iter() {
+        if n.is_multiple_of(*every as u64) {
+            say!("log {at} = {} (frame {n}, clock {now})", read(at, kind, *count).unwrap_or_else(|e| e));
+        }
+    }
+}
+
+/// The point `local` on a joint of an object's skeleton (the joint's matrix at `m`), in the world.
+fn on_joint(local: [f32; 3], m: usize) -> Result<[f32; 3], String> {
+    let mut p = [0.0; 3];
+    for (k, x) in p.iter_mut().enumerate() {
+        *x = local[0] * float(m + 0x40 + 4 * k)? + local[1] * float(m + 0x50 + 4 * k)? + local[2] * float(m + 0x60 + 4 * k)? + float(m + 0x70 + 4 * k)?;
+    }
+    Ok(p)
+}
+
+/// Where an object is in the world, as the game's own getter of an object's place works it out (0x68f280): its place (+0x120), through
+/// its parent's (+0x38) joint (+0xec) where it hangs on one (+0xf0).
+pub fn in_world(o: usize) -> Result<[f32; 3], String> {
+    let local = [float(o + 0x120)?, float(o + 0x124)?, float(o + 0x128)?];
+    let parent = word(o + 0x38)? as usize;
+    if parent == 0 || word(o + 0xf0)? as u8 == 0 {
+        return Ok(local);
+    }
+    let joint = (word(o + 0xe8)? >> 32) as u32 as i32 as isize;
+    on_joint(local, (word(parent + 0x288)? as usize).wrapping_add_signed(joint * 64))
+}
+
+/// The power sources the last `sources` found, the nearest to the hero first, with where each is in the world.
+static FOUND_SOURCES: Mutex<Vec<(u64, [f32; 3])>> = Mutex::new(Vec::new());
+
+/// Every power source in the world (`sources`), as the game keeps them: a list from its manager's +0x58, an entry (0x68 bytes) for each
+/// source of the objects that entered the world, the next at +0x40. An entry has its definition at +0x18 (its place on a joint of its
+/// object's skeleton at +0, the joint at +0xc, as much as it holds when full at +0x2c), a pointer to its object at +0x20, its state at
+/// +0x28, what it holds at +0x30. Where it is in the world as 0x46ad40 works it out. Into the log, the nearest to the hero first, and
+/// `<own folder>/sources.txt`; `source<n>` in a place is the nth of them.
+pub fn sources() -> Result<(), String> {
+    let (lines, all) = there(move || -> Result<(Vec<String>, Vec<(u64, [f32; 3])>), String> {
+        let hero = crate::steps::hero() as usize;
+        let me = if hero != 0 { in_world(hero).ok() } else { None };
+        let mut l: Vec<(f32, String, u64, [f32; 3])> = Vec::new();
+        let mut e = word(host::at(SOURCES) + 0x58)? as usize;
+        while e != 0 && l.len() < 100_000 {
+            let def = word(e + 0x18)? as usize;
+            let owner = word(word(e + 0x20)? as usize)? as usize;
+            let joint = word(def + 0xc)? as u32 as i32 as isize;
+            let p = on_joint([float(def)?, float(def + 4)?, float(def + 8)?], (word(owner + 0x288)? as usize).wrapping_add_signed(joint * 0x40))?;
+            let far = me.map_or(f32::INFINITY, |m| p.iter().zip(m).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt());
+            let line = format!(
+                "{e:x}: {} of {} (state {}), at {:.1} {:.1} {:.1}, {:.1} m away, on {owner:x} (table +{:x})",
+                float(e + 0x30)?, float(def + 0x2c)?, word(e + 0x28)? as u32 as i32, p[0], p[1], p[2], far / 100.0,
+                (word(owner)? as usize).wrapping_sub(host::base())
+            );
+            l.push((far, line, e as u64, p));
+            e = word(e + 0x40)? as usize;
+        }
+        l.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok((l.iter().map(|x| x.1.clone()).collect(), l.iter().map(|x| (x.2, x.3)).collect()))
+    })??;
+    say!("sources: {} in the world", lines.len());
+    for l in lines.iter().take(40) {
+        say!("  {l}");
+    }
+    let _ = std::fs::write(crate::places::own().join("sources.txt"), lines.join("\n"));
+    *FOUND_SOURCES.lock().unwrap() = all;
+    Ok(())
+}
+
+/// Puts the hero beside something (`goto <place> [<ahead> [<up>]]`): so many centimetres from where it is in the world along its own
+/// first axis (+0x160, its forward one, level; from a power source of the last `sources`, towards where the hero stands), so many
+/// higher, and turned to face it. The place as the game's own setter does it (0x68fed0: written at +0x120, then the function at +0x118
+/// of the object's table with 1), the heading by the game's setter of it (0x68e480).
+pub fn goto(at: &str, ahead: f32, up: f32) -> Result<(), String> {
+    let at = at.to_string();
+    let told = there(move || -> Result<String, String> {
+        let o = place(&at)?;
+        let hero = crate::steps::hero() as usize;
+        if hero == 0 {
+            return Err("the hero isn't in the world".into());
+        }
+        let listed = FOUND_SOURCES.lock().unwrap().iter().find(|s| s.0 == o as u64).map(|s| s.1);
+        let (p, (fx, fy)) = match listed {
+            Some(p) => {
+                let me = in_world(hero)?;
+                (p, (me[0] - p[0], me[1] - p[1]))
+            }
+            None => (in_world(o)?, (float(o + 0x160)?, float(o + 0x164)?)),
+        };
+        let n = (fx * fx + fy * fy).sqrt();
+        if !(n > 1e-3) {
+            return Err(format!("{at} has no forward axis to go by"));
+        }
+        let to = [p[0] + fx / n * ahead, p[1] + fy / n * ahead, p[2] + up];
+        let mut b = Vec::new();
+        to.iter().for_each(|x| b.extend(x.to_le_bytes()));
+        let set = word(word(hero)? as usize + 0x118)? as usize;
+        let heading = (p[1] - to[1]).atan2(p[0] - to[0]);
+        // SAFETY: the hero's object, between two of the game's frames on its main thread; its place, then what the game's setter calls,
+        // then the game's setter of its heading.
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), (hero + 0x120) as *mut u8, b.len());
+            std::mem::transmute::<usize, game_fn!(fn(u64, u32))>(set)(hero as u64, 1);
+            std::mem::transmute::<usize, game_fn!(fn(u64, f32))>(host::at(0x68e480))(hero as u64, heading);
+        }
+        Ok(format!("the hero put at {:.1} {:.1} {:.1}, facing {:.1} {:.1} {:.1} ({heading:.4})", to[0], to[1], to[2], p[0], p[1], p[2]))
+    })??;
+    say!("{told}");
+    Ok(())
+}
+
+/// The number the game has for a name (each character, in lower case, added onto the sum times 101).
+fn number(name: &str) -> u64 {
+    name.bytes().fold(0, |h: u64, c| h.wrapping_mul(101).wrapping_add(c.to_ascii_lowercase() as u64))
+}
+/// What a function leaves, whichever kind it has: the first whole number and the first float.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Left(u64, f64);
+/// `call <function> <arguments>...`: a function of the game's on its main thread. Arguments: numbers in hex, `f:1.5`, `@<place>` (its
+/// address), `*<place>` (what stands there), `#name` (the game's number for it), `$text` (where it lies; `_` for a space).
+pub fn call(function: &str, arguments: &[&str]) -> Result<(), String> {
+    let (f, l): (String, Vec<String>) = (function.into(), arguments.iter().map(|a| a.to_string()).collect());
+    let (whole, float) = there(move || -> Result<(u64, f32), String> {
+        let f = place(&f)?;
+        let (mut n, mut x) = (vec![], vec![]);
+        for a in &l {
+            match a.as_bytes()[0] {
+                b'f' if a.starts_with("f:") => x.push(a[2..].parse::<f32>().map_err(|e| e.to_string())?),
+                b'@' => n.push(place(&a[1..])? as u64),
+                b'*' => n.push(word(place(&a[1..])?)?),
+                b'#' => n.push(number(&a[1..])),
+                b'$' => n.push(Box::leak(format!("{}\0", a[1..].replace('_', " ")).into_boxed_str()).as_ptr() as u64),
+                _ => n.push(u64::from_str_radix(a.trim_start_matches("0x"), 16).map_err(|_| format!("{a} isn't a number"))?),
+            }
+        }
+        n.resize(6, 0);
+        x.resize(4, 0.0);
+        type Any = game_fn!(fn(u64, u64, u64, u64, u64, u64, f32, f32, f32, f32) -> Left);
+        // SAFETY: a test's word that this is a function of the game's that takes these.
+        let r = unsafe { std::mem::transmute::<usize, Any>(f)(n[0], n[1], n[2], n[3], n[4], n[5], x[0], x[1], x[2], x[3]) };
+        Ok((r.0, f32::from_bits(r.1.to_bits() as u32)))
+    })??;
+    say!("{function} gives {whole:x} or {float}");
+    Ok(())
+}

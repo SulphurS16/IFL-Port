@@ -199,8 +199,9 @@ pub struct LookAt {
     pub bright: f32,
     pub points: Vec<(u32, u32)>,
 }
-/// A picture to be made of an image: where it lies in the game's memory, the layer, the file, how bright.
-pub type Wanted = (usize, u32, PathBuf, f32);
+/// A picture to be made of an image: where it lies in the game's memory, the layer, the file, how bright, how many pixels each way
+/// become one (1: all of them).
+pub type Wanted = (usize, u32, PathBuf, f32, u32);
 /// The end of a frame.
 #[derive(Default)]
 pub struct Frame {
@@ -220,7 +221,7 @@ struct Watched {
     handed: std::time::Instant,
     marks: Vec<Mark>,
     frame: Option<u64>,
-    pictures: Vec<(Picture, PathBuf, f32)>,
+    pictures: Vec<(Picture, PathBuf, f32, u32)>,
     trail: Vec<(u32, String)>,
     /// Questions to be given back.
     asked: Vec<u32>,
@@ -633,9 +634,9 @@ impl Card {
                         p.commands().note_time(b);
                     }
                     let mut pictures = Vec::new();
-                    for (at, layer, file, bright) in j.frame.iter().flat_map(|f| &f.pictures) {
+                    for (at, layer, file, bright, shrink) in j.frame.iter().flat_map(|f| &f.pictures) {
                         match self.images.at(*at) {
-                            Some(h) => pictures.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright))),
+                            Some(h) => pictures.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright, *shrink))),
                             None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
                         }
                     }
@@ -902,7 +903,7 @@ impl Card {
 
     /// A frame's lists made on several threads. None: one of them failed (it is made again on one).
     #[allow(clippy::type_complexity)]
-    fn make_several(&'static self, j: &mut Job, nows: &mut [u32; play::SLOTS], times: Option<(u32, u32)>) -> Option<(Vec<gpu::Submission>, Vec<Mark>, Counts, Vec<(u32, String)>, Vec<(Picture, PathBuf, f32)>, Vec<u32>)> {
+    fn make_several(&'static self, j: &mut Job, nows: &mut [u32; play::SLOTS], times: Option<(u32, u32)>) -> Option<(Vec<gpu::Submission>, Vec<Mark>, Counts, Vec<(u32, String)>, Vec<(Picture, PathBuf, f32, u32)>, Vec<u32>)> {
         // Stretches of about the same number of ops, in order.
         let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
         let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
@@ -964,9 +965,9 @@ impl Card {
         // Pictures of the frame, in a recording behind.
         if let Some(f) = j.frame.as_ref().filter(|f| !f.pictures.is_empty()) {
             let mut p = Player::new(self, nows[0], gpu::Lane::Main, id, 0).ok()?;
-            for (at, layer, file, bright) in &f.pictures {
+            for (at, layer, file, bright, shrink) in &f.pictures {
                 match self.images.at(*at) {
-                    Some(h) => out.4.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright))),
+                    Some(h) => out.4.extend(Picture::ask(self.g, p.commands(), h, *layer).map(|x| (x, file.clone(), *bright, *shrink))),
                     None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
                 }
             }
@@ -1073,11 +1074,11 @@ impl Card {
                 self.frame_done.notify_all();
             }
             let points = self.look_points.lock().clone();
-            for (p, file, bright) in w.pictures {
+            for (p, file, bright, shrink) in w.pictures {
                 for (x, y) in points.iter().filter(|_| file.to_string_lossy().contains("-step-")) {
                     gpu::say(0, &format!("{} at {x} {y}: {:?}", file.file_name().unwrap_or_default().display(), p.at(*x, *y)));
                 }
-                if let Err(e) = p.write(&file, bright) {
+                if let Err(e) = p.write(&file, bright, shrink) {
                     gpu::say(1, &format!("{}: {e}", file.display()));
                 }
             }
