@@ -1,5 +1,5 @@
 //! Films for test runs: every so many frames shown, at a fraction of their size, into `<own folder>/<name>/` with `times.txt` (each
-//! picture's number, its frame, and the game's clock 0 then in 1/1440 s). For looking at motion at two frame rates side by side:
+//! picture's number, its frame, the game's clock 0 then in 1/1440 s, and the log's seconds then: real time, for what goes by it). For looking at motion at two frame rates side by side:
 //! at a pretended 450 every 15th frame stands beside every frame at 30 (`tools/filmsheet.py`).
 
 use crate::say;
@@ -43,7 +43,7 @@ pub fn wanted(frame: u64, shown: usize) -> Option<draw::Wanted> {
     }
     f.next = frame + f.every;
     let file = f.dir.join(format!("{:05}.png", f.number));
-    f.times += &format!("{:05} {frame} {}\n", f.number, clock());
+    f.times += &format!("{:05} {frame} {} {:.4}\n", f.number, clock(), crate::log::seconds());
     f.number += 1;
     f.left -= 1;
     let w = (shown, 0, file, 1.0, f.shrink);

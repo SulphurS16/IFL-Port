@@ -112,8 +112,10 @@ pub static STILL: AtomicBool = AtomicBool::new(false);
 /// Pictures of the next frame: the name, whether of every target.
 pub static WANTED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 fn frame_end(number: u64, shown: &Targets, show: bool) -> draw::Frame {
-    let pictures = pictures(number, shown);
+    let mut pictures = pictures(number, shown);
+    // (A pictured frame's list of steps comes with the pictures asked for by name, not with a film's.)
     let steps = (!pictures.is_empty()).then(|| crate::places::own().join(format!("frame-{number}-steps.txt")));
+    pictures.extend(crate::film::wanted(number, (shown.all[0].color.address() as usize) << 8));
     draw::Frame { number, shown: show.then_some((shown.all[0].color.address() as usize) << 8), pictures, steps }
 }
 fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
@@ -134,7 +136,6 @@ fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
             l.extend(k.images.drawn().into_iter().map(|(at, n, what)| (at, 0, file(format!("{name}-{n:03}-{what}.png")), 1.0, 1)));
         }
     }
-    l.extend(crate::film::wanted(frame, (shown.all[0].color.address() as usize) << 8));
     l
 }
 

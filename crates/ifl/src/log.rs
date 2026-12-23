@@ -21,6 +21,10 @@ pub fn start(folder: &Path, console: bool) {
     let _ = std::fs::rename(&new, &old);
     let _ = LOG.set(Log { start: Instant::now(), file: Mutex::new(File::create(new).ok()), console });
 }
+/// Seconds since the log began, as its lines give them.
+pub fn seconds() -> f64 {
+    LOG.get().map_or(0.0, |l| l.start.elapsed().as_secs_f64())
+}
 pub fn line(text: std::fmt::Arguments) {
     let Some(l) = LOG.get() else { return eprintln!("{text}") };
     let t = l.start.elapsed().as_secs_f64();
