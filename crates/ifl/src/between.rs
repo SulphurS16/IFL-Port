@@ -4,7 +4,8 @@
 //! **Where the camera goes on to is known**: the game works out a frame's camera right after the world's update (0x649df0 in its main loop),
 //! before it makes anything to draw, while the card is still at the frame before. So the pictures after a frame lie exactly on the way from
 //! its camera to the next one's; nothing is guessed, and no frame of the game's comes later for it. What moves by itself goes on as it
-//! went from the frame before to this one, that part of the way further.
+//! went from the frame before to this one, that part of the way further: things and characters by the places the frame gives for its motion
+//! blur, particles by what their programs note (`draw::Moves`).
 //!
 //! **Each picture follows the one that was in its place after the frame before** (the first after a frame the first, and so on): the images
 //! that carry something from frame to frame are kept for each place (`again`), and the "frame before" of its constants is that
@@ -403,6 +404,9 @@ fn read_rules(text: &str) -> Result<Vec<Rule>, String> {
     }
     Ok(l)
 }
+
+/// A particle that went further in one frame (centimetres) was put somewhere else.
+const FURTHEST: f32 = 400.0;
 
 /// What tests ask for.
 #[derive(Default, Clone)]
@@ -1147,6 +1151,7 @@ impl Follow for Between {
         let Some(rays) = view.rays(&to) else { return false };
         // The matrices of what was gathered (`follow_things`): the camera's, then each moving thing's: its way to the picture, its place,
         // its normals, its place before.
+        (out.on, out.most) = (f as f32, FURTHEST);
         out.matrices.push(small(&forth));
         for t in &self.moving {
             let on = t.on(true, f);

@@ -13,6 +13,7 @@ mod cfg;
 mod images;
 mod lanes;
 mod memory;
+pub(crate) mod moves;
 mod shapes;
 mod stage;
 mod uniform;
@@ -213,6 +214,8 @@ pub(crate) struct T<'a> {
     pub mem: memory::Memory,
     pub img: images::Images,
     pub shapes: shapes::Shapes,
+    /// Of a program that moves things: what it notes of them.
+    pub moves: Option<moves::Vars>,
 }
 
 pub type R<T> = Result<T, String>;
@@ -1246,7 +1249,13 @@ pub fn translate(p: &Program, o: &Options, v: &Variant) -> R<Shader> {
     }
     let spec = spec_of(p, o, v);
     let plan = gcn::analysis::analyze_ex(&code, spec.user_sgprs, memory::CODE_BASE, false);
-    let map = Map::of(p, &plan, &code)?;
+    let mut map = Map::of(p, &plan, &code)?;
+    if let Some(m) = o.moves.filter(|_| p.stage == Stage::Compute)
+        && let Some(f) = moves::find(p, &plan, &code, map.beyond, m)
+    {
+        map.add(Kind::Moves, m.into);
+        map.moves = Some(f);
+    }
     let (out, want) = translate_as(p, o, v, &code, &plan, &map, &spec, false)?;
     if !want.wanted {
         return Ok(out);
@@ -1371,6 +1380,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         mem: memory::Memory::default(),
         img: images::Images::default(),
         shapes: shapes::Shapes::of(code, plan, variant),
+        moves: None,
     };
     if spec.barycentric && spec.stage == Stage::Pixel && (!tr.pervertex.is_empty() || spec.ps_input_addr & 0x77 != 0) {
         tr.b.capability(Capability::FragmentBarycentricKHR);
@@ -1410,6 +1420,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     if tr.wave {
         tr.wave_seq = Some(var(&mut tr, fu));
         tr.wave_lane_seq = Some(var(&mut tr, fu));
+    }
+    if let Some(f) = &map.moves {
+        moves::declare(&mut tr, f.clone());
     }
     let zero = tr.u(0);
     tr.loop_ctr = Some(tr.b.variable(tr.t.fn_u32, None, StorageClass::Function, Some(zero)));

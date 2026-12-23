@@ -22,17 +22,21 @@ pub enum Kind {
     Sampler,
     /// A counter of the card's: its place (first byte << 16 | bytes), then the address of the memory all counters lie in (two words).
     Counter,
+    /// Programs that move things (`Moves`; the slot is the records'): the address of the memory beside the records (two words), four words
+    /// for each of them, and the number of this step. A program writes there for each record how far its thing went (three floats) and
+    /// that number.
+    Moves,
 }
 impl Kind {
     pub fn words(self) -> u32 {
         match self {
             Kind::Buffer | Kind::WrittenBuffer | Kind::Vertices | Kind::Constants => 4,
-            Kind::Counter => 3,
+            Kind::Counter | Kind::Moves => 3,
             _ => 1,
         }
     }
     pub fn writes(self) -> bool {
-        matches!(self, Kind::WrittenBuffer | Kind::WrittenImage | Kind::Counter)
+        matches!(self, Kind::WrittenBuffer | Kind::WrittenImage | Kind::Counter | Kind::Moves)
     }
 }
 /// A slot's place in the record.
@@ -73,6 +77,8 @@ pub(crate) struct Map {
     pub slot_of: Vec<Option<u8>>,
     /// The user register that holds the address of the words beyond the registers.
     pub beyond: Option<u16>,
+    /// Of a program that moves things: where it does.
+    pub moves: Option<crate::emit::moves::Found>,
 }
 
 /// What a word of a description comes from.
@@ -107,8 +113,13 @@ fn size(k: Kind) -> u32 {
 }
 
 impl Map {
+    /// One more thing the program is given.
+    pub fn add(&mut self, kind: Kind, slot: u8) {
+        self.record.push(Entry { kind, slot, at: self.words as u16, loose: true });
+        self.words += kind.words();
+    }
     /// The slot whose description's first word has this origin.
-    fn slot<'a>(p: &'a Program, beyond: Option<u16>, first: &Prov) -> Option<&'a Usage> {
+    pub(crate) fn slot<'a>(p: &'a Program, beyond: Option<u16>, first: &Prov) -> Option<&'a Usage> {
         let at = match first {
             Prov::User(r) => *r as u32,
             Prov::Mem(Ptr::User(b), off) if Some(*b) == beyond => 16 + off / 4,
@@ -119,7 +130,7 @@ impl Map {
 
     pub fn of(p: &Program, plan: &Plan, code: &[Inst]) -> Result<Map, String> {
         let beyond = p.usage.iter().find(|u| u.kind == usage::EXTENDED).map(|u| u.register as u16);
-        let mut m = Map { record: Vec::new(), words: HEAD, constants: Vec::new(), constants_of: vec![None; plan.resources.len()], slot_of: vec![None; plan.resources.len()], beyond };
+        let mut m = Map { record: Vec::new(), words: HEAD, constants: Vec::new(), constants_of: vec![None; plan.resources.len()], slot_of: vec![None; plan.resources.len()], beyond, moves: None };
         let appended = crate::emit::appended(plan, code);
         // Constant buffers that only scalar loads read need no description.
         let scalar = |r: usize| code.iter().filter(|i| plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)).all(|i| i.enc == Enc::Smrd);

@@ -16,6 +16,9 @@
 //!   itself (`Card::once`): they would do it twice. So a frame made for this is cut into recordings that go with each picture or with the
 //!   frame alone (`play::When`). (Shadow maps are drawn for each picture: kept from the frame, whoever moves stood partly in their own
 //!   shadow of a moment before.)
+//! * Things drawn from records the card itself writes (a game's particles) are shifted there, by a part of the way each went in the
+//!   frame's own step: the programs that move them note it beside the records (`shaders::Moves`, `Card::beside`). Behind the last picture
+//!   they stand where the frame had them.
 //! * The game goes on only when the last picture after a frame is done, where it waits for that frame (`Card::wait_for`): until then the
 //!   memory the frame's lists name stays as it is.
 
@@ -78,6 +81,37 @@ impl Rows {
 pub struct Changes {
     pub rows: Rows,
     pub matrices: Vec<Matrix>,
+    /// How much further what is drawn from records (`Layout::moves`) goes on the way it went in the frame's step (1: as far again), and the
+    /// longest way that counts as going.
+    pub on: f32,
+    pub most: f32,
+}
+
+/// Memory beside records that things are drawn from: how far each went, noted by the programs that move them.
+struct Beside {
+    /// Where the records lie on the card, the bytes of one, how many there are.
+    records: u64,
+    stride: u32,
+    count: u32,
+    ways: gpu::Buffer,
+    /// The number of the last step that wrote them.
+    step: u32,
+}
+#[derive(Default)]
+pub(crate) struct Besides {
+    l: Vec<Beside>,
+    /// The records written last, and how many steps there were.
+    last: u64,
+    steps: u32,
+}
+/// The records a frame is drawn from, with what lies beside them.
+#[derive(Clone, Copy)]
+struct Ways {
+    records: u64,
+    ways: u64,
+    count: u32,
+    stride: u32,
+    step: u32,
 }
 
 /// Whoever knows the game: which of a frame's constants follow the camera, what moves.
@@ -150,6 +184,8 @@ pub(crate) struct Histories {
     rows: Rows,
     changes: Changes,
     piece: gnm::arena::Piece,
+    /// The step of the last frame's records: with the game's clock standing still the same are drawn again, and nothing goes on.
+    step: u32,
 }
 
 /// Images that carry something over from frame to frame: read before they are drawn to, and drawn to later.
@@ -227,6 +263,37 @@ impl Card {
         once
     }
 
+    /// The memory beside these records, and the number of the step that writes them (a new one each time the game turns to them: it writes to
+    /// several in turn).
+    pub(crate) fn beside(&'static self, records: u64, stride: u32, count: u32) -> Option<(u64, u32)> {
+        let mut b = self.beside.lock();
+        let b = &mut *b;
+        let i = match b.l.iter().position(|x| (x.records, x.stride) == (records, stride) && x.count >= count) {
+            Some(i) => i,
+            None => {
+                let ways = self.g.buffer(count as u64 * 16).map_err(|e| gpu::say(2, &format!("memory beside records: {e}"))).ok()?;
+                b.l.push(Beside { records, stride, count, ways, step: 0 });
+                b.l.len() - 1
+            }
+        };
+        if b.last != records || b.l[i].step == 0 {
+            b.steps += 1;
+            (b.last, b.l[i].step) = (records, b.steps);
+        }
+        Some((b.l[i].ways.address, b.l[i].step))
+    }
+    /// The records a frame's draws read that have something beside them.
+    fn ways(&self, lists: &[Made]) -> Option<Ways> {
+        let b = self.beside.lock();
+        let of = |u: &crate::list::BufferUse| b.l.iter().find(|x| x.records == u.from && x.stride == u.stride as u32);
+        let x = lists.iter().flat_map(|m| &m.buffers).filter(|u| !u.writes).find_map(of)?;
+        Some(Ways { records: x.records, ways: x.ways.address, count: x.count, stride: x.stride, step: x.step })
+    }
+    /// All of them go on a part `by` of their ways.
+    fn go_on(&self, c: &mut gpu::Commands, w: &Ways, by: f32, most: f32) {
+        c.compute(&self.own.ways, &[w.records as u32, (w.records >> 32) as u32, w.ways as u32, (w.ways >> 32) as u32, w.count, w.stride, w.step, by.to_bits(), most.to_bits()], w.count.div_ceil(64), 1, 1);
+    }
+
     /// A frame is handed to the card, then the pictures between it and the next.
     pub(crate) fn play_with_pictures(&'static self, mut j: Job, mut kept: Kept, times: Option<(u32, u32)>, found: Option<Found>) {
         let g = self.g;
@@ -270,11 +337,15 @@ impl Card {
         let n = if kept.again { follow.as_mut().map_or(0, |f| f.frame(self, &j.lists, &frame, &mut h.rows)).min(MOST) } else { 0 };
         let carried = if n > 0 { carried(&j.lists) } else { Vec::new() };
         let rows = if n > 0 { self.brought_rows(&mut h.piece, &h.rows) } else { None };
+        // (What went a step since the last frame goes on; how far it is on its way now.)
+        let ways = self.ways(&j.lists).filter(|w| std::mem::replace(&mut h.step, w.step) != w.step && n > 0);
+        let (mut gone, mut most) = (0.0, 0.0);
         let mut watched = vec![Watched { submission: main, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: false, pictures: std::mem::take(&mut kept.pictures), trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), submitted: 0 }];
         for i in 0..n {
             let Some(f) = follow.as_mut() else { break };
             h.changes.rows.clear();
             h.changes.matrices.clear();
+            (h.changes.on, h.changes.most) = (0.0, 0.0);
             // (Its own histories, where the frame before left some; else it goes on from the frame's.)
             let own = carried.iter().all(|x| h.copies.get(&(x.number, i)).is_some_and(|y| y.1 + 1 == frame.number));
             if !f.change(self, i, own, &mut h.changes) {
@@ -282,9 +353,11 @@ impl Card {
             }
             let times = g.query(Query::Time).zip(g.query(Query::Time));
             let parts = line(i + 1, &mut |i| kept.parts[i].0.again());
-            let r = self.picture(h, &carried, parts, &kept.asked, frame.number, i, times, &f.wanted(i, &frame), f.goes_on(i), own, rows);
+            let on = ways.as_ref().map(|w| (*w, h.changes.on - gone, h.changes.most));
+            let r = self.picture(h, &carried, parts, &kept.asked, frame.number, i, times, &f.wanted(i, &frame), f.goes_on(i), own, rows, on);
             match r {
                 Ok((submission, pictures)) => {
+                    (gone, most) = (h.changes.on, h.changes.most);
                     self.show(&frame, Some(f.moment(i)));
                     watched.push(Watched { submission, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: true, pictures, trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), submitted: 0 });
                 }
@@ -298,8 +371,8 @@ impl Card {
             self.counts.lock().following += t.elapsed().as_micros() as u64;
         }
         if watched.len() > 1 {
-            // (The game's own histories back, for its next frame.)
-            if let Err(e) = self.bring(h, &carried, MOST, frame.number, false) {
+            // (The game's own histories back, for its next frame; and what went on stands again where the frame has it.)
+            if let Err(e) = self.bring(h, &carried, MOST, frame.number, false, ways.filter(|_| gone != 0.0).map(|w| (w, -gone, most))) {
                 gpu::say(2, &e);
             }
         }
@@ -313,10 +386,16 @@ impl Card {
         self.empty.lock().extend(j.lists);
     }
 
-    /// Copies of the histories: out of picture `i`'s (into them: `put`), in a submission of its own.
-    fn bring(&'static self, h: &mut Histories, carried: &[&'static Held], i: usize, frame: u64, put: bool) -> Result<(), String> {
+    /// Copies of the histories: out of picture `i`'s (into them: `put`), in a submission of its own; and what is drawn from records so much
+    /// further on its way (`on`).
+    fn bring(&'static self, h: &mut Histories, carried: &[&'static Held], i: usize, frame: u64, put: bool, on: Option<(Ways, f32, f32)>) -> Result<(), String> {
         let mut c = self.g.commands()?;
         self.histories_copied(&mut c, h, carried, i, frame, put)?;
+        if let Some((w, by, most)) = &on {
+            self.go_on(&mut c, w, *by, *most);
+            c.buffers(Access::Compute, Access::All);
+            c.barriers();
+        }
         self.g.submit(vec![c.finish()], &[], None).map(drop)
     }
     /// The same within a recording: `put`: the images as they are go into picture `i`'s copies; else those come back.
@@ -371,7 +450,7 @@ impl Card {
 
     /// One picture between: the frame's recordings again with what changed. `rows`: what was gathered for all of them.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn picture(&'static self, h: &mut Histories, carried: &[&'static Held], parts: Vec<Submission>, asked: &[u32], frame: u64, i: usize, times: Option<(u32, u32)>, wanted: &[Wanted], goes_on: bool, own: bool, rows: Option<Gathered>) -> Result<(u64, Vec<(Picture, PathBuf, f32, u32)>), String> {
+    fn picture(&'static self, h: &mut Histories, carried: &[&'static Held], parts: Vec<Submission>, asked: &[u32], frame: u64, i: usize, times: Option<(u32, u32)>, wanted: &[Wanted], goes_on: bool, own: bool, rows: Option<Gathered>, on: Option<(Ways, f32, f32)>) -> Result<(u64, Vec<(Picture, PathBuf, f32, u32)>), String> {
         let g = self.g;
         let mut c = g.commands()?;
         c.buffers(Access::All, Access::All);
@@ -392,6 +471,9 @@ impl Card {
         let matrices = self.brought(&mut h.piece, h.changes.matrices.as_flattened().as_flattened().as_bytes()).ok_or("the card can't reach the new constants")?;
         for r in [rows, its].into_iter().flatten() {
             c.compute(&self.own.rows, &[r.places as u32, (r.places >> 32) as u32, r.rows as u32, (r.rows >> 32) as u32, matrices as u32, (matrices >> 32) as u32, r.count], r.count.div_ceil(64), 1, 1);
+        }
+        if let Some((w, by, most)) = on.as_ref().filter(|x| x.1 != 0.0) {
+            self.go_on(&mut c, w, *by, *most);
         }
         for q in asked {
             c.ask_again(Query::Samples, *q);

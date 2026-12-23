@@ -49,9 +49,13 @@ pub fn blocks() -> [(usize, usize); 3] {
     [(near, NEAR), (frames, FRAMES), (card, CARD)]
 }
 /// What the card needs to know of it.
+/// The programs that move particles (0x483950 and 0x482d70 fill their slots): they read them as the frame before left them in slot 1, write
+/// them to written slot 1 and append the records they are drawn from to written slot 2.
+const MOVES: draw::Moves = draw::Moves { before: 1, now: 1, into: 2 };
+
 pub fn layout() -> draw::Layout {
     let [near, frames, card] = room();
-    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), both: BOTH, taken, frames: for_frames, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf(), programs: crate::places::own().join("programs") }
+    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), both: BOTH, taken, frames: for_frames, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf(), programs: crate::places::own().join("programs"), moves: Some(MOVES) }
 }
 fn share(at: usize, size: usize) {
     if let Some(k) = draw::card() {

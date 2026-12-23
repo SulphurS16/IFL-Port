@@ -1,0 +1,24 @@
+// Things drawn from records (a game's particles) taken a part further of the way each went in the frame's own step, which the programs that
+// move them noted beside the records (`shaders::Moves`): for a picture after the frame, and back again behind the last one (`again.rs`).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+// A way (three floats) and the number of the step it was noted in.
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ways { vec4 of[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Place { float x, y, z; };
+layout(push_constant) uniform Words { uvec2 records; uvec2 ways; uint count; uint stride; uint step; float by; float most; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    vec4 w = Ways(ways).of[i];
+    // (Records of programs that don't note a way keep what an earlier step noted there. What went too far was put somewhere else.)
+    if (floatBitsToUint(w.w) != step || !(dot(w.xyz, w.xyz) <= most * most)) return;
+    uint lo;
+    uint carry;
+    lo = uaddCarry(records.x, i * stride, carry);
+    Place p = Place(uvec2(lo, records.y + carry));
+    p.x += by * w.x;
+    p.y += by * w.y;
+    p.z += by * w.z;
+}

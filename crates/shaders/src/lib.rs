@@ -44,7 +44,17 @@ pub const DEGAMMA: u32 = 1 << 31;
 /// Bytes of a constant buffer a program can reach.
 pub const CONSTANT_BYTES: u32 = 64 << 10;
 
-/// What a card can do.
+/// Compute programs that move things (a game's particles), by their slots: the list a thing is read from, the list it is written to (those
+/// born in this step are read from there too), and the records for the draws it is appended to. A thing and a record both begin with three
+/// floats, their place. Such a program notes beside each record how far its thing went (`Kind::Moves`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Moves {
+    pub before: u8,
+    pub now: u8,
+    pub into: u8,
+}
+
+/// What a card can do, and what is wanted of all programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Options {
     /// Pixel programs can read a triangle's corners (VK_KHR_fragment_shader_barycentric).
@@ -57,11 +67,13 @@ pub struct Options {
     pub denorm_flush32: bool,
     /// Bytes of group memory a compute program may have.
     pub group_memory: u32,
+    /// The programs that move things.
+    pub moves: Option<Moves>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10 }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, moves: None }
     }
 }
 

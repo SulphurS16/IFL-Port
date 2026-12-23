@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// How many shapes of four corners without indices a draw can have (as many as the game's particles have records: 0x20000).
 pub const QUADS: u32 = 1 << 17;
+pub use shaders::Moves;
 
 /// The card with all that is known about the game's things on it.
 pub struct Card {
@@ -73,6 +74,8 @@ pub struct Card {
     quads: &'static Buffer,
     /// Numbers of draws the card counted, as our lists of indices need them: used in turn.
     counted: &'static Buffer,
+    /// What lies beside records things are drawn from (`again`).
+    beside: Mutex<again::Besides>,
     counted_next: AtomicU64,
     own: Own,
     samplers: RwLock<quick::QuickMap<[u32; 4], u32>>,
@@ -160,12 +163,13 @@ pub struct Card {
 struct Own {
     quads: gpu::Pipeline,
     rows: gpu::Pipeline,
+    ways: gpu::Pipeline,
 }
 impl Own {
     fn new(g: &'static Gpu) -> Result<Own, String> {
         let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
         let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
-        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))? })
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))? })
     }
 }
 
@@ -300,6 +304,8 @@ pub struct Layout {
     pub folder: PathBuf,
     /// Where what the driver makes of programs is kept.
     pub programs: PathBuf,
+    /// The game's programs that move things (its particles), by their slots.
+    pub moves: Option<shaders::Moves>,
 }
 
 /// Frames with at least so many ops are made on several threads.
@@ -368,7 +374,8 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     let a = zeros.buffer.address;
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
-        programs: Programs::new(g, helpers, Some(&l.programs)),
+        programs: Programs::new(g, helpers, Some(&l.programs), l.moves),
+        beside: Mutex::default(),
         space: Space::new(g, &shared, l.own, l.taken)?,
         images,
         work: Work::default(),

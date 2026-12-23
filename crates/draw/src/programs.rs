@@ -208,8 +208,9 @@ fn hash(p: &shaders::Program, images: &Images) -> u64 {
 }
 
 impl Programs {
-    /// `helpers`: threads that make programs and pipelines ahead. `folder`: where what the driver makes of them is kept.
-    pub fn new(g: &'static Gpu, helpers: usize, folder: Option<&std::path::Path>) -> &'static Programs {
+    /// `helpers`: threads that make programs and pipelines ahead. `folder`: where what the driver makes of them is kept. `moves`: which
+    /// move things.
+    pub fn new(g: &'static Gpu, helpers: usize, folder: Option<&std::path::Path>, moves: Option<shaders::Moves>) -> &'static Programs {
         let c = &g.caps;
         let options = Options {
             barycentric: c.barycentric,
@@ -217,6 +218,7 @@ impl Programs {
             max_reconverge: c.reconverge,
             denorm_flush32: c.flush_denormals,
             group_memory: c.group_memory,
+            moves,
         };
         // (`GPU_COLD`: as if there were nothing.)
         let seen = folder.filter(|_| std::env::var_os("GPU_COLD").is_none()).map(|f| f.join(FORMATS));

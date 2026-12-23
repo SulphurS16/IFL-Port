@@ -398,6 +398,18 @@ impl List {
                     }
                 }
                 Kind::Sampler => record[at] = k.sampler(&slots.samplers[i]),
+                Kind::Moves => {
+                    // (Beside the records it appends to. Without any it writes nothing.)
+                    let d = gnm::Buffer(slots.written[i][..4].try_into().unwrap());
+                    let to = if d.address() == 0 || d.size() == 0 { None } else { k.space.find(d.address(), &k.work).map(|x| x.card(d.address())) };
+                    if let Some(to) = to {
+                        let Some((a, step)) = k.beside(to, d.stride(), (d.size() / d.stride().max(1) as u64) as u32) else {
+                            self.lose("a run", "no memory beside its records");
+                            return None;
+                        };
+                        record[at..at + 3].copy_from_slice(&[a as u32, (a >> 32) as u32, step]);
+                    }
+                }
                 Kind::Counter => {
                     let a = k.counters.address;
                     record[at..at + 3].copy_from_slice(&[slots.counters, a as u32, (a >> 32) as u32]);
