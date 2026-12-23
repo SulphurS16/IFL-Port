@@ -16,7 +16,7 @@ const fn now(key: &'static str, label: &'static str, kind: Kind, default: &'stat
 const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
     Setting { next_start: true, ..now(key, label, kind, default, help) }
 }
-static ALL: [Setting; 16] = [
+static ALL: [Setting; 17] = [
     later("display.resolution", "Resolution", Kind::Size(&["display"]), "display", "How large the picture is: as large as the screen (display), or any size and shape."),
     now(
         "display.frame_limit",
@@ -31,6 +31,14 @@ static ALL: [Setting; 16] = [
         Kind::Choice(&["on", "fast", "off"]),
         "on",
         "On: pictures change in step with the screen, without tearing. Fast: at each step the newest picture, without tearing. Off: at once, with the least delay; it may tear.",
+    ),
+    now(
+        "display.low_latency",
+        "Low latency",
+        Kind::Switch,
+        // (Off until it was measured in the game that it costs no frames: `docs/STATUS.md`, Next.)
+        "off",
+        "A frame begins as late as it can without being late, so that what you do is seen sooner: with V-Sync, and where the graphics card is what holds the game up.",
     ),
     now(
         "display.pictures_between",
@@ -159,6 +167,10 @@ fn put(key: &str) {
     let r = match key {
         "display.frame_limit" => {
             limit();
+            Ok(())
+        }
+        "display.low_latency" => {
+            crate::begins::ON.store(s.on(key), Relaxed);
             Ok(())
         }
         "display.v_sync" => {

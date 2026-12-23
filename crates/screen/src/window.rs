@@ -3,6 +3,7 @@
 //! has given it back, which the processor looks at, for a moment at most. When the display takes no pictures (it sleeps, the PC is
 //! locked), the game goes on and none are shown until it does again.
 
+use crate::line::{Line, Place};
 use crate::{Look, Screen, place};
 use gpu::{Access, Gpu, Image, Present, Refusal, Surface, Swapchain, View};
 use std::collections::VecDeque;
@@ -33,8 +34,8 @@ const PATIENCE: Duration = Duration::from_millis(150);
 /// What the thread that shows shares with who draws.
 struct Shared {
     images: Mutex<Swapchain>,
-    /// Pictures drawn, in their order: the images' version, which of them, its moment, and whether it is one between two frames.
-    drawn: Mutex<VecDeque<(u64, usize, Instant, bool)>>,
+    /// Pictures drawn, in their order: the images' version, which of them, its moment, and its place among all.
+    drawn: Mutex<VecDeque<(u64, usize, Instant, Place)>>,
     more: Condvar,
     stale: AtomicBool,
     /// Pictures shown (the frames, those between), those between that came late (their moment had passed by a millisecond when they were
@@ -42,7 +43,15 @@ struct Shared {
     /// the one before it.
     counts: [AtomicU64; 4],
     last: Mutex<(Option<Instant>, f64)>,
+    /// The pictures in line for the display, with V-Sync, where the device tells when one is on the screen; its step in nanoseconds.
+    line: (Mutex<Line>, Condvar),
+    step: AtomicU64,
+    /// With V-Sync the display took a picture: when, in microseconds since `began`. (0: it doesn't pace anything now.)
+    took: AtomicU64,
+    began: Instant,
 }
+/// So long nobody hears of a picture on its way before the display counts as taking none.
+const SILENCE: Duration = Duration::from_millis(250);
 
 /// What is shown: an image of a frame, its number in the device's table, its size.
 pub struct Shown<'a> {
@@ -62,10 +71,42 @@ impl Shared {
             }
         }
     }
+    /// Asks for each picture on its way whether it is on the screen, one after the other. (One thread alone: the driver tells a second one only at the next
+    /// picture. And while nothing else is done with the images.)
+    fn ask(&self) {
+        loop {
+            let (number, since) = {
+                let mut l = self.line.0.lock().unwrap();
+                loop {
+                    match l.on_the_way.front() {
+                        Some(x) => break (x.0, x.2),
+                        None => l = self.line.1.wait(l).unwrap(),
+                    }
+                }
+            };
+            let there = self.images.lock().unwrap().on_screen(number);
+            let mut l = self.line.0.lock().unwrap();
+            // (Another window's images since, or none on the way any more.)
+            if l.on_the_way.front().is_none_or(|x| x.0 != number) {
+                continue;
+            }
+            match there {
+                Some(true) => l.came(Instant::now(), Duration::from_nanos(self.step.load(Relaxed))),
+                Some(false) if since.elapsed() < SILENCE => {
+                    drop(l);
+                    std::thread::sleep(Duration::from_micros(200));
+                    continue;
+                }
+                _ => l.given_up(),
+            }
+            self.line.1.notify_all();
+        }
+    }
     /// Hands the pictures over, each at its moment. (One whose moment is still to come goes at once when the next frame's picture is there.)
     fn run(&self) {
+        let mut number = 0;
         loop {
-            let (version, i, when, between) = {
+            let (version, i, when, of) = {
                 let mut q = self.drawn.lock().unwrap();
                 loop {
                     let Some(&(_, _, when, _)) = q.front() else {
@@ -73,7 +114,7 @@ impl Shared {
                         continue;
                     };
                     let left = when.saturating_duration_since(Instant::now());
-                    if left.is_zero() || q.iter().skip(1).any(|x| !x.3) {
+                    if left.is_zero() || q.iter().skip(1).any(|x| x.3.1 == 0) {
                         break q.pop_front().unwrap();
                     }
                     // (The system's sleep is good to half a millisecond or so; the rest is waited for awake.)
@@ -87,14 +128,23 @@ impl Shared {
                 }
             };
             let now = Instant::now();
+            let between = of.1 != 0;
             {
                 let mut images = self.images.lock().unwrap();
                 // (Drawn for a window that has changed since: that image is gone.)
                 if images.version != version {
                     continue;
                 }
-                match images.present(i) {
-                    Ok(()) => {}
+                number += 1;
+                match images.present(i, number) {
+                    Ok(()) if images.mode == Present::Wait => {
+                        self.took.store(self.began.elapsed().as_micros() as u64, Relaxed);
+                        if images.tells() {
+                            self.line.0.lock().unwrap().on_the_way.push_back((number, of, Instant::now()));
+                            self.line.1.notify_all();
+                        }
+                    }
+                    Ok(()) => self.took.store(0, Relaxed),
                     Err(Refusal::Changed) => self.stale.store(true, Relaxed),
                     Err(Refusal::Other(e)) => gpu::say(1, &format!("the window: {e}")),
                 }
@@ -114,14 +164,51 @@ impl Shared {
     }
 }
 
+/// When pictures are on the screen (`Window::shows`).
+#[derive(Clone)]
+pub struct Shows(Arc<Shared>);
+impl Shows {
+    /// With V-Sync the display takes a picture at each of its steps now: frames need no other limit as high as its rate.
+    pub fn paces(&self) -> bool {
+        let took = self.0.took.load(Relaxed);
+        took != 0 && self.0.began.elapsed().as_micros() as u64 <= took + 100_000
+    }
+    /// `frame` is about to begin: with V-Sync this waits until no more pictures than need to stand in line for the display (`line`), where the device
+    /// tells that. `pictures`: shown from one frame to the next; `rate`: the display's.
+    pub fn begin(&self, frame: u64, pictures: u32, rate: f64) {
+        let step = Duration::from_secs_f64(1.0 / rate.clamp(20.0, 1000.0));
+        self.0.step.store(step.as_nanos() as u64, Relaxed);
+        if !self.paces() {
+            return;
+        }
+        // (Longer than it can take: then none comes, as while something is loaded without a picture, and nobody waits until one does.)
+        let until = Instant::now() + step * 3 + Duration::from_millis(5);
+        let mut l = self.0.line.0.lock().unwrap();
+        let before = l.before(frame, pictures);
+        while !l.quiet && l.seen < before {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                l.quiet = true;
+                return;
+            }
+            l = self.0.line.1.wait_timeout(l, left).unwrap().0;
+        }
+    }
+    /// The game's own frames that came onto the screen since this was last asked, and when.
+    pub fn came(&self) -> Vec<(u64, Instant)> {
+        std::mem::take(&mut self.0.line.0.lock().unwrap().came)
+    }
+}
+
 impl Window {
     pub fn new(g: &'static Gpu, s: Surface, size: fn() -> (u32, u32), mode: Present, hdr: bool) -> Result<Window, String> {
-        let shared = Arc::new(Shared { images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), counts: Default::default(), last: Mutex::default() });
+        let shared = Arc::new(Shared { images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
         let to = shared.clone();
-        std::thread::Builder::new()
-            .name("shows".into())
-            .spawn(move || to.run())
-            .map_err(|e| e.to_string())?;
+        std::thread::Builder::new().name("shows".into()).spawn(move || to.run()).map_err(|e| e.to_string())?;
+        if g.caps.present_wait {
+            let of = shared.clone();
+            std::thread::Builder::new().name("on the screen".into()).spawn(move || of.ask()).map_err(|e| e.to_string())?;
+        }
         Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, more: 0, stale: false, rests: false })
     }
     /// How frames wait for the display from now on, whether an HDR display gets HDR, how many pictures between two frames there may be.
@@ -129,15 +216,20 @@ impl Window {
         self.stale |= (mode, hdr, more) != (self.mode, self.hdr, self.more);
         (self.mode, self.hdr, self.more) = (mode, hdr, more);
     }
+    /// When pictures are on the screen, for whoever begins the frames.
+    pub fn shows(&self) -> Shows {
+        Shows(self.shared.clone())
+    }
     /// Pictures shown since this was last asked: frames, pictures between them, how many of these came late; and how uneven the steps from
     /// one to the next were, in microseconds.
     pub fn shown(&self) -> (u64, u64, u64, u64) {
         let [a, b, c, d] = std::array::from_fn(|i| self.shared.counts[i].swap(0, Relaxed));
         (a, b, c, d / (a + b).max(1))
     }
-    /// Shows a picture that was drawn by what the device already has to do, at a moment (`between`: a picture between two frames, left out where
-    /// no image is free). False: there is nothing to show it on (minimized, or the display takes nothing).
-    pub fn show(&mut self, p: &Shown, look: &Look, when: Instant, between: bool) -> Result<bool, String> {
+    /// Shows a picture that was drawn by what the device already has to do, at a moment. `of`: its place among all pictures (one between two
+    /// frames is left out where no image is free). False: there is nothing to show it on (minimized, or the display takes nothing).
+    pub fn show(&mut self, p: &Shown, look: &Look, when: Instant, of: Place) -> Result<bool, String> {
+        let between = of.1 != 0;
         let size = (self.size)();
         if size.0 == 0 || size.1 == 0 {
             return Ok(false);
@@ -151,6 +243,7 @@ impl Window {
             if self.stale {
                 // (What was drawn into the old images goes with them.)
                 shared.drawn.lock().unwrap().clear();
+                shared.line.0.lock().unwrap().given_up();
                 images.more = self.more;
                 if !images.resize(size, self.mode, self.hdr)? {
                     return Ok(false);
@@ -185,7 +278,7 @@ impl Window {
         self.g.submit(vec![c.finish()], &[], Some(images.signal(next)))?;
         let version = images.version;
         drop(images);
-        shared.drawn.lock().unwrap().push_back((version, next, when, between));
+        shared.drawn.lock().unwrap().push_back((version, next, when, of));
         shared.more.notify_one();
         Ok(true)
     }

@@ -4,8 +4,9 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 layout(local_size_x = 64) in;
-// Where to (two words), the first of its rows, and in one word how many (bits 0-7), whether they are of three numbers (bit 8) and by which
-// matrix (from bit 9; 0: none, else its number and one).
+// Where to (two words), the first of its rows, and in one word how many (bits 0-6), whether they lie on the card already (bit 7: the row that is named
+// says where), whether they are of three numbers (bit 8) and by which matrix (from bit 9; 0: none, else its number and one). Of those on the card bit 8
+// says that each is a place, which goes by the matrix as a point does, and something else in the fourth number, which stays.
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Places { uvec4 at[]; };
 // (Plain words: what goes through as it is may be an address, which no card may take for a number and tidy.)
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Rows { uvec4 row[]; };
@@ -17,11 +18,19 @@ void main() {
     if (i >= count) return;
     uvec4 p = Places(places).at[i];
     To to = To(p.xy);
-    uint n = p.w & 255, wide = (p.w >> 8 & 1) != 0 ? 3 : 4, by = p.w >> 9;
+    uint n = p.w & 127, by = p.w >> 9;
+    bool there = (p.w & 128) != 0, other = (p.w & 256) != 0;
+    uint wide = other && !there ? 3 : 4;
+    Rows from = there ? Rows(Rows(rows).row[p.z].xy) : Rows(rows);
+    uint first = there ? 0 : p.z;
     for (uint r = 0; r < n; r++) {
-        uvec4 v = Rows(rows).row[p.z + r];
+        uvec4 v = from.row[first + r];
         // (The matrix's rows lie one after another, as this language's columns do: so this is the row times it.)
-        if (by != 0) v = floatBitsToUint(Matrices(matrices).of[by - 1] * uintBitsToFloat(v));
+        if (by != 0) {
+            vec4 x = uintBitsToFloat(v);
+            if (there && other) v.xyz = floatBitsToUint((Matrices(matrices).of[by - 1] * vec4(x.xyz, 1)).xyz);
+            else v = floatBitsToUint(Matrices(matrices).of[by - 1] * x);
+        }
         uint o = r * wide;
         to.word[o] = v.x;
         to.word[o + 1] = v.y;

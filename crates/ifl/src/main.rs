@@ -21,6 +21,7 @@
 #![allow(non_snake_case)]
 
 mod audio;
+mod begins;
 mod between;
 mod upscaler;
 mod compute;

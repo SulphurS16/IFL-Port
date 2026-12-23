@@ -60,6 +60,8 @@ pub struct Caps {
     pub one_layout: bool,
     /// Buffers may have memory behind some of their pages only, and reads of the others give zeros (`Gpu::wide`).
     pub sparse: bool,
+    /// It can be told when a picture handed to the window is on the screen (`Swapchain::on_screen`).
+    pub present_wait: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

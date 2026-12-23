@@ -35,6 +35,8 @@ pub struct Gpu {
     pub(crate) pdev: vk::PhysicalDevice,
     pub(crate) dev: ash::Device,
     pub(crate) swap: khr::swapchain::Device,
+    /// Only with `Caps::present_wait`.
+    pub(crate) on_screen: Option<khr::present_wait::Device>,
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
@@ -292,6 +294,8 @@ impl Gpu {
             let mut f_layout = Switch::new(1000527000); // VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR
             let mut f_pieces = Switch::new(1000483000); // VkPhysicalDevicePipelineBinaryFeaturesKHR
             let mut f_fifth = Switch::new(1000470000); // VkPhysicalDeviceMaintenance5Features
+            let mut f_numbers = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+            let mut f_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
@@ -319,6 +323,10 @@ impl Gpu {
             let corners = dhas(khr::fragment_shader_barycentric::NAME) && !without("corners");
             if corners {
                 f2 = f2.push_next(&mut f_corners);
+            }
+            let present_wait = dhas(khr::present_id::NAME) && dhas(khr::present_wait::NAME) && !without("present_wait");
+            if present_wait {
+                f2 = f2.push_next(&mut f_numbers).push_next(&mut f_waits);
             }
             const MEET: &CStr = c"VK_KHR_shader_maximal_reconvergence";
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
@@ -431,6 +439,7 @@ impl Gpu {
                     && empty_reads
                     && instance.get_physical_device_queue_family_properties(pdev)[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                     && !without("sparse"),
+                present_wait: f_numbers.present_id != 0 && f_waits.present_wait != 0,
             };
             let mut want = vk::PhysicalDeviceFeatures {
                 sparse_binding: caps.sparse as u32,
@@ -570,6 +579,12 @@ impl Gpu {
                 names.push(ash::ext::custom_border_color::NAME.as_ptr());
                 info = info.push_next(&mut w_border);
             }
+            let mut w_numbers = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+            let mut w_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+            if caps.present_wait {
+                names.extend([khr::present_id::NAME.as_ptr(), khr::present_wait::NAME.as_ptr()]);
+                info = info.push_next(&mut w_numbers).push_next(&mut w_waits);
+            }
             // (Why it was lost, should it be.)
             let faults = dhas(ash::ext::device_fault::NAME);
             let mut w_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
@@ -649,6 +664,7 @@ impl Gpu {
             let (instance_again, device_again) = (instance.clone(), dev.handle());
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
+                on_screen: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 surface: khr::surface::Instance::new(&entry, &instance),

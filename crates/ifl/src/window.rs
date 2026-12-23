@@ -74,6 +74,7 @@ pub fn open() -> Result<(), String> {
     let Some(k) = draw::card() else { return Ok(()) };
     let surface = k.g.surface(w.surface(k.g.instance())?)?;
     let window = screen::Window::new(k.g, surface, size, Present::Wait, false)?;
+    let _ = SHOWS.set(window.shows());
     *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now() }));
     if test {
         sys::window_behind(w.handle());
@@ -94,6 +95,8 @@ struct Frames {
     /// When the last frame was drawn.
     last: Instant,
 }
+/// When pictures are on the screen. None: there is no window.
+pub static SHOWS: std::sync::OnceLock<screen::Shows> = std::sync::OnceLock::new();
 /// How frames wait for the display (`shows` in a list of steps, to compare).
 pub static MODE: std::sync::Mutex<Present> = std::sync::Mutex::new(Present::Wait);
 impl Frames {
@@ -114,18 +117,15 @@ impl Frames {
     }
 }
 impl Show for Frames {
-    fn show(&mut self, k: &'static Card, h: &'static Held, after: Option<Duration>) {
+    fn show(&mut self, k: &'static Card, h: &'static Held, of: (u64, u32), after: Duration) {
         let d = h.image.desc;
         self.window.set(*MODE.lock().unwrap(), false, if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 });
         // (A picture between two frames has its moment after the frame's.)
-        let when = match after {
-            None => {
-                self.last = Instant::now();
-                self.last
-            }
-            Some(d) => self.last + d,
-        };
-        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &screen::Look::default(), when, after.is_some()));
+        if of.1 == 0 {
+            self.last = Instant::now();
+        }
+        let when = self.last + after;
+        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &screen::Look::default(), when, of));
         if let Err(e) = r && !std::mem::replace(&mut self.told, true) {
             say!("the window: {e}");
         }

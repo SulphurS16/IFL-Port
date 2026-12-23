@@ -87,6 +87,7 @@ dependencies = [
  "gcn",
  "gnm",
  "gpu",
+ "latency",
  "parking_lot",
  "shaders",
  "sys",
@@ -149,6 +150,7 @@ dependencies = [
  "gpu",
  "host",
  "keys",
+ "latency",
  "miniz_oxide",
  "screen",
  "sdl",
@@ -161,6 +163,10 @@ dependencies = [
 
 [[package]]
 name = "keys"
+version = "0.1.0"
+
+[[package]]
+name = "latency"
 version = "0.1.0"
 
 [[package]]

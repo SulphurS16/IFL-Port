@@ -123,6 +123,8 @@ pub struct Card {
     pub counts: Mutex<Counts>,
     /// The card's time so far, in nanoseconds: on frames, on pictures between them; and how many of each there were.
     pub worked: [AtomicU64; 4],
+    /// What the main queue's work of the last frames took, for whoever decides when frames begin (who takes it from here).
+    pub passed: Mutex<Vec<latency::Passed>>,
     time: fn() -> u64,
     /// Programs whose draws and runs are left out, by their names (for development).
     pub skip: Mutex<Vec<String>>,
@@ -218,8 +220,8 @@ struct Turns {
 }
 /// Where finished frames are shown: called by the card's thread when all of a frame is handed to the card.
 pub trait Show: Send {
-    /// `after`: a picture between two frames, to be shown so long after the frame.
-    fn show(&mut self, k: &'static Card, picture: &'static images::Held, after: Option<std::time::Duration>);
+    /// `of`: the frame's number, and which of the pictures between it and the next (1 and so on; 0: the frame itself), to be shown so long `after` it.
+    fn show(&mut self, k: &'static Card, picture: &'static images::Held, of: (u64, u32), after: std::time::Duration);
     /// Shown since this was last asked: frames, pictures between them, how many of these late; how uneven the steps were (microseconds).
     fn shown(&self) -> (u64, u64, u64, u64);
 }
@@ -276,6 +278,8 @@ struct Watched {
     /// (on the system's steady clock); and when they were submitted.
     parts: Vec<(Option<(u32, u32)>, u64, u64, u64)>,
     submitted: u64,
+    /// The frame it belongs to (0: none).
+    number: u64,
 }
 
 static CARD: OnceLock<&'static Card> = OnceLock::new();
@@ -438,6 +442,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         frame_done: Condvar::new(),
         counts: Mutex::default(),
         worked: Default::default(),
+        passed: Mutex::default(),
         time: l.time,
         skip: Mutex::default(),
         bare: std::sync::atomic::AtomicU8::new(0),
@@ -760,6 +765,7 @@ impl Card {
             }
             self.count(&counts);
             self.wait_for_apart(j.apart_before);
+            let submitted = sys::time::ticks();
             let r = self.g.submit_on(gpu::Lane::Main, commands, &[], None, j.apart_before);
             {
                 let mut c = self.counts.lock();
@@ -773,7 +779,7 @@ impl Card {
                 Ok(submission) => {
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
-                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), submitted: 0 });
+                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), number: j.frame.as_ref().map_or(0, |f| f.number), submitted });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
@@ -807,13 +813,14 @@ impl Card {
         }
     }
     /// The picture as the card's commands so far leave it, brought to the window.
-    fn show(&'static self, f: &Frame, after: Option<std::time::Duration>) {
+    fn show(&'static self, f: &Frame, after: Option<(u32, std::time::Duration)>) {
         let Some(h) = f.shown.and_then(|at| self.images.at(at)) else { return };
         if let Some(e) = &mut *self.eye.lock() {
-            e.see(self, h, f, after);
+            e.see(self, h, f, after.map(|a| a.1));
         }
         if let Some(w) = &mut *self.window.lock() {
-            w.show(self, h, after);
+            let (which, after) = after.unwrap_or_default();
+            w.show(self, h, (f.number, which), after);
         }
     }
 
@@ -1007,7 +1014,7 @@ impl Card {
                 let trail: Vec<(u32, String)> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.trail)).collect();
                 let parts = run.iter().map(|u| (u.times, u.number, u.list.0, u.list.1)).collect();
                 let steps = (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt")));
-                self.apart_watched.lock().push_back(Watched { submission, times: None, job: 0, handed: run[0].handed, marks, frame: None, between: false, pictures: Vec::new(), steps, trail, asked: Vec::new(), parts, submitted });
+                self.apart_watched.lock().push_back(Watched { submission, times: None, job: 0, handed: run[0].handed, marks, frame: None, between: false, pictures: Vec::new(), steps, trail, asked: Vec::new(), parts, submitted, number: 0 });
                 self.apart_watch.notify_one();
             }
             Err(e) => gpu::say(2, &e),
@@ -1234,6 +1241,12 @@ impl Card {
                     let ns = (e.saturating_sub(s) as f64 * self.g.caps.timestamps_ns) as u64;
                     self.worked[w.between as usize].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
                     self.worked[2 + w.between as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let (Some(begun), Some(ended)) = (self.host_ticks(s), self.host_ticks(e)) {
+                        let mut p = self.passed.lock();
+                        if p.len() < 256 {
+                            p.push(latency::Passed { frame: w.number, between: w.between, submitted: w.submitted, begun, ended });
+                        }
+                    }
                 }
                 let mut c = self.counts.lock();
                 if w.between {

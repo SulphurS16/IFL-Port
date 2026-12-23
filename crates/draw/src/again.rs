@@ -63,6 +63,23 @@ impl Rows {
             to += (r.len() * if three { 12 } else { 16 }) as u64;
         }
     }
+    /// So many rows that lie on the card already: from there to there, as they are or each times a matrix. `place`: the first three numbers of each are a
+    /// place, which goes by the matrix as a point does; the fourth stays.
+    pub fn bring(&mut self, mut to: u64, mut from: u64, mut rows: usize, by: Option<u32>, place: bool) {
+        while rows > 0 {
+            let n = rows.min(AT_ONCE);
+            let how = n as u32 | 0x80 | (place as u32) << 8 | by.map_or(0, |b| b + 1) << 9;
+            self.places.push([to as u32, (to >> 32) as u32, self.rows.len() as u32, how]);
+            self.rows.push([from as u32, (from >> 32) as u32, 0, 0].map(f32::from_bits));
+            (to, from, rows) = (to + n as u64 * 16, from + n as u64 * 16, rows - n);
+        }
+    }
+    /// The rows of place `n` (in the order of `add`; at most 64 of them went there) are times another matrix after all.
+    #[inline]
+    pub fn times(&mut self, n: usize, by: u32) {
+        let how = &mut self.places[n][3];
+        *how = *how & 0x1ff | (by + 1) << 9;
+    }
     pub fn append(&mut self, other: &Rows) {
         let from = self.rows.len() as u32;
         self.places.extend(other.places.iter().map(|p| [p[0], p[1], p[2] + from, p[3]]));
@@ -117,8 +134,9 @@ struct Ways {
 /// Whoever knows the game: which of a frame's constants follow the camera, what moves.
 pub trait Follow: Send {
     /// A frame has been handed to the card: its lists (the memory they name stays as it is until its last picture is done). How many
-    /// pictures are to come after it; `rows`: what all of them are to find, times a matrix of each one's.
-    fn frame(&mut self, k: &'static Card, lists: &[Made], f: &Frame, rows: &mut Rows) -> usize;
+    /// pictures are to come after it; `rows`: what all of them are to find, times a matrix of each one's; `aside`: what the card is to put aside before the
+    /// first of them changes it.
+    fn frame(&mut self, k: &'static Card, lists: &[Made], f: &Frame, rows: &mut Rows, aside: &mut Rows) -> usize;
     /// What the frame's programs are to find for picture `i`. `own`: the images that carry something over hold what the picture in its place
     /// left the frame before; else the frame's own. False: no picture, and none after it.
     fn change(&mut self, k: &'static Card, i: usize, own: bool, out: &mut Changes) -> bool;
@@ -182,6 +200,7 @@ pub(crate) struct Histories {
     /// By the image's number and the picture's (`MOST`: the game's own, put aside): the copy, and the frame it was left by.
     copies: HashMap<(u32, usize), (Image, u64)>,
     rows: Rows,
+    aside: Rows,
     changes: Changes,
     piece: gnm::arena::Piece,
     /// The step of the last frame's records: with the game's clock standing still the same are drawn again, and nothing goes on.
@@ -329,6 +348,7 @@ impl Card {
             line(0, &mut |i| all[i].take())
         };
         let commands: Vec<Submission> = std::iter::once(kept.head).chain(parts).chain([kept.tail]).collect();
+        let submitted = sys::time::ticks();
         let main = match g.submit_on(Lane::Main, commands, &[], None, j.apart_before) {
             Ok(n) => n,
             Err(e) => return gpu::say(2, &e),
@@ -340,14 +360,16 @@ impl Card {
         let mut histories = self.histories.lock();
         let h = &mut *histories;
         h.rows.clear();
+        h.aside.clear();
         let t = std::time::Instant::now();
-        let n = if kept.again { follow.as_mut().map_or(0, |f| f.frame(self, &j.lists, &frame, &mut h.rows)).min(MOST) } else { 0 };
+        let n = if kept.again { follow.as_mut().map_or(0, |f| f.frame(self, &j.lists, &frame, &mut h.rows, &mut h.aside)).min(MOST) } else { 0 };
         let carried = if n > 0 { carried(&j.lists) } else { Vec::new() };
         let rows = if n > 0 { self.brought_rows(&mut h.piece, &h.rows) } else { None };
+        let aside = if n > 0 { self.brought_rows(&mut h.piece, &h.aside) } else { None };
         // (What went a step since the last frame goes on; how far it is on its way now.)
         let ways = self.ways(&j.lists).filter(|w| std::mem::replace(&mut h.step, w.step) != w.step && n > 0);
         let (mut gone, mut most) = (0.0, 0.0);
-        let mut watched = vec![Watched { submission: main, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: false, pictures: std::mem::take(&mut kept.pictures), trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), submitted: 0 }];
+        let mut watched = vec![Watched { submission: main, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: false, pictures: std::mem::take(&mut kept.pictures), trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), number: frame.number, submitted }];
         for i in 0..n {
             let Some(f) = follow.as_mut() else { break };
             h.changes.rows.clear();
@@ -361,12 +383,12 @@ impl Card {
             let times = g.query(Query::Time).zip(g.query(Query::Time));
             let parts = line(i + 1, &mut |i| kept.parts[i].0.again());
             let on = ways.as_ref().map(|w| (*w, h.changes.on - gone, h.changes.most));
-            let r = self.picture(h, &carried, parts, &kept.asked, frame.number, i, times, &f.wanted(i, &frame), f.goes_on(i), own, rows, on);
+            let r = self.picture(h, &carried, parts, &kept.asked, frame.number, i, times, &f.wanted(i, &frame), f.goes_on(i), own, (rows, aside.filter(|_| i == 0)), on);
             match r {
                 Ok((submission, pictures)) => {
                     (gone, most) = (h.changes.on, h.changes.most);
-                    self.show(&frame, Some(f.moment(i)));
-                    watched.push(Watched { submission, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: true, pictures, trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), submitted: 0 });
+                    self.show(&frame, Some((i as u32 + 1, f.moment(i))));
+                    watched.push(Watched { submission, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: true, pictures, trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), number: frame.number, submitted: sys::time::ticks() });
                 }
                 Err(e) => {
                     gpu::say(2, &format!("a picture between frames: {e}"));
@@ -455,9 +477,9 @@ impl Card {
         self.crew.run(pieces, f)
     }
 
-    /// One picture between: the frame's recordings again with what changed. `rows`: what was gathered for all of them.
+    /// One picture between: the frame's recordings again with what changed. `rows`: what was gathered for all of them; `aside`: what is put aside first.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn picture(&'static self, h: &mut Histories, carried: &[&'static Held], parts: Vec<Submission>, asked: &[u32], frame: u64, i: usize, times: Option<(u32, u32)>, wanted: &[Wanted], goes_on: bool, own: bool, rows: Option<Gathered>, on: Option<(Ways, f32, f32)>) -> Result<(u64, Vec<(Picture, PathBuf, f32, u32)>), String> {
+    fn picture(&'static self, h: &mut Histories, carried: &[&'static Held], parts: Vec<Submission>, asked: &[u32], frame: u64, i: usize, times: Option<(u32, u32)>, wanted: &[Wanted], goes_on: bool, own: bool, (rows, aside): (Option<Gathered>, Option<Gathered>), on: Option<(Ways, f32, f32)>) -> Result<(u64, Vec<(Picture, PathBuf, f32, u32)>), String> {
         let g = self.g;
         let mut c = g.commands()?;
         c.buffers(Access::All, Access::All);
@@ -476,9 +498,15 @@ impl Card {
         }
         let its = self.brought_rows(&mut h.piece, &h.changes.rows);
         let matrices = self.brought(&mut h.piece, h.changes.matrices.as_flattened().as_flattened().as_bytes()).ok_or("the card can't reach the new constants")?;
-        for r in [rows, its].into_iter().flatten() {
+        let bring = |c: &mut gpu::Commands, r: &Gathered| {
             c.compute(&self.own.rows, &[r.places as u32, (r.places >> 32) as u32, r.rows as u32, (r.rows >> 32) as u32, matrices as u32, (matrices >> 32) as u32, r.count], r.count.div_ceil(64), 1, 1);
+        };
+        if let Some(r) = &aside {
+            bring(&mut c, r);
+            c.buffers(Access::All, Access::All);
+            c.barriers();
         }
+        [&rows, &its].into_iter().flatten().for_each(|r| bring(&mut c, r));
         if let Some((w, by, most)) = on.as_ref().filter(|x| x.1 != 0.0) {
             self.go_on(&mut c, w, *by, *most);
         }

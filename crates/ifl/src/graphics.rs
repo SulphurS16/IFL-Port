@@ -311,6 +311,7 @@ for_game! {
                 wrote(to, n * size);
             }
         }
+        crate::between::lamps_added(first, n);
         first
     }
     /// All of a frame's lamps are there. The engine puts one behind them that shines nowhere: programs take it where they have no other.

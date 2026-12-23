@@ -166,6 +166,21 @@ pub mod time {
     pub fn clock() -> Clock {
         own::clock()
     }
+    /// Sleeps until then, to a few microseconds. (The system's own sleep is good to half a millisecond or so: the rest is waited for awake.)
+    pub fn sleep_until(then: std::time::Instant) {
+        use std::time::{Duration, Instant};
+        loop {
+            let left = then.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if left > Duration::from_micros(1500) {
+                std::thread::sleep(left - Duration::from_micros(1000));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
 }
 
 /// Faults aren't a way of working here: they are told, and then the program ends.

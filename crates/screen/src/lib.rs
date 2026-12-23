@@ -1,10 +1,11 @@
 //! A finished picture on its way to the window: where it goes, how it is scaled, sharpened and bent by a gamma table, what lies
 //! over it, and an HDR display's terms. One draw (`shaders/screen.frag`), into whatever image the window offers next (`Window`).
 
+pub mod line;
 pub mod window;
 
 use gpu::{Commands, Filter, Format, Gpu, Load, Module, Pass, Pipeline, PipelineDesc, Rect, SamplerDesc, Topology, View, Viewport, Wrap};
-pub use window::Window;
+pub use window::{Shows, Window};
 
 /// A display that shows more than white.
 #[derive(Clone, Copy, Debug, PartialEq)]

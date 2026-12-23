@@ -57,6 +57,16 @@ pub fn code_written(at: usize, size: usize) {
     let _ = (at, size);
 }
 pub fn peek(at: usize, to: &mut [u8]) -> bool {
+    // (One call where there is one for it; where it isn't allowed, in some closed-off surroundings, the way for every system.)
+    #[cfg(target_os = "linux")]
+    {
+        let (here, there) = (libc::iovec { iov_base: to.as_mut_ptr().cast(), iov_len: to.len() }, libc::iovec { iov_base: at as *mut c_void, iov_len: to.len() });
+        // SAFETY: the system itself looks whether it can be read; what it copies goes into `to`.
+        let n = unsafe { libc::process_vm_readv(libc::getpid(), &here, 1, &there, 1, 0) };
+        if n >= 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EFAULT) {
+            return n == to.len() as isize;
+        }
+    }
     let mut p = [0; 2];
     // SAFETY: the system itself looks whether it can be read: what can't isn't written to the pipe.
     unsafe {

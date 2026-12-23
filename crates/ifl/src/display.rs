@@ -431,6 +431,7 @@ for_game! {
         put(d + at::OTHERS_USED, 0u32);
         put(d + at::IN_FRAME, 0u8);
         pace(d);
+        crate::begins::begin(count + 1);
     }
 
     /// The game's own wish for 30 frames a second: its option, and while a movie plays.
@@ -532,7 +533,7 @@ fn pace(_d: usize) {
             let (images, looks) = k.images.count();
             format!(", {} passes, {} waits, {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers, {} MB sent; {:?} programs and pipelines (in packages {} programs, {} textures and {} buffers, {} ms; buffers made ready {} ms while loading, {} ms when first drawn; still {} and {}; {}), waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms; the card {:.2} ms a frame and {:.2} ms apart; {:.1} lists apart a frame in {:.1} submissions, each {:.2} ms from hand-over to done ({:.2} ms making, sent after {:.2} ms, {} waited for a frame){}", x.passes as u64 / of, x.waits as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), crate::packages::SEEN[0].load(Relaxed), crate::packages::SEEN[1].load(Relaxed), crate::packages::SEEN[3].load(Relaxed), crate::packages::SEEN[2].load(Relaxed) / 1000, k.space.readied[0].load(Relaxed) / 1000, k.space.readied[1].load(Relaxed) / 1000, k.programs.left(), k.ahead.left(), { let [old, new, bad, lost] = k.g.kept_counts(); format!("{old} from disk, {} made ({lost} not kept), {bad} not taken", new + lost) }, k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64, x.card as f64 / 1e3 / x.card_frames.max(1) as f64, x.card_apart as f64 / 1e3 / x.card_frames.max(1) as f64, x.apart as f64 / of as f64, x.apart_submissions as f64 / of as f64, x.apart_done as f64 / 1e3 / x.apart.max(1) as f64, x.apart_making as f64 / 1e3 / x.apart.max(1) as f64, x.apart_sent as f64 / 1e3 / x.apart.max(1) as f64, x.apart_after, if x.apart_hopped == 0 { String::new() } else { let h = x.apart_hops.map(|t| t as f64 / 1e3 / x.apart_hopped as f64); format!("; after hand-over: taken {:.2}, submitted {:.2}, begun on the card {:.2}, ended {:.2}, seen {:.2}, marks written {:.2} ms", h[0], h[1], h[2], h[3], h[4], h[5]) } + &format!("; memory put behind buffers {} times", { static LAST: AtomicU64 = AtomicU64::new(0); let n = k.g.binds_made(); n - LAST.swap(n, Relaxed) }) + &{ let a = x.across.map(|b| b / 1024 / of); between(x.between, x.pictures, x.following, of, k) + &format!("; read across the bus a frame: {} KB of indices, {} KB of vertices, {} KB of buffers, {} KB of constants; {} KB carried along instead", a[0], a[1], a[2], a[3], a[4]) })
         });
-        say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records{more}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20);
+        say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records{more}{}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20, crate::begins::told());
         if crate::files::TELL.load(Relaxed) {
             crate::memory::tell();
         }
@@ -548,13 +549,14 @@ fn pace(_d: usize) {
         (p.since, p.draws, p.runs, p.longest) = (now, c.draws, c.runs, Duration::ZERO);
     }
     let limit = LIMIT.load(Relaxed);
-    if limit > 0 {
+    // (With V-Sync the display itself holds the frames, where the limit isn't lower than its rate: two clocks that nearly agree would show a frame
+    // twice now and then, or drop one.)
+    let held = crate::window::rate().is_some_and(|r| limit as f64 >= r * 1e3 - 500.0) && crate::window::SHOWS.get().is_some_and(|s| s.paces());
+    if limit > 0 && !held {
         // (The pictures between frames count too.)
         let step = Duration::from_secs_f64(crate::between::share() as f64 * 1e3 / limit as f64);
         p.next = (p.next + step).max(now - step);
-        if p.next > now {
-            std::thread::sleep(p.next - now);
-        }
+        sys::time::sleep_until(p.next);
     }
     p.last = Instant::now();
 }

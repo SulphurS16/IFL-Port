@@ -204,10 +204,28 @@ impl Swapchain {
         self.ready[i]
     }
 
-    /// Hands an image over, its work submitted. May wait for the display.
-    pub fn present(&mut self, i: usize) -> Result<(), Refusal> {
-        let (w, s, k) = ([self.ready[i]], [self.raw], [i as u32]);
+    /// Whether the device can tell when a picture is on the screen.
+    pub fn tells(&self) -> bool {
+        self.gpu.on_screen.is_some()
+    }
+    /// Whether the picture with this number is on the screen by now, or was. None: that can't be told.
+    pub fn on_screen(&self, number: u64) -> Option<bool> {
+        let w = self.gpu.on_screen.as_ref().filter(|_| self.raw != vk::SwapchainKHR::null())?;
+        // (Asked without waiting: nothing else may be done with the window's images meanwhile.)
+        // SAFETY: the swapchain's own, a number given to `present`.
+        match unsafe { w.wait_for_present(self.raw, number, 0) } {
+            Ok(()) => Some(true),
+            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    /// Hands an image over, its work submitted. May wait for the display. `number`: the picture's (`on_screen`), each higher than the one before.
+    pub fn present(&mut self, i: usize, number: u64) -> Result<(), Refusal> {
+        let (w, s, k, n) = ([self.ready[i]], [self.raw], [i as u32], [number]);
+        let mut numbers = vk::PresentIdKHR::default().present_ids(&n);
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&k);
+        let info = if self.gpu.caps.present_wait { info.push_next(&mut numbers) } else { info };
         // SAFETY: the queue is held; the image was taken and drawn.
         let suboptimal = self.gpu.with_shows(|q| unsafe { self.gpu.swap.queue_present(q, &info) }).map_err(|e| refusal(e, "present"))?;
         if suboptimal {

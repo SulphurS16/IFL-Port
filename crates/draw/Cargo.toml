@@ -11,5 +11,6 @@ sys = { path = "../sys" }
 gcn = { path = "../gcn" }
 gnm = { path = "../gnm" }
 gpu = { path = "../gpu" }
+latency = { path = "../latency" }
 shaders = { path = "../shaders" }
 parking_lot = "0.12"
