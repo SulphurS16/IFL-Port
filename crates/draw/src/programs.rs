@@ -183,7 +183,8 @@ pub struct Programs {
     formats_seen: Mutex<(Option<std::path::PathBuf>, std::collections::HashSet<String>)>,
 }
 
-/// Beside the kept programs: a line for each program and part made for draws' formats, `<name> <front|lines|pixel> <words>`.
+/// Beside the kept programs: a line for each program and part made for draws' formats, `<name> <front|lines|pixel> <words>`, and for
+/// each pixel program's variant met in play, `<name> variant <missing inputs> <flipped targets> <dual>`.
 pub const FORMATS: &str = "formats.txt";
 
 const PIXEL_PART: u8 = 0;
@@ -500,7 +501,17 @@ impl Programs {
         }
         let v = Variant { missing_inputs: missing, flip_targets: flip, dual, images: p.images.clone() };
         let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok();
+        if m.is_some() {
+            // (Met in play: noted, so that where programs are made ahead it is made too, and kept: `ready_variant`.)
+            self.note_formats([format!("{} variant {missing:x} {flip:x} {}", p.name, dual as u8)].iter());
+        }
         self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
+    }
+    /// Has a pixel program's variant made, with its part of pipelines (as `FORMATS` notes them: `<name> variant <missing> <flip>
+    /// <dual>`), so that it is kept for the next start.
+    pub fn ready_variant(&self, p: &'static Program, words: &[u32]) -> bool {
+        let [missing, flip, dual] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or(0));
+        self.variant(p, missing, flip as u8, dual != 0).is_some_and(|m| !self.g.caps.parts || self.part(m, PIXEL_PART, 0).is_some())
     }
 
     /// A draw's pipeline; a helper begins making it if it is new.
