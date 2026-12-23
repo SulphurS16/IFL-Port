@@ -275,6 +275,53 @@ pub fn sources() -> Result<(), String> {
     Ok(())
 }
 
+/// The particles' manager: its emitters in two tables (at +0x260 and +0x290: where their addresses stand, how many), each emitter's
+/// systems in a list from +0x30 behind that, the next at +0xb0 (0x4809a0 walks them so once a frame).
+const PARTICLES: u32 = 0x7f9bfa0;
+/// Every particle system (`particles`): its definition's name (a hash), how many particles it had and has (its constants at +0xe8), how
+/// many are to be born, and what the card counted of the frame before (+0xf0: how many live, the first of their drawn records and how
+/// many of these, the box around them). The fullest first, into the log and `<own folder>/particles<n>.txt`.
+pub fn particles() -> Result<(), String> {
+    static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut l = there(move || -> Result<Vec<(u32, String)>, String> {
+        let mut l = Vec::new();
+        for table in [0x260usize, 0x290] {
+            let at = host::at(PARTICLES) + table;
+            let (all, n) = (word(at)? as usize, word(at + 8)? as u32 as usize);
+            for i in 0..n.min(100_000) {
+                let node = word(all + 8 * i)? as usize;
+                let mut s = if node == 0 { 0 } else { word(node + 0x30)? as usize };
+                while s != 0 && l.len() < 100_000 {
+                    let (def, own, seen) = (word(s + 0x28)? as usize, word(s + 0xe8)? as usize, word(s + 0xf0)? as usize);
+                    let four = |at: usize| word(at).map(|x| x as u32);
+                    let counted = if seen == 0 {
+                        "nothing counted".to_string()
+                    } else {
+                        let b: Vec<f32> = (0..6).map(|i| float(seen + 0x10 + 4 * i)).collect::<Result<_, _>>()?;
+                        format!("{} live, {} records from {}, x {:.0}..{:.0} y {:.0}..{:.0} z {:.0}..{:.0}", four(seen + 4)?, four(seen + 0xc)?, four(seen + 8)?, b[0], b[3], b[1], b[4], b[2], b[5])
+                    };
+                    let flags = four(def + 0x60)?;
+                    let live = if seen == 0 { 0 } else { four(seen + 4)? };
+                    l.push((live.max(four(own + 4)?), format!(
+                        "{s:x} {:016x} ({table:x}, flags {flags:x}, {} bytes each): had {}, has {}, {} waiting to be born, {} born in all; {counted}",
+                        word(def + 0x18)?, four(def + 0x88)?, four(own + 8)?, four(own + 4)?, four(s + 0x78)? as i32, four(s + 0x84)?
+                    )));
+                    s = word(s + 0xb0)? as usize;
+                }
+            }
+        }
+        Ok(l)
+    })??;
+    l.sort_by_key(|x| std::cmp::Reverse(x.0));
+    say!("particles: {} systems, {} of them with any", l.len(), l.iter().filter(|x| x.0 > 0).count());
+    for x in l.iter().take(12) {
+        say!("  {}", x.1);
+    }
+    let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::write(crate::places::own().join(format!("particles{n}.txt")), l.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n"));
+    Ok(())
+}
+
 /// Puts the hero beside something (`goto <place> [<ahead> [<up>]]`): so many centimetres from where it is in the world along its own
 /// first axis (+0x160, its forward one, level; from a power source of the last `sources`, towards where the hero stands), so many
 /// higher, and turned to face it. The place as the game's own setter does it (0x68fed0: written at +0x120, then the function at +0x118

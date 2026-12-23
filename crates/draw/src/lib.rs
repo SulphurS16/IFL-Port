@@ -34,8 +34,8 @@ use std::sync::OnceLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
-/// How many shapes of four corners without indices a draw can have.
-pub const QUADS: u32 = 1 << 16;
+/// How many shapes of four corners without indices a draw can have (as many as the game's particles have records: 0x20000).
+pub const QUADS: u32 = 1 << 17;
 
 /// The card with all that is known about the game's things on it.
 pub struct Card {

@@ -715,7 +715,10 @@ impl Player {
         }
         let images = |s: &Set| &m.images[s.images.0 as usize..s.images.1 as usize];
         let writes_depth = s.depth.is_some() && (s.raster.depth_write && s.raster.depth_test || s.raster.stencil && s.raster.stencil_write != 0 || s.clears != (None, None));
-        let mut changes = self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
+        // (A counted draw with corners in fours whose numbers aren't there yet, as in a pass that goes on from the list before: they are worked
+        // out between two passes.)
+        let uncounted = s.quads && matches!(d.corners, Corners::Indirect { indices: None, .. }) && !self.ahead.iter().any(|a| a.0 == made);
+        let mut changes = uncounted || self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
         // What it looks at must be finished; but what it reads of its own targets is what the console's card would read: what the
         // pass drew so far may or may not be there, all before the engine's last word that it must be finished is (`flush`). (Were
         // they drawn before the pass began, it begins after a wait.) In the same way it may write the depth target the pass read.
@@ -820,7 +823,10 @@ impl Player {
                 self.c.draw_indexed(count, instances, 0, 0, 0);
             }
             Corners::Indirect { indices: None, .. } if s.quads => {
-                let Some((_, at)) = self.ahead.iter().find(|a| a.0 == made).copied() else { return };
+                let Some((_, at)) = self.ahead.iter().find(|a| a.0 == made).copied() else {
+                    self.counts.lost += 1;
+                    return;
+                };
                 self.indices(k.quads, 0, true);
                 self.c.draw_indirect(k.counted, at, true, 1, 0);
             }
