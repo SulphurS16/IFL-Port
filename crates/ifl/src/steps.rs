@@ -618,6 +618,64 @@ pub fn objects(how: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The classes of what stands near the hero (`near <metres>`): every place in the game's memory whose eight bytes are a class's table of
+/// functions (the program's tables lie from 0xdbc000 to 0xe98268) and whose object's place (+0x120) is within so many metres of the
+/// hero's, counted by table, the most first, with the nearest of each; into the log and `<own folder>/near.txt`. To find the tables of
+/// people, cars and enemies for `objects`.
+pub fn near(metres: f32) -> Result<(), String> {
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let out = told.clone();
+    at_frames(Box::new(move || {
+        let h = hero();
+        let Some(me) = (h != 0).then(|| crate::probe::in_world(h as usize).ok()).flatten() else {
+            *out.lock().unwrap() = vec!["the hero isn't in the world".into()];
+            return true;
+        };
+        let (base, r) = (host::base() as u64, metres * 100.0);
+        let (lo, hi) = (base + 0xdb_c000, base + 0xe9_8268);
+        let l = spans();
+        let found: Vec<(u64, u64, f32)> = spread(l.len(), |i| {
+            let (at, n) = l[i];
+            let Some(w) = words(at, n) else { return vec![] };
+            let mut got = Vec::new();
+            for (k, &t) in w.iter().enumerate() {
+                // (A table's address is a multiple of 8; the object's place 0x120 further on, in the same piece read.)
+                if t < lo || t >= hi || t & 7 != 0 || k + 0x25 >= w.len() {
+                    continue;
+                }
+                let f = |j: usize, half: u32| f32::from_bits((w[k + j] >> half) as u32);
+                let p = [f(0x24, 0), f(0x24, 32), f(0x25, 0)];
+                if p.iter().all(|x| x.is_finite()) {
+                    let d = p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+                    if d <= r {
+                        got.push((t - base, at + k as u64 * 8, d));
+                    }
+                }
+            }
+            got
+        });
+        let mut by: HashMap<u64, (usize, u64, f32)> = HashMap::new();
+        for (t, o, d) in found {
+            let e = by.entry(t).or_insert((0, o, f32::INFINITY));
+            e.0 += 1;
+            if d < e.2 {
+                (e.1, e.2) = (o, d);
+            }
+        }
+        let mut l: Vec<_> = by.into_iter().collect();
+        l.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+        *out.lock().unwrap() = l.iter().map(|(t, (n, o, d))| format!("table +{t:x}: {n}, the nearest {o:x} {:.1} m away", d / 100.0)).collect();
+        true
+    }))?;
+    let lines = std::mem::take(&mut *told.lock().unwrap());
+    say!("near: {} classes within {metres} m", lines.len());
+    for l in lines.iter().take(50) {
+        say!("  {l}");
+    }
+    let _ = std::fs::write(crate::places::own().join("near.txt"), lines.join("\n"));
+    Ok(())
+}
+
 /// The search at two pretended rates; the answer goes to `<own folder>/<name>.txt`.
 pub fn search(name: &str, low: u32, high: u32) -> Result<(), String> {
     use std::fmt::Write;

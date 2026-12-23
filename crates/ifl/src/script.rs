@@ -28,7 +28,8 @@
 //!   log <every n frames> <place> [<kind>] [<how many>]   (into the log with the frame and the game's clock; `log 0`: no more)
 //!                                  (places and arguments as `probe.rs` says: `player+1a308 f` is the hero's neon)
 //!   sources                        (the power sources in the world, nearest first: `source<n>` in a place)
-//!   objects <table> [<offset>...]  (every object of a class, nearest first: `object<n>` in a place)
+//!   objects <table> [<offset>...]  (every object of a class, nearest first: `object<n>` in a place; `log <n> objects+120 f 3` logs each)
+//!   near <metres>                  (the classes of what stands so near the hero, by their tables, the most first)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
 
@@ -96,6 +97,7 @@ enum Step {
     Log(u32, String, String, u32),
     Sources,
     Objects(String),
+    Near(f32),
     Goto(String, f32, f32),
     Film(String, u32, u32, u32),
     More,
@@ -176,6 +178,7 @@ fn step(line: &str) -> Result<Step, String> {
         },
         "sources" => Step::Sources,
         "objects" => Step::Objects(rest()),
+        "near" => Step::Near(number(1, Some(30.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
         "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
         "more" => Step::More,
@@ -348,6 +351,11 @@ fn play(line: &str, s: Step) {
         Step::Objects(how) => {
             if let Err(e) = crate::steps::objects(&how) {
                 say!("objects: {e}");
+            }
+        }
+        Step::Near(metres) => {
+            if let Err(e) = crate::steps::near(metres) {
+                say!("near: {e}");
             }
         }
         Step::Goto(at, ahead, up) => {

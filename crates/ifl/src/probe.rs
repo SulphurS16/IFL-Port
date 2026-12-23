@@ -159,7 +159,14 @@ static LOGGED: Mutex<Vec<(u32, String, String, u32)>> = Mutex::new(Vec::new());
 /// 0 then (1/1440 s); `log 0`: no more.
 pub fn log(every: u32, at: &str, kind: &str, n: u32) {
     let mut l = LOGGED.lock().unwrap();
-    if every == 0 { l.clear() } else { l.push((every, at.into(), kind.into(), n)) }
+    if every == 0 {
+        return l.clear();
+    }
+    // (`objects+<steps>`: each object the last `objects` found, by its address, so a later `objects` changes nothing here.)
+    match at.strip_prefix("objects") {
+        Some(steps) => l.extend(crate::steps::FOUND.lock().unwrap().iter().map(|o| (every, format!("{o:x}{steps}"), kind.to_string(), n))),
+        None => l.push((every, at.into(), kind.into(), n)),
+    }
 }
 
 /// The end of a frame, on the game's main thread: the numbers asked for.
@@ -172,9 +179,10 @@ pub fn frame() {
     // SAFETY: a word of the program's own data: the game's clock 0 (`docs/ENGINE.md`, Time).
     let now = unsafe { *((host::at(0xf297a0) + 4) as *const i32) };
     for (every, at, kind, count) in l.iter() {
-        if n.is_multiple_of(*every as u64) {
-            say!("log {at} = {} (frame {n}, clock {now})", read(at, kind, *count).unwrap_or_else(|e| e));
+        if !n.is_multiple_of(*every as u64) {
+            continue;
         }
+        say!("log {at} = {} (frame {n}, clock {now})", read(at, kind, *count).unwrap_or_else(|e| e));
     }
 }
 
