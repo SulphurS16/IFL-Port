@@ -259,6 +259,7 @@ impl Programs {
         for i in 0..helpers + helpers.div_ceil(3) {
             let ahead = i < helpers;
             let run = move || {
+                sys::cores::mine(sys::cores::Side::Away);
                 if ahead {
                     sys::thread::set_rank(sys::thread::Rank::Behind);
                 }

@@ -53,6 +53,14 @@ pub struct Constants {
     pub binding: u32,
     /// The bytes it reads of it, from the beginning; None: it works places out while running.
     pub bytes: Option<u32>,
+    /// Which words it reads, a bit for each of the first 256 (all of them where it works places out).
+    pub reads: [u64; 4],
+}
+impl Constants {
+    /// Whether it reads any of the words `from` up to `to`.
+    pub fn reads_any(&self, from: usize, to: usize) -> bool {
+        self.bytes.is_none() || (from..to.min(256)).any(|w| self.reads[w / 64] >> (w % 64) & 1 != 0)
+    }
 }
 
 pub(crate) struct Map {
@@ -123,14 +131,19 @@ impl Map {
             if u.kind == usage::CONSTANTS && x.kind == ResKind::Buffer {
                 if scalar(r) {
                     let k = m.constants.iter().position(|c| c.slot == u.slot).unwrap_or_else(|| {
-                        m.constants.push(Constants { slot: u.slot, binding: first_binding(p.stage) + 1 + m.constants.len() as u32, bytes: Some(0) });
+                        m.constants.push(Constants { slot: u.slot, binding: first_binding(p.stage) + 1 + m.constants.len() as u32, bytes: Some(0), reads: [0; 4] });
                         m.constants.len() - 1
                     });
                     m.constants_of[r] = Some(k);
                     for i in code.iter().filter(|i| plan.inst_res.get(&i.pc).is_some_and(|x| x.0 == r)) {
-                        let to = i.smrd_const_offset().map(|o| o + (4 << (i.op & 7)));
-                        let b = &mut m.constants[k].bytes;
-                        *b = b.zip(to).map(|(a, b)| a.max(b));
+                        let from = i.smrd_const_offset();
+                        let to = from.map(|o| o + (4 << (i.op & 7)));
+                        let c = &mut m.constants[k];
+                        c.bytes = c.bytes.zip(to).map(|(a, b)| a.max(b));
+                        match from.zip(to) {
+                            Some((a, b)) => (a / 4..b.div_ceil(4).min(256)).for_each(|w| c.reads[w as usize / 64] |= 1 << (w % 64)),
+                            None => c.reads = [u64::MAX; 4],
+                        }
                     }
                 } else {
                     described.push(u.slot);

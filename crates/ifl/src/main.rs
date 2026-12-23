@@ -169,6 +169,9 @@ fn main() {
     }
     window::open().unwrap_or_else(|e| cant_start(&e));
 
+    // (Before any thread of the game's begins; IFL_CORES=all|home|split for comparing, `cores` in a list of steps.)
+    say!("{}", sys::cores::settle(std::env::var("IFL_CORES").ok().and_then(|c| script::cores(&c).ok()).unwrap_or(sys::cores::Plan::All)));
+
     if let Some(p) = &w.play {
         script::start(p).unwrap_or_else(|e| cant_start(&e));
     }

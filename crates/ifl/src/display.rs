@@ -111,12 +111,29 @@ pub static PICTURES: Mutex<(Vec<u64>, bool)> = Mutex::new((Vec::new(), false));
 pub static STILL: AtomicBool = AtomicBool::new(false);
 /// Pictures of the next frame: the name, whether of every target.
 pub static WANTED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+/// The next frames are written down whole (`constants` in a list of steps): their name, how many so far and how many in all.
+pub static TELL: Mutex<Option<(String, u32, u32)>> = Mutex::new(None);
 fn frame_end(number: u64, shown: &Targets, show: bool) -> draw::Frame {
     let mut pictures = pictures(number, shown);
     // (A pictured frame's list of steps comes with the pictures asked for by name, not with a film's.)
     let steps = (!pictures.is_empty()).then(|| crate::places::own().join(format!("frame-{number}-steps.txt")));
     pictures.extend(crate::film::wanted(number, (shown.all[0].color.address() as usize) << 8));
-    draw::Frame { number, shown: show.then_some((shown.all[0].color.address() as usize) << 8), pictures, steps }
+    let next = {
+        let mut t = TELL.lock().unwrap();
+        let name = t.as_ref().map(|(name, i, n)| if *n > 1 { format!("{name}{i}") } else { name.clone() });
+        *t = t.take().map(|(name, i, n)| (name, i + 1, n)).filter(|(_, i, n)| i < n);
+        name
+    };
+    let tell = next.map(|name| {
+        // (With the scene's camera as it stands: the view object everything of the scene is drawn by.)
+        let camera: usize = get(host::at(0x81a41f8));
+        if camera != 0 {
+            // SAFETY: the engine's object, larger than this.
+            let _ = std::fs::write(crate::places::own().join(format!("{name}-camera.bin")), unsafe { std::slice::from_raw_parts(camera as *const u8, 0x800) });
+        }
+        crate::places::own().join(name)
+    });
+    draw::Frame { number, shown: show.then_some((shown.all[0].color.address() as usize) << 8), pictures, steps, tell }
 }
 fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
     let mut names = std::mem::take(&mut *WANTED.lock().unwrap());

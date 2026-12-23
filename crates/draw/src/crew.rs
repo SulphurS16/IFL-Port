@@ -57,6 +57,7 @@ impl Crew {
                 .stack_size(16 << 20)
                 .spawn(move || {
                     sys::thread::set_rank(sys::thread::Rank::First);
+                    sys::cores::mine(sys::cores::Side::Beside);
                     if let Some(f) = STARTED.get() {
                         f(&name);
                     }

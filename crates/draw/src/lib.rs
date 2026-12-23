@@ -14,6 +14,7 @@ pub mod programs;
 pub mod quick;
 pub mod space;
 pub mod store;
+mod tell;
 pub mod work;
 
 use crate::images::Images;
@@ -108,6 +109,8 @@ pub struct Card {
     watched: Mutex<VecDeque<Watched>>,
     watch: Condvar,
     frames: Mutex<u64>,
+    /// How many draws the last frame handed over had.
+    pub last_draws: std::sync::atomic::AtomicU32,
     frame_done: Condvar,
     pub counts: Mutex<Counts>,
     time: fn() -> u64,
@@ -211,6 +214,8 @@ pub struct Frame {
     pub pictures: Vec<Wanted>,
     /// A file for the list of all its steps (while the trail is wanted).
     pub steps: Option<PathBuf>,
+    /// Files for everything its draws and runs were given (`tell.rs`).
+    pub tell: Option<PathBuf>,
 }
 struct Watched {
     submission: u64,
@@ -382,6 +387,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         watched: Mutex::default(),
         watch: Condvar::new(),
         frames: Mutex::new(0),
+        last_draws: std::sync::atomic::AtomicU32::new(0),
         frame_done: Condvar::new(),
         counts: Mutex::default(),
         time: l.time,
@@ -405,10 +411,12 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     // (The game waits for the frames made here and for their marks: these come first, as the game's own threads do.)
     start("card", |k| {
         sys::thread::set_rank(sys::thread::Rank::First);
+        sys::cores::mine(sys::cores::Side::Beside);
         k.player()
     })?;
     start("card's marks", |k| {
         sys::thread::set_rank(sys::thread::Rank::First);
+        sys::cores::mine(sys::cores::Side::Beside);
         k.watcher(gpu::Lane::Main)
     })?;
     gpu::say(0, &format!("big frames made on {} threads", makers()));
@@ -417,16 +425,21 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         for i in 0..apart_makers() {
             start(&format!("card apart {i}"), |k| {
                 sys::thread::set_rank(sys::thread::Rank::First);
+                sys::cores::mine(sys::cores::Side::Beside);
                 k.apart()
             })?;
         }
         start("card's marks apart", |k| {
             sys::thread::set_rank(sys::thread::Rank::First);
+            sys::cores::mine(sys::cores::Side::Beside);
             k.watcher(gpu::Lane::Apart)
         })?;
     }
     for i in 0..2 {
-        start(&format!("textures {i}"), |k| k.ahead.run(k))?;
+        start(&format!("textures {i}"), |k| {
+            sys::cores::mine(sys::cores::Side::Away);
+            k.ahead.run(k)
+        })?;
     }
     CARD.set(k).map_err(|_| "the card is open already")?;
     Ok(k)
@@ -500,6 +513,7 @@ impl Card {
             }
         }
         if let Some(f) = &frame {
+            self.last_draws.store(lists.iter().map(|l| l.draws.len() as u32).sum(), Relaxed);
             self.trace(|| format!("f {} {}", f.number, us(ticks)));
         }
         let mut q = self.jobs.lock();
@@ -604,6 +618,12 @@ impl Card {
                 }
             };
             let _going = self.going.lock();
+            if let Some(to) = j.frame.as_mut().and_then(|f| f.tell.take()) {
+                match tell::frame(self, &j.lists, &to) {
+                    Ok(()) => gpu::say(0, &format!("the frame is written down in {}", to.display())),
+                    Err(e) => gpu::say(1, &format!("{}: {e}", to.display())),
+                }
+            }
             let t = std::time::Instant::now();
             // Big frames are made on several threads, each a stretch of the lists into a recording of its own, all submitted as one.
             // (Each begins with a full wait, so it follows all before it; frames whose steps' times are noted are made on one.)

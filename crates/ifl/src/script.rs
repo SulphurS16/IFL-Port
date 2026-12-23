@@ -66,6 +66,7 @@ enum Step {
     Let(u32),
     Stick(usize, f64, f64),
     Until(String, f64),
+    Drawn(u32, f64),
     Picture(String, bool),
     Say(String),
     Still(bool),
@@ -79,6 +80,8 @@ enum Step {
     CardMarks(bool),
     Apart(u8),
     Trace(bool),
+    Constants(String, u32),
+    Cores(sys::cores::Plan),
     Look(draw::LookAt),
     Tasks,
     Warp(u64, Option<u64>, u32),
@@ -108,6 +111,15 @@ enum Step {
 fn buttons(text: &str) -> Result<u32, String> {
     text.split('+').map(|b| BUTTONS.iter().find(|x| x.0 == b).map(|x| x.1).ok_or(format!("no button is called {b}"))).try_fold(0, |a, b| Ok(a | b?))
 }
+/// How the program's threads are laid out on the processor's cores, by its word (`sys::cores`).
+pub fn cores(word: &str) -> Result<sys::cores::Plan, String> {
+    Ok(match word {
+        "all" => sys::cores::Plan::All,
+        "home" => sys::cores::Plan::Home,
+        "split" => sys::cores::Plan::Split,
+        w => return Err(format!("cores all, home or split, not {w}")),
+    })
+}
 fn step(line: &str) -> Result<Step, String> {
     let w: Vec<&str> = line.split_whitespace().collect();
     let number = |i: usize, or: Option<f64>| match w.get(i) {
@@ -124,6 +136,7 @@ fn step(line: &str) -> Result<Step, String> {
         "left" => Step::Stick(0, number(1, None)?, number(2, None)?),
         "right" => Step::Stick(2, number(1, None)?, number(2, None)?),
         "until" => Step::Until(word(1)?.into(), number(2, Some(60.0))?),
+        "drawn" => Step::Drawn(number(1, None)? as u32, number(2, Some(90.0))?),
         "picture" => Step::Picture(rest(), false),
         "targets" => Step::Picture(rest(), true),
         "say" => Step::Say(rest()),
@@ -135,6 +148,8 @@ fn step(line: &str) -> Result<Step, String> {
         "trace" => Step::Trace(word(1)? == "on"),
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, w => return Err(format!("apart all, one, batch or hold, not {w}")) }),
         "marks" => Step::CardMarks(match word(1)? { "card" => true, "thread" => false, w => return Err(format!("marks card or thread, not {w}")) }),
+        "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32),
+        "cores" => Step::Cores(cores(word(1)?)?),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
         "records" => Step::Records(match word(1)? { "card" => true, "frames" => false, w => return Err(format!("records card or frames, not {w}")) }),
         "empty" => Step::Empty(match word(1)? { "off" => 0, "pixels" => 1, "corners" => 2, w => return Err(format!("empty off, pixels or corners, not {w}")) }),
@@ -287,6 +302,22 @@ fn play(line: &str, s: Step) {
             }
             files::SEEN.lock().unwrap().1.clear();
         }
+        // (A place is there once its frames have so many draws for a second: quicker and surer than a wait of so many seconds.)
+        Step::Drawn(draws, most) => {
+            let t = Instant::now();
+            let mut since = Instant::now();
+            while since.elapsed().as_secs_f64() < 1.0 {
+                if draw::card().is_none_or(|k| k.last_draws.load(std::sync::atomic::Ordering::Relaxed) < draws) {
+                    since = Instant::now();
+                }
+                if t.elapsed().as_secs_f64() > most {
+                    say!("  never so many draws");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            say!("  so many draws after {:.1} s", t.elapsed().as_secs_f64());
+        }
         Step::Picture(name, all) => display::WANTED.lock().unwrap().push((name, all)),
         // (With the frame and the game's clock 0 in 1/1440 s, to line a log or a film up with what the list did.)
         Step::Say(text) => say!("{text} (frame {}, clock {})", display::frames(), crate::film::clock()),
@@ -299,6 +330,13 @@ fn play(line: &str, s: Step) {
         Step::Carry(on) => drop(draw::card().map(|k| k.carry_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::OneMaker(on) => drop(draw::card().map(|k| k.one_maker.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Trace(on) => drop(draw::card().map(|k| if on { k.tracing.store(true, std::sync::atomic::Ordering::Relaxed) } else { k.trace_off() })),
+        Step::Constants(name, n) => {
+            *display::TELL.lock().unwrap() = Some((name, 0, n));
+            while display::TELL.lock().unwrap().is_some() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Step::Cores(p) => say!("{}", sys::cores::settle(p)),
         Step::Apart(m) => drop(draw::card().map(|k| k.apart_mode.store(m, std::sync::atomic::Ordering::Relaxed))),
         Step::CardMarks(on) => drop(draw::card().map(|k| k.card_marks.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
