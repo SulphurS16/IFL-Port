@@ -231,7 +231,7 @@ pub fn start(file: &Path) -> Result<(), String> {
     crate::pads::BY_SCRIPT.store(true, std::sync::atomic::Ordering::Relaxed);
     let file = file.to_path_buf();
     let run = move || {
-        let mut more = matches!(steps.last(), Some((_, Step::More)));
+        let more = matches!(steps.last(), Some((_, Step::More)));
         let mut done = read(&file, 0).map_or(0, |r| r.0);
         steps.into_iter().for_each(|(l, s)| play(&l, s));
         while more {
@@ -243,9 +243,10 @@ pub fn start(file: &Path) -> Result<(), String> {
                         say!("done: {l}");
                     }
                 }
+                // (A slip in what was written behind: none of it is played, and the list goes on after it.)
                 Err(e) => {
-                    say!("done: {e}");
-                    more = false;
+                    say!("refused: {e}");
+                    done = std::fs::read_to_string(&file).map_or(done, |t| t.matches('\n').count());
                 }
             }
             std::thread::sleep(Duration::from_millis(20));

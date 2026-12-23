@@ -715,14 +715,13 @@ impl Card {
                             None => gpu::say(1, &format!("no picture of {at:#x}: nothing was drawn there")),
                         }
                     }
-                    let play::Played { before, commands, now: n, marks, counts, trail, looked, asked, .. } = p.finish();
+                    let play::Played { parts, cut, now: n, marks, counts, trail, looked, asked, .. } = p.finish();
                     if !looked.is_empty() {
                         *self.look.lock() = None;
                     }
                     pictures.extend(looked);
                     nows[0] = n;
-                    let cut = before.is_some().then_some(1);
-                    (before.into_iter().chain([commands]).collect(), cut, marks, counts, trail, pictures, asked)
+                    (parts.into_iter().map(|x| x.0).collect(), cut, marks, counts, trail, pictures, asked)
                 }
             };
             if let (Some(at), Some((f, _)), Some(frame)) = (cut, &found, &j.frame) {
@@ -893,7 +892,7 @@ impl Card {
                     };
                     let need = flying.iter().filter(|f| meets(f)).map(|f| f.job).max().unwrap_or(0);
                     let after = self.submission_of(need);
-                    (vec![p.commands], p.marks, if self.g.finished() < self.opening { after.max(self.opening) } else { after })
+                    (p.parts.into_iter().map(|x| x.0).collect(), p.marks, if self.g.finished() < self.opening { after.max(self.opening) } else { after })
                 }
                 Err(e) => {
                     // (Even a list that failed is submitted, so that the frames know which to wait for.)
@@ -1006,7 +1005,8 @@ impl Card {
             j.taken = Some((work::Waiting::default(), f));
         }
         let head = head.finish();
-        let Some(made) = self.make_stretches(j, nows, None, known) else {
+        let once = Arc::new(self.once(&j.lists));
+        let Some(made) = self.make_stretches(j, nows, None, known, Some(&once)) else {
             // (What waited to be sent goes all the same.)
             let _ = self.g.submit(vec![head], &[], None).map_err(|e| gpu::say(2, &e));
             return None;
@@ -1024,35 +1024,33 @@ impl Card {
         }
         let tail = p.finish();
         nows[0] = tail.now;
-        let mut k = again::Kept { head, parts: Vec::new(), cut: None, again: true, tail: tail.commands, marks: Vec::new(), counts: Counts::default(), asked: Vec::new(), pictures };
+        let mut k = again::Kept { head, parts: Vec::new(), cut: None, again: true, tail: tail.parts.into_iter().map(|x| x.0).next_back()?, marks: Vec::new(), counts: Counts::default(), asked: Vec::new(), pictures };
         for (i, m) in made.into_iter().enumerate() {
             nows[STRETCHES[i]] = nows[STRETCHES[i]].max(m.now);
             k.again &= !m.once;
-            if let Some(b) = m.before {
-                k.parts.push(b.keep());
-                k.cut = Some(k.parts.len());
+            if let Some(at) = m.cut {
+                k.cut = Some(k.parts.len() + at);
             }
-            k.parts.push(m.commands.keep());
+            k.parts.extend(m.parts.into_iter().map(|(c, when)| (c.keep(), when)));
             k.marks.extend(m.marks);
             k.asked.extend(m.asked);
             k.counts.add(&m.counts);
         }
-        k.again &= k.parts.iter().all(|p| p.again().is_some());
+        k.again &= k.parts.iter().all(|p| p.0.again().is_some());
         Some(k)
     }
 
     /// A frame's lists made on several threads. None: one of them failed (it is made again on one).
     #[allow(clippy::type_complexity)]
     fn make_several(&'static self, j: &mut Job, nows: &mut [u32; play::SLOTS], times: Option<(u32, u32)>, known: Option<&Arc<instead::Known>>) -> Option<(Vec<gpu::Submission>, Option<usize>, Vec<Mark>, Counts, Vec<(u32, String)>, Vec<(Picture, PathBuf, f32, u32)>, Vec<u32>)> {
-        let made = self.make_stretches(j, nows, times, known)?;
+        let made = self.make_stretches(j, nows, times, known, None)?;
         let mut out = (Vec::new(), None, Vec::new(), Counts::default(), Vec::new(), Vec::new(), Vec::new());
         for (i, p) in made.into_iter().enumerate() {
             nows[STRETCHES[i]] = p.now;
-            if let Some(b) = p.before {
-                out.0.push(b);
-                out.1 = Some(out.0.len());
+            if let Some(at) = p.cut {
+                out.1 = Some(out.0.len() + at);
             }
-            out.0.push(p.commands);
+            out.0.extend(p.parts.into_iter().map(|x| x.0));
             out.2.extend(p.marks);
             out.3.add(&p.counts);
             out.6.extend(p.asked);
@@ -1068,14 +1066,14 @@ impl Card {
             }
             let done = p.finish();
             nows[0] = done.now;
-            out.0.push(done.commands);
+            out.0.extend(done.parts.into_iter().map(|x| x.0));
         }
         Some(out)
     }
 
     /// The stretches of a frame's lists, each made by whichever of the makers is free, in their order. `times`: the card's time at the
     /// beginning of the first and the end of the last is noted.
-    fn make_stretches(&'static self, j: &mut Job, nows: &[u32; play::SLOTS], times: Option<(u32, u32)>, known: Option<&Arc<instead::Known>>) -> Option<Vec<play::Played>> {
+    fn make_stretches(&'static self, j: &mut Job, nows: &[u32; play::SLOTS], times: Option<(u32, u32)>, known: Option<&Arc<instead::Known>>, once: Option<&Arc<again::Once>>) -> Option<Vec<play::Played>> {
         // Stretches of about the same number of ops, in order.
         let ops: usize = j.lists.iter().map(|l| l.ops.len()).sum();
         let mut parts: Vec<std::ops::Range<usize>> = Vec::new();
@@ -1097,6 +1095,7 @@ impl Card {
             let make = || -> Result<play::Played, String> {
                 let mut p = Player::new(self, then[slots[i]], gpu::Lane::Main, id, slots[i])?;
                 p.instead(known);
+                p.again(once);
                 let c = p.commands();
                 if let Some((a, _)) = times.filter(|_| i == 0) {
                     c.note_time(a);

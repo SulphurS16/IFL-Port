@@ -99,6 +99,12 @@ fn part(q: &M3, f: f64) -> M3 {
     std::array::from_fn(|r| std::array::from_fn(|k| (r == k) as u32 as f64 * c + (1.0 - c) * a[r] * a[k] + s * cross[r][k]))
 }
 
+/// By how much a turn turns.
+fn part_of(q: &M3) -> f64 {
+    let axis = [q[1][2] - q[2][1], q[2][0] - q[0][2], q[0][1] - q[1][0]];
+    (axis.iter().map(|x| x * x).sum::<f64>().sqrt() / 2.0).atan2((q[0][0] + q[1][1] + q[2][2] - 1.0) / 2.0)
+}
+
 /// The scene's camera, as its view object has it when a frame is handed over.
 #[derive(Clone, Copy, Debug)]
 pub struct View {
@@ -204,6 +210,8 @@ enum How {
     Axes,
     /// The way the camera looks.
     Ahead,
+    /// So many rows, each a direction in the world that hangs on the camera, as long as it was; the fourth number is something else.
+    Directions(usize),
     /// Four rows, something fixed times the way to the picture.
     To,
 }
@@ -233,12 +241,13 @@ const RULES: &[Rule] = &[
     all(6, 816, 0, How::BackTo(false)),
     all(6, 816, 64, How::BackTo(true)),
     // A shadow map brought into the picture's mask; the see-through things' low picture put over the scene.
+    // (Several programs have the way back at 80: that its third row leads to the picture's near corner tells it from anything else.)
     of("38e3bf42b07080b6", 12, 128, 0, How::To),
-    of("38e3bf42b07080b6", 12, 128, 80, How::Back3),
-    of("1c9ae608d41c19d5", 12, 128, 80, How::Back3),
+    all(12, 128, 80, How::Back3),
     // The light of the frame in tiles.
     of("0f91cbadbd07d886", 0, 5584, 0, How::Ahead),
     of("0f91cbadbd07d886", 0, 5584, 32, How::Back),
+    of("0f91cbadbd07d886", 0, 5584, 304, How::Directions(330)),
     // Glows and stars.
     of("8b673dd9373b4d62", 12, 64, 0, How::To),
     // The fog against its last picture, the motion of all that stands still.
@@ -323,11 +332,23 @@ struct Bones {
     to: Vec<(u64, bool)>,
 }
 
+/// The way of a thing into a map of shadows (four rows): where the game has it, where the card reads it. Whose map, and what thing, is
+/// found by the lights' matrices.
+struct Cast {
+    at: usize,
+    to: u64,
+}
+/// From a map of shadows to a texture's place in it, as the steps that use one have it behind the light's matrix.
+const MAP: M4 = [[0.5, 0.0, 0.0, 0.0], [0.0, -0.5, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5, 0.5, 0.0, 1.0]];
+
 /// What one of the threads found in some of a frame's lists.
 #[derive(Default)]
 struct Part {
     blocks: Vec<Block>,
     things: Vec<Thing>,
+    casts: Vec<Cast>,
+    /// The ways from the scene to places on maps of shadows, as the steps that use the maps have them.
+    maps: Vec<[f32; 16]>,
     /// Two lots of bones one draw reads (from where in the game's memory, how many bytes); one that a draw reads alone.
     pairs: Vec<(usize, usize, usize)>,
     singles: Vec<usize>,
@@ -339,6 +360,8 @@ impl Part {
     fn clear(&mut self) {
         self.blocks.clear();
         self.things.clear();
+        self.casts.clear();
+        self.maps.clear();
         self.pairs.clear();
         self.singles.clear();
     }
@@ -541,6 +564,12 @@ pub fn counted() -> [u64; 6] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed))
 }
 
+/// Since this was last asked: how far at most a frame's camera was from where its pictures had been told it would be (centimetres, degrees).
+static OFF: Mutex<[f64; 2]> = Mutex::new([0.0; 2]);
+pub fn off() -> [f64; 2] {
+    std::mem::take(&mut *OFF.lock().unwrap())
+}
+
 /// How long the last frames took, and how many pictures there is room for. (The rule is another port's, `native/between.rs`, as the
 /// another port has it, `render/between.rs`.)
 #[derive(Default)]
@@ -696,10 +725,14 @@ struct Between {
     frame: u64,
     view: Option<View>,
     pictures: Vec<Planned>,
+    /// The camera the last pictures went towards, and of which frame it is to be.
+    told: Option<(u64, View)>,
     past: [Option<Past>; MOST],
     remembered: Option<View>,
     parts: Vec<Mutex<Part>>,
     moving: Vec<Moving>,
+    /// Things that move, in the maps they cast their shadows into: the thing's number, the light's matrix and the way back from it.
+    casting: Vec<(u32, M4, M4)>,
     bones: Vec<Bones>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
     room: Room,
@@ -728,11 +761,19 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
             let card = u.piece.card(to);
             // SAFETY: the game's constants, which stay as they are until the frame's last picture is done.
             let words = unsafe { std::slice::from_raw_parts(at as *const f32, u.size as usize / 4) };
+            if (c.slot, u.size) == LIT {
+                let map: [f32; 16] = words[32..48].try_into().unwrap();
+                if map[..12].iter().any(|x| *x != 0.0) && !p.maps.contains(&map) {
+                    p.maps.push(map);
+                }
+            }
             for r in mine {
                 if r.how == How::Thing {
                     let w = &words[44..60];
                     if let Some(place) = placed(w, &scene.back) {
                         p.things.push(Thing { at, to: card, record: false, says: c.reads_any(16, 28) && words[16..28].iter().any(|x| *x != 0.0), place });
+                    } else {
+                        p.casts.push(Cast { at: at + 176, to: card + 176 });
                     }
                     continue;
                 }
@@ -740,6 +781,7 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
                     How::View => 15,
                     How::Rays | How::Axes | How::Before { .. } | How::Back3 => 3,
                     How::Ahead => 1,
+                    How::Directions(n) => n,
                     _ => 4,
                 };
                 let was = &words[r.at / 4..r.at / 4 + 4 * rows];
@@ -784,17 +826,26 @@ fn ours(was: &[f32], how: How, scene: &Scene) -> bool {
         _ => was.iter().any(|x| *x != 0.0) && was.iter().all(|x| x.is_finite()),
     }
 }
+/// A change `on` of a place in the scene, as it is behind the way `to` a map of shadows (`back` leads back from there).
+fn within(on: &M4, to: &M4, back: &M4) -> M4 {
+    mul(&mul(back, on), to)
+}
 /// Whether points stay points under it.
 fn affine(m: &M4) -> bool {
     let size = (0..3).map(|r| (0..3).map(|c| m[r][c].abs()).fold(0.0, f64::max)).fold(1e-9, f64::max);
     (0..3).all(|r| m[r][3].abs() < 1e-3 * size) && (m[3][3] - 1.0).abs() < 1e-3
 }
 
-/// The records of things drawn many at once (0x1d3ea0; 212 bytes each: normals, at +0x24 the way to the picture, at +0x64 the place).
+/// The records of things drawn many at once (0x1d3ea0; 212 bytes each: normals, at +0x24 the way to the picture, at +0x64 the place), and
+/// theirs for maps of shadows (the way to the map first).
 const RECORD: usize = 212;
+const CAST: usize = 72;
+/// The slot and size of the constants in which steps that use a map of shadows have the way to it (at +0x80).
+const LIT: (u8, u64) = (6, 816);
 fn instances(k: &'static Card, m: &Made, s: &Set, scene: &Scene, p: &mut Part) {
     for b in &m.buffers[s.buffers.0 as usize..s.buffers.1 as usize] {
-        if b.stride as usize != RECORD || b.writes {
+        let size = b.stride as usize;
+        if size != RECORD && size != CAST || b.writes {
             continue;
         }
         let Some(to) = k.space.host(b.from) else { continue };
@@ -802,6 +853,10 @@ fn instances(k: &'static Card, m: &Made, s: &Set, scene: &Scene, p: &mut Part) {
             continue;
         }
         let at = p.from.get(&to).copied().unwrap_or(to);
+        if size == CAST {
+            p.casts.extend((0..(b.to - b.from) as usize / CAST).map(|i| Cast { at: at + i * CAST, to: b.from + (i * CAST) as u64 }));
+            continue;
+        }
         for i in 0..(b.to - b.from) as usize / RECORD {
             let mut t = Thing { at: at + i * RECORD, to: b.from + (i * RECORD) as u64, record: true, says: false, place: Default::default() };
             if let Some(place) = placed(&t.words()[9..25], &scene.back) {
@@ -865,6 +920,7 @@ impl Between {
 
     fn follow_things(&mut self, rows: &mut Rows) {
         self.moving.clear();
+        self.casting.clear();
         self.grid.clear();
         let parts: Vec<_> = self.parts.iter().map(|p| p.lock().unwrap()).collect();
         // Things are found by their place, by the cells of a grid of a tenth of a metre.
@@ -872,10 +928,11 @@ impl Between {
             let c: [i32; 3] = std::array::from_fn(|i| ((p[i] + off[i]) / 10.0).floor() as i32);
             (c[0], c[1], c[2])
         };
-        let near = |m: &Moving, t: &Thing| {
+        let stands = |m: &Moving, place: &[[f32; 3]; 4]| {
             let size = m.now[..3].iter().flatten().fold(1e-3f64, |a, x| a.max(x.abs()));
-            (0..3).all(|i| (m.now[3][i] - t.place[3][i] as f64).abs() < 0.05) && (0..3).all(|r| (0..3).all(|c| (m.now[r][c] - t.place[r][c] as f64).abs() < 1e-3 * size))
+            (0..3).all(|i| (m.now[3][i] - place[3][i] as f64).abs() < 0.05) && (0..3).all(|r| (0..3).all(|c| (m.now[r][c] - place[r][c] as f64).abs() < 1e-3 * size))
         };
+        let near = |m: &Moving, t: &Thing| stands(m, &t.place);
         for t in parts.iter().flat_map(|p| &p.things).filter(|t| t.says) {
             if self.grid.get(&cell(&t.place[3], [0.0; 3])).is_some_and(|l| l.iter().any(|&n| near(&self.moving[n as usize], t))) {
                 continue;
@@ -888,6 +945,37 @@ impl Between {
                 cells.dedup();
                 cells.into_iter().for_each(|c| self.grid.entry(c).or_default().push(n));
                 self.moving.push(m);
+            }
+        }
+        // What moves, in the maps of shadows: a map's draws don't say whose it is, but only by the right light's matrix does a way into it
+        // lead back to where something stands.
+        let mut lights: Vec<(M4, M4)> = Vec::new();
+        for m in parts.iter().flat_map(|p| &p.maps).filter(|_| !self.moving.is_empty()) {
+            let Some(to) = inverse(&MAP).map(|x| mul(&m4(m), &x)) else { continue };
+            if let Some(back) = inverse(&to).filter(|_| lights.len() < 16 && !lights.iter().any(|l| l.0 == to)) {
+                lights.push((to, back));
+            }
+        }
+        for c in parts.iter().flat_map(|p| &p.casts).filter(|_| !lights.is_empty()) {
+            // SAFETY: the game's constants, which stay as they are until the frame's last picture is done.
+            let w = unsafe { std::slice::from_raw_parts(c.at as *const f32, 16) };
+            for (to, back) in &lights {
+                let at: [f64; 4] = std::array::from_fn(|c| (0..4).map(|k| w[12 + k] as f64 * back[k][c]).sum());
+                let at3 = [at[0] as f32, at[1] as f32, at[2] as f32];
+                if (at[3] - 1.0).abs() > 1e-3 || !at3.iter().all(|x| x.abs() < 1e7) {
+                    continue;
+                }
+                let Some(n) = self.grid.get(&cell(&at3, [0.0; 3])).and_then(|near| {
+                    let m = mul(&m4(w), back);
+                    let place = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c] as f32));
+                    near.iter().copied().find(|&n| stands(&self.moving[n as usize], &place))
+                }) else { continue };
+                let i = self.casting.iter().position(|x| x.0 == n && x.1 == *to).unwrap_or_else(|| {
+                    self.casting.push((n, *to, *back));
+                    self.casting.len() - 1
+                });
+                rows.add(c.to, w.as_chunks::<4>().0, Some((1 + 4 * self.moving.len() + i) as u32), false);
+                break;
             }
         }
         // Everything's way to the picture; of what moves its places and normals too. (The matrices: `matrices`.)
@@ -973,6 +1061,12 @@ impl Follow for Between {
         };
         SHARE.store(1 + n as u32, Relaxed);
         let Some(view) = self.view else { return 0 };
+        if let Some((_, told)) = self.told.take().filter(|t| t.0 == f.number) {
+            let far = (0..3).map(|i| (view.eye[i] - told.eye[i]).powi(2)).sum::<f64>().sqrt();
+            let turned = part_of(&mul3(&turned(&told.axes), &view.axes));
+            let mut o = OFF.lock().unwrap();
+            *o = [o[0].max(far), o[1].max(turned.to_degrees())];
+        }
         let mut test = {
             let mut l = ASKED.lock().unwrap();
             l.iter().position(|x| x.0 == f.number).map(|i| l.swap_remove(i).1).unwrap_or_default()
@@ -995,7 +1089,7 @@ impl Follow for Between {
         }
         if !self.pictures.is_empty() {
             self.gather(k, lists, &view, rows);
-            say!("between: frame {}: {} places follow the camera, {} things and {} characters move, in {} us", f.number, rows.len(), self.moving.len(), self.bones.len(), t.elapsed().as_micros());
+            say!("between: frame {}: {} places follow the camera, {} things (in {} maps' places) and {} characters move, in {} us", f.number, rows.len(), self.moving.len(), self.casting.len(), self.bones.len(), t.elapsed().as_micros());
             return self.pictures.len();
         }
         if n == 0 || f.shown.is_none() {
@@ -1011,6 +1105,7 @@ impl Follow for Between {
             return 0;
         };
         let Some(next) = View::read(&bytes).map(|v| v.from(view.origin)) else { return 0 };
+        self.told = Some((f.number + 1, next));
         let cut = i32::from_le_bytes(bytes[CUT..CUT + 4].try_into().unwrap()) != 0;
         if cut || !next.follows(&view) {
             COUNTS[2].fetch_add(1, Relaxed);
@@ -1059,6 +1154,10 @@ impl Follow for Between {
             out.matrices.push(small(&on));
             out.matrices.push(small(&four(&part(&t.turn, f))));
             out.matrices.push(small(&t.on(false, past)));
+        }
+        // (Then its way into each map it casts a shadow into.)
+        for (n, to, back) in &self.casting {
+            out.matrices.push(small(&within(&self.moving[*n as usize].on(true, f), to, back)));
         }
         let parts: Vec<_> = self.parts.iter().map(|p| p.lock().unwrap()).collect();
         for b in parts.iter().flat_map(|p| &p.blocks) {
@@ -1110,6 +1209,15 @@ impl Follow for Between {
                 How::Ahead => {
                     let v: V3 = std::array::from_fn(|c| b.was[c] as f64);
                     (0..3).for_each(|c| w[c] = (0..3).map(|k| v[k] * turn[k][c]).sum::<f64>() as f32);
+                }
+                How::Directions(n) => {
+                    for r in 0..n {
+                        let v: V3 = std::array::from_fn(|c| b.was[4 * r + c] as f64);
+                        let new: V3 = std::array::from_fn(|c| (0..3).map(|k| v[k] * rays[k][c]).sum());
+                        let long = |v: &V3| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                        let by = long(&v) / long(&new).max(1e-12);
+                        (0..3).for_each(|c| w[4 * r + c] = (new[c] * by) as f32);
+                    }
                 }
                 // (Gathered: `Thing`.)
                 How::Thing => continue,
@@ -1234,5 +1342,9 @@ mod tests {
         close(&mul(&m.now, &m.on(true, 0.5)), &at(0.25, 1005.0), 1e-9);
         close(&mul(&m.before, &m.on(false, 1.0)), &m.now, 1e-9);
         assert!(Moving::new(at(0.2, 1000.0), at(0.2, 1000.0)).is_none());
+        // Its shadow goes with it: what a map has is its place times the light's way, and nothing else is known of it there.
+        let light: M4 = [[0.0006, -0.0001, 0.0004, 0.0], [0.0, 0.0011, 0.0, 0.0], [-0.0009, 0.0, 0.0003, 0.0], [-0.47, 0.63, 0.12, 1.0]];
+        let back = inverse(&light).unwrap();
+        close(&mul(&mul(&m.now, &light), &within(&m.on(true, 0.5), &light, &back)), &mul(&at(0.25, 1005.0), &light), 1e-9);
     }
 }

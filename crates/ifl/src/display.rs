@@ -449,11 +449,13 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
         return String::new();
     }
     let ms = |us: u64, n: u64| us as f64 / 1e3 / n.max(1) as f64;
+    let off = crate::between::off();
+    let off = if off[0] > 0.05 || off[1] > 0.005 { format!(", which came up to {:.1} cm and {:.2} degrees elsewhere", off[0], off[1]) } else { String::new() };
     let shown = k.window.lock().as_ref().map_or(String::new(), |w| {
         let (a, b, late, uneven) = w.shown();
         format!(", {a} frames and {b} of them shown ({late} late), {:.2} ms uneven", uneven as f64 / 1e3)
     });
-    format!("; {:.2} pictures between frames ({made} in all), each {:.2} ms on the card, {:.2} ms a frame to make them ({:.2} gathering, {:.2} waiting for the camera); without: {late} no camera, {cut} cut, {still} still{shown}", pictures as f64 / of as f64, ms(card, pictures as u64), ms(following, of), ms(gathered, of), ms(waited, of))
+    format!("; {:.2} pictures between frames ({made} in all), each {:.2} ms on the card, {:.2} ms a frame to make them ({:.2} gathering, {:.2} waiting for the camera{off}); without: {late} no camera, {cut} cut, {still} still{shown}", pictures as f64 / of as f64, ms(card, pictures as u64), ms(following, of), ms(gathered, of), ms(waited, of))
 }
 
 /// The end of a frame: says now and then how it goes, and waits where there is a limit.

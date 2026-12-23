@@ -12,6 +12,10 @@
 //!   frame are a sequence of their own, one of the game's frames apart like the frames themselves, and everything the game's programs say of
 //!   "the frame before" (where things were, how the picture was shifted for the anti-aliasing) holds for it. The game's own are put aside
 //!   before the first picture and back after the last.
+//! * Some of a frame's steps are left out: runs that put their results where they found what they work on, which the frame doesn't fill again
+//!   itself (`Card::once`): they would do it twice. So a frame made for this is cut into recordings that go with each picture or with the
+//!   frame alone (`play::When`). (Shadow maps are drawn for each picture: kept from the frame, whoever moves stood partly in their own
+//!   shadow of a moment before.)
 //! * The game goes on only when the last picture after a frame is done, where it waits for that frame (`Card::wait_for`): until then the
 //!   memory the frame's lists name stays as it is.
 
@@ -19,7 +23,7 @@ use crate::images::Held;
 use crate::instead::Found;
 use crate::list::{Made, NONE};
 use crate::picture::Picture;
-use crate::play::{Counts, Mark};
+use crate::play::{Counts, Mark, When};
 use crate::{Card, Frame, Job, Wanted, Watched};
 use gnm::record::Op;
 use gpu::{Access, Image, Lane, Query, Region, Submission};
@@ -97,7 +101,8 @@ pub trait Follow: Send {
 /// A frame made so that it can be run again.
 pub(crate) struct Kept {
     pub head: Submission,
-    pub parts: Vec<Submission>,
+    /// Each with when it is submitted.
+    pub parts: Vec<(Submission, When)>,
     /// Before which of them a step of the port's own comes (`instead`).
     pub cut: Option<usize>,
     /// They can be run again.
@@ -133,6 +138,9 @@ impl Bytes for [f32] {
         unsafe { std::slice::from_raw_parts(self.as_ptr() as *const u8, self.len() * 4) }
     }
 }
+
+/// Steps of a frame that aren't run again, by list (where it lies in memory) and step.
+pub(crate) type Once = std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<crate::quick::Quick>>;
 
 /// What pictures between frames keep from one frame to the next.
 #[derive(Default)]
@@ -192,21 +200,60 @@ fn whole(i: &Image) -> Region {
 }
 
 impl Card {
+    /// The runs of a frame that work in place on something nothing else of the frame fills anew.
+    pub(crate) fn once(&self, lists: &[Made]) -> Once {
+        let mut once = Once::default();
+        // (Descriptions of all there is, which some programs are given, say nothing of what they touch.)
+        const WHOLE: u64 = 64 << 20;
+        let mut written: Vec<(u64, u64)> = Vec::new();
+        let meets = |a: (u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
+        for m in lists {
+            for (i, op) in m.ops.iter().enumerate() {
+                let Op::Run { made } = *op else { continue };
+                if made == NONE {
+                    continue;
+                }
+                let s = &m.sets[m.runs[made as usize].set as usize];
+                let l = || m.buffers[s.buffers.0 as usize..s.buffers.1 as usize].iter().filter(|b| b.to - b.from < WHOLE);
+                let in_place = l().filter(|w| w.writes).any(|w| l().any(|r| !r.writes && meets((r.from, r.to), (w.from, w.to))) && !written.iter().any(|x| meets(*x, (w.from, w.to))));
+                if in_place {
+                    // (What it leaves there isn't new for the next one that works on the same bytes in place: that is kept back too.)
+                    once.insert((m as *const Made as usize, i));
+                } else {
+                    written.extend(l().filter(|w| w.writes).map(|w| (w.from, w.to)));
+                }
+            }
+        }
+        once
+    }
+
     /// A frame is handed to the card, then the pictures between it and the next.
     pub(crate) fn play_with_pictures(&'static self, mut j: Job, mut kept: Kept, times: Option<(u32, u32)>, found: Option<Found>) {
         let g = self.g;
         let frame = j.frame.take().unwrap_or_default();
         self.count(&kept.counts);
         self.wait_for_apart(j.apart_before);
-        let mut parts: Vec<Submission> = if kept.again { kept.parts.iter().filter_map(|p| p.again()).collect() } else { std::mem::take(&mut kept.parts) };
-        // (Made anew for the frame and for each picture: `instead`.)
-        let step = |place: usize| -> Option<(usize, Submission)> {
-            let (at, f) = kept.cut.zip(found.as_ref())?;
-            self.instead_of(f, place, &frame).map_err(|e| gpu::say(2, &e)).ok().map(|c| (at, c))
+        // The recordings of the frame (place 0) or of a picture after it, in their order; the step of the port's own is made anew for each
+        // (`instead`).
+        let (cut, whens) = (kept.cut, kept.parts.iter().map(|p| p.1).collect::<Vec<_>>());
+        let line = |place: usize, of: &mut dyn FnMut(usize) -> Option<Submission>| -> Vec<Submission> {
+            let mut l = Vec::new();
+            for (i, when) in whens.iter().enumerate() {
+                if cut == Some(i) {
+                    l.extend(found.as_ref().and_then(|f| self.instead_of(f, place, &frame).map_err(|e| gpu::say(2, &e)).ok()));
+                }
+                if place == 0 || *when == When::Always {
+                    l.extend(of(i));
+                }
+            }
+            l
         };
-        if let Some((at, c)) = step(0) {
-            parts.insert(at, c);
-        }
+        let parts = if kept.again {
+            line(0, &mut |i| kept.parts[i].0.again())
+        } else {
+            let mut all: Vec<Option<Submission>> = kept.parts.drain(..).map(|p| Some(p.0)).collect();
+            line(0, &mut |i| all[i].take())
+        };
         let commands: Vec<Submission> = std::iter::once(kept.head).chain(parts).chain([kept.tail]).collect();
         let main = match g.submit_on(Lane::Main, commands, &[], None, j.apart_before) {
             Ok(n) => n,
@@ -234,10 +281,7 @@ impl Card {
                 break;
             }
             let times = g.query(Query::Time).zip(g.query(Query::Time));
-            let mut parts: Vec<Submission> = kept.parts.iter().filter_map(|p| p.again()).collect();
-            if let Some((at, c)) = step(i + 1) {
-                parts.insert(at, c);
-            }
+            let parts = line(i + 1, &mut |i| kept.parts[i].0.again());
             let r = self.picture(h, &carried, parts, &kept.asked, frame.number, i, times, &f.wanted(i, &frame), f.goes_on(i), own, rows);
             match r {
                 Ok((submission, pictures)) => {
