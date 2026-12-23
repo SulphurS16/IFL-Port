@@ -86,9 +86,11 @@ pub fn let_all_go() {
 }
 /// The keyboard's buttons in the usual layout of PC games of this kind (to become changeable in the game's options): Space jumps,
 /// Shift is circle (light speed), F melee, T triangle, Q L1, R R2, E the touchpad (draining), Escape the options, the arrows the
-/// directional buttons. W, A, S and D are the left stick; the mouse's right button aims (L2), its left fires (R1), and the mouse
-/// itself turns the camera (`mouse.rs`).
-const KEYS: [(u32, u32); 12] = [
+/// directional buttons, and in menus Enter confirms (cross) and Backspace goes back (circle). W, A, S and D are the left stick; the
+/// mouse's right button aims (L2), its left fires (R1), and the mouse itself turns the camera (`mouse.rs`).
+const KEYS: [(u32, u32); 14] = [
+    (40, 0x4000),
+    (42, 0x2000),
     (44, 0x4000),
     (225, 0x2000),
     (9, 0x8000),
