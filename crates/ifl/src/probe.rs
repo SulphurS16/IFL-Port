@@ -279,19 +279,73 @@ pub fn sources() -> Result<(), String> {
     Ok(())
 }
 
+/// Everything of the menus and the HUD that is loaded (`menus`), as it hangs together: the engine's lists by class (a word each at 0x8187ec0
+/// +0x18178, the next object at +0x88), for the classes made from its `CUi`. An object's name (a hash) stands at +0x28 +0x18, its size at
+/// +0x4fc, how it is pegged at +0x504 (1 left, 2 right, 4 top, 8 bottom, 0x10 to what it hangs on, 0x20 with a scale of its own), its
+/// state from +0x590 on (hidden behind black bars, hidden by the pause menu, asked for, there), then +0xe4 of any object. Places are in the menus' units, 1080 to the screen's height, from its middle. Into
+/// `<own folder>/menus<n>.txt`.
+pub fn menus() -> Result<(), String> {
+    static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const NAMES: [&str; 18] = [
+        "Ui", "Menu", "UiCounter", "HeroSkillMeter", "LiveMeter", "DamageMeter", "HealthMeter", "UpgradeMeter", "MagicMeter", "ControlPrompt", "KarmaInteractPrompt", "ControlBeacon", "UiMarker",
+        "DialogBox", "MessageBox", "WorldMap", "MapDisplay", "MissionStamp",
+    ];
+    let lines = there(move || -> Result<Vec<String>, String> {
+        let lists = host::at(0x8187ec0) + 0x18178;
+        let mut all: Vec<(usize, usize, String)> = Vec::new();
+        for (i, name) in NAMES.iter().enumerate() {
+            let mut o = word(lists + (0x2a + i) * 16)? as usize;
+            while o != 0 && all.len() < 20_000 {
+                let short = |at: usize| word(at).map(|w| w as u32 as i32);
+                let p = in_world(o).unwrap_or([f32::NAN; 3]);
+                let line = format!(
+                    "{name} {o:x} name {:016x} {}x{} peg {:x} at {:.1} {:.1} {:.3} scale {:.3} {:.3} state {:08x} {:08x} alpha {:.2}, comes in {:.2} s, goes in {:.2} s",
+                    word(word(o + 0x28)? as usize + 0x18)?, short(o + 0x4fc)?, short(o + 0x500)?, short(o + 0x504)?, p[0], p[1], p[2], float(o + 0x100)?, float(o + 0x114)?,
+                    word(o + 0x590)? as u32, word(o + 0xe4)? as u32, float(o + 0x50c)?, float(o + 0x598)?, float(o + 0x59c)?
+                );
+                all.push((o, word(o + 0x38)? as usize, line));
+                o = word(o + 0x88)? as usize;
+            }
+        }
+        fn tree(all: &[(usize, usize, String)], under: usize, deep: usize, l: &mut Vec<String>) {
+            for (o, _, line) in all.iter().filter(|x| x.1 == under) {
+                l.push(format!("{}{line}", "  ".repeat(deep)));
+                if deep < 30 {
+                    tree(all, *o, deep + 1, l);
+                }
+            }
+        }
+        let mut l = Vec::new();
+        let mut roots: Vec<usize> = all.iter().map(|x| x.1).filter(|p| !all.iter().any(|x| x.0 == *p)).collect();
+        roots.sort();
+        roots.dedup();
+        for r in roots {
+            l.push(format!("on {r:x}"));
+            tree(&all, r, 1, &mut l);
+        }
+        Ok(l)
+    })??;
+    let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    say!("menus: {} things, in menus{n}.txt", lines.len());
+    let _ = std::fs::write(crate::places::own().join(format!("menus{n}.txt")), lines.join("\n"));
+    Ok(())
+}
+
 /// The particles' manager: its emitters in two tables (at +0x260 and +0x290: where their addresses stand, how many), each emitter's
 /// systems in a list from +0x30 behind that, the next at +0xb0 (0x4809a0 walks them so once a frame).
 const PARTICLES: u32 = 0x7f9bfa0;
 /// Every particle system (`particles`): its definition's name (a hash), how many particles it had and has (its constants at +0xe8), how
 /// many are to be born, and what the card counted of the frame before (+0xf0: how many live, the first of their drawn records and how
-/// many of these, the box around them). The fullest first, into the log and `<own folder>/particles<n>.txt`, the records into
-/// `particles<n>.bin` (`tools/particles.py` looks at them).
-pub fn particles() -> Result<(), String> {
+/// many of these, the box around them). The fullest first, into the log and `<own folder>/particles<n>.txt`; if wanted the records into
+/// `particles<n>.bin` (12 MB, half a second; `tools/particles.py` looks at them).
+pub fn particles(with_records: bool) -> Result<(), String> {
     static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let (mut l, records) = there(move || -> Result<(Vec<(u32, String)>, Vec<u8>), String> {
         // (All records of the last step, 96 bytes each, as they are now.)
-        let mut records = vec![0u8; 0x20000 * 96];
-        sys::memory::peek(word(host::at(PARTICLES) + 0x30)? as usize, &mut records);
+        let mut records = vec![0u8; if with_records { 0x20000 * 96 } else { 0 }];
+        if with_records {
+            sys::memory::peek(word(host::at(PARTICLES) + 0x30)? as usize, &mut records);
+        }
         let mut l = Vec::new();
         for table in [0x260usize, 0x290] {
             let at = host::at(PARTICLES) + table;
@@ -315,10 +369,15 @@ pub fn particles() -> Result<(), String> {
                         draw::card().filter(|_| p != 0).and_then(|k| unsafe { k.programs.of(p) }).map_or("-".into(), |p| p.name.clone())
                     };
                     let (births, moves) = (named(0xa0), named(0xa8));
+                    // (How many are born a second, from one rate to the other over so many seconds; of a system born from another's
+                    // particles, that one's name: below nought each of its particles gives birth to one every frame.)
+                    let parent = word(def + 0x108)?;
+                    let from = if parent == u64::MAX { String::new() } else { format!(" from {parent:016x} (kind {})", four(def + 0x100)?) };
+                    let rate = format!("rate {} to {} over {} s{from}", float(s + 0x44)?, float(s + 0x48)?, float(s + 0x40)?);
                     let flags = four(def + 0x60)?;
                     let live = if seen == 0 { 0 } else { four(seen + 4)? };
                     l.push((live.max(four(own + 4)?), format!(
-                        "{s:x} {:016x} ({table:x}, flags {flags:x}, {} bytes each): had {}, has {}, {} waiting to be born, {} born in all; {counted}; programs {births} {moves}",
+                        "{s:x} {:016x} ({table:x}, flags {flags:x}, {} bytes each): had {}, has {}, {} waiting to be born, {} born in all; {counted}; {rate}; programs {births} {moves}",
                         word(def + 0x18)?, four(def + 0x88)?, four(own + 8)?, four(own + 4)?, four(s + 0x78)? as i32, four(s + 0x84)?
                     )));
                     s = word(s + 0xb0)? as usize;
@@ -334,7 +393,9 @@ pub fn particles() -> Result<(), String> {
     }
     let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::write(crate::places::own().join(format!("particles{n}.txt")), l.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n"));
-    let _ = std::fs::write(crate::places::own().join(format!("particles{n}.bin")), records);
+    if with_records {
+        let _ = std::fs::write(crate::places::own().join(format!("particles{n}.bin")), records);
+    }
     Ok(())
 }
 

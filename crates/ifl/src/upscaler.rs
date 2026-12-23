@@ -11,7 +11,7 @@
 //! game's own does.
 
 use crate::between::{self, CUT, View};
-use crate::display::SIZES;
+use crate::display::sizes;
 use crate::say;
 use draw::instead::{Found, Instead, Places};
 use draw::{Card, Frame};
@@ -53,11 +53,11 @@ pub fn choose(name: &str) -> Result<(), String> {
     };
     let make = move || {
         // (Before the engine has opened its display there are no sizes.)
-        while SIZES().0.0 == 0 {
+        while sizes().0.0 == 0 {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let t = Instant::now();
-        let (out, render) = SIZES();
+        let (out, render) = sizes();
         let step = match method {
             Method::Off => None,
             m => match Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0) {
@@ -155,7 +155,7 @@ host::for_game! {
             }
             let mut part = ((view + 0x5ac) as *const [f32; 4]).read_unaligned();
             if on() {
-                let (_, render) = SIZES();
+                let (_, render) = sizes();
                 let (x, y) = place(FRAME.fetch_add(1, Relaxed) % PHASES.load(Relaxed).max(1));
                 let (dx, dy) = (-2.0 * x / render.0 as f32, 2.0 * y / render.1 as f32);
                 *(host::at(0xe9c829) as *mut u8) = 1;

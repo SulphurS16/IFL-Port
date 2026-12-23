@@ -34,6 +34,9 @@ const GIVEN_UP: u32 = 0x8082_0012;
 pub static NONE: AtomicBool = AtomicBool::new(false);
 
 theirs! {
+    fill: 0x4f8060, fn(usize, usize, u32);
+    take_programs: 0x4e78e0, fn(usize, usize);
+    take_numbers: 0x4e79c0, fn(usize, usize, usize);
     make_ring: 0x2f5dc0, fn(usize, u32, u32) -> u8;
     busy: 0x2f65b0, fn(usize, u8);
     set_state: 0x2f9160, fn(usize, usize, i32);
@@ -245,9 +248,40 @@ for_game! {
         }
         own::close()(movie)
     }
+
+    /// A movie is laid over the screen. The game has it as wide as the screen whatever that one's shape: on a taller one its first and last
+    /// rows are drawn out to the edge, on a wider one what doesn't fit is cut off.
+    fn over_screen(effect: usize, context: usize, light: usize, color: usize) {
+        LAID.set(true);
+        own::over_screen()(effect, context, light, color);
+        LAID.set(false);
+    }
+    /// A rectangle over the whole target or a part of it (`to`: its corners, from -1 to 1), with a part of a picture (`from`: 0 to 1). A
+    /// movie's: all of it, as large as it fits, on black.
+    fn rectangle(effect: usize, context: usize, tint: u32, to: *const [f32; 4], from: *const [f32; 4], kept: i32) {
+        // SAFETY: the screen's shape as the engine has it (width and height at a height of 1080), and what the movie's place was given.
+        let (shape, from_) = unsafe { ((host::at(0x1f272c0) as *const [i32; 2]).read(), if from.is_null() { None } else { Some(from.read_unaligned()) }) };
+        let taller = shape[1] as f32 * 16.0 / (shape[0].max(1) as f32 * 9.0);
+        let Some([left, _, right, foot]) = from_.filter(|_| LAID.get() && (taller - 1.0).abs() > 1e-3) else {
+            return own::rectangle()(effect, context, tint, to, from, kept);
+        };
+        // (Black by the engine's way to fill a target; then its programs for a movie again. What they read stays where it is.)
+        theirs::fill()(get(host::at(0x7fb0760)), context, 0xff00_0000);
+        theirs::take_programs()(effect, context);
+        theirs::take_numbers()(effect, context, 0);
+        let (x, y) = (taller.min(1.0), (1.0 / taller).min(1.0));
+        // (The picture's last rows are only there to make its height round: the game's own share of it, at the PS4's shape.)
+        own::rectangle()(effect, context, tint, &[-x, -y, x, y], &[left, 0.0, right, foot * 2.0 / (1.0 + taller)], kept)
+    }
+}
+thread_local! {
+    /// While this thread lays a movie over the screen (others may be drawing rectangles of their own).
+    static LAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 ours! {
     open: 0x2f7f00, fn(usize, usize) -> u64, open;
     decode: 0x2f7bb0, fn(usize), decode;
     close (also): 0x2f61c0, fn(usize), close;
+    over_screen (also): 0x4f99e0, fn(usize, usize, usize, usize), over_screen;
+    rectangle (also): 0x4e80e0, fn(usize, usize, u32, *const [f32; 4], *const [f32; 4], i32), rectangle;
 }

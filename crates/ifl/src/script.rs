@@ -28,8 +28,10 @@
 //!   log <every n frames> <place> [<kind>] [<how many>]   (into the log with the frame and the game's clock; `log 0`: no more)
 //!                                  (places and arguments as `probe.rs` says: `player+1a308 f` is the hero's neon)
 //!   sources                        (the power sources in the world, nearest first: `source<n>` in a place)
-//!   particles                      (every particle system, the fullest first: into the log and <own folder>/particles<n>.txt)
+//!   particles [records]            (every particle system, the fullest first: into the log and <own folder>/particles<n>.txt; with the
+//!                                  records they are drawn from: particles<n>.bin)
 //!   particles watch <frames> <cm>  (over so many frames: drawn pieces of ribbons longer than that, into the log)
+//!   menus                          (everything of the menus and the HUD, as it hangs together: <own folder>/menus<n>.txt)
 //!   objects <table> [<offset>...]  (every object of a class, nearest first: `object<n>` in a place; `log <n> objects+120 f 3` logs each)
 //!   near <metres>                  (the classes of what stands so near the hero, by their tables, the most first)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
@@ -110,8 +112,9 @@ enum Step {
     Call(String, Vec<String>),
     Log(u32, String, String, u32),
     Sources,
-    Particles,
+    Particles(bool),
     WatchParticles(u32, f32),
+    Menus,
     Objects(String),
     Near(f32),
     Goto(String, f32, f32),
@@ -218,7 +221,8 @@ fn step(line: &str) -> Result<Step, String> {
         },
         "sources" => Step::Sources,
         "particles" if w.get(1) == Some(&"watch") => Step::WatchParticles(number(2, Some(300.0))? as u32, number(3, Some(300.0))? as f32),
-        "particles" => Step::Particles,
+        "particles" => Step::Particles(w.get(1) == Some(&"records")),
+        "menus" => Step::Menus,
         "objects" => Step::Objects(rest()),
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
@@ -344,7 +348,14 @@ fn play(line: &str, s: Step) {
             }
             say!("  so many draws after {:.1} s", t.elapsed().as_secs_f64());
         }
-        Step::Picture(name, all) => display::WANTED.lock().unwrap().push((name, all)),
+        // (What comes next isn't to show in it: it goes on when a frame has taken it with it, but doesn't wait for a game that stands still.)
+        Step::Picture(name, all) => {
+            let t = Instant::now();
+            display::WANTED.lock().unwrap().push((name, all));
+            while !display::STILL.load(std::sync::atomic::Ordering::Relaxed) && !display::WANTED.lock().unwrap().is_empty() && t.elapsed().as_secs() < 5 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         // (With the frame and the game's clock 0 in 1/1440 s, to line a log or a film up with what the list did.)
         Step::Say(text) => say!("{text} (frame {}, clock {})", display::frames(), crate::film::clock()),
         Step::Still(on) => display::STILL.store(on, std::sync::atomic::Ordering::Relaxed),
@@ -423,14 +434,19 @@ fn play(line: &str, s: Step) {
         }
         Step::Log(every, at, kind, n) => crate::probe::log(every, &at, &kind, n),
         Step::WatchParticles(n, far) => crate::probe::watch_particles(n, far),
-        Step::Particles => {
-            if let Err(e) = crate::probe::particles() {
+        Step::Particles(records) => {
+            if let Err(e) = crate::probe::particles(records) {
                 say!("particles: {e}");
             }
         }
         Step::Sources => {
             if let Err(e) = crate::probe::sources() {
                 say!("sources: {e}");
+            }
+        }
+        Step::Menus => {
+            if let Err(e) = crate::probe::menus() {
+                say!("menus: {e}");
             }
         }
         Step::Objects(how) => {

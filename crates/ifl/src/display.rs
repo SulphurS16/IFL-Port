@@ -67,12 +67,16 @@ fn larger_is(t: &'static Targets) {
         (a, b) => say!("no target as large as what is shown: {}", a.err().or(b.err()).unwrap_or_default()),
     }
 }
-/// The size of what is shown, and of the picture the scene is drawn as.
-pub const SIZES: fn() -> ((u32, u32), (u32, u32)) = || {
+/// The size of what is shown, and of the picture the scene is drawn as: noughts until the engine has opened its display.
+pub fn sizes() -> ((u32, u32), (u32, u32)) {
+    // (An upscaler that is wanted from the start asks before the game's program is there.)
+    if host::base() == 0 {
+        return Default::default();
+    }
     let d = host::at(0x11362d0);
     let ([a, b], [c, e]) = (get::<[u32; 2]>(d + at::OUT), get::<[u32; 2]>(d + at::RENDER));
     ((a, b), (c, e))
-};
+}
 
 theirs! {
     context_new: 0x13f200, fn(usize);
