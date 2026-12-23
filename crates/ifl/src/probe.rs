@@ -72,6 +72,28 @@ pub fn place(text: &str) -> Result<usize, String> {
     }
     let mut sign = 1isize;
     while !rest.is_empty() {
+        // (`@body`: the object's body in the physics' world, `bodies.rs`.)
+        if let Some(r) = rest.strip_prefix("@body") {
+            let mut b = [0; 4];
+            let n = if sys::memory::peek(at + 0x294, &mut b) { i32::from_le_bytes(b) } else { -1 };
+            if n < 0 || n == 0x7fff_ffff {
+                return Err(format!("{text}: no body there"));
+            }
+            at = word(word(host::at(0x81ee270))? as usize + 0x20)? as usize + n as usize * 0x90;
+            rest = r;
+            continue;
+        }
+        // (`@motion` after `@body`: the body's motion.)
+        if let Some(r) = rest.strip_prefix("@motion") {
+            let mut b = [0; 4];
+            let n = if sys::memory::peek(at + 0x68, &mut b) { i32::from_le_bytes(b) } else { 0 };
+            if n <= 0 {
+                return Err(format!("{text}: no motion there"));
+            }
+            at = word(word(host::at(0x81ee270))? as usize + 0xe0)? as usize + n as usize * 0x80;
+            rest = r;
+            continue;
+        }
         if let Some(r) = rest.strip_prefix('*') {
             at = word(at)? as usize;
             rest = r;
