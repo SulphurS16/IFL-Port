@@ -224,6 +224,8 @@ const STEP: f32 = 0.8;
 const UP_AND_DOWN: f32 = 0.12;
 /// In such a part of the pictures its light has to go on. (Those had 0.35 to 0.45.)
 const GOES_ON: f32 = 0.2;
+/// Strength from which such a place is told.
+const FLICKER: f32 = 2.0;
 
 /// How restless a cell has been.
 #[derive(Clone, Copy, Debug, Default)]
@@ -418,7 +420,7 @@ impl Judge {
             r.next(odd, step);
         }
         let v: Vec<f32> = self.restless.iter().map(|r| r.counts().0).collect();
-        for p in patches(&v, grid).iter().take(12) {
+        for p in patches(&v, grid).iter().take(12).filter(|p| p.by * scale >= FLICKER) {
             let l: Vec<usize> = (p.at[1]..=p.at[3]).flat_map(|y| (p.at[0]..=p.at[2]).map(move |x| (y * grid.0 + x) as usize)).filter(|&i| v[i] > 0.0).collect();
             // (Told with a picture that shows it.)
             if l.iter().any(|&i| now[i]) {

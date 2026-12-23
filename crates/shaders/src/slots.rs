@@ -26,11 +26,13 @@ pub enum Kind {
     /// for each of them, and the number of this step. A program writes there for each record how far its thing went (three floats) and
     /// that number.
     Moves,
+    /// Of a vertex program whose triangles are cut (`Variant::cut`): the plane, four numbers in the picture's space; what lies behind it goes.
+    Plane,
 }
 impl Kind {
     pub fn words(self) -> u32 {
         match self {
-            Kind::Buffer | Kind::WrittenBuffer | Kind::Vertices | Kind::Constants => 4,
+            Kind::Buffer | Kind::WrittenBuffer | Kind::Vertices | Kind::Constants | Kind::Plane => 4,
             Kind::Counter | Kind::Moves => 3,
             _ => 1,
         }

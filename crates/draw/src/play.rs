@@ -36,6 +36,7 @@ struct Told {
     view: Option<(Viewport, Rect)>,
     topology: Option<Topology>,
     blend_color: Option<[f32; 4]>,
+    clamp: Option<bool>,
     index: Option<(usize, u64, bool)>,
     compute: usize,
 }
@@ -815,10 +816,14 @@ impl Player {
             c.viewports(&[v], &[rect]);
             told.view = Some((v, rect));
         }
-        if told.blend_color != Some(s.blend_color) {
-            if told.blend_color.is_none() && c.gpu().caps.dynamic_clamp {
-                c.clamp_depth(true);
+        // (A card that can't change it while recording has it in the pipelines: held, always.)
+        if told.clamp != Some(s.clamp) {
+            if c.gpu().caps.dynamic_clamp {
+                c.clamp_depth(s.clamp);
             }
+            told.clamp = Some(s.clamp);
+        }
+        if told.blend_color != Some(s.blend_color) {
             c.blend_constants(s.blend_color);
             told.blend_color = Some(s.blend_color);
         }

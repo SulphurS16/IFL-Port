@@ -24,6 +24,9 @@ pub struct Stand {
     pub topology: Topology,
     pub quads: bool,
     pub blend_color: [f32; 4],
+    /// What lies before the near plane or behind the far one is drawn at that depth (the engine wants that for shadow maps and the sky), else cut away. (The
+    /// console has the choice for each of the two planes, a PC's card one for both.)
+    pub clamp: bool,
     /// Draws only leave this depth and stencil where they fall.
     pub clears: (Option<f32>, Option<u8>),
     key: Key,
@@ -210,6 +213,8 @@ pub struct List {
     stand: u32,
     pipeline: Option<(Key, &'static Planned)>,
     lost: u32,
+    /// The vertex program bound last is one whose triangles are cut (`Programs::cut`).
+    cut: bool,
     /// What goes along with it in the frame's records, and a record being made.
     along: Along,
     record: Vec<u32>,
@@ -243,7 +248,7 @@ unsafe impl Send for Made {}
 
 impl List {
     pub fn new(arena: &'static Arena) -> List {
-        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, along: Along::default(), record: Vec::new(), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 }, known: Known { programs: [(0, None); 3], fetch: (0, None), seen: u64::MAX, formats: [([0; 16], usize::MAX, 0); 3] } }
+        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, cut: false, along: Along::default(), record: Vec::new(), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 }, known: Known { programs: [(0, None); 3], fetch: (0, None), seen: u64::MAX, formats: [([0; 16], usize::MAX, 0); 3] } }
     }
     /// As if new.
     pub fn reset(&mut self) {
@@ -288,6 +293,12 @@ impl List {
 
     /// Finds what a stage needs. None: it has no program, or one that can't be had.
     fn bind(&mut self, k: &'static Card, s: Stage) -> Option<(&'static Program, u32)> {
+        // (The first of the console's six planes that cut triangles, the only one the game uses: in the mirror image on wet ground, for what is below it.)
+        let state = self.c.now();
+        let (cut, plane) = (s == Stage::Vertex && state.clip & 1 != 0, state.planes[0]);
+        if s == Stage::Vertex && std::mem::replace(&mut self.cut, cut) != cut {
+            self.c.told[1 + s as usize] = true;
+        }
         if !std::mem::take(&mut self.c.told[1 + s as usize]) {
             return self.bound[s as usize];
         }
@@ -314,6 +325,9 @@ impl List {
                 p
             }
         };
+        if cut {
+            p = k.programs.cut(p);
+        }
         let mut shader = k.programs.translated(p)?;
         // Images that are something else than the program suggests.
         let look = |slot: u8, storage: bool| if storage { slots.written.get(slot as usize) } else { slots.read.get(slot as usize) }.map(|w| k.images.look(w, &k.work));
@@ -398,6 +412,7 @@ impl List {
                     }
                 }
                 Kind::Sampler => record[at] = k.sampler(&slots.samplers[i]),
+                Kind::Plane => record[at..at + 4].copy_from_slice(&plane.map(f32::to_bits)),
                 Kind::Moves => {
                     // (Beside the records it appends to. Without any it writes nothing.)
                     let d = gnm::Buffer(slots.written[i][..4].try_into().unwrap());
@@ -543,6 +558,7 @@ impl List {
             topology,
             quads,
             blend_color: s.blend_color,
+            clamp: s.clip >> 26 & 3 != 0,
             clears: (None, None),
             key: Key { vertex: 0, pixel: 0, blend: s.blend, mask: 0, colors: [Format::NONE; 8], depth: Format::NONE, topology, lines: s.raster >> 3 & 3 == 1 && s.raster >> 5 & 7 == 1, formats: [0; 2] },
         };
@@ -570,6 +586,14 @@ impl List {
                 }
                 Err(e) => k.strange((d.address() as usize) << 8, &format!("a depth target ({e})")),
             }
+        }
+        // (A smaller one left over from the pass before, which nothing of this draw looks at or changes, would cut the pass to its size.)
+        let least = x.colors.iter().flatten().map(|t| (t.width, t.height)).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)));
+        if let (Some(d), Some((w, h))) = (x.depth, least)
+            && (d.width < w || d.height < h)
+            && !(x.raster.depth_test || x.raster.stencil || x.raster.depth_bounds.is_some() || s.render_control & 3 != 0)
+        {
+            (x.depth, x.key.depth) = (None, Format::NONE);
         }
         let has = x.key.depth.0;
         x.raster.depth_test &= has != 0;

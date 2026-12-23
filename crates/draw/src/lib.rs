@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 
 /// How many shapes of four corners without indices a draw can have (as many as the game's particles have records: 0x20000).
 pub const QUADS: u32 = 1 << 17;
-pub use shaders::Moves;
+pub use shaders::{Kind as SlotKind, Moves};
 
 /// The card with all that is known about the game's things on it.
 pub struct Card {

@@ -163,6 +163,8 @@ pub(crate) struct T<'a> {
     pub pervertex: BTreeSet<u32>,
     /// Conversions to whole numbers that round (`whole_numbers`), by their places.
     pub whole: BTreeSet<u32>,
+    /// `Variant::cut`: which of its clip distances is the plane's.
+    pub cut: Option<u32>,
     /// BaryCoordNoPerspKHR / BaryCoordKHR input variables.
     pub bary: [Option<Word>; 2],
     pub lds: Option<Word>,
@@ -1311,6 +1313,10 @@ pub fn translate(p: &Program, o: &Options, v: &Variant) -> R<Shader> {
         map.add(Kind::Moves, m.into);
         map.moves = Some(f);
     }
+    if v.cut && p.stage == Stage::Vertex {
+        map.words = map.words.next_multiple_of(4);
+        map.add(Kind::Plane, 0);
+    }
     if p.stage == Stage::Compute {
         map.handed = handed::find(p, &plan, &code, map.beyond).at;
         let own = code.iter().any(|i| i.name() == "s_barrier") && map.record.iter().any(|e| e.kind == Kind::WrittenBuffer);
@@ -1398,6 +1404,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         builtins: Vec::new(),
         pervertex: pervertex_attrs(code, spec, &program.pixel_inputs),
         whole: whole_numbers(code, spec, &program.pixel_inputs),
+        cut: None,
         bary: [None, None],
         lds: None,
         lds_len: 0,
@@ -1536,17 +1543,18 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     }
     if spec.stage == Stage::Vertex {
         let exported = code.iter().filter(|i| i.enc == Enc::Exp).fold(0u64, |m, i| m | 1 << i.exp_target().min(63));
-        if tr.dist.vec_target.iter().flatten().any(|&t| exported & (1 << t) != 0) {
-            if tr.dist.clip_count > 0 {
-                tr.b.capability(Capability::ClipDistance);
-                let n = tr.dist.clip_count;
-                tr.out_clip = Some(tr.dist_array(n, BuiltIn::ClipDistance)?);
-            }
-            if tr.dist.cull_count > 0 {
-                tr.b.capability(Capability::CullDistance);
-                let n = tr.dist.cull_count;
-                tr.out_cull = Some(tr.dist_array(n, BuiltIn::CullDistance)?);
-            }
+        let own = tr.dist.vec_target.iter().flatten().any(|&t| exported & (1 << t) != 0);
+        // (The plane's distance behind the program's own.)
+        let n = if own { tr.dist.clip_count } else { 0 } + variant.cut as u32;
+        if n > 0 {
+            tr.b.capability(Capability::ClipDistance);
+            tr.out_clip = Some(tr.dist_array(n, BuiltIn::ClipDistance)?);
+            tr.cut = variant.cut.then_some(n - 1);
+        }
+        if own && tr.dist.cull_count > 0 {
+            tr.b.capability(Capability::CullDistance);
+            let n = tr.dist.cull_count;
+            tr.out_cull = Some(tr.dist_array(n, BuiltIn::CullDistance)?);
         }
     }
     // Body.

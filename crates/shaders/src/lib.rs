@@ -89,6 +89,8 @@ pub struct Variant {
     pub dual: bool,
     /// Images that are something else than their use suggests (resource number, shape, kind of number).
     pub images: Vec<(u32, Shape, Class)>,
+    /// Vertex programs: what they draw is cut by a plane in the picture's space (PA_CL_UCP_0), which is in the record (`Kind::Plane`).
+    pub cut: bool,
 }
 
 pub use emit::ImageUse;

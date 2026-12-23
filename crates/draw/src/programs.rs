@@ -21,13 +21,15 @@ pub struct Program {
     pub name: String,
     pub source: Arc<shaders::Program>,
     images: Images,
+    /// A vertex program whose triangles are cut by a plane (`shaders::Variant::cut`).
+    pub cut: bool,
     /// Its translation, but for the words: those are the driver's to have, and let go then.
     shader: OnceLock<Option<Shader>>,
     words: Mutex<Vec<u32>>,
     /// (Of programs that draw only: their pipelines are made of it again and again. A compute program has one, and is done with it.)
     module: OnceLock<Option<Module>>,
     compute: OnceLock<Option<Pipeline>>,
-    /// The same program for other kinds of images.
+    /// The same program for other kinds of images, or cut.
     others: RwLock<Vec<&'static Program>>,
 }
 
@@ -197,7 +199,7 @@ const LINES_PART: u8 = 2;
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
 }
-fn hash(p: &shaders::Program, images: &Images) -> u64 {
+fn hash(p: &shaders::Program, images: &Images, cut: bool) -> u64 {
     // (The same code with other registers, slots or inputs is another program.)
     let mut h = fnv(0xcbf2_9ce4_8422_2325, &p.image);
     h = fnv(h, &p.registers[2..]);
@@ -207,7 +209,7 @@ fn hash(p: &shaders::Program, images: &Images) -> u64 {
         h = fnv(h, &[p.semantic as u32 | (p.index as u32) << 8 | (p.flat as u32) << 16 | (p.custom as u32) << 17 | (p.linear as u32) << 18 | (p.default as u32) << 20]);
     }
     images.iter().for_each(|i| h = fnv(h, &[i.0, i.1 as u32, i.2 as u32]));
-    h
+    if cut { fnv(h, &[1]) } else { h }
 }
 
 impl Programs {
@@ -385,18 +387,18 @@ impl Programs {
         (self.by_hash.lock().len(), self.pipelines.read().len(), self.better_made.load(Relaxed))
     }
 
-    fn new_one(&self, source: Arc<shaders::Program>, images: Images) -> &'static Program {
-        let h = hash(&source, &images);
+    fn new_one(&self, source: Arc<shaders::Program>, images: Images, cut: bool) -> &'static Program {
+        let h = hash(&source, &images, cut);
         let mut l = self.by_hash.lock();
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default() }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default() }));
         l.insert(h, p);
         p
     }
     pub fn add(&self, source: shaders::Program) -> &'static Program {
-        self.new_one(Arc::new(source), Vec::new())
+        self.new_one(Arc::new(source), Vec::new(), false)
     }
     /// The program whose record the game keeps at `place`. None: there is none this can read.
     ///
@@ -469,19 +471,31 @@ impl Programs {
     }
     /// The same program where some of its images are of another kind.
     pub fn with_images(&self, p: &'static Program, images: &[(u32, Shape, Class)]) -> &'static Program {
-        if let Some(o) = p.others.read().iter().find(|o| o.images == images) {
+        if let Some(o) = p.others.read().iter().find(|o| o.images == images && o.cut == p.cut) {
             return o;
         }
-        let o = self.new_one(p.source.clone(), images.to_vec());
+        let o = self.new_one(p.source.clone(), images.to_vec(), p.cut);
         p.others.write().push(o);
         gpu::say(0, &format!("program {}: its images are {images:?}", p.name));
+        o
+    }
+    /// The same vertex program where its triangles are cut by a plane.
+    pub fn cut(&self, p: &'static Program) -> &'static Program {
+        if p.cut {
+            return p;
+        }
+        if let Some(o) = p.others.read().iter().find(|o| o.cut && o.images == p.images) {
+            return o;
+        }
+        let o = self.new_one(p.source.clone(), p.images.clone(), true);
+        p.others.write().push(o);
         o
     }
 
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
         p.shader
             .get_or_init(|| {
-                let v = Variant { images: p.images.clone(), ..Default::default() };
+                let v = Variant { images: p.images.clone(), cut: p.cut, ..Default::default() };
                 let mut s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(2, &format!("program {} can't be translated: {e}", p.name))).ok()?;
                 *p.words.lock() = std::mem::take(&mut s.spirv);
                 Some(s)
@@ -501,7 +515,7 @@ impl Programs {
     }
     /// The same, translated once more.
     pub fn words_anew(&self, p: &Program) -> Option<Vec<u32>> {
-        let v = Variant { images: p.images.clone(), ..Default::default() };
+        let v = Variant { images: p.images.clone(), cut: p.cut, ..Default::default() };
         p.source.translate(&self.options, &v).map(|s| s.spirv).ok()
     }
     fn module<'a>(&self, p: &'a Program) -> Option<&'a Module> {
@@ -525,7 +539,7 @@ impl Programs {
         if let Some(m) = self.variants.lock().get(&k) {
             return m.as_ref();
         }
-        let v = Variant { missing_inputs: missing, flip_targets: flip, dual, images: p.images.clone() };
+        let v = Variant { missing_inputs: missing, flip_targets: flip, dual, images: p.images.clone(), cut: false };
         let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok();
         if m.is_some() {
             // (Met in play: noted, so that where programs are made ahead it is made too, and kept: `ready_variant`.)

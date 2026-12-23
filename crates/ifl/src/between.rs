@@ -26,6 +26,7 @@
 use crate::say;
 use draw::again::{Changes, Follow, MOST, Rows};
 use draw::list::{Made, Set};
+use draw::SlotKind;
 use draw::quick::QuickMap;
 use draw::{Card, Frame, Wanted};
 use std::collections::VecDeque;
@@ -419,6 +420,8 @@ struct Part {
     singles: Vec<usize>,
     lamps: Vec<Lamp>,
     glares: Vec<Glare>,
+    /// The plane that cuts a draw's triangles, in the picture's space, and where the card reads it.
+    planes: Vec<(u64, [f32; 4])>,
     seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<draw::quick::Quick>>,
     /// Bytes carried along: from where in the game's memory, by where they went.
     from: QuickMap<usize, usize>,
@@ -433,6 +436,7 @@ impl Part {
         self.singles.clear();
         self.lamps.clear();
         self.glares.clear();
+        self.planes.clear();
     }
 }
 
@@ -857,6 +861,13 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
         let Some(program) = s.program else { continue };
         let Some(shader) = k.programs.translated(program) else { continue };
         let uniforms = &m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize];
+        if program.cut
+            && let (Some(e), Some(u)) = (shader.record.iter().find(|e| e.kind == SlotKind::Plane), uniforms.first())
+        {
+            let at = u.piece.from + u.at as usize + e.at as usize * 4;
+            // SAFETY: the draw's own record, which stays as it is until the frame's last picture is done.
+            p.planes.push((u.piece.card(at), unsafe { *(at as *const [f32; 4]) }));
+        }
         for (c, u) in shader.constants.iter().zip(uniforms.iter().skip(1)) {
             if u.piece.from == 0 || !rules.iter().any(|r| r.slot == c.slot && r.size == u.size) {
                 continue;
@@ -1348,6 +1359,7 @@ impl Follow for Between {
         let forth = mul(&back, &new);
         let behind = mul(&now, &new_back);
         let ahead = mul(&new_back, &now);
+        let behind_plane = ahead;
         let place = mul(&mul(&PLACE, &ahead), &inverse(&PLACE).unwrap());
         // (The camera's axes turned: vectors of the world that hang on it. What it sees may be wider or narrower too.)
         let turn = mul3(&turned(&view.axes), &to.axes);
@@ -1480,6 +1492,10 @@ impl Follow for Between {
                 let (now, was) = (further(&b.now, on as f32), further(&b.before, past as f32));
                 b.to.iter().for_each(|(to, before)| out.rows.add(*to, if *before { &was } else { &now }, None, false));
             }
+        }
+        // (What a point has before the plane stays, the plane goes to the new picture: the way back times it.)
+        for (to, plane) in parts.iter().flat_map(|p| &p.planes) {
+            out.rows.add(*to, &[std::array::from_fn(|r| (0..4).map(|c| behind_plane[r][c] * plane[c] as f64).sum::<f64>() as f32)], None, false);
         }
         drop(parts);
         self.past[i] = Some(Past { frame: self.frame, view: to, part: f });

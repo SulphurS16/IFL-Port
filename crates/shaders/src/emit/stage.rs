@@ -359,7 +359,18 @@ pub fn export(tr: &mut T, ins: &Inst) -> R<()> {
             };
             let c: Vec<Word> = vals.iter().map(|&v| tr.to_f(v)).collect::<R<_>>()?;
             let p = e(tr.b.composite_construct(tr.t.v4f, None, c))?;
-            ok(tr.b.store(var, p, None, []))
+            ok(tr.b.store(var, p, None, []))?;
+            // How far it is before the plane that cuts (behind it: below 0, and gone).
+            if let (Some(i), Some(out)) = (tr.cut, tr.out_clip) {
+                let at = tr.map.entry(crate::slots::Kind::Plane, 0).ok_or("a plane without a place in the record")?.at as u32;
+                let l: Vec<Word> = (0..4).map(|k| super::memory::record(tr, at + k).and_then(|w| tr.to_f(w))).collect::<R<_>>()?;
+                let plane = e(tr.b.composite_construct(tr.t.v4f, None, l))?;
+                let d = e(tr.b.dot(tr.t.f32, None, p, plane))?;
+                let i = tr.u(i);
+                let to = e(tr.b.access_chain(tr.t.out_f32, None, out, [i]))?;
+                ok(tr.b.store(to, d, None, []))?;
+            }
+            Ok(())
         }
         13..=15 => {
             if let Some(v) = tr.dist.vec_target.iter().position(|t| *t == Some(tgt)) {
