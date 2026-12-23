@@ -339,6 +339,7 @@ fn worth(f: &Found) -> f32 {
         Kind::Back | Kind::Twice => 2.0,
         Kind::Pop => 45.0,
         Kind::Flicker => 2.0,
+        Kind::Double => 10.0,
     }
 }
 
@@ -357,7 +358,9 @@ fn made(number: u64) -> Option<Told> {
 fn stretch(s: &Seen, set: &str) -> String {
     let (still, moving) = (s.still.max(1) as f64, s.moving.max(1) as f64);
     let between = if s.between > 0 { format!("; {} between while moving, on average {:.3} of the way", s.between, s.on_the_way / s.between as f64) } else { String::new() };
-    format!("{} pictures: {} standing (detail {:.2}, {:.3} from one to the next), {} moving (detail {:.2}){between}; {set}", s.pictures, s.still, s.detail[0] / still, s.restless / still, s.moving, s.detail[1] / moving)
+    let part = |k: usize| s.double[k].map(|n| format!("{:.1}", 100.0 * n as f64 / s.parts[k].max(1) as f64)).join(", ");
+    let double = if s.parts[0] + s.parts[1] > 0 { format!("; of {} parts that move in the game's pictures {} % show 0.2, 0.4, 0.6, 0.8 of the one before too, of {} in those between {} %", s.parts[1], part(1), s.parts[0], part(0)) } else { String::new() };
+    format!("{} pictures: {} standing (detail {:.2}, {:.3} from one to the next), {} moving (detail {:.2}){between}{double}; {set}", s.pictures, s.still, s.detail[0] / still, s.restless / still, s.moving, s.detail[1] / moving)
 }
 
 /// What the thread that reads the card's words has: the judge, what was said of each event, the files kept.

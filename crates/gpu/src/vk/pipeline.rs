@@ -26,6 +26,7 @@ pub struct Pipeline {
     pub(crate) compute: bool,
     /// What it was joined from: the interface has that live as long.
     parts: Vec<Arc<Part>>,
+    key: Option<Vec<u8>>,
 }
 
 impl Drop for Pipeline {
@@ -38,14 +39,23 @@ impl Drop for Pipeline {
 pub struct Part {
     gpu: &'static Gpu,
     raw: vk::Pipeline,
+    key: Option<Vec<u8>>,
 }
 impl Part {
+    /// What its pieces are kept by (`Keeper`): with it it is made again without its program (`Gpu::part_known`). None: they aren't kept.
+    pub fn key(&self) -> Option<&[u8]> {
+        self.key.as_deref()
+    }
     /// For development: what the driver made of it (`GPU_STATISTICS=1`).
     pub fn statistics(&self) -> String {
         self.gpu.statistics(self.raw)
     }
 }
 impl Pipeline {
+    /// As `Part::key`.
+    pub fn key(&self) -> Option<&[u8]> {
+        self.key.as_deref()
+    }
     /// For development: what the driver made of it (`GPU_STATISTICS=1`).
     pub fn statistics(&self) -> String {
         self.gpu.statistics(self.raw)
@@ -139,15 +149,27 @@ impl Gpu {
         Ok(Module { gpu: self, raw })
     }
 
+    /// Stands for a program that isn't there, where a pipeline is made of kept pieces.
+    pub fn no_module(&'static self) -> Module {
+        Module { gpu: self, raw: vk::ShaderModule::null() }
+    }
+
     /// `lanes`: how many have to run together (0: whatever the device likes).
     pub fn compute(&'static self, m: &Module, lanes: u32) -> Result<Pipeline, String> {
+        self.make_compute(m, lanes, None)
+    }
+    /// The same from the pieces kept by this key. None: they aren't there (any more).
+    pub fn compute_known(&'static self, key: &[u8], lanes: u32) -> Option<Pipeline> {
+        self.make_compute(&self.no_module(), lanes, Some(key)).ok()
+    }
+    fn make_compute(&'static self, m: &Module, lanes: u32, known: Option<&[u8]>) -> Result<Pipeline, String> {
         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(lanes);
         let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(m.raw).name(c"main");
         if lanes != 0 && self.caps.lanes.0 != self.caps.lanes.1 && (self.caps.lanes.0..=self.caps.lanes.1).contains(&lanes) {
             stage = stage.push_next(&mut size);
         }
         let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout).flags(self.capture());
-        let raw = self.kept(&raw const info as *const c_void, info.flags, &|extra, cached| {
+        let make = |extra: *mut c_void, cached: bool| {
             let mut i = info;
             // SAFETY: plain object creation.
             unsafe {
@@ -156,8 +178,17 @@ impl Gpu {
             }
             .map(|p| p[0])
             .map_err(|e| format!("compute pipeline: {}", e.1))
-        })?;
-        Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![] })
+        };
+        let (raw, key) = self.kept_or_known(&raw const info as *const c_void, info.flags, known, &make)?;
+        Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![], key })
+    }
+
+    /// `known`: only from the pieces kept by this key.
+    fn kept_or_known(&self, info: *const c_void, flags: vk::PipelineCreateFlags, known: Option<&[u8]>, make: &dyn Fn(*mut c_void, bool) -> Result<vk::Pipeline, String>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
+        match known {
+            Some(k) => self.known(k, make).map(|p| (p, Some(k.to_vec()))).ok_or_else(|| "its pieces aren't there".into()),
+            None => self.kept(info, flags, make),
+        }
     }
 
     /// For development (GPU_STATISTICS=1): pipelines are made so that the driver can say what it made.
@@ -189,24 +220,39 @@ impl Gpu {
 
     /// A whole pipeline, made in one piece.
     pub fn graphics(&'static self, d: &PipelineDesc) -> Result<Pipeline, String> {
-        Ok(Pipeline { gpu: self, raw: self.make(d, None)?, compute: false, parts: vec![] })
+        let (raw, key) = self.make(d, None, None)?;
+        Ok(Pipeline { gpu: self, raw, compute: false, parts: vec![], key })
+    }
+    /// The same from the pieces kept by this key (its programs: `no_module`). None: they aren't there (any more).
+    pub fn graphics_known(&'static self, d: &PipelineDesc, key: &[u8]) -> Option<Pipeline> {
+        let (raw, key) = self.make(d, None, Some(key)).ok()?;
+        Some(Pipeline { gpu: self, raw, compute: false, parts: vec![], key })
     }
 
+    fn part(&'static self, d: &PipelineDesc, which: Lib, known: Option<&[u8]>) -> Result<Part, String> {
+        let (raw, key) = self.make(d, Some(which), known)?;
+        Ok(Part { gpu: self, raw, key })
+    }
     /// The topology, made ready for pipelines to be joined from parts (programs fetch their vertices themselves).
     pub fn part_input(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::VERTEX_INPUT_INTERFACE))? })
+        self.part(d, Lib::VERTEX_INPUT_INTERFACE, None)
     }
     /// The programs before the rasterizer, with the size of patches, wireframe and the clamping of depth.
     pub fn part_front(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::PRE_RASTERIZATION_SHADERS))? })
+        self.part(d, Lib::PRE_RASTERIZATION_SHADERS, None)
     }
     /// The pixel program (or that there is none).
     pub fn part_pixel(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_SHADER))? })
+        self.part(d, Lib::FRAGMENT_SHADER, None)
+    }
+    /// The part of the vertex program, or of the pixel program where the description has one, from the pieces kept by this key (its program:
+    /// `no_module`). None: they aren't there (any more).
+    pub fn part_known(&'static self, d: &PipelineDesc, key: &[u8]) -> Option<Part> {
+        self.part(d, if d.pixel.is_some() { Lib::FRAGMENT_SHADER } else { Lib::PRE_RASTERIZATION_SHADERS }, Some(key)).ok()
     }
     /// The targets' formats, samples and blending.
     pub fn part_output(&'static self, d: &PipelineDesc) -> Result<Part, String> {
-        Ok(Part { gpu: self, raw: self.make(d, Some(Lib::FRAGMENT_OUTPUT_INTERFACE))? })
+        self.part(d, Lib::FRAGMENT_OUTPUT_INTERFACE, None)
     }
     /// One pipeline of the four kinds of part, there at once. (Not kept in the cache for the next run: joining again costs
     /// microseconds, and with every pipeline joined the cache grew to gigabytes.)
@@ -216,11 +262,12 @@ impl Gpu {
         let info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).flags(self.capture()).push_next(&mut l)];
         // SAFETY: plain object creation.
         let p = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
-        Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into() })
+        Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into(), key: None })
     }
 
     /// `part`: which part alone, None for a whole pipeline. What doesn't belong to a part is ignored by the interface's rules.
-    fn make(&self, d: &PipelineDesc, part: Option<Lib>) -> Result<vk::Pipeline, String> {
+    /// `known`: only from the pieces kept by this key. With the key it is kept by.
+    fn make(&self, d: &PipelineDesc, part: Option<Lib>, known: Option<&[u8]>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
         let has = |l: Lib| part.is_none_or(|p| p == l);
         // (The programs' specialization constants, where values are given: one word each, numbered from 0.)
         let entries = |n: usize| (0..n as u32).map(|i| vk::SpecializationMapEntry { constant_id: i, offset: 4 * i, size: 4 }).collect::<Vec<_>>();
@@ -313,7 +360,7 @@ impl Gpu {
             .map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, e.1))
         };
         // (Parts without a program take no time, and there is nothing in them worth keeping.)
-        if stages.is_empty() { make(std::ptr::null_mut(), true) } else { self.kept(&raw const info as *const c_void, info.flags, &make) }
+        if stages.is_empty() { make(std::ptr::null_mut(), true).map(|p| (p, None)) } else { self.kept_or_known(&raw const info as *const c_void, info.flags, known, &make) }
     }
 }
 

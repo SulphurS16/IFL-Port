@@ -49,6 +49,8 @@ pub(crate) struct Spec {
     /// PA_CL_VS_OUT_CNTL: which extra position exports carry clip or cull distances.
     pub vs_out_cntl: u32,
     pub ps_input_addr: u32,
+    /// How a pixel program is told which side is drawn (SPI_BARYC_CNTL, FRONT_FACE_ALL_BITS): all bits for the front and 0 for the back, else 1.0 and -1.0.
+    pub side_all_bits: bool,
     pub barycentric: bool,
     pub subgroup_size: u32,
     pub max_reconverge: bool,
@@ -1251,6 +1253,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         user_sgprs: p.user_registers(),
         vs_out_cntl: 0,
         ps_input_addr: 0,
+        side_all_bits: false,
         barycentric: o.barycentric,
         subgroup_size: o.subgroup_size,
         max_reconverge: o.max_reconverge,
@@ -1267,6 +1270,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         Stage::Vertex => s.vs_out_cntl = r(6) & 0x00E0_FFFF,
         Stage::Pixel => {
             s.ps_input_addr = r(7);
+            s.side_all_bits = r(9) >> 24 & 1 != 0;
             let control = r(10);
             let z = (control >> 4) & 3;
             s.early_tests = (z == 1 || z == 3 || control & (1 << 12) != 0) && control & 1 == 0 && control & (1 << 6) == 0;

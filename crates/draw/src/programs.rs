@@ -1,14 +1,17 @@
 //! Programs and pipelines. Each program is translated once; a draw's pipeline is joined from parts where the card can (`Caps::parts`):
 //! each vertex and pixel program's part is made with it, ahead, and joining them at the first draw takes a fraction of a
 //! millisecond. Elsewhere the whole pipeline is made then.
+//!
+//! Everything made is kept (`store`), what is made while playing too, and found again by names of the port's own: a later start neither translates a
+//! program nor has the driver compile one. What isn't there is made as its package is loaded, first the programs play is known to use (`USED`).
 
 use crate::quick::QuickMap;
-use crate::store::Store;
+use crate::store::{Shared, Store};
 use gpu::{Blend, Format, Gpu, Module, Part, Pipeline, PipelineDesc, Topology};
 use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Options, Shader, Shape, Stage, Variant};
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
 /// What its images turned out to be, where that isn't what their use in the program suggests.
@@ -31,6 +34,32 @@ pub struct Program {
     compute: OnceLock<Option<Pipeline>>,
     /// The same program for other kinds of images, or cut.
     others: RwLock<Vec<&'static Program>>,
+    /// Somebody asked for it to be made ahead; something was drawn or run with it.
+    asked: AtomicBool,
+    used: AtomicBool,
+}
+
+/// A program as a pipeline has it: as it is, or a pixel program for a special use (`shaders::Variant`): with a vertex program that lacks some of its
+/// inputs, with targets of another kind, with a second colour for blending.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Use {
+    /// Where it lies (programs are never freed).
+    program: usize,
+    missing: u32,
+    flip: u8,
+    dual: bool,
+}
+impl Use {
+    fn plain(p: &'static Program) -> Use {
+        Use { program: p as *const Program as usize, missing: 0, flip: 0, dual: false }
+    }
+    fn program(&self) -> &'static Program {
+        // SAFETY: programs are never freed; made from a reference to one.
+        unsafe { &*(self.program as *const Program) }
+    }
+    fn is_plain(&self) -> bool {
+        self.missing == 0 && self.flip == 0 && !self.dual
+    }
 }
 
 /// What a draw's pipeline depends on.
@@ -157,16 +186,16 @@ pub struct Programs {
     places: Mutex<BTreeSet<usize>>,
     fetches: RwLock<QuickMap<usize, &'static Fetch>>,
     pipelines: RwLock<QuickMap<Key, &'static Planned>>,
-    /// Programs for a special use: with a vertex program that lacks some of their inputs, or with targets of another kind.
-    variants: Mutex<HashMap<(usize, u32, u8, bool), &'static Option<Module>>>,
-    /// What somebody waits for, and what will be wanted some time.
-    tasks: Mutex<(VecDeque<Task>, VecDeque<Task>)>,
+    /// Programs for a special use (`Use`), translated.
+    variants: Mutex<HashMap<Use, &'static Option<Module>>>,
+    /// What somebody waits for; what will be wanted some time: the programs play is known to use, all others.
+    tasks: Mutex<[VecDeque<Task>; 3]>,
     /// For those who do the first kind only, and for those who do both.
     more: [Condvar; 2],
     /// Told when a helper has made something.
     made_one: (Mutex<()>, Condvar),
-    /// Parts of pipelines by module, kind and formats, by topology, by targets and blending.
-    parts: RwLock<HashMap<(usize, u8, u32), Arc<Part>>>,
+    /// Parts of pipelines by program, kind and formats, by topology, by targets and blending.
+    parts: RwLock<HashMap<(Use, u8, u32), Arc<Part>>>,
     /// The format words of draws, each list once: by its number (0: the empty one), and the numbers.
     formats: RwLock<(Vec<Arc<[u32]>>, QuickMap<Arc<[u32]>, u32>)>,
     inputs: Mutex<HashMap<Topology, Arc<Part>>>,
@@ -182,19 +211,37 @@ pub struct Programs {
     pub better_made: AtomicUsize,
     /// Counts the times programs were forgotten (`changed`): what a list found before holds while it stays the same.
     pub changes: AtomicU64,
-    pub formats_on: std::sync::atomic::AtomicBool,
-    /// Where the programs' formats seen in play are noted, and those noted: made with the others where programs are made ahead in
-    /// processes of their own (`FORMATS`), they are kept for the next start.
-    formats_seen: Mutex<(Option<std::path::PathBuf>, std::collections::HashSet<String>)>,
+    pub formats_on: AtomicBool,
+    /// Where what is made is kept, and what all names there begin with: which translator made it, for a card that can what.
+    store: Option<Arc<Store>>,
+    mark: u64,
+    /// Programs translated in this run.
+    pub translated_now: AtomicUsize,
+    /// What play was seen to use, by the programs' names: with a new driver, or after an update that changes the translator, it is made ahead
+    /// (`FORMATS`, `USED`).
+    seen: Mutex<Seen>,
+}
+#[derive(Default)]
+struct Seen {
+    folder: Option<std::path::PathBuf>,
+    /// The parts of each program, as their lines name them.
+    formats: HashMap<String, Vec<(String, Vec<u32>)>>,
+    lines: HashSet<String>,
+    used: HashSet<String>,
 }
 
-/// Beside the kept programs: a line for each program and part made for draws' formats, `<name> <front|lines|pixel> <words>`, and for
-/// each pixel program's variant met in play, `<name> variant <missing inputs> <flipped targets> <dual>`.
+/// Beside the kept programs, what play was seen to have of each program (by its name, numbers in hex): a line for each part made for draws' formats,
+/// `<name> <front|lines|pixel> <words>`; for each pixel program's variant, `<name> variant <missing inputs> <flipped targets> <dual>`; for images that
+/// aren't what the program suggests, `<name> images <resource> <shape> <class> ...`; for a vertex program whose triangles are cut, `<name> cut 1`.
 pub const FORMATS: &str = "formats.txt";
+/// Likewise: the names of all programs something was drawn or run with, a line each.
+pub const USED: &str = "used.txt";
 
 const PIXEL_PART: u8 = 0;
 const FRONT_PART: u8 = 1;
 const LINES_PART: u8 = 2;
+const COMPUTE: u8 = 3;
+const WHOLE: u8 = 4;
 
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
@@ -226,17 +273,32 @@ impl Programs {
             moves,
         };
         // (`GPU_COLD`: as if there were nothing.)
-        let seen = folder.filter(|_| std::env::var_os("GPU_COLD").is_none()).map(|f| f.join(FORMATS));
-        let noted = seen.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
-        match folder.filter(|_| std::env::var_os("GPU_COLD").is_none()).map(|f| Store::open(g, f)) {
-            Some(Ok(Some(s))) => {
-                gpu::say(0, &format!("{} programs are kept from earlier runs", s.programs()));
-                g.keep_with(Box::new(s));
-            }
-            Some(Ok(None)) => gpu::say(0, "the driver keeps programs itself"),
-            Some(Err(e)) => gpu::say(1, &format!("programs can't be kept: {e}")),
-            None => {}
+        let folder = folder.filter(|_| std::env::var_os("GPU_COLD").is_none());
+        let mut seen = Seen { folder: folder.map(|f| f.to_path_buf()), ..Default::default() };
+        let read = |f: &str| folder.and_then(|d| std::fs::read_to_string(d.join(f)).ok()).unwrap_or_default();
+        for l in read(FORMATS).lines() {
+            seen.formats_line(l);
         }
+        seen.used = read(USED).lines().map(str::to_string).collect();
+        let mark = [shaders::TRANSLATOR, gpu::MADE_BY, &format!("{c:?} {options:?}")].iter().flat_map(|s| s.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        let store = match folder.map(|f| Store::open(g, f, mark)) {
+            Some(Ok(Some(s))) => {
+                let (pipelines, said) = s.count();
+                gpu::say(0, &format!("{pipelines} pipelines and parts of them are kept from earlier runs, {said} programs known by name (translator {mark:016x})"));
+                let s = Arc::new(s);
+                g.keep_with(Box::new(Shared(s.clone())));
+                Some(s)
+            }
+            Some(Ok(None)) => {
+                gpu::say(0, "the driver keeps programs itself");
+                None
+            }
+            Some(Err(e)) => {
+                gpu::say(1, &format!("programs can't be kept: {e}"));
+                None
+            }
+            None => None,
+        };
         let p: &'static Programs = Box::leak(Box::new(Programs {
             g,
             options,
@@ -259,8 +321,11 @@ impl Programs {
             made: AtomicUsize::new(0),
             better_made: AtomicUsize::new(0),
             changes: AtomicU64::new(0),
-            formats_on: std::sync::atomic::AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
-            formats_seen: Mutex::new((seen, noted)),
+            formats_on: AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
+            store,
+            mark,
+            translated_now: AtomicUsize::new(0),
+            seen: Mutex::new(seen),
         }));
         // (Some are only there for what is waited for; the others work ahead, behind everybody else's back. Translating goes deep.)
         for i in 0..helpers + helpers.div_ceil(3) {
@@ -282,7 +347,7 @@ impl Programs {
             let t = {
                 let mut q = self.tasks.lock();
                 loop {
-                    if let Some(t) = q.0.pop_front().or_else(|| if ahead { q.1.pop_front() } else { None }) {
+                    if let Some(t) = q.iter_mut().take(if ahead { 3 } else { 1 }).find_map(|q| q.pop_front()) {
                         break t;
                     }
                     self.more[ahead as usize].wait(&mut q);
@@ -302,6 +367,8 @@ impl Programs {
                     self.shader(p);
                     self.tell();
                     self.ready(p);
+                    self.tell();
+                    self.ready_as_seen(p);
                 }
             }
             drop(going);
@@ -312,14 +379,11 @@ impl Programs {
         let _l = self.made_one.0.lock();
         self.made_one.1.notify_all();
     }
-    /// `first`: somebody waits for it.
-    fn ask(&self, t: Task, first: bool) {
-        let mut q = self.tasks.lock();
-        if first {
-            q.0.push_back(t);
+    /// `when`: 0, somebody waits for it; 1, play is known to use it; 2, it may be wanted some time.
+    fn ask(&self, t: Task, when: usize) {
+        self.tasks.lock()[when].push_back(t);
+        if when == 0 {
             self.more[0].notify_one();
-        } else {
-            q.1.push_back(t);
         }
         self.more[1].notify_one();
     }
@@ -329,7 +393,7 @@ impl Programs {
             return x.as_ref();
         }
         let t = std::time::Instant::now();
-        self.ask(Task::Program(p), true);
+        self.ask(Task::Program(p), 0);
         let mut l = self.made_one.0.lock();
         while cell.get().is_none() {
             self.made_one.1.wait(&mut l);
@@ -351,20 +415,48 @@ impl Programs {
     /// A compute program's pipeline, on any thread.
     #[inline]
     pub fn runs(&self, p: &'static Program) -> Option<&'static Pipeline> {
+        self.is_used(p);
         self.wait_for(p, &p.compute)
     }
-    /// All of a program that can be made without a draw. False: it can't be made.
     /// For development (`GPU_STATISTICS=1`): what the driver made of a program, its pipeline or its part of pipelines.
     pub fn statistics(&self, p: &'static Program) -> String {
         match p.source.stage {
-            Stage::Compute => self.runs(p).map(|x| x.statistics()).unwrap_or_default(),
-            s => self.module(p).and_then(|m| self.part(m, if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }, 0)).map(|x| x.statistics()).unwrap_or_default(),
+            Stage::Compute => self.compute(p).map(|x| x.statistics()).unwrap_or_default(),
+            s => self.part(Use::plain(p), if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }, 0).map(|x| x.statistics()).unwrap_or_default(),
         }
     }
+    /// All of a program that can be made without a draw. False: it can't be made.
     pub fn ready(&self, p: &'static Program) -> bool {
         match p.source.stage {
             Stage::Compute => self.compute(p).is_some(),
-            s => self.module(p).is_some_and(|m| !self.g.caps.parts || self.part(m, if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }, 0).is_some()),
+            _ if !self.g.caps.parts => self.module(p).is_some(),
+            s => self.part(Use::plain(p), if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }, 0).is_some(),
+        }
+    }
+    /// As play was seen to have it (`FORMATS`): with images of other kinds, cut, its parts for formats and special uses.
+    pub fn ready_as_seen(&self, p: &'static Program) {
+        let l = self.seen.lock().formats.get(&p.name).cloned().unwrap_or_default();
+        let images = |w: &[u32]| -> Images { w.chunks_exact(3).filter_map(|x| Some((x[0], *Shape::ALL.get(x[1] as usize)?, *Class::ALL.get(x[2] as usize)?))).collect() };
+        let mut its: Vec<&'static Program> = l.iter().filter(|x| x.0 == "images").map(|x| self.with_images(p, &images(&x.1))).collect();
+        if its.is_empty() {
+            its.push(p);
+        }
+        for p in its {
+            self.ready(p);
+            for (part, words) in &l {
+                match &part[..] {
+                    "images" => false,
+                    "cut" => self.ready(self.cut(p)),
+                    "variant" => self.ready_variant(p, words),
+                    _ => self.ready_with(p, part, words),
+                };
+            }
+        }
+    }
+    /// Something is drawn or run with it.
+    fn is_used(&self, p: &Program) {
+        if !p.used.load(Relaxed) && !p.used.swap(true, Relaxed) {
+            self.seen.lock().uses(&p.name);
         }
     }
     /// Before the program ends: no helper begins anything new, and what each is at gets done. False: not within that time.
@@ -380,7 +472,7 @@ impl Programs {
     }
     /// How many wait to be made ahead.
     pub fn left(&self) -> usize {
-        self.tasks.lock().1.len()
+        self.tasks.lock()[1..].iter().map(|q| q.len()).sum()
     }
     /// Programs, pipelines, pipelines made for draws' formats.
     pub fn count(&self) -> (usize, usize, usize) {
@@ -393,7 +485,7 @@ impl Programs {
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default() }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
         l.insert(h, p);
         p
     }
@@ -476,7 +568,8 @@ impl Programs {
         }
         let o = self.new_one(p.source.clone(), images.to_vec(), p.cut);
         p.others.write().push(o);
-        gpu::say(0, &format!("program {}: its images are {images:?}", p.name));
+        let words = images.iter().map(|i| format!("{:x} {:x} {:x}", i.0, i.1 as u32, i.2 as u32)).collect::<Vec<_>>().join(" ");
+        self.seen.lock().sees([format!("{} images {words}", p.name)]);
         o
     }
     /// The same vertex program where its triangles are cut by a plane.
@@ -489,15 +582,46 @@ impl Programs {
         }
         let o = self.new_one(p.source.clone(), p.images.clone(), true);
         p.others.write().push(o);
+        self.seen.lock().sees([format!("{} cut 1", p.name)]);
         o
     }
 
+    /// The name in the store of a program's pipeline or part of pipelines, for these values of its specialization constants.
+    fn name(&self, u: &Use, kind: u8, values: &[u32]) -> [u8; 32] {
+        let mut n = [0; 32];
+        n[..8].copy_from_slice(&self.mark.to_le_bytes());
+        n[8..16].copy_from_slice(&u.program().hash.to_le_bytes());
+        n[16..19].copy_from_slice(&[kind, u.flip, u.dual as u8]);
+        n[20..24].copy_from_slice(&u.missing.to_le_bytes());
+        n[24..].copy_from_slice(&fnv(values.len() as u64, values).to_le_bytes());
+        n
+    }
+    /// What the store has under a name of ours, made of the pieces kept there; else made anew, its name kept.
+    fn known_or<T>(&self, name: &[u8], known: impl FnOnce(&[u8]) -> Option<T>, key: impl FnOnce(&T) -> Option<&[u8]>, make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let Some(s) = &self.store else { return make() };
+        if let Some(x) = s.key(name).and_then(|k| known(&k)) {
+            return Some(x);
+        }
+        let x = make()?;
+        if let Some(k) = key(&x) {
+            s.keep_key(name, k);
+        }
+        Some(x)
+    }
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
         p.shader
             .get_or_init(|| {
+                let name = [self.mark.to_le_bytes(), p.hash.to_le_bytes()].concat();
+                if let Some(s) = self.store.as_ref().and_then(|s| Shader::from_said(&s.said(&name)?)) {
+                    return Some(s);
+                }
+                self.translated_now.fetch_add(1, Relaxed);
                 let v = Variant { images: p.images.clone(), cut: p.cut, ..Default::default() };
                 let mut s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(2, &format!("program {} can't be translated: {e}", p.name))).ok()?;
                 *p.words.lock() = std::mem::take(&mut s.spirv);
+                if let Some(x) = &self.store {
+                    x.keep_said(&name, &s.said());
+                }
                 Some(s)
             })
             .as_ref()
@@ -522,36 +646,39 @@ impl Programs {
         p.module.get_or_init(|| self.g.module(&self.words(p)?).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()).as_ref()
     }
     /// A compute program's pipeline; waits for it if it isn't done.
-    pub fn compute<'a>(&self, p: &'a Program) -> Option<&'a Pipeline> {
+    pub fn compute(&self, p: &'static Program) -> Option<&'static Pipeline> {
         p.compute
             .get_or_init(|| {
-                let (w, s) = (self.words(p)?, self.shader(p)?);
-                let m = self.g.module(&w).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()?;
-                drop(w);
+                let lanes = if self.shader(p)?.wave64 { 64 } else { self.options.subgroup_size };
                 self.made.fetch_add(1, Relaxed);
-                self.g.compute(&m, if s.wave64 { 64 } else { self.options.subgroup_size }).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()
+                let make = || {
+                    let m = self.g.module(&self.words(p)?).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()?;
+                    self.g.compute(&m, lanes).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()
+                };
+                self.known_or(&self.name(&Use::plain(p), COMPUTE, &[]), |k| self.g.compute_known(k, lanes), |x| x.key(), make)
             })
             .as_ref()
     }
-    /// A program for a special use.
-    fn variant(&self, p: &'static Program, missing: u32, flip: u8, dual: bool) -> Option<&'static Module> {
-        let k = (p as *const Program as usize, missing, flip, dual);
-        if let Some(m) = self.variants.lock().get(&k) {
+    /// The words of a program for a special use, given to the driver.
+    fn variant(&self, u: Use) -> Option<&'static Module> {
+        if let Some(m) = self.variants.lock().get(&u) {
             return m.as_ref();
         }
-        let v = Variant { missing_inputs: missing, flip_targets: flip, dual, images: p.images.clone(), cut: false };
+        let p = u.program();
+        let v = Variant { missing_inputs: u.missing, flip_targets: u.flip, dual: u.dual, images: p.images.clone(), cut: false };
+        self.translated_now.fetch_add(1, Relaxed);
         let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok();
-        if m.is_some() {
-            // (Met in play: noted, so that where programs are made ahead it is made too, and kept: `ready_variant`.)
-            self.note_formats([format!("{} variant {missing:x} {flip:x} {}", p.name, dual as u8)].iter());
-        }
-        self.variants.lock().entry(k).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
+        self.variants.lock().entry(u).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
+    }
+    fn module_of(&self, u: Use) -> Option<&'static Module> {
+        if u.is_plain() { self.module(u.program()) } else { self.variant(u) }
     }
     /// Has a pixel program's variant made, with its part of pipelines (as `FORMATS` notes them: `<name> variant <missing> <flip>
     /// <dual>`), so that it is kept for the next start.
     pub fn ready_variant(&self, p: &'static Program, words: &[u32]) -> bool {
         let [missing, flip, dual] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or(0));
-        self.variant(p, missing, flip as u8, dual != 0).is_some_and(|m| !self.g.caps.parts || self.part(m, PIXEL_PART, 0).is_some())
+        let u = Use { missing, flip: flip as u8, dual: dual != 0, ..Use::plain(p) };
+        if self.g.caps.parts { self.part(u, PIXEL_PART, 0).is_some() } else { self.variant(u).is_some() }
     }
 
     /// A draw's pipeline; a helper begins making it if it is new.
@@ -566,10 +693,12 @@ impl Programs {
         let s: &'static Planned = Box::leak(Box::new(Planned { key: *k, made: OnceLock::new(), better: OnceLock::new() }));
         l.insert(*k, s);
         drop(l);
-        self.ask(Task::Planned(s), true);
+        self.ask(Task::Planned(s), 0);
         if k.formats != [0; 2] {
-            self.ask(Task::Better(s), false);
+            self.ask(Task::Better(s), 1);
         }
+        let (v, p) = s.programs();
+        std::iter::once(v).chain(p).for_each(|p| self.is_used(p));
         s
     }
     /// The number of a list of format words (0: none).
@@ -593,20 +722,6 @@ impl Programs {
     fn format_values(&self, n: u32) -> Arc<[u32]> {
         self.formats.read().0.get(n as usize).cloned().unwrap_or_else(|| Arc::from([]))
     }
-    /// Notes lines of formats seen (`FORMATS`), each once.
-    fn note_formats<'a>(&self, lines: impl Iterator<Item = &'a String>) {
-        let mut s = self.formats_seen.lock();
-        let new: Vec<&String> = lines.filter(|l| !l.ends_with(' ') && !s.1.contains(*l)).collect();
-        if new.is_empty() {
-            return;
-        }
-        if let Some(f) = s.0.clone() {
-            use std::io::Write;
-            let text: String = new.iter().map(|l| format!("{l}\n")).collect();
-            let _ = std::fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut x| x.write_all(text.as_bytes()));
-        }
-        s.1.extend(new.into_iter().cloned());
-    }
     /// Has a program's part of pipelines made for these format words (`front`, `lines` or `pixel`, as `FORMATS` has them).
     pub fn ready_with(&self, p: &'static Program, part: &str, words: &[u32]) -> bool {
         let kind = match part {
@@ -614,39 +729,37 @@ impl Programs {
             "lines" => LINES_PART,
             _ => FRONT_PART,
         };
-        self.g.caps.parts && self.module(p).is_some_and(|m| self.part(m, kind, self.formats_of(words)).is_some())
+        self.g.caps.parts && self.part(Use::plain(p), kind, self.formats_of(words)).is_some()
     }
     /// A program the game will use soon.
     pub fn soon(&self, p: &'static Program) {
-        if if p.source.stage == Stage::Compute { p.compute.get().is_none() } else { p.module.get().is_none() } {
-            self.ask(Task::Program(p), false);
+        if !p.asked.swap(true, Relaxed) {
+            let used = self.seen.lock().used.contains(&p.name);
+            self.ask(Task::Program(p), if used { 1 } else { 2 });
         }
     }
 
-    /// A module's part of pipelines (with the values of its specialization constants, numbered by `formats_of`), made now if it isn't
-    /// yet.
-    fn part(&self, m: &Module, kind: u8, formats: u32) -> Option<Arc<Part>> {
-        let key = (m as *const Module as usize, kind, formats);
+    /// A program's part of pipelines (with the values of its specialization constants, numbered by `formats_of`), made now if it isn't yet.
+    fn part(&self, u: Use, kind: u8, formats: u32) -> Option<Arc<Part>> {
+        let key = (u, kind, formats);
         if let Some(p) = self.parts.read().get(&key) {
             return Some(p.clone());
         }
-        let values = self.format_values(formats);
-        let mut d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
-        let p = if kind == PIXEL_PART {
-            d.pixel = Some(m);
-            d.pixel_constants = &values;
-            self.g.part_pixel(&d)
-        } else {
-            d.vertex = Some(m);
-            d.vertex_constants = &values;
-            self.g.part_front(&d)
+        fn desc<'a>(m: &'a Module, kind: u8, values: &'a [u32]) -> PipelineDesc<'a> {
+            let d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
+            if kind == PIXEL_PART { PipelineDesc { pixel: Some(m), pixel_constants: values, ..d } } else { PipelineDesc { vertex: Some(m), vertex_constants: values, ..d } }
+        }
+        let (values, none) = (self.format_values(formats), self.g.no_module());
+        let make = || {
+            let d = desc(self.module_of(u)?, kind, &values);
+            if kind == PIXEL_PART { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).ok()
         };
-        let p = Arc::new(p.map_err(|e| gpu::say(2, &e)).ok()?);
+        let p = Arc::new(self.known_or(&self.name(&u, kind, &values), |k| self.g.part_known(&desc(&none, kind, &values), k), |x| x.key(), make)?);
         Some(self.parts.write().entry(key).or_insert(p).clone())
     }
 
-    /// A draw's pipeline joined from parts; `formats`: the numbers of its programs' format words (0: read while running).
-    fn join(&self, d: &PipelineDesc, formats: [u32; 2]) -> Result<Pipeline, String> {
+    /// A draw's pipeline joined from parts of its programs; `formats`: the numbers of their format words (0: read while running).
+    fn join(&self, d: &PipelineDesc, (vertex, pixel): (Use, Option<Use>), formats: [u32; 2]) -> Result<Pipeline, String> {
         let input = {
             let mut l = self.inputs.lock();
             match l.get(&d.topology) {
@@ -658,9 +771,9 @@ impl Programs {
                 }
             }
         };
-        let front = self.part(d.vertex.ok_or("no vertex program")?, if d.wireframe { LINES_PART } else { FRONT_PART }, formats[0]).ok_or("no part of the vertex program")?;
-        let pixel = match d.pixel {
-            Some(m) => self.part(m, PIXEL_PART, formats[1]),
+        let front = self.part(vertex, if d.wireframe { LINES_PART } else { FRONT_PART }, formats[0]).ok_or("no part of the vertex program")?;
+        let pixel = match pixel {
+            Some(u) => self.part(u, PIXEL_PART, formats[1]),
             None => self.no_pixel.get_or_init(|| self.g.part_pixel(&PipelineDesc { samples: 1, ..Default::default() }).map(Arc::new).map_err(|e| gpu::say(2, &e)).ok()).clone(),
         }
         .ok_or("no part of the pixel program")?;
@@ -688,15 +801,13 @@ impl Programs {
         let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
         let none = |p: &Program| format!("program {}: not there", p.name);
         let vs = self.shader(v).ok_or_else(|| none(v))?;
-        let vm = self.module(v).ok_or_else(|| none(v))?;
         // (What lies beyond the near or far plane is drawn with the depth held there.)
-        let mut d = PipelineDesc { vertex: Some(vm), depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, wireframe: k.lines, clamp_depth: true, ..Default::default() };
+        let mut d = PipelineDesc { depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, wireframe: k.lines, clamp_depth: true, ..Default::default() };
         let mut written = 0;
-        let mut plain_pixel = false;
+        let (vertex, mut pixel) = (Use::plain(v), None);
         if let Some(p) = p {
             let ps = self.shader(p).ok_or_else(|| none(p))?;
             written = ps.targets;
-            let missing = ps.inputs & !vs.outputs;
             let mut flip = 0u8;
             for i in 0..8 {
                 if ps.targets >> i & 1 != 0 && k.colors[i] != Format::NONE && whole(k.colors[i]) != (ps.whole_targets >> i & 1 != 0) {
@@ -706,11 +817,12 @@ impl Programs {
             // (Blending with the program's second colour: factors 16 to 19.)
             let b = blend(k.blend[0], 15);
             let dual = b.enable && b.color[..2].iter().chain(&b.alpha[..2]).any(|f| (16..=19).contains(f)) && ps.targets & 2 != 0;
-            plain_pixel = missing == 0 && flip == 0 && !dual;
-            d.pixel = if plain_pixel { self.module(p) } else { self.variant(p, missing, flip, dual) };
-            if d.pixel.is_none() {
-                return Err(none(p));
+            let u = Use { missing: ps.inputs & !vs.outputs, flip, dual, ..Use::plain(p) };
+            if !u.is_plain() {
+                // (Met in play: noted, so that it is made ahead where all is made anew.)
+                self.seen.lock().sees([format!("{} variant {:x} {flip:x} {}", p.name, u.missing, dual as u8)]);
             }
+            pixel = Some(u);
         }
         for i in 0..8 {
             let mask = k.mask >> (4 * i) & 15;
@@ -721,32 +833,74 @@ impl Programs {
         }
         self.made.fetch_add(1, Relaxed);
         // (Formats only for the program as it is: a variant is another translation.)
-        let formats = if better { [k.formats[0], if plain_pixel { k.formats[1] } else { 0 }] } else { [0; 2] };
+        let formats = if better { [k.formats[0], if pixel.is_some_and(|u| u.is_plain()) { k.formats[1] } else { 0 }] } else { [0; 2] };
         let (vc, pc) = (self.format_values(formats[0]), self.format_values(formats[1]));
         // (For development, GPU_STATISTICS=1: what the driver makes of a vertex program with its formats, against without.)
-        if better && formats[0] != 0 && self.g.caps.parts && let Some(m) = d.vertex {
+        if better && formats[0] != 0 && self.g.caps.parts {
             let kind = if d.wireframe { LINES_PART } else { FRONT_PART };
-            let st = |f: u32| self.part(m, kind, f).map(|x| x.statistics()).unwrap_or_default().replace('\n', " ");
+            let st = |f: u32| self.part(vertex, kind, f).map(|x| x.statistics()).unwrap_or_default().replace('\n', " ");
             let with = st(formats[0]);
             if !with.is_empty() {
                 gpu::say(0, &format!("program {} with formats {:x?}: {with}; read while running: {}", v.name, self.format_values(formats[0]), st(0)));
             }
         }
         let r = if self.g.caps.parts {
-            self.join(&d, formats)
+            self.join(&d, (vertex, pixel), formats)
         } else {
             (d.vertex_constants, d.pixel_constants) = (&vc, &pc);
-            self.g.graphics(&d)
+            let name = {
+                let what = [k.mask, k.topology as u32, k.lines as u32, k.depth.0 as u32].into_iter().chain(k.blend).chain(k.colors.map(|c| c.0 as u32)).collect::<Vec<u32>>();
+                let l: Vec<[u8; 32]> = [(vertex, &vc)].into_iter().chain(pixel.map(|u| (u, &pc))).map(|(u, w)| self.name(&u, WHOLE, w)).collect();
+                let all = l.as_flattened().iter().map(|b| *b as u32).chain(what).collect::<Vec<u32>>();
+                [self.mark, fnv(1, &all), fnv(2, &all)].map(u64::to_le_bytes).concat()
+            };
+            let nothing = self.g.no_module();
+            let known = PipelineDesc { vertex: Some(&nothing), pixel: pixel.map(|_| &nothing), ..d };
+            let mut failed = String::new();
+            let make = || {
+                let make = || -> Result<Pipeline, String> {
+                    let pixel = pixel.map(|u| self.module_of(u).ok_or_else(|| none(u.program()))).transpose()?;
+                    self.g.graphics(&PipelineDesc { vertex: Some(self.module(v).ok_or_else(|| none(v))?), pixel, ..d })
+                };
+                make().map_err(|e| failed = e).ok()
+            };
+            self.known_or(&name, |k| self.g.graphics_known(&known, k), |x| x.key(), make).ok_or(failed)
         };
         if better && r.is_ok() {
             let words = |w: &[u32]| w.iter().map(|w| format!("{w:x}")).collect::<Vec<_>>().join(" ");
-            let mut l = vec![format!("{} {} {}", v.name, if k.lines { "lines" } else { "front" }, words(&vc))];
-            if let (Some(p), true) = (p, formats[1] != 0) {
-                l.push(format!("{} pixel {}", p.name, words(&pc)));
-            }
-            self.note_formats(l.iter().filter(|_| !vc.is_empty() || formats[1] != 0));
+            let front = (!vc.is_empty()).then(|| format!("{} {} {}", v.name, if k.lines { "lines" } else { "front" }, words(&vc)));
+            let pixel = p.filter(|_| formats[1] != 0).map(|p| format!("{} pixel {}", p.name, words(&pc)));
+            self.seen.lock().sees(front.into_iter().chain(pixel));
         }
         r.map_err(|e| format!("{} with {}: {e}", v.name, p.map_or("no pixel program", |p| &p.name)))
+    }
+}
+
+impl Seen {
+    /// A line of `FORMATS`. False: it is known already, or none.
+    fn formats_line(&mut self, l: &str) -> bool {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        if w.len() < 3 || !self.lines.insert(l.to_string()) {
+            return false;
+        }
+        self.formats.entry(w[0].to_string()).or_default().push((w[1].to_string(), w[2..].iter().filter_map(|x| u32::from_str_radix(x, 16).ok()).collect()));
+        true
+    }
+    /// New ones of these lines are noted, each once.
+    fn sees(&mut self, l: impl IntoIterator<Item = String>) {
+        let new: Vec<String> = l.into_iter().filter(|l| self.formats_line(l)).collect();
+        self.note(FORMATS, &new);
+    }
+    fn uses(&mut self, name: &str) {
+        if self.used.insert(name.to_string()) {
+            self.note(USED, &[name.to_string()]);
+        }
+    }
+    fn note(&self, file: &str, l: &[String]) {
+        let Some(f) = self.folder.as_ref().filter(|_| !l.is_empty()) else { return };
+        use std::io::Write;
+        let text: String = l.iter().map(|l| format!("{l}\n")).collect();
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(f.join(file)).and_then(|mut x| x.write_all(text.as_bytes()));
     }
 }
 

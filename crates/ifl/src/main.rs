@@ -54,6 +54,7 @@ mod ticks;
 mod upgrades;
 mod warp;
 mod watching;
+mod weather;
 mod window;
 
 use std::path::PathBuf;
@@ -239,7 +240,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), saves::table(), scenes::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), saves::table(), scenes::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table(), weather::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }

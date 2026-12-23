@@ -30,6 +30,7 @@ pub enum Kind {
     Plane,
 }
 impl Kind {
+    pub(crate) const ALL: &[Kind] = &[Kind::Buffer, Kind::WrittenBuffer, Kind::Vertices, Kind::Constants, Kind::Image, Kind::WrittenImage, Kind::Sampler, Kind::Counter, Kind::Moves, Kind::Plane];
     pub fn words(self) -> u32 {
         match self {
             Kind::Buffer | Kind::WrittenBuffer | Kind::Vertices | Kind::Constants | Kind::Plane => 4,

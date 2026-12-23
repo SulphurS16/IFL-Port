@@ -14,9 +14,11 @@
 
 mod emit;
 pub mod program;
+mod said;
 pub mod slots;
 pub use emit::{Class, Shape};
 pub use program::{Parameter, Program, Stage};
+pub use said::TRANSLATOR;
 pub use slots::{Constants, Entry, Kind};
 
 pub const SET_TABLES: u32 = 0;

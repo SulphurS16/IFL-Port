@@ -153,6 +153,10 @@ pub struct Card {
     /// Pictures between the game's frames: whether frames are made so that they can be run again, who says what changes, what the
     /// pictures keep.
     pub between_on: AtomicBool,
+    /// For tests: so many milliseconds pass before a picture between is handed to the card.
+    pub late: std::sync::atomic::AtomicU32,
+    /// For tests: lists apart take everything that waits (`work::Work::take_apart`).
+    pub take_all: AtomicBool,
     pub follow: Mutex<Option<Box<dyn again::Follow>>>,
     histories: Mutex<again::Histories>,
     /// Pictures on their way into files.
@@ -458,6 +462,8 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         window: Mutex::default(),
         eye: Mutex::default(),
         between_on: AtomicBool::new(false),
+        late: std::sync::atomic::AtomicU32::new(0),
+        take_all: AtomicBool::new(false),
         follow: Mutex::default(),
         histories: Mutex::default(),
         written: picture::Writer::default(),
@@ -562,17 +568,55 @@ impl Card {
     pub fn empty(&self) -> Made {
         self.empty.lock().pop().unwrap_or_default()
     }
-    /// Lists to be drawn, after all before them. Each takes what waits to be sent to the card as it is handed over: what the game
-    /// wrote before is seen by it, and by all handed over later, on either queue.
+    /// What the runs and copies of these lists touch.
+    fn needs(&self, lists: &[Made]) -> work::Needs {
+        use gnm::record::{Op, Place};
+        /// (Some programs are given descriptions of all there is: nobody knows what they read.)
+        const WHOLE: u64 = 64 << 20;
+        let mut n = work::Needs::default();
+        for m in lists {
+            n.images.extend(m.images.iter().map(|i| i.held.image as *const gpu::Image as usize));
+            n.bytes.extend(m.buffers.iter().map(|b| (b.from, b.to)));
+            n.bytes.extend(m.uniforms.iter().map(|u| u.piece.buffer.address + u.at).zip(&m.uniforms).map(|(a, u)| (a, a + u.size)));
+            n.bytes.extend(m.runs.iter().filter_map(|r| if let list::Groups::Indirect(p, at) = r.groups { Some((p.buffer.address + at, p.buffer.address + at + 12)) } else { None }));
+            for op in &m.ops {
+                let l = match *op {
+                    Op::Copy { to, from, size } => [Some((to, size)), Some((from, size))],
+                    Op::Fill { to, size, .. } => [Some((to, size)), None],
+                    _ => continue,
+                };
+                for (p, size) in l.into_iter().flatten() {
+                    if let Place::Memory(a) = p
+                        && let Some(x) = self.space.find(a, &self.work)
+                    {
+                        n.bytes.push((x.card(a), x.card(a) + size as u64));
+                    }
+                }
+            }
+        }
+        if n.bytes.iter().any(|b| b.1 - b.0 >= WHOLE) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| gpu::say(1, "a list apart may reach for any memory: all that waits goes with it"));
+            n.all = true;
+        }
+        n.all |= self.take_all.load(std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+    /// Lists to be drawn, after all before them. A frame takes what waits to be sent to the card as it is handed over, a list apart what it needs of that: what
+    /// the game wrote before is seen by it, and by all handed over later, on either queue.
     pub fn hand_over(&self, lists: Vec<Made>, frame: Option<Frame>) {
         use std::sync::atomic::Ordering::Relaxed;
         let (handed, ticks) = (std::time::Instant::now(), sys::time::ticks());
         let _one_at_a_time = self.handing.lock();
         if frame.is_none() && self.g.has_apart() {
-            let needs: Vec<usize> = lists.iter().flat_map(|m| m.images.iter().map(|i| i.held.image as *const gpu::Image as usize)).collect();
+            let needs = self.work.waits().then(|| self.needs(&lists));
             let mut q = self.apart_jobs.lock();
-            if let Some(taken) = self.work.take_apart(self.main_done.load(Relaxed), self.g.apart_compute_only(), &needs) {
+            if let Some(taken) = self.work.take_apart(self.main_done.load(Relaxed), self.g.apart_compute_only(), needs) {
                 let n = self.apart_handed.fetch_add(1, Relaxed) + 1;
+                if let (true, bytes) = taken.0.has() {
+                    let mut c = self.counts.lock();
+                    c.apart_took = (c.apart_took.0 + 1, c.apart_took.1 + bytes);
+                }
                 self.trace(|| format!("h {n} {} {} {}", us(ticks), lists.iter().map(|l| l.ops.len()).sum::<usize>(), std::thread::current().name().unwrap_or("?")));
                 // (Its `apart_before`: how many lists of the main queue were handed over before it.)
                 q.push_back(Job { lists, frame, handed, ticks, apart_before: self.main_handed.load(Relaxed), taken: Some(taken), id: n });

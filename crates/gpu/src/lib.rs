@@ -6,11 +6,13 @@
 //! feature and never by maker, and can be switched off (`GPU_WITHOUT`) to try its fallback.
 
 mod format;
+/// What makes pipelines here, sixteen digits: changes with it (`build.rs`).
+pub const MADE_BY: &str = env!("MADE_BY");
 mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    AT_ONCE, Buffer, Commands, Extras, Gpu, Image, Lane, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View, Wide,
+    Buffer, Commands, Extras, Gpu, Image, Lane, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View, Wide,
 };
 
 /// Uniform buffers a draw or run brings along (`Commands::uniforms`).

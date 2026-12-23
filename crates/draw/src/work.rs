@@ -19,7 +19,43 @@ struct Bytes {
     to: &'static Piece,
     offset: u64,
     size: u64,
-    from: Arc<Buffer>,
+    from: Source,
+}
+enum Source {
+    Buffer(Arc<Buffer>),
+    /// Few: they go along with the commands.
+    Words(Vec<u32>),
+}
+impl Bytes {
+    /// Where they go, by the card's addresses.
+    fn span(&self) -> (u64, u64) {
+        let from = self.to.buffer.address + self.offset;
+        (from, from + self.size)
+    }
+}
+
+/// Stretches of the card's memory, put together where they meet.
+#[derive(Default)]
+struct Spans(BTreeMap<u64, u64>);
+impl Spans {
+    fn meets(&self, (from, to): (u64, u64)) -> bool {
+        self.0.range(..to).next_back().is_some_and(|x| *x.1 > from)
+    }
+    fn add(&mut self, (mut from, mut to): (u64, u64)) {
+        while let Some((a, z)) = self.0.range(..=to).next_back().map(|x| (*x.0, *x.1)).filter(|x| x.1 >= from) {
+            self.0.remove(&a);
+            (from, to) = (from.min(a), to.max(z));
+        }
+        self.0.insert(from, to);
+    }
+}
+
+/// What a list reads and writes on the card: stretches of its memory, images; `all`: it may reach for anything.
+#[derive(Default)]
+pub struct Needs {
+    pub bytes: Vec<(u64, u64)>,
+    pub images: Vec<usize>,
+    pub all: bool,
 }
 
 /// Things to be done on the card, taken to be recorded.
@@ -27,18 +63,23 @@ struct Bytes {
 pub struct Waiting {
     new: Vec<&'static Image>,
     pixels: Vec<Pixels>,
+    /// In the order the processor wrote them.
     bytes: Vec<Bytes>,
-    /// Few bytes: they go along with the commands.
-    few: Vec<(&'static Piece, u64, Vec<u32>)>,
 }
 
 impl Waiting {
     /// What recording it writes: stretches of the card's memory, and images.
     pub fn targets(&self) -> (Vec<(u64, u64)>, Vec<usize>) {
-        let mut b: Vec<(u64, u64)> = self.bytes.iter().map(|x| (x.to.buffer.address + x.offset, x.to.buffer.address + x.offset + x.size)).collect();
-        b.extend(self.few.iter().map(|(p, at, words)| (p.buffer.address + at, p.buffer.address + at + words.len() as u64 * 4)));
+        let b = self.bytes.iter().map(|x| x.span()).collect();
         let i = self.new.iter().map(|i| *i as *const Image as usize).chain(self.pixels.iter().map(|p| p.image as *const Image as usize)).collect();
         (b, i)
+    }
+    fn is_empty(&self) -> bool {
+        self.new.is_empty() && self.pixels.is_empty() && self.bytes.is_empty()
+    }
+    /// Whether there is anything, and the bytes that go into memory of the game's.
+    pub fn has(&self) -> (bool, u64) {
+        (!self.is_empty(), self.bytes.iter().map(|b| b.size).sum())
     }
 }
 
@@ -142,7 +183,7 @@ impl Work {
         if n <= FEW && (from | n).is_multiple_of(4) {
             // SAFETY: the game's memory.
             let words = unsafe { std::slice::from_raw_parts(from as *const u32, n / 4) }.to_vec();
-            self.waiting.lock().few.push((p, (from - p.from) as u64, words));
+            self.waiting.lock().bytes.push(Bytes { to: p, offset: (from - p.from) as u64, size: n as u64, from: Source::Words(words) });
             return;
         }
         let b = match g.staging_buffer(n as u64) {
@@ -152,7 +193,7 @@ impl Work {
         // SAFETY: the game's memory; the buffer is new and as large.
         unsafe { std::ptr::copy_nonoverlapping(from as *const u8, b.ptr(), n) };
         self.sent.fetch_add(n as u64, Relaxed);
-        self.waiting.lock().bytes.push(Bytes { to: p, offset: (from - p.from) as u64, size: n as u64, from: b });
+        self.waiting.lock().bytes.push(Bytes { to: p, offset: (from - p.from) as u64, size: n as u64, from: Source::Buffer(b) });
     }
 
     /// Something leaked that nobody finds any more.
@@ -169,6 +210,10 @@ impl Work {
         drop(gone);
     }
 
+    /// Whether anything waits.
+    pub fn waits(&self) -> bool {
+        !self.waiting.lock().is_empty()
+    }
     /// Records all that waits.
     pub fn play(&self, c: &mut Commands) {
         let w = std::mem::take(&mut *self.waiting.lock());
@@ -179,8 +224,7 @@ impl Work {
         let mut l = self.waiting.lock();
         let w = std::mem::take(&mut *l);
         let mut f = self.flying.lock();
-        f.extend(w.bytes.iter().map(|b| Flying { from: b.to.buffer.address + b.offset, to: b.to.buffer.address + b.offset + b.size, image: 0, job }));
-        f.extend(w.few.iter().map(|(p, at, words)| Flying { from: p.buffer.address + at, to: p.buffer.address + at + words.len() as u64 * 4, image: 0, job }));
+        f.extend(w.bytes.iter().map(|b| b.span()).map(|(from, to)| Flying { from, to, image: 0, job }));
         f.extend(w.new.iter().map(|i| Flying { from: 0, to: 0, image: *i as *const Image as usize, job }));
         f.extend(w.pixels.iter().map(|p| Flying { from: 0, to: 0, image: p.image as *const Image as usize, job }));
         w
@@ -189,25 +233,43 @@ impl Work {
     pub fn take_images(&self, images: &[usize], job: u64) -> Waiting {
         let mut l = self.waiting.lock();
         let of = |i: &Image| images.contains(&(i as *const Image as usize));
-        let w = Waiting { new: l.new.extract_if(.., |i| of(i)).collect(), pixels: l.pixels.extract_if(.., |p| of(p.image)).collect(), bytes: Vec::new(), few: Vec::new() };
+        let w = Waiting { new: l.new.extract_if(.., |i| of(i)).collect(), pixels: l.pixels.extract_if(.., |p| of(p.image)).collect(), bytes: Vec::new() };
         let mut f = self.flying.lock();
         f.extend(w.new.iter().map(|i| Flying { from: 0, to: 0, image: *i as *const Image as usize, job }));
         f.extend(w.pixels.iter().map(|p| Flying { from: 0, to: 0, image: p.image as *const Image as usize, job }));
         w
     }
-    /// Takes all that waits for a list on the other queue, handed over just now, with what is still on its way in lists on the main
-    /// queue (those up to `done` are finished). Where that queue can't write depth or stencil, what does so stays for the main
-    /// queue: None if the list needs one of those images (it goes to the main queue then).
-    pub fn take_apart(&self, done: u64, compute_only: bool, needs: &[usize]) -> Option<(Waiting, Vec<Flying>)> {
+    /// Takes what a list on the other queue, handed over just now, needs of what waits, with what is still on its way in lists on the main queue
+    /// (those up to `done` are finished). All else stays for the main queue's next list: that comes after the frame before, and after the
+    /// pictures that follow it, whose programs still read what lies there now. (Until 2026-12-24 it took everything, and what the processor had
+    /// written for the next frame could reach the card while a picture between was still drawn from the last one's memory: once the snow lay in the dark
+    /// for one picture.) Where that queue can't write depth or stencil, what does so stays too: None if the list needs one of those images (it goes to
+    /// the main queue then).
+    /// (`needs`: None where nothing waited when the list was handed over.)
+    pub fn take_apart(&self, done: u64, compute_only: bool, needs: Option<Needs>) -> Option<(Waiting, Vec<Flying>)> {
         let mut l = self.waiting.lock();
-        let depth = |i: &Image| compute_only && i.desc.usage & usage::DEPTH != 0;
-        if l.new.iter().copied().chain(l.pixels.iter().map(|p| p.image)).any(|i| depth(i) && needs.contains(&(i as *const Image as usize))) {
-            return None;
-        }
-        let mut w = std::mem::take(&mut *l);
-        if compute_only {
-            l.new = w.new.extract_if(.., |i| depth(i)).collect();
-            l.pixels = w.pixels.extract_if(.., |p| depth(p.image)).collect();
+        let mut w = Waiting::default();
+        if let Some(n) = needs {
+            let depth = |i: &Image| compute_only && i.desc.usage & usage::DEPTH != 0;
+            let wanted = |i: &Image| n.images.contains(&(i as *const Image as usize));
+            if l.new.iter().copied().chain(l.pixels.iter().map(|p| p.image)).any(|i| depth(i) && wanted(i)) {
+                return None;
+            }
+            let of = |i: &Image| (n.all || wanted(i)) && !depth(i);
+            w.new = l.new.extract_if(.., |i| of(i)).collect();
+            w.pixels = l.pixels.extract_if(.., |p| of(p.image)).collect();
+            // (From the last written to the first: what an earlier one shares with a later one that goes has to go before it.)
+            let mut spans = Spans::default();
+            n.bytes.iter().for_each(|b| spans.add(*b));
+            let mut goes = vec![false; l.bytes.len()];
+            for (b, goes) in l.bytes.iter().zip(&mut goes).rev() {
+                if n.all || spans.meets(b.span()) {
+                    *goes = true;
+                    spans.add(b.span());
+                }
+            }
+            let mut goes = goes.into_iter();
+            w.bytes = l.bytes.extract_if(.., |_| goes.next().unwrap_or(false)).collect();
         }
         let mut f = self.flying.lock();
         f.retain(|x| x.job > done);
@@ -215,7 +277,7 @@ impl Work {
     }
     /// Records what was taken.
     pub fn record(&self, c: &mut Commands, w: Waiting) {
-        if w.new.is_empty() && w.pixels.is_empty() && w.bytes.is_empty() && w.few.is_empty() {
+        if w.is_empty() {
             return;
         }
         c.buffers(Access::All, Access::CopyTo);
@@ -238,17 +300,36 @@ impl Work {
         for p in &w.pixels {
             c.copy_to_image(&p.from, p.at, 0, 0, p.image, &p.region, false);
         }
+        // (What goes to the same place twice goes in the order the processor wrote it.)
+        let mut spans = Spans::default();
         for b in &w.bytes {
-            c.copy_buffer(&b.from, 0, &b.to.buffer, b.offset, b.size);
-        }
-        if !w.few.is_empty() && !w.bytes.is_empty() {
-            c.buffers(Access::CopyTo, Access::CopyTo);
-            c.barriers();
-        }
-        for (p, at, words) in &w.few {
-            c.write_buffer(&p.buffer, *at, words);
+            if spans.meets(b.span()) {
+                c.buffers(Access::CopyTo, Access::CopyTo);
+                c.barriers();
+                spans = Spans::default();
+            }
+            spans.add(b.span());
+            match &b.from {
+                Source::Buffer(from) => c.copy_buffer(from, 0, &b.to.buffer, b.offset, b.size),
+                Source::Words(words) => c.write_buffer(&b.to.buffer, b.offset, words),
+            }
         }
         c.buffers(Access::CopyTo, Access::All);
         c.barriers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spans;
+
+    #[test]
+    fn stretches_put_together() {
+        let mut s = Spans::default();
+        [(10, 20), (40, 50), (30, 35)].into_iter().for_each(|x| s.add(x));
+        assert_eq!([(0, 10), (0, 11), (20, 30), (19, 25), (34, 60), (50, 99)].map(|x| s.meets(x)), [false, true, false, true, true, false]);
+        // (Those that touch become one, those within vanish.)
+        [(20, 30), (12, 14), (49, 70)].into_iter().for_each(|x| s.add(x));
+        assert_eq!(s.0.into_iter().collect::<Vec<_>>(), [(10, 35), (40, 70)]);
     }
 }

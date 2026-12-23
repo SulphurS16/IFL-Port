@@ -380,6 +380,10 @@ impl Card {
             if !f.change(self, i, own, &mut h.changes) {
                 break;
             }
+            let late = self.late.load(std::sync::atomic::Ordering::Relaxed);
+            if late > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(late as u64));
+            }
             let times = g.query(Query::Time).zip(g.query(Query::Time));
             let parts = line(i + 1, &mut |i| kept.parts[i].0.again());
             let on = ways.as_ref().map(|w| (*w, h.changes.on - gone, h.changes.most));

@@ -61,6 +61,8 @@ pub struct Counts {
     pub apart_done: u64,
     /// Of those, how many waited for a submission on the main queue; in how many submissions they went.
     pub apart_after: u32,
+    /// How many took something along that waited to be sent, and how many bytes of that went into memory of the game's.
+    pub apart_took: (u32, u64),
     pub apart_submissions: u32,
     /// Microseconds from being handed over until submitted.
     pub apart_sent: u64,

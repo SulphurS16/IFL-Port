@@ -7,13 +7,14 @@ mod pieces;
 mod pipeline;
 mod query;
 mod resources;
+mod rest;
 mod swapchain;
 mod wide;
 
 pub use commands::{Commands, Pass, Submission};
 pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
-pub use pieces::{AT_ONCE, Keeper};
+pub use pieces::Keeper;
 pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
@@ -59,8 +60,8 @@ pub struct Gpu {
     finished: AtomicU64,
     /// A second queue of the same family, where it is (`Lane::Apart`): work that mustn't wait behind the frames.
     pub(crate) apart: Option<Apart>,
-    /// What to free once the device has passed a submission on each queue.
-    garbage: Mutex<VecDeque<(u64, u64, Garbage)>>,
+    /// What to free once nothing names it.
+    pub(crate) garbage: rest::Rest<Garbage>,
     /// Recordings submitted: on which queue, as which submission.
     free_commands: Mutex<Vec<(Lane, u64, commands::Recorder)>>,
     /// The last submissions' waits, to be named when the device stops answering: the queue, the number, the other queue's submission
@@ -372,6 +373,10 @@ impl Gpu {
                 p2.p_next = &raw mut p_pieces as *mut _;
             }
             instance.get_physical_device_properties2(pdev, &mut p2);
+            // (Which card and driver kept pieces hold for.)
+            let p = &p2.properties;
+            let holds_for = [&p.vendor_id.to_le_bytes()[..], &p.device_id.to_le_bytes(), &p.driver_version.to_le_bytes(), &p.pipeline_cache_uuid].concat();
+            let holds_for = format!("{:016x}", holds_for.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)));
             // (A driver that would rather keep them itself does.)
             let pieces = pieces && f_pieces.on != 0 && f_fifth.on != 0 && p_pieces.better == 0;
             let limits = p2.properties.limits;
@@ -683,13 +688,13 @@ impl Gpu {
                 layout,
                 cache,
                 queries,
-                pieces: if pieces { pieces::Pieces::new(&instance_again, device_again) } else { None },
+                pieces: if pieces { pieces::Pieces::new(&instance_again, device_again, holds_for) } else { None },
                 keeper: Default::default(),
                 timeline,
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
                 apart,
-                garbage: Mutex::new(VecDeque::new()),
+                garbage: rest::Rest::new(),
                 free_commands: Mutex::new(Vec::new()),
                 waits: Mutex::new(VecDeque::new()),
                 ready_commands: Mutex::new(Vec::new()),
@@ -814,11 +819,14 @@ impl Gpu {
         }
     }
 
+    /// What was submitted so far, on both queues.
+    fn sent(&self) -> [u64; 2] {
+        [self.submitted.load(Acquire), self.apart.as_ref().map_or(0, |a| a.submitted.load(Acquire))]
+    }
     pub(crate) fn retire(&self, g: Garbage) {
-        // (Recordings not submitted yet may name it: kept for a few submissions more, on each queue.)
-        let at = self.submitted.load(Acquire) + 8;
-        let apart = self.apart.as_ref().map_or(0, |a| a.submitted.load(Acquire) + 8);
-        self.garbage.lock().push_back((at, apart, g));
+        // (Whoever is about to record something may have found it a moment ago: kept for a few submissions in any case.)
+        let [main, apart] = self.sent();
+        self.garbage.put(g, [main + 8, if self.apart.is_some() { apart + 8 } else { 0 }]);
     }
 
     /// Has what the device no longer uses freed. Called once a frame.
@@ -843,15 +851,12 @@ impl Gpu {
     }
 
     fn free_garbage(&self) {
-        let (done, apart) = (self.finished(), self.finished_on(Lane::Apart));
-        loop {
-            let g = {
-                let mut q = self.garbage.lock();
-                match q.front() {
-                    Some(x) if x.0 <= done && x.1 <= apart => q.pop_front().unwrap().2,
-                    _ => break,
-                }
-            };
+        let done = [self.finished(), if self.apart.is_some() { self.finished_on(Lane::Apart) } else { 0 }];
+        let (over, lost) = self.garbage.due(|| self.sent(), done, std::time::Instant::now());
+        if let Some(n) = lost {
+            gpu_log!(1, "recording {n} wasn't sent for half a minute: what was let go since doesn't wait for it any longer");
+        }
+        for g in over {
             // SAFETY: no submission names these any more.
             unsafe {
                 match g {

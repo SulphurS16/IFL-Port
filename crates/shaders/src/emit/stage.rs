@@ -65,9 +65,10 @@ pub fn inputs(tr: &mut T) -> R<()> {
                         12 => {
                             let ff = tr.input(tr.t.bool_, Some(BuiltIn::FrontFacing), None);
                             let f = e(tr.b.load(tr.t.bool_, None, ff, None, []))?;
-                            let (one, m1) = (tr.f(1.0), tr.f(-1.0));
-                            let s = e(tr.b.select(tr.t.f32, None, f, one, m1))?;
-                            tr.to_u(s)?
+                            // (All 292 of the game's programs that are told have the bit set and compare with 0 as a whole number. Given 1.0 and
+                            // -1.0 all the same, until 2026-12-23, none ever saw a back: cloth, hair and leaves were lit there as in front.)
+                            let (front, back) = if tr.spec.side_all_bits { (tr.u(u32::MAX), tr.u(0)) } else { (tr.u(1f32.to_bits()), tr.u((-1f32).to_bits())) };
+                            e(tr.b.select(tr.t.u32, None, f, front, back))?
                         }
                         _ => tr.u(0),
                     };

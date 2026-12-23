@@ -1174,6 +1174,11 @@ pub fn step(words: &[&str]) -> Result<(), String> {
         ["look", name] => t.look = Some(name.to_string()),
         ["wide", degrees] => WIDE.store((degrees.parse::<f64>().map_err(|e| e.to_string())? * 100.0) as u32, Relaxed),
         ["check"] => CHECK.store(true, Relaxed),
+        // (Every picture between is handed to the card so many milliseconds later, for the next frame's work to get as far ahead of it as it can: what comes too
+        // early for the pictures once in ten thousand on a busy PC does so all the time then.)
+        // (To compare: whether the engine's compute lists take everything that waits to be sent along, as until 2026-12-24.)
+        ["takes", what @ ("all" | "needs")] => k.take_all.store(*what == "all", Relaxed),
+        ["late", ms] => k.late.store(ms.parse().map_err(|_| "between late <milliseconds>")?, Relaxed),
         ["eye", on @ ("on" | "off")] => NO_EYE.store((*on == "off") as u8, Relaxed),
         ["rules", file] => {
             let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;

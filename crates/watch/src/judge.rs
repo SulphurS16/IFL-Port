@@ -29,6 +29,10 @@ pub struct Cell {
     pub apart: u32,
     /// Where it was in this one, from the one after, in points.
     pub way: [i16; 2],
+    /// Where things move: how the picture goes along with the one before at the very same place, that against itself (255ths squared, 16ths of them), over how many points.
+    pub old: i32,
+    pub old_by: u32,
+    pub old_points: u32,
 }
 
 impl From<&[u32; EACH]> for Cell {
@@ -47,6 +51,9 @@ impl From<&[u32; EACH]> for Cell {
             foreign_far: n[11],
             missing_far: n[12],
             way: [n[22] as u16 as i16, (n[22] >> 16) as u16 as i16],
+            old: n[23] as i32,
+            old_by: n[24],
+            old_points: n[25],
         }
     }
 }
@@ -65,6 +72,11 @@ impl Cell {
             return 0.0;
         }
         (0..3).map(|c| self.colors[2][c] as f32 - self.colors[1][c] as f32).sum::<f32>() / 3.0 / self.same as f32 * 255.0 / 1023.0
+    }
+    /// How much of the picture before stands in this one at its old place, where this one should have moved on: 0 nothing, 1 all of it.
+    pub fn double(&self) -> f32 {
+        // (With as good as nothing in it, a cell's way is anyone's guess.)
+        if self.old_points < 48 || (self.detail as f32) < 2.0 * PLAIN * POINTS { 0.0 } else { self.old as f32 / self.old_by.max(1) as f32 }
     }
     /// How much darker (below 0) or brighter the same thing is than in the middle of before and after, in 255ths, less what before and after may differ by.
     fn shade(&self) -> f32 {
@@ -97,6 +109,8 @@ pub enum Kind {
     /// A place in a scene that stands, however small, that doesn't come to rest: a thing whose light goes up and down from picture to picture at random, or
     /// that is there in one picture and not in the next, again and again (only the game's own frames show it, those between don't).
     Flicker,
+    /// Ghosting: the picture before shows through where things have moved on.
+    Double,
 }
 
 impl Kind {
@@ -110,6 +124,7 @@ impl Kind {
             Kind::Uneven => "uneven",
             Kind::Pop => "pop",
             Kind::Flicker => "flicker",
+            Kind::Double => "double",
         }
     }
 }
@@ -211,6 +226,11 @@ const FLASH: [f32; 2] = [30.0, 90.0];
 const SHADE: [f32; 2] = [60.0, 260.0];
 /// Cells (of 920) such a patch has at least where it is wide and faint.
 const WIDE: f32 = 12.0;
+/// From so much more of the picture before than those beside it have on a part counts as double; so many of them (of 920) together are a fault.
+const DOUBLE: f32 = 0.2;
+const DOUBLES: f32 = 5.0;
+/// What is counted of it (`Seen::double`): motion blur alone, which reaches back to where things were, gives some of the lower ones.
+const DOUBLES_FROM: [f32; 4] = [DOUBLE, 0.4, 0.6, 0.8];
 /// Pictures without another that end an event.
 const OVER: u64 = 90;
 /// `Kind::Flicker`: over about so many pictures.
@@ -275,6 +295,9 @@ pub struct Seen {
     /// Pictures in between while all moves, and how far on their way they were (summed; a half is right).
     pub between: u64,
     pub on_the_way: f64,
+    /// Parts of pictures that move, and how many of them show so much of the picture before as well (`DOUBLES_FROM`), in pictures between and in the game's own.
+    pub parts: [u64; 2],
+    pub double: [[u64; 4]; 2],
 }
 
 pub struct Judge {
@@ -287,6 +310,8 @@ pub struct Judge {
     /// Pictures after which another scene began.
     cuts: VecDeque<u64>,
     restless: Vec<Restless>,
+    /// How much of the picture before each cell of the last three showed.
+    doubles: VecDeque<(u64, Vec<f32>)>,
     pub seen: Seen,
 }
 /// Most of a picture new (this share of its cells): another scene.
@@ -294,7 +319,7 @@ const CUT: f32 = 0.4;
 
 impl Judge {
     pub fn new(size: (u32, u32), grid: (u32, u32)) -> Judge {
-        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), cuts: VecDeque::new(), restless: vec![Restless::default(); (grid.0 * grid.1) as usize], seen: Seen::default() }
+        Judge { size, grid, past: VecDeque::new(), open: Vec::new(), ids: 0, uneven: VecDeque::new(), cuts: VecDeque::new(), restless: vec![Restless::default(); (grid.0 * grid.1) as usize], doubles: VecDeque::new(), seen: Seen::default() }
     }
 
     /// Events counted so far.
@@ -349,6 +374,27 @@ impl Judge {
         } else {
             self.seen.still += 1;
             self.seen.restless += cells.iter().map(|c| c.apart as f64).sum::<f64>() / (POINTS as f64 * cells.len() as f64);
+        }
+        // What shows through of the one before. (Motion blur, which reaches back to where things were, gives some of that in every picture. So a fault is what one
+        // picture has more of than both beside it: one alone, or those between the game's own.)
+        let v: Vec<f32> = cells.iter().map(|c| c.double().clamp(0.0, 1.0)).collect();
+        let k = !between as usize;
+        self.seen.parts[k] += cells.iter().filter(|c| c.old_points >= 48 && c.detail as f32 >= 2.0 * PLAIN * POINTS).count() as u64;
+        self.seen.double[k].iter_mut().zip(DOUBLES_FROM).for_each(|(n, from)| *n += v.iter().filter(|x| **x >= from).count() as u64);
+        self.doubles.push_back((number, v));
+        if self.doubles.len() > 3 {
+            self.doubles.pop_front();
+        }
+        if let (Some((a, before)), Some((b, its)), Some((c, after))) = (self.doubles.front(), self.doubles.get(1), self.doubles.get(2))
+            && *a + 1 == *b
+            && *b + 1 == *c
+        {
+            let more: Vec<f32> = its.iter().zip(before.iter().zip(after)).map(|(x, (y, z))| x - y.max(*z)).map(|x| if x >= DOUBLE { x } else { 0.0 }).collect();
+            let of = *b;
+            if let Some(p) = patches(&more, grid).first().filter(|p| p.cells as f32 * scale >= DOUBLES) {
+                // (Strong as a flash of as many cells is.)
+                out.push(Found { kind: Kind::Double, number: of, span, by: 10.0 * p.by * scale, cells: p.cells, at: self.area(p), often: 0.0 });
+            }
         }
         // How far it is on the way from the one before to the one after.
         if let Some(l) = self.past.back().filter(|p| p.number + 1 == number) {
@@ -675,6 +721,30 @@ mod tests {
         assert_eq!(found, []);
         // (Without a cut before it, it is one.)
         assert_eq!(j.look(40, 4, &whole(|c| (c.foreign, c.foreign_by) = (1024, 1024 * 12)), false)[0].kind, Kind::Flash);
+    }
+
+    #[test]
+    fn the_picture_before_shows_through() {
+        let mut j = Judge::new(SIZE, GRID);
+        let mut found = Vec::new();
+        for n in 2..20 {
+            let mut l = plain([8, 0]);
+            // (All of it moves; in one picture six tenths of the last one stand in a corner of it, elsewhere next to nothing.)
+            l.iter_mut().for_each(|c| (c.old, c.old_by, c.old_points) = (-300, 60_000, 400));
+            // (Motion blur: in every picture three tenths of the last one, over a wide part of it.)
+            within(&mut l, [12, 10, 30, 18], |c| c.old = 18_000);
+            if n == 9 {
+                within(&mut l, [4, 4, 8, 7], |c| c.old = 36_000);
+                // (Too few points to say.)
+                within(&mut l, [20, 4, 28, 7], |c| (c.old, c.old_points) = (36_000, 40));
+            }
+            found.extend(j.look(n, 1, &l, n % 2 == 1));
+        }
+        let told: Vec<_> = found.iter().map(|f| (f.kind, f.number, f.cells, f.at)).collect();
+        assert_eq!(told, [(Kind::Double, 9, 20, [128, 128, 288, 256])]);
+        assert!((115.0..121.0).contains(&found[0].by), "{}", found[0].by);
+        let blurred = 9 * 19 * 9;
+        assert_eq!((j.seen.double, j.seen.parts[1]), ([[blurred + 20, 20, 20, 0], [blurred, 0, 0, 0]], 9 * 920));
     }
 
     #[test]

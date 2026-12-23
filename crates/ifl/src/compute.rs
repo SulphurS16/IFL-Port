@@ -94,13 +94,13 @@ for_game! {
         slots(q).counters = first << 16 | size
     }
     fn run(q: usize, groups: u32) {
-        of(q + at::COMMANDS).run([groups, 1, 1])
+        crate::weather::run(of(q + at::COMMANDS), |c| c.run([groups, 1, 1]))
     }
     /// So many things, each a lane of the program's groups.
     fn run_for(p: usize, n: i32, q: usize) {
         let r = program_of(p);
         let lanes = unsafe { *r.add(6) * *r.add(7) * *r.add(8) }.max(1);
-        of(q + at::COMMANDS).run([(n as u32).wrapping_add(lanes - 1) / lanes, 1, 1])
+        crate::weather::run(of(q + at::COMMANDS), |c| c.run([(n as u32).wrapping_add(lanes - 1) / lanes, 1, 1]))
     }
     /// What comes after needs what came before.
     fn barrier(q: usize) {

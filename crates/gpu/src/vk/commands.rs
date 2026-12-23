@@ -15,8 +15,22 @@ pub(crate) struct Recorder {
     pub more: bool,
 }
 
+/// A recording's number among those begun, until it is sent for the last time or thrown away (`rest`).
+struct Begun(&'static Gpu, u64);
+impl Begun {
+    fn new(g: &'static Gpu) -> Begun {
+        Begun(g, g.garbage.begin())
+    }
+}
+impl Drop for Begun {
+    fn drop(&mut self) {
+        self.0.garbage.end(self.1);
+    }
+}
+
 pub struct Commands {
     gpu: &'static Gpu,
+    begun: Begun,
     r: Option<Recorder>,
     cmd: vk::CommandBuffer,
     images: Vec<vk::ImageMemoryBarrier2<'static>>,
@@ -33,6 +47,8 @@ unsafe impl Send for Commands {}
 pub struct Submission {
     r: Option<Recorder>,
     kept: Option<Arc<Kept>>,
+    /// (Of a kept one: `Kept` has it.)
+    begun: Option<Begun>,
     gpu: &'static Gpu,
     /// Recorded for a family for compute alone.
     compute_only: bool,
@@ -50,6 +66,7 @@ impl Drop for Submission {
 /// A recording of the main queue's that is submitted more than once: given back when nobody holds it any more.
 struct Kept {
     r: Option<Recorder>,
+    _begun: Option<Begun>,
     gpu: &'static Gpu,
     /// The last submission it was part of.
     last: AtomicU64,
@@ -68,7 +85,7 @@ impl Submission {
     /// Kept, to be submitted several times (`again`); as it is if it wasn't begun for that.
     pub fn keep(mut self) -> Submission {
         match self.r.take() {
-            Some(r) if r.more && !self.compute_only => Submission { r: None, kept: Some(Arc::new(Kept { r: Some(r), gpu: self.gpu, last: AtomicU64::new(0) })), gpu: self.gpu, compute_only: false },
+            Some(r) if r.more && !self.compute_only => Submission { r: None, kept: Some(Arc::new(Kept { r: Some(r), _begun: self.begun.take(), gpu: self.gpu, last: AtomicU64::new(0) })), begun: None, gpu: self.gpu, compute_only: false },
             r => {
                 self.r = r;
                 self
@@ -77,7 +94,7 @@ impl Submission {
     }
     /// The same recording once more. None: it isn't kept.
     pub fn again(&self) -> Option<Submission> {
-        Some(Submission { r: None, kept: Some(self.kept.clone()?), gpu: self.gpu, compute_only: false })
+        Some(Submission { r: None, kept: Some(self.kept.clone()?), begun: None, gpu: self.gpu, compute_only: false })
     }
     fn raw(&self) -> vk::CommandBuffer {
         self.r.as_ref().or(self.kept.as_ref().and_then(|k| k.r.as_ref())).expect("a recording").raw
@@ -144,7 +161,7 @@ impl Gpu {
                 g.iter().position(|x| x.0 == Lane::Apart && x.1 <= done).map(|i| g.swap_remove(i).2)
             };
             let r = self.begin_in(free, a.family)?;
-            return Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true });
+            return Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true });
         }
         // (Those begun ahead before it was asked for recordings to submit more than once are of no use then.)
         let ready = self.ready_commands.lock().pop().and_then(|r| {
@@ -166,7 +183,7 @@ impl Gpu {
                 self.begin(free)?
             }
         };
-        Ok(Commands { gpu: self, cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false })
+        Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
@@ -325,7 +342,7 @@ impl Commands {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
         let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take(), kept: None, gpu: self.gpu, compute_only: self.compute_only }
+        Submission { r: self.r.take(), kept: None, begun: Some(self.begun), gpu: self.gpu, compute_only: self.compute_only }
     }
 
     pub fn gpu(&self) -> &'static Gpu {

@@ -18,6 +18,8 @@ theirs! {
     next_place: 0x6b5840, fn(*mut Places) -> i32;
     // Where a place of a package lies in memory.
     in_memory: 0x6d0e20, fn(usize, i32, *mut usize) -> usize;
+    // Gives the memory of a package's segment back.
+    give_back: 0x38b350, fn(usize, usize, usize);
 }
 /// Where the engine is in such a list.
 #[repr(C)]
@@ -41,8 +43,12 @@ mod at {
     pub const UNTIL: usize = 0x58;
     pub const BEGAN: usize = 0x68;
     pub const WAITS: usize = 0x70;
-    /// Of a package: the next one.
+    /// Of a package: the next one; its head in memory, which says at +0xb8 where its directory lies (there at +0x30 the segments, their number at +0x38);
+    /// something of its own that a chunk of kind 6 brings; the request it is loaded for (at +0x6c how much that matters: 0, given up).
     pub const NEXT: usize = 0x28;
+    pub const HEAD: usize = 0x80;
+    pub const OF_KIND_6: usize = 0x90;
+    pub const REQUEST: usize = 0xe0;
 }
 /// Microseconds a frame while a load holds the game (0: as the game has it, for comparing: `slice <milliseconds>` in a list of steps).
 pub static SLICE: AtomicU32 = AtomicU32::new(4_000);
@@ -64,8 +70,39 @@ thread_local! {
 /// Programs and textures seen, microseconds spent on finding them, buffers.
 pub static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Memory of loads given up in step 10 that was given back (`closing`): segments.
+pub static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+
 // SAFETY: the engine's own lists, as its function has just read them.
 for_game! {
+    /// Step 10 of a package's load: everything is read, its file is being closed. If nobody wants the package any more by then, the engine sends it back to its
+    /// first step and forgets that its segments have memory: that is never given back, and whoever waits for it (the clothes' places, whenever the game
+    /// goes somewhere else) waits for ever. In the step before, it gives all of them back first (0x3936b0); so does this now.
+    /// (A gap of the game's own, found by another port of the author's, which hung after a second jump between missions.)
+    fn closing(package: usize) {
+        let get = |at: usize| -> usize { unsafe { (at as *const usize).read() } };
+        let request = get(package + at::REQUEST);
+        if request != 0 && unsafe { *((request + 0x6c) as *const i32) } == 0 {
+            let directory = Some(get(package + at::HEAD)).filter(|h| *h != 0).map_or(0, |h| get(h + 0xb8));
+            let (segments, count) = if directory == 0 { (0, 0) } else { (get(directory + 0x30), get(directory + 0x38) as i32) };
+            let mut given = 0;
+            // (0x28 bytes each: its kind at 2, its memory at +0x10, its chunks at +0x18, 12 bytes each with their kind at 10, their number at +0x20.)
+            for s in (0..count.max(0) as usize).map(|i| segments + 0x28 * i).filter(|s| get(s + 0x10) != 0) {
+                let kind = |at: usize| unsafe { *(at as *const u8) };
+                let chunks = unsafe { *((s + 0x20) as *const i32) }.max(0) as usize;
+                if matches!(kind(s + 2), 0 | 3) && (0..chunks).any(|i| kind(get(s + 0x18) + 12 * i + 10) == 6) {
+                    unsafe { ((package + at::OF_KIND_6) as *mut usize).write(0) };
+                }
+                theirs::give_back()(host::at(at::NEWS as u32), package, s);
+                given += 1;
+            }
+            if given > 0 {
+                GIVEN_BACK.fetch_add(given, Relaxed);
+                say!("a package's load was given up while its file was being closed: the memory of its {given} segments is given back");
+            }
+        }
+        own::closing()(package)
+    }
     /// The main thread's share of the loading, once a frame.
     ///
     /// The engine gives it a tenth of a thirtieth of a second (3.3 ms), and nine tenths while a load holds the game, which it waits out in any case,
@@ -247,5 +284,6 @@ fn is_texture(w: &[u32; 8]) -> bool {
 }
 ours! {
     stream: 0x387420, fn(usize), stream;
+    closing (also): 0x392ac0, fn(usize), closing;
     put_right (also): 0x38e260, fn(usize, *const i32), put_right;
 }

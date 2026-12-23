@@ -18,11 +18,18 @@ pub enum Shape {
     CubeArray,
 }
 
+impl Shape {
+    pub const ALL: [Shape; 7] = [Shape::D1, Shape::D2, Shape::D3, Shape::Cube, Shape::D1Array, Shape::D2Array, Shape::CubeArray];
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Class {
     Float,
     Int,
     Uint,
+}
+impl Class {
+    pub const ALL: [Class; 3] = [Class::Float, Class::Int, Class::Uint];
 }
 
 /// One image of the program: where its T# comes from (the analysis' number) and what it is taken for.
