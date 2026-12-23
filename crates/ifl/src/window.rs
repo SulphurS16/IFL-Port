@@ -16,9 +16,29 @@ pub static NONE: AtomicBool = AtomicBool::new(false);
 /// The window has the keyboard.
 pub static IN_FRONT: AtomicBool = AtomicBool::new(false);
 static WINDOW: OnceLock<sdl::Window> = OnceLock::new();
+/// The game stands still while another program is in front (a setting).
+pub static HOLD_BEHIND: AtomicBool = AtomicBool::new(false);
+/// For tests, whose window is always behind and must not count so: 1 as if it were in front, 2 behind (`front` in a list of steps).
+pub static ACTS: AtomicU32 = AtomicU32::new(0);
+/// Whether the player has turned to another program.
+pub fn behind() -> bool {
+    match ACTS.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => !TEST.load(Relaxed) && WINDOW.get().is_some() && !IN_FRONT.load(Relaxed),
+    }
+}
+/// Whether the game is to stand still because of that.
+pub fn held() -> bool {
+    HOLD_BEHIND.load(Relaxed) && behind()
+}
 
 /// Pictures a second of the display the window is on, in thousandths (0: not known).
 static RATE: AtomicU32 = AtomicU32::new(0);
+/// Pictures a second of the display, in thousandths (0: not known yet).
+pub fn display_rate() -> u32 {
+    RATE.load(Relaxed)
+}
 /// The most pictures a second the window can show, where frames wait for the display.
 pub fn rate() -> Option<f64> {
     WINDOW.get().filter(|_| *MODE.lock().unwrap() == Present::Wait)?;
@@ -43,7 +63,8 @@ pub fn open() -> Result<(), String> {
     }
     // (What the controller says while another program is in front is for that one.)
     sdl::hint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "0");
-    sdl::start("inFAMOUS First Light", if none { 0 } else { sdl::VIDEO } | if test { 0 } else { sdl::SOUND | sdl::PADS })?;
+    let sound = if test && !crate::audio::UNHEARD.load(Relaxed) { 0 } else { sdl::SOUND };
+    sdl::start("inFAMOUS First Light", if none { 0 } else { sdl::VIDEO } | sound | if test { 0 } else { sdl::PADS })?;
     say!("SDL {version}");
     if none {
         return Ok(());
@@ -119,6 +140,7 @@ pub fn run(until: impl Fn() -> bool) {
     let Some(w) = WINDOW.get().copied() else {
         // (Controllers come and go without a window too.)
         while !until() {
+            crate::settings::look();
             if TEST.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
             } else if let Some(e) = sdl::next(50) {
@@ -139,7 +161,9 @@ pub fn run(until: impl Fn() -> bool) {
             let now = (w.rate() * 1e3) as u32;
             if RATE.swap(now, Relaxed) != now {
                 say!("the display shows {:.2} pictures a second", now as f64 / 1e3);
+                crate::settings::limit();
             }
+            crate::settings::look();
         }
         match e {
             Some(sdl::Event::Quit) => {
@@ -174,6 +198,7 @@ pub fn run(until: impl Fn() -> bool) {
                     pads::mouse_button(number, down);
                 }
             }
+            Some(sdl::Event::Wheel { y, .. }) if !test && y != 0.0 => pads::wheel(y > 0.0),
             // (The keyboard plays as a controller's buttons: `pads.rs`.)
             Some(sdl::Event::Key { code, down, again: false, .. }) if !test => pads::key(code, down),
             _ => {}

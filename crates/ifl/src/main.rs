@@ -44,6 +44,7 @@ mod report;
 mod saves;
 mod scenes;
 mod script;
+mod settings;
 mod steps;
 mod system;
 mod targets;
@@ -81,12 +82,12 @@ struct Wishes {
     helpers: Option<usize>,
     programs: Option<PathBuf>,
     between: Option<String>,
-    upscale: Option<String>,
-    sharpen: Option<u32>,
-    render: Option<f64>,
+    limit: Option<f64>,
+    /// Settings for this run alone.
+    only_now: Vec<(&'static str, String)>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, no_watch: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None, sharpen: None, render: None };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, no_watch: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, limit: None, only_now: Vec::new() };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -98,17 +99,19 @@ fn wishes() -> Result<Wishes, String> {
             "--test" => window::TEST.store(true, std::sync::atomic::Ordering::Relaxed),
             "--no-window" => window::NONE.store(true, std::sync::atomic::Ordering::Relaxed),
             "--no-watch" => w.no_watch = true,
-            "--limit" => display::LIMIT.store((value()?.parse::<f64>().map_err(|_| "--limit needs a number")? * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed),
-            "--size" => {
-                let v = value()?;
-                let size = v.split_once('x').and_then(|(a, b)| Some([a.parse().ok()?, b.parse().ok()?])).filter(|s: &[u32; 2]| s.iter().all(|n| (320..=16384).contains(n) && n % 2 == 0));
-                let size = size.ok_or("--size needs a width and a height, as 2560x1440")?;
-                *display::WISHED.lock().unwrap() = (size, size);
-            }
-            "--render" => w.render = Some(value()?.parse().ok().filter(|p| (25.0..=200.0).contains(p)).ok_or("--render needs a number from 25 to 200")?),
+            "--limit" => w.limit = Some(value()?.parse().map_err(|_| "--limit needs a number")?),
+            "--size" => w.only_now.push(("display.resolution", value()?)),
+            "--render" => w.only_now.push(("graphics.render_scale", value()?)),
             "--between" => w.between = Some(value()?),
-            "--upscale" => w.upscale = Some(value()?),
-            "--sharpen" => w.sharpen = Some(value()?.parse().ok().filter(|n| *n <= 100).ok_or("--sharpen needs a number from 0 to 100")?),
+            "--upscale" => w.only_now.push(("graphics.smoothing", value()?.replace("off", "game"))),
+            "--sharpen" => w.only_now.push(("graphics.sharpening", value()?)),
+            "--set" => {
+                let v = value()?;
+                let (key, to) = v.split_once('=').ok_or("--set needs a setting and what it is to be: --set sound.volume=50")?;
+                w.only_now.push((key.to_string().leak(), to.to_string()));
+            }
+            // (For tests: a sound device is opened, and gets silence.)
+            "--unheard" => audio::UNHEARD.store(true, std::sync::atomic::Ordering::Relaxed),
             "--no-card" => w.no_card = true,
             "--check-card" => w.check_card = true,
             "--trail" => w.trail = true,
@@ -175,22 +178,6 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
     k.work.check.on.store(w.check_memory, std::sync::atomic::Ordering::Relaxed);
-    if let Some(p) = w.render {
-        let mut s = display::WISHED.lock().unwrap();
-        // (The makers' own ratios for 67 and 58; to whole pairs of points.)
-        let by = [(67.0, 1.0 / 1.5), (58.0, 1.0 / 1.724), (33.0, 1.0 / 3.0)].iter().find(|x| x.0 == p).map_or(p / 100.0, |x| x.1);
-        s.1 = s.0.map(|n| (n as f64 * by / 2.0).round() as u32 * 2);
-        k.lod_bias.store(((by.log2()).min(0.0) as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Some(n) = &w.between {
-        between::step(&[n])?;
-    }
-    if let Some(m) = &w.upscale {
-        upscaler::choose(m)?;
-    }
-    if let Some(n) = w.sharpen {
-        upscaler::sharpen(n)?;
-    }
     Ok(())
 }
 
@@ -211,10 +198,35 @@ fn main() {
     let program = std::fs::read(newest.join("eboot.bin")).unwrap_or_else(|e| cant_start(&format!("The game's program can't be read: {e}")));
     say!("the game's files: {} folders", game.len());
     places::set(places::Places { game, own });
+    settings::open(places::own());
+    if window::TEST.load(std::sync::atomic::Ordering::Relaxed) && settings::get().first() {
+        // (Tests are alike whatever the screen, but where they bring settings of their own.)
+        for (key, to) in [("display.resolution", "1920x1080"), ("display.frame_limit", "60")] {
+            settings::get().only_now(key, to).unwrap_or_else(|e| cant_start(&e));
+        }
+    }
+    for (key, to) in &w.only_now {
+        settings::get().only_now(key, to).unwrap_or_else(|e| cant_start(&e));
+    }
     if !w.no_card {
         open_card(&w).unwrap_or_else(|e| cant_start(&e));
     }
     window::open().unwrap_or_else(|e| cant_start(&e));
+    let (out, render) = settings::sizes(sdl::loaded().then(sdl::desktop).flatten());
+    say!("the picture: {}x{}, the scene {}x{}", out[0], out[1], render[0], render[1]);
+    *display::WISHED.lock().unwrap() = (out, render);
+    if let Some(k) = draw::card() {
+        // (A smaller scene keeps the textures' detail.)
+        k.lod_bias.store((render[1] as f32 / out[1] as f32).log2().min(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+    settings::begin();
+    if let Some(n) = &w.between {
+        between::step(&[n]).unwrap_or_else(|e| cant_start(&e));
+    }
+    if let Some(n) = w.limit {
+        settings::LIMIT_SET.store(true, std::sync::atomic::Ordering::Relaxed);
+        display::LIMIT.store((n * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+    }
     watching::set(window::TEST.load(std::sync::atomic::Ordering::Relaxed) && !w.no_watch);
 
     // (Before any thread of the game's begins; IFL_CORES=all|home|split for comparing, `cores` in a list of steps.)

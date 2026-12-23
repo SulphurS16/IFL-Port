@@ -28,6 +28,8 @@ mod at {
     pub const IN_WORLD: usize = 0x596;
     /// The name of the world that is on (the engine's kind of text: how many hold it, two bytes, then the text itself).
     pub const WORLD: u32 = 0x81a41a0;
+    /// The menu on top of their stack (nought: none is open).
+    pub const TOP: u32 = 0x1f5e708;
     /// Of a camera: the picture's width by its height.
     pub const SHAPE: usize = 0x59c;
     /// Of the map: its size in units, which share of the screen's width it is shown as.
@@ -72,6 +74,10 @@ static LEFT: LazyLock<Mutex<HashMap<usize, Vec<u32>>>> = LazyLock::new(Default::
 
 /// Whether the title is on, with its words after "new game" and until the city's scene begins. (The kind of world, 0x5cba40, doesn't tell: the city's is 3
 /// too.)
+/// Whether a menu is open: there is one on top of their stack.
+pub fn open() -> bool {
+    get::<usize>(host::at(at::TOP)) != 0
+}
 fn at_title() -> bool {
     let name: usize = get(host::at(at::WORLD));
     // SAFETY: a text of the engine's, with its end.

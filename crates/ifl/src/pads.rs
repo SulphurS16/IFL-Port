@@ -2,8 +2,9 @@
 
 use crate::say;
 use host::for_game;
+use keys::{Bound, Held, Look};
 use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// How a controller stands.
 #[derive(Clone, Copy, Debug)]
@@ -27,8 +28,8 @@ pub static BY_SCRIPT: AtomicBool = AtomicBool::new(false);
 /// How wide and high the touchpad is, in its steps.
 const TOUCH: [u16; 2] = [1920, 942];
 
-/// Button bits of the PS4's controller, in the order SDL has them (`sdl::Stand`).
-const BITS: [u32; 21] = [0x4000, 0x2000, 0x8000, 0x1000, 0x10_0000, 0, 0x8, 0x2, 0x4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0, 0, 0, 0, 0, 0x10_0000];
+/// A controller's buttons as SDL has them (`sdl::Stand`), in the order `keys::PAD` names them; behind them come the triggers.
+const BUTTONS: usize = 21;
 /// The controllers that are there. The one used last plays.
 struct Pads {
     all: Vec<sdl::Pad>,
@@ -67,87 +68,114 @@ pub fn device(e: sdl::Event) {
         _ => {}
     }
 }
-/// Keys, by their place (USB's numbers, as SDL tells them), and the mouse's buttons (bit n for button n), as the window tells them; never
-/// in test runs: those held, and those that went down since the game last looked. It looks once a frame, and a quick click can be over by
-/// then: it counts as held for that one look.
-#[derive(Clone, Default)]
-struct Held {
-    keys: Vec<u32>,
-    mouse: u8,
-    new_keys: Vec<u32>,
-    new_mouse: u8,
+/// What a hand does in the game: a button of the PS4's controller, or a way of its left stick (right and down are more).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Does {
+    Button(u32),
+    Stick(i8, i8),
 }
-static HELD: Mutex<Held> = Mutex::new(Held { keys: Vec::new(), mouse: 0, new_keys: Vec::new(), new_mouse: 0 });
-impl Held {
-    fn key(&mut self, code: u32, down: bool) {
-        self.keys.retain(|k| *k != code);
-        if down {
-            self.keys.push(code);
-            self.new_keys.push(code);
+/// A control: its name in the settings (`keys.<name>`, `controller.<name>`), what the player reads, what it does, and the keys and the controller's
+/// buttons it comes with (`keys`: how they are written). The keys lie as in most PC games of this kind.
+pub struct Control {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub does: Does,
+    pub keys: &'static str,
+    pub pad: &'static str,
+}
+const fn control(name: &'static str, label: &'static str, does: Does, keys: &'static str, pad: &'static str) -> Control {
+    Control { name, label, does, keys, pad }
+}
+/// (The game's own words for them, `u_controls_...` in its texts.)
+pub static CONTROLS: [Control; 20] = [
+    control("move_forward", "Move forward", Does::Stick(0, -1), "W", ""),
+    control("move_back", "Move back", Does::Stick(0, 1), "S", ""),
+    control("move_left", "Move left", Does::Stick(-1, 0), "A", ""),
+    control("move_right", "Move right", Does::Stick(1, 0), "D", ""),
+    control("main_attack", "Main attack", Does::Button(0x200), "Mouse1", "RT"),
+    control("zoom", "Zoom: aim", Does::Button(0x100), "Mouse2", "LT"),
+    control("heavy_attack", "Heavy attack", Does::Button(0x800), "R, Mouse3", "RB"),
+    control("stasis", "Stasis attack", Does::Button(0x400), "Q", "LB"),
+    control("jump", "Jump", Does::Button(0x4000), "Space", "A"),
+    control("dash", "Dash: light speed while held", Does::Button(0x2000), "Shift", "B"),
+    control("melee", "Melee", Does::Button(0x8000), "F", "X"),
+    control("finisher", "Melee finisher", Does::Button(0x1000), "T", "Y"),
+    control("interact", "Interactions: drain neon and the like (the touchpad)", Does::Button(0x10_0000), "E", "Back, Touchpad"),
+    control("singularity", "Neon Singularity (directional button down)", Does::Button(0x40), "X, Down", "Down"),
+    control("ping", "Ping (the right stick pressed)", Does::Button(0x4), "Tab", "RS"),
+    control("pause", "Pause menu", Does::Button(0x8), "Escape", "Start"),
+    control("up", "Directional button up", Does::Button(0x10), "Up", "Up"),
+    control("left", "Directional button left", Does::Button(0x80), "Left", "Left"),
+    control("right", "Directional button right", Does::Button(0x20), "Right", "Right"),
+    control("left_stick", "The left stick pressed", Does::Button(0x2), "C", "LS"),
+];
+/// In a menu these do the same whatever is set, so that nobody can lock themselves out: Enter confirms, Escape and Backspace go back, the arrows go about.
+const IN_MENUS: [(u16, u32); 7] = [(40, 0x4000), (41, 0x2000), (42, 0x2000), (82, 0x10), (81, 0x40), (80, 0x80), (79, 0x20)];
+
+/// The settings of all this, as they are now.
+struct Layout {
+    keys: Vec<Vec<Bound>>,
+    /// What each of a controller's buttons does (by its number in `keys::PAD`): the console's buttons it presses.
+    pad: [u32; keys::PAD.len()],
+}
+static LAYOUT: RwLock<Option<(u32, Arc<Layout>)>> = RwLock::new(None);
+fn layout() -> Arc<Layout> {
+    let s = crate::settings::get();
+    let changes = s.changes();
+    if let Some((of, l)) = LAYOUT.read().unwrap().as_ref()
+        && *of == changes
+    {
+        return l.clone();
+    }
+    let keys = CONTROLS.iter().map(|c| keys::bound(&s.get(&format!("keys.{}", c.name))).unwrap_or_default()).collect();
+    let mut pad = [0; keys::PAD.len()];
+    for c in &CONTROLS {
+        if let Does::Button(bit) = c.does {
+            keys::pad(&s.get(&format!("controller.{}", c.name))).unwrap_or_default().into_iter().for_each(|b| pad[b as usize] |= bit);
         }
     }
-    fn button(&mut self, number: u8, down: bool) {
-        match (number, down) {
-            (8.., _) => {}
-            (n, true) => (self.mouse, self.new_mouse) = (self.mouse | 1 << n, self.new_mouse | 1 << n),
-            (n, false) => self.mouse &= !(1 << n),
-        }
-    }
-    /// What is to count for the look the game takes now.
-    fn look(&mut self) -> (Vec<u32>, u8) {
-        let mut keys = std::mem::take(&mut self.new_keys);
-        keys.extend(&self.keys);
-        (keys, self.mouse | std::mem::take(&mut self.new_mouse))
-    }
+    let l = Arc::new(Layout { keys, pad });
+    *LAYOUT.write().unwrap() = Some((changes, l.clone()));
+    l
 }
-/// A key went down or up.
-pub fn key(code: u32, down: bool) {
-    HELD.lock().unwrap().key(code, down);
+
+/// Keyboard and mouse as the window tells them; never in test runs (their lists press keys by `key`, the same way).
+static HELD: Mutex<Held> = Mutex::new(Held::NOTHING);
+/// Whether a menu was open at the last look, and the keys held when that changed: they count again once they have been let go. (Escape, which opened
+/// a menu, is not to close it at once.)
+static MENU: Mutex<(bool, Vec<u16>)> = Mutex::new((false, Vec::new()));
+/// A key went down or up, by its place (USB's number, as SDL tells it).
+pub fn key(place: u32, down: bool) {
+    HELD.lock().unwrap().key(place as u16, down);
 }
-/// A button of the mouse went down or up (1 left, 2 middle, 3 right).
+/// A button of the mouse went down or up, as SDL numbers them (1 left, 2 middle, 3 right, 4 and 5 at the side).
 pub fn mouse_button(number: u8, down: bool) {
-    HELD.lock().unwrap().button(number, down);
+    HELD.lock().unwrap().button(match number { 2 => 3, 3 => 2, n => n }, down);
+}
+/// The wheel was turned.
+pub fn wheel(up: bool) {
+    HELD.lock().unwrap().wheel(up);
 }
 /// The window lost the keyboard: nothing stays held.
 pub fn let_all_go() {
-    *HELD.lock().unwrap() = Held::default();
+    *HELD.lock().unwrap() = Held::NOTHING;
 }
-/// The keyboard's buttons in the usual layout of PC games of this kind (to become changeable in the game's options): Space jumps,
-/// Shift is circle (light speed), F melee, T triangle, Q L1 (the stasis blast), R R1 (the heavy attack), E the touchpad (draining), Escape
-/// the options, the arrows the directional buttons, and in menus Enter confirms (cross) and Backspace goes back (circle). W, A, S and D
-/// are the left stick; the mouse's right button aims (L2), its left is the main attack (R2), its middle one the heavy one, and the mouse
-/// itself turns the camera (`mouse.rs`).
-const KEYS: [(u32, u32); 14] = [
-    (40, 0x4000),
-    (42, 0x2000),
-    (44, 0x4000),
-    (225, 0x2000),
-    (9, 0x8000),
-    (23, 0x1000),
-    (20, 0x400),
-    (21, 0x800),
-    (8, 0x10_0000),
-    (41, 0x8),
-    (82, 0x10),
-    (79, 0x20),
-    (81, 0x40),
-    (80, 0x80),
-];
 /// The keyboard and the mouse's buttons, added to a controller's stand (or to none).
-fn with_keyboard(mut s: Stand, keys: &[u32], mouse: u8) -> Stand {
-    for (code, bit) in KEYS {
-        if keys.contains(&code) {
-            s.buttons |= bit;
+fn with_keyboard(mut s: Stand, look: &Look, layout: &Layout, menu: bool) -> Stand {
+    let pressed = look.pressed(&layout.keys);
+    let (mut x, mut y) = (0i8, 0i8);
+    for (n, c) in CONTROLS.iter().enumerate().filter(|(n, _)| pressed >> n & 1 != 0) {
+        // (In a menu its own keys go first: Escape is back there, not another pause.)
+        if menu && layout.keys[n].iter().any(|b| matches!(b.input, keys::Input::Key(k) if IN_MENUS.iter().any(|m| m.0 == k) && look.has(b.input))) {
+            continue;
+        }
+        match c.does {
+            Does::Button(bit) => s.buttons |= bit,
+            Does::Stick(a, b) => (x, y) = (x + a, y + b),
         }
     }
-    if mouse & 1 << 3 != 0 {
-        s.buttons |= 0x100;
-    }
-    if mouse & 1 << 1 != 0 {
-        s.buttons |= 0x200;
-    }
-    if mouse & 1 << 2 != 0 {
-        s.buttons |= 0x800;
+    if menu {
+        IN_MENUS.iter().filter(|(k, _)| look.has(keys::Input::Key(*k))).for_each(|(_, bit)| s.buttons |= bit);
     }
     // (The triggers go all the way with their buttons: the game reads how far they are in.)
     for (i, bit) in [0x100, 0x200].into_iter().enumerate() {
@@ -155,20 +183,32 @@ fn with_keyboard(mut s: Stand, keys: &[u32], mouse: u8) -> Stand {
             s.triggers[i] = s.triggers[i].max(255);
         }
     }
-    let held = |c: u32| keys.contains(&c) as i32;
-    let (x, y) = (held(7) - held(4), held(22) - held(26));
+    let (x, y) = (x.signum(), y.signum());
     if x != 0 || y != 0 {
         // (Diagonals as far as the stick goes in one direction, as a controller's stick reaches its rim.)
         let n = if x != 0 && y != 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-        let to = |v: i32| (128.0 + v as f32 * n * 127.5).clamp(0.0, 255.0) as u8;
+        let to = |v: i8| (128.0 + v as f32 * n * 127.5).clamp(0.0, 255.0) as u8;
         (s.sticks[0], s.sticks[1]) = (to(x), to(y));
     }
     s
 }
+/// The same for what is held now.
+fn and_keyboard(s: Stand) -> Stand {
+    let mut look = HELD.lock().unwrap().look();
+    let menu = crate::menus::open();
+    {
+        let mut m = MENU.lock().unwrap();
+        if m.0 != menu {
+            *m = (menu, IN_MENUS.iter().map(|k| k.0).filter(|k| look.has(keys::Input::Key(*k))).collect());
+        }
+        m.1.retain(|k| look.has(keys::Input::Key(*k)));
+        m.1.iter().for_each(|k| look.without(*k));
+    }
+    with_keyboard(s, &look, &layout(), menu)
+}
 /// The stand of the controller the player has in hand, with the keyboard and mouse.
 fn devices() -> Stand {
-    let (keys, mouse) = HELD.lock().unwrap().look();
-    with_keyboard(controller(), &keys, mouse)
+    and_keyboard(controller())
 }
 /// The stand of the controller the player has in hand.
 fn controller() -> Stand {
@@ -190,15 +230,31 @@ fn controller() -> Stand {
         l.last = *id;
     }
     let Some((_, s)) = stands.iter().find(|s| s.0 == l.last).or(stands.first()) else { return Stand::REST };
-    from_sdl(s)
+    from_sdl(s, &layout())
 }
-fn from_sdl(s: &sdl::Stand) -> Stand {
-    let mut buttons = (0..21).filter(|b| s.buttons >> b & 1 != 0).fold(0, |a, b| a | BITS[b]);
+fn from_sdl(s: &sdl::Stand, layout: &Layout) -> Stand {
+    let mut buttons = (0..BUTTONS).filter(|b| s.buttons >> b & 1 != 0).fold(0, |a, b| a | layout.pad[b]);
     let stick = |v: i16| ((v as i32 + 32768) >> 8) as u8;
     let trigger = |v: i16| (v.max(0) >> 7) as u8;
-    let triggers = [trigger(s.axes[4]), trigger(s.axes[5])];
-    // (The controller's own buttons for them click a little way in.)
-    buttons |= if triggers[0] > 30 { 0x100 } else { 0 } | if triggers[1] > 30 { 0x200 } else { 0 };
+    // (A trigger clicks a little way in. The game's triggers are read by how far they are in: a trigger that does what one of those does hands that on, a
+    // button that does presses it all the way.)
+    let mut triggers = [0u8; 2];
+    for (i, bit) in [0x100, 0x200].into_iter().enumerate() {
+        if buttons & bit != 0 {
+            triggers[i] = 255;
+        }
+    }
+    for (n, far) in [trigger(s.axes[4]), trigger(s.axes[5])].into_iter().enumerate() {
+        let does = layout.pad[BUTTONS + n];
+        for (i, bit) in [0x100, 0x200].into_iter().enumerate() {
+            if does & bit != 0 {
+                triggers[i] = triggers[i].max(far);
+            }
+        }
+        if far > 30 {
+            buttons |= does;
+        }
+    }
     let finger = |f: Option<(f32, f32)>| f.map(|(x, y)| ((x.clamp(0.0, 1.0) * (TOUCH[0] - 1) as f32) as u16, (y.clamp(0.0, 1.0) * (TOUCH[1] - 1) as f32) as u16));
     Stand {
         buttons,
@@ -249,7 +305,7 @@ for_game! {
         1
     }
     fn scePadReadState(_pad: i32, to: *mut State) -> i32 {
-        let n = if BY_SCRIPT.load(Relaxed) || crate::window::TEST.load(Relaxed) { *NOW.lock().unwrap() } else { devices() };
+        let n = if BY_SCRIPT.load(Relaxed) || crate::window::TEST.load(Relaxed) { and_keyboard(*NOW.lock().unwrap()) } else { devices() };
         let time = clib::time::running().as_micros() as u64;
         unsafe {
             let touch = |i: usize| n.fingers[i].map_or([0; 2], |(x, y)| [x as u32 | (y as u32) << 16, i as u32 + 1]);
@@ -297,30 +353,61 @@ crate::system! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn as_it_comes() -> Layout {
+        let keys = CONTROLS.iter().map(|c| keys::bound(c.keys).unwrap()).collect();
+        let mut pad = [0; keys::PAD.len()];
+        for c in &CONTROLS {
+            if let Does::Button(bit) = c.does {
+                keys::pad(c.pad).unwrap().into_iter().for_each(|b| pad[b as usize] |= bit);
+            }
+        }
+        Layout { keys, pad }
+    }
+    fn look(keys: &[u16], mouse: &[u8]) -> Look {
+        let mut h = Held::NOTHING;
+        keys.iter().for_each(|k| h.key(*k, true));
+        mouse.iter().for_each(|b| h.button(*b, true));
+        h.look()
+    }
     #[test]
     fn keys_and_mouse_buttons_press_the_controllers_buttons() {
-        let s = with_keyboard(Stand::REST, &[44, 26, 7], 1 << 3);
+        let l = as_it_comes();
+        let s = with_keyboard(Stand::REST, &look(&[44, 26, 7], &[2]), &l, false);
         assert_eq!(s.buttons, 0x4000 | 0x100);
         assert_eq!(s.triggers, [255, 0]);
         // (W and D: up and right, as far as the stick reaches its rim.)
         assert_eq!((s.sticks[0], s.sticks[1]), (218, 37));
-        let s = with_keyboard(Stand::REST, &[22], 1 << 1);
+        let s = with_keyboard(Stand::REST, &look(&[22], &[1]), &l, false);
         assert_eq!((s.buttons, s.triggers), (0x200, [0, 255]));
         assert_eq!((s.sticks[0], s.sticks[1]), (128, 255));
-        let s = with_keyboard(Stand::REST, &[], 0);
+        let s = with_keyboard(Stand::REST, &look(&[], &[]), &l, false);
         assert_eq!((s.buttons, s.sticks), (0, [128; 4]));
+        // Running and shooting with the left hand's Shift held.
+        assert_eq!(with_keyboard(Stand::REST, &look(&[225, 26], &[1]), &l, false).buttons, 0x2000 | 0x200);
     }
     #[test]
-    fn a_quick_click_is_seen_once() {
-        let mut h = Held::default();
-        h.key(44, true);
-        h.key(44, false);
-        h.button(1, true);
-        h.button(1, false);
-        h.button(3, true);
-        assert_eq!(h.look(), (vec![44], 1 << 1 | 1 << 3));
-        assert_eq!(h.look(), (vec![], 1 << 3));
-        h.button(3, false);
-        assert_eq!(h.look(), (vec![], 0));
+    fn menus_have_keys_of_their_own() {
+        let l = as_it_comes();
+        let press = |k: u16, menu: bool| with_keyboard(Stand::REST, &look(&[k], &[]), &l, menu).buttons;
+        // Enter confirms, Escape goes back; in play Escape pauses and Enter does nothing.
+        assert_eq!((press(40, true), press(41, true), press(42, true)), (0x4000, 0x2000, 0x2000));
+        assert_eq!((press(40, false), press(41, false), press(42, false)), (0, 0x8, 0));
+        assert_eq!((press(82, true), press(81, true), press(44, true)), (0x10, 0x40, 0x4000));
+    }
+    #[test]
+    fn a_controllers_buttons_do_what_they_did() {
+        // (In SDL's order: the console's own buttons at the same places, the touchpad also on Back.)
+        let was = [0x4000, 0x2000, 0x8000, 0x1000, 0x10_0000, 0, 0x8, 0x2, 0x4, 0x400, 0x800, 0x10, 0x40, 0x80, 0x20, 0, 0, 0, 0, 0, 0x10_0000, 0x100, 0x200];
+        assert_eq!(as_it_comes().pad, was);
+        assert_eq!(CONTROLS.iter().filter(|c| CONTROLS.iter().filter(|o| o.name == c.name).count() > 1).count(), 0);
+        // The left button as a trigger: all the way in; a trigger as a button: a little way in is enough.
+        let mut l = as_it_comes();
+        (l.pad[9], l.pad[21]) = (0x100, 0x400);
+        let mut s = sdl::Stand { buttons: 1 << 9, axes: [0; 6], ..Default::default() };
+        let r = from_sdl(&s, &l);
+        assert_eq!((r.buttons, r.triggers), (0x100, [255, 0]));
+        (s.buttons, s.axes[4], s.axes[5]) = (0, 8000, 32767);
+        let r = from_sdl(&s, &l);
+        assert_eq!((r.buttons, r.triggers), (0x400 | 0x200, [0, 255]));
     }
 }

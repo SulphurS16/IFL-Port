@@ -148,14 +148,20 @@ dependencies = [
  "gnm",
  "gpu",
  "host",
+ "keys",
  "miniz_oxide",
  "screen",
  "sdl",
+ "settings",
  "sys",
  "upscale",
  "video",
  "watch",
 ]
+
+[[package]]
+name = "keys"
+version = "0.1.0"
 
 [[package]]
 name = "lazy_static"
@@ -268,6 +274,10 @@ version = "0.1.0"
 dependencies = [
  "sys",
 ]
+
+[[package]]
+name = "settings"
+version = "0.1.0"
 
 [[package]]
 name = "sha2"

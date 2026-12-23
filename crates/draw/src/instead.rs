@@ -53,6 +53,14 @@ pub struct Found {
 pub(crate) struct Next {
     new: Option<(Places, Box<dyn Instead>)>,
     back: std::sync::mpsc::Sender<Option<Box<dyn Instead>>>,
+    /// A frame that knew of the change has left its picture where the frame's own steps go on from (`Card::instead_of`).
+    left: bool,
+}
+impl Next {
+    /// The frame's own steps are made again from then on.
+    fn theirs(&self) -> bool {
+        self.new.as_ref().is_none_or(|x| x.0.kept)
+    }
 }
 /// The step itself.
 pub trait Instead: Send {
@@ -127,16 +135,26 @@ impl Card {
     /// still be at it). Waits for the end of a frame: one that was begun with a step is ended with it.
     pub fn put_instead(&self, places: Places, step: Option<Box<dyn Instead>>) -> Option<Box<dyn Instead>> {
         let (back, was) = std::sync::mpsc::channel();
-        *self.instead_next.lock() = Some(Next { new: step.map(|s| (places, s)), back });
+        *self.instead_next.lock() = Some(Next { new: step.map(|s| (places, s)), back, left: false });
         was.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_else(|_| {
-            // (No frames come: at once.)
-            self.instead_changes();
+            // (No frames come, or none with a scene: at once.)
+            self.instead_changes(true);
             was.try_recv().ok().flatten()
         })
     }
-    /// A frame is over, the pictures after it too: a change that waits takes effect.
-    pub(crate) fn instead_changes(&self) {
-        let Some(n) = self.instead_next.lock().take() else { return };
+    /// A frame is over, the pictures after it too: a change that waits takes effect. Back to the frame's own steps only once a frame has left them its
+    /// picture: with the pictures after it a frame is long on its way, and a change that came while it was knew nothing of that yet. (The frame's own
+    /// smoothing then went on from what it had kept last, minutes ago and in another street, for one frame.) `at_once`: whatever is missing.
+    pub(crate) fn instead_changes(&self, at_once: bool) {
+        let n = {
+            let mut l = self.instead_next.lock();
+            let ours = self.instead.lock().as_ref().is_some_and(|x| !x.0.kept);
+            match l.as_ref() {
+                None => return,
+                Some(n) if n.theirs() && ours && !n.left && !at_once => return,
+                _ => l.take().unwrap(),
+            }
+        };
         self.instead_on.store(n.new.is_some(), Relaxed);
         let was = std::mem::replace(&mut *self.instead.lock(), n.new).map(|x| x.1);
         let _ = n.back.send(was);
@@ -195,7 +213,11 @@ impl Card {
         c.barriers();
         // (The frame's own steps from the next frame on, after a while without them: they take the picture before this one from where they left it
         // last. Unless this one is put there, the next frame is mixed with one from back then.)
-        let theirs_next = place == 0 && self.instead_next.lock().as_ref().is_some_and(|n| n.new.as_ref().is_none_or(|x| x.0.kept));
+        let theirs_next = place == 0
+            && self.instead_next.lock().as_mut().filter(|n| n.theirs()).is_some_and(|n| {
+                n.left = true;
+                true
+            });
         let r = match self.instead.lock().as_mut() {
             Some((places, step)) => {
                 if theirs_next && !places.kept && let Some(before) = s.before {

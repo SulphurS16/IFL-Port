@@ -108,6 +108,11 @@ enum Step {
     Pretend(u32),
     Frames(u64),
     Limit(f64),
+    Set(String, String),
+    /// Pressed, let go.
+    Key(Vec<keys::Bound>, (bool, bool)),
+    /// As if the window were in front, or behind (`window::ACTS`).
+    Front(u32),
     Follow(u32),
     Steps(String, u32, u32),
     Find(String),
@@ -215,6 +220,14 @@ fn step(line: &str) -> Result<Step, String> {
         "pretend" => Step::Pretend(number(1, None)? as u32),
         "frames" => Step::Frames(number(1, None)? as u64),
         "limit" => Step::Limit(number(1, None)?),
+        // (Settings as the player changes them: at once, and in the run's own file.)
+        "set" => Step::Set(word(1)?.into(), w[2..].join(" ")),
+        // (Keys, mouse buttons and the wheel as the window tells them: `key down W`, `key up W`, `key press Mouse1`, `key press WheelUp`.)
+        "key" => {
+            let how = match word(1)? { "down" => (true, false), "up" => (false, true), "press" => (true, true), w => return Err(format!("key down, up or press, not {w}")) };
+            Step::Key(keys::bound(word(2)?)?, how)
+        }
+        "front" => Step::Front(match word(1)? { "on" => 1, "off" => 2, w => return Err(format!("front on or off, not {w}")) }),
         "follow" => Step::Follow(number(1, None)? as u32),
         "steps" => Step::Steps(w.get(1).unwrap_or(&"steps").to_string(), number(2, Some(30.0))? as u32, number(3, Some(120.0))? as u32),
         "find" => Step::Find(rest()),
@@ -424,7 +437,28 @@ fn play(line: &str, s: Step) {
         Step::Warp(m, c, f) => crate::warp::to(m, c, f),
         Step::Pretend(rate) => crate::steps::pretend(rate),
         Step::Frames(n) => frames_until(display::frames() + n),
-        Step::Limit(rate) => display::LIMIT.store((rate * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed),
+        Step::Limit(rate) => {
+            crate::settings::LIMIT_SET.store(true, std::sync::atomic::Ordering::Relaxed);
+            display::LIMIT.store((rate * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        Step::Set(key, to) => {
+            if let Err(e) = crate::settings::set(&key, &to) {
+                say!("set: {e}");
+            }
+        }
+        Step::Key(l, (down, up)) => {
+            for on in [(down, true), (up, false)].into_iter().filter(|x| x.0).map(|x| x.1) {
+                for b in &l {
+                    match b.input {
+                        keys::Input::Key(k) | keys::Input::Either(k, _) => crate::pads::key(k as u32, on),
+                        // (As SDL numbers them.)
+                        keys::Input::Mouse(n) => crate::pads::mouse_button(match n { 2 => 3, 3 => 2, n => n }, on),
+                        keys::Input::Wheel(way) => if on { crate::pads::wheel(way) },
+                    }
+                }
+            }
+        }
+        Step::Front(how) => crate::window::ACTS.store(how, std::sync::atomic::Ordering::Relaxed),
         Step::Follow(n) => crate::steps::FOLLOW.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::Steps(name, low, high) => {
             if let Err(e) = crate::steps::search(&name, low, high) {

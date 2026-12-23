@@ -13,10 +13,12 @@ draw = { path = "../draw" }
 gnm = { path = "../gnm" }
 gpu = { path = "../gpu" }
 host = { path = "../host" }
+keys = { path = "../keys" }
 sys = { path = "../sys" }
 video = { path = "../video" }
 screen = { path = "../screen" }
 sdl = { path = "../sdl" }
+settings = { path = "../settings" }
 upscale = { path = "../upscale" }
 watch = { path = "../watch" }
 miniz_oxide = "0.8"

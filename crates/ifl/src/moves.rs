@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Four floats in a vector register.
 #[cfg(target_arch = "x86_64")]
-type Four = core::arch::x86_64::__m128;
+pub type Four = core::arch::x86_64::__m128;
 #[cfg(not(target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]

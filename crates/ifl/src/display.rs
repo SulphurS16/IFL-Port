@@ -467,9 +467,28 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
     let ms = |us: u64, n: u64| us as f64 / 1e3 / n.max(1) as f64;
     let off = crate::between::off();
     let off = if off[0] > 0.05 || off[1] > 0.005 { format!(", which came up to {:.1} cm and {:.2} degrees elsewhere", off[0], off[1]) } else { String::new() };
-    let foreseen = match crate::between::forecast() {
-        (0, ..) => String::new(),
-        (n, plain, long) => format!("; {} steps of things foreseen to {:.3} cm ({:.3} if they were as long as the last)", n, long / n as f64, plain / n as f64),
+    let foreseen = match crate::between::foreseen() {
+        f if f.steps == 0 => String::new(),
+        f => format!(
+            "; {} steps of things foreseen to {:.3} cm ({:.3} if they were as long as the last), {} of them known ahead, to {:.3} cm ({} read too late); {:.1} parts and {:.1} lamps a frame go with their objects (of {:.0} in all, {:.0} on objects, {:.0} with glares), {:.3} ms of the game's to note them; {:.0} draws on {:.0} joints, looked up in {:.2} ms, laid out in {:.2} {:.2?}",
+            f.steps,
+            f.by_clock / f.steps as f64,
+            f.as_last / f.steps as f64,
+            f.known,
+            f.off / (f.known as f64).max(1.0),
+            f.late,
+            f.parts as f64 / of.max(1) as f64,
+            f.lamps as f64 / of.max(1) as f64,
+            f.lit[0] as f64 / made.max(1) as f64,
+            f.lit[1] as f64 / made.max(1) as f64,
+            f.lit[2] as f64 / made.max(1) as f64,
+            f.noting as f64 / 1e6 / of.max(1) as f64,
+            f.draws as f64 / made.max(1) as f64,
+            f.joints as f64 / made.max(1) as f64,
+            f.looking as f64 / 1e3 / made.max(1) as f64,
+            f.laying as f64 / 1e3 / made.max(1) as f64,
+            f.parts_of_it.map(|t| t as f64 / 1e3 / made.max(1) as f64),
+        ),
     };
     let shown = k.window.lock().as_ref().map_or(String::new(), |w| {
         let (a, b, late, uneven) = w.shown();
@@ -483,7 +502,7 @@ fn pace(_d: usize) {
     crate::warp::frame();
     crate::probe::frame();
     crate::steps::frame();
-    while STILL.load(Relaxed) {
+    while STILL.load(Relaxed) || crate::window::held() {
         std::thread::sleep(Duration::from_millis(5));
     }
     struct Pace {

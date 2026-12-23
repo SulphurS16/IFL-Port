@@ -18,8 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 static MOVED: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 /// The camera's object as the game last turned it (for tests: `camera` in a place).
 pub static CAMERA: AtomicU64 = AtomicU64::new(0);
-/// Radians a count of the mouse turns the camera (to become a setting).
-const RADIANS: f64 = 0.0012;
+/// Radians a count of the mouse turns the camera, sideways and up and down; less than nought: the other way round. (The settings' 100 is 0.0012.)
+static RADIANS: Mutex<[f64; 2]> = Mutex::new([RADIANS_A_COUNT; 2]);
+const RADIANS_A_COUNT: f64 = 0.0012;
+/// How much of that the player wants, sideways and up and down.
+pub fn sensitivity(shares: [f64; 2]) {
+    *RADIANS.lock().unwrap() = shares.map(|s| s * RADIANS_A_COUNT);
+}
 /// The pitch the game's camera reaches with the stick, in radians of its own angle (+0x334: less looks up; measured 2026-12-23,
 /// -83.2 to 87.5 degrees, `tools/mouse.py`).
 const PITCH: [f32; 2] = [-1.4526, 1.5277];
@@ -50,8 +55,9 @@ fn turn(camera: u64, a: u64, b: u64, c: u64, angles: *mut [f32; 2], speeds: *mut
     // SAFETY: where the one caller of 0x171410 takes the angles from, just written by the game's own function.
     let a = unsafe { &mut *angles };
     // (Right turns the heading down, as the stick does; up, less on the mouse's axis, looks up, less on the camera's.)
-    a[0] = ((a[0] as f64 - dx * RADIANS + PI).rem_euclid(TAU) - PI) as f32;
-    a[1] = pitched(a[1], (dy * RADIANS) as f32);
+    let [sideways, up] = *RADIANS.lock().unwrap();
+    a[0] = ((a[0] as f64 - dx * sideways + PI).rem_euclid(TAU) - PI) as f32;
+    a[1] = pitched(a[1], (dy * up) as f32);
 }
 /// The pitch moved by the mouse: never past the camera's limits by it, nor pulled back from beyond them where the game put it.
 fn pitched(p: f32, by: f32) -> f32 {

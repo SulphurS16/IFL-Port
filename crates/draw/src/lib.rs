@@ -709,7 +709,7 @@ impl Card {
             {
                 self.counts.lock().making += t.elapsed().as_micros() as u32;
                 self.play_with_pictures(j, kept, times, found.as_ref().map(|f| f.0));
-                self.instead_changes();
+                self.instead_changes(false);
                 continue;
             }
             let made = if several { self.make_several(&mut j, &mut nows, times, known) } else { None };
@@ -782,7 +782,7 @@ impl Card {
                 self.show(f, None);
             }
             if j.frame.is_some() {
-                self.instead_changes();
+                self.instead_changes(false);
                 self.work.next();
                 self.g.collect();
             }

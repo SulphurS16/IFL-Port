@@ -321,6 +321,8 @@ for_game! {
         if open {
             let last = used.min(most - 1).max(0) as usize;
             (0..2).for_each(|i| wrote(lists[i] + last * LAMP[i], LAMP[i]));
+            // (Pictures between frames need other planes for them, and take those on cars along.)
+            crate::between::lamps(last, most.max(0) as usize, lists);
         }
     }
     /// The nets of light probes in use, put together in one piece of memory: all of it if there are others now, else how they shine.

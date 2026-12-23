@@ -5,7 +5,8 @@ use crate::say;
 use atrac9::Decoder;
 use host::for_game;
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// One piece of the library's: so many samples of each channel, 48,000 a second.
@@ -20,37 +21,99 @@ struct Port {
 /// What waits for the device: numbers for all its channels, piece by piece; and who is told when it took some.
 static WAITING: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
 static TAKEN: Condvar = Condvar::new();
-/// The device: how many channels it gets. None: nothing is heard.
-static DEVICE: OnceLock<Option<usize>> = OnceLock::new();
-/// (Closing it would stop the sound.)
-static SOUND: Mutex<Option<sdl::Sound>> = Mutex::new(None);
+/// How loud (a setting, hundredths), and whether nothing is heard while another program is in front.
+pub static VOLUME: AtomicU32 = AtomicU32::new(100);
+pub static MUTE_BEHIND: AtomicBool = AtomicBool::new(false);
+/// Tests play to nobody; with `sound on` in a list of steps they open a device all the same, and give it silence.
+pub static UNHEARD: AtomicBool = AtomicBool::new(false);
 
-/// Opens the default device; it gets two channels, or eight where it has that many.
+/// The device that plays: what was wished for (`sound.device`, `sound.speakers`), which there were then, how many channels it gets.
+struct Playing {
+    wish: (String, String),
+    there: Vec<(u32, String)>,
+    channels: usize,
+    /// (Closing it would stop the sound. None: nothing is heard.)
+    sound: Option<sdl::Sound>,
+    /// When it was last looked whether all is as wished.
+    looked: Instant,
+    changes: u32,
+}
+static PLAYING: Mutex<Option<Playing>> = Mutex::new(None);
+/// So often a device that is gone, or another one that has come, is looked for.
+const LOOK: Duration = Duration::from_secs(2);
+
+/// The device's channels: the one the settings name, opened anew when they or the devices change. The system's own choice is followed by SDL.
 fn device() -> Option<usize> {
-    *DEVICE.get_or_init(|| {
-        if crate::window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
+    if crate::window::TEST.load(Relaxed) && !UNHEARD.load(Relaxed) {
+        return None;
+    }
+    let mut p = PLAYING.lock().unwrap();
+    let changes = crate::settings::get().changes();
+    if let Some(p) = p.as_mut() {
+        if p.changes == changes && p.looked.elapsed() < LOOK {
+            return p.sound.as_ref().map(|_| p.channels);
         }
-        let has = sdl::channels(sdl::DEFAULT).unwrap_or(2);
-        let n = if has >= 6 { 8 } else { 2 };
-        match sdl::Sound::open(sdl::DEFAULT, n, 48_000, give) {
-            Ok(s) => {
-                *SOUND.lock().unwrap() = Some(s);
-                say!("sound: a device with {has} channels gets {n}");
-                Some(n as usize)
-            }
-            Err(e) => {
-                say!("sound: no device: {e}");
-                None
-            }
+        (p.changes, p.looked) = (changes, Instant::now());
+        let same = p.wish == wish() && if p.sound.is_none() || !p.wish.0.is_empty() { sdl::sounds() == p.there } else { true };
+        if same {
+            return p.sound.as_ref().map(|_| p.channels);
         }
-    })
+    }
+    // (The old one first: some devices can be open once only.)
+    let first = p.take().is_none();
+    let (wish, there) = (wish(), sdl::sounds());
+    if first {
+        say!("sound: devices {}", there.iter().map(|d| format!("\"{}\"", d.1)).collect::<Vec<_>>().join(", "));
+    }
+    let named = named(&wish.0, &there);
+    if named.is_none() && !wish.0.is_empty() {
+        say!("sound: there is no device \"{}\" now: the system's own choice plays", wish.0);
+    }
+    let id = named.map_or(sdl::DEFAULT, |d| d.0);
+    let has = sdl::channels(id).unwrap_or(2);
+    let channels = speakers(&wish.1, has);
+    WAITING.lock().unwrap().clear();
+    let sound = match sdl::Sound::open(id, channels as u32, 48_000, give) {
+        Ok(s) => {
+            say!("sound: {} with {has} channels gets {channels}", named.map_or("the system's own choice".into(), |d| format!("\"{}\"", d.1)));
+            Some(s)
+        }
+        Err(e) => {
+            say!("sound: no device: {e}");
+            None
+        }
+    };
+    let plays = sound.is_some();
+    *p = Some(Playing { wish, there, channels, sound, looked: Instant::now(), changes });
+    plays.then_some(channels)
+}
+fn wish() -> (String, String) {
+    let s = crate::settings::get();
+    (s.get("sound.device"), s.get("sound.speakers"))
+}
+/// The device meant by a name: the whole of it, or a part, whatever the letters' size.
+fn named<'a>(name: &str, there: &'a [(u32, String)]) -> Option<&'a (u32, String)> {
+    let name = name.to_lowercase();
+    if name.is_empty() {
+        return None;
+    }
+    there.iter().find(|d| d.1.to_lowercase() == name).or_else(|| there.iter().find(|d| d.1.to_lowercase().contains(&name)))
+}
+/// Two channels, or all eight the game mixes: for more than two speakers, and where the system makes such sound for headphones (it says the device has
+/// eight channels then). What the device has fewer of SDL puts together.
+fn speakers(wish: &str, has: u32) -> usize {
+    match wish {
+        "stereo" => 2,
+        "surround" => 8,
+        _ => if has >= 6 { 8 } else { 2 },
+    }
 }
 /// The device's thread asks for its next samples. (Too late: silence.)
 fn give(to: &mut [f32]) {
     let mut w = WAITING.lock().unwrap();
+    let loud = if UNHEARD.load(Relaxed) || MUTE_BEHIND.load(Relaxed) && crate::window::behind() { 0.0 } else { VOLUME.load(Relaxed) as f32 / 100.0 };
     for t in to {
-        *t = w.pop_front().unwrap_or(0.0);
+        *t = w.pop_front().unwrap_or(0.0) * loud;
     }
     drop(w);
     TAKEN.notify_one();
@@ -120,6 +183,10 @@ for_game! {
     }
     /// A piece for each port. Comes back when the device wants the next ones: that is the library's clock.
     fn sceAudioOutOutputs(list: *const (i32, *const f32), n: u32) -> i32 {
+        // (The sound stands still with the game.)
+        while crate::window::held() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let wait = {
             let mut o = OUT.lock().unwrap();
             let mut heard = None;
@@ -329,4 +396,17 @@ crate::system! {
     sceAjmBatchStartBuffer = fine as *const () as usize,
     sceAjmBatchWait = fine as *const () as usize,
     sceAjmBatchErrorDump = fine as *const () as usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_device_is_found_by_its_name() {
+        let l = [(1, "Speakers (Realtek)".to_string()), (2, "Headphones".to_string()), (3, "Headphones (2)".to_string())];
+        assert_eq!(named("headphones", &l).map(|d| d.0), Some(2));
+        assert_eq!(named("realtek", &l).map(|d| d.0), Some(1));
+        assert_eq!((named("", &l), named("tv", &l)), (None, None));
+        assert_eq!((speakers("auto", 2), speakers("auto", 6), speakers("auto", 8), speakers("stereo", 8), speakers("surround", 2)), (2, 8, 8, 2, 8));
+    }
 }

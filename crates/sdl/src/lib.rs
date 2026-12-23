@@ -35,6 +35,8 @@ functions! {
     fullscreen = "SDL_SetWindowFullscreen", fn(Thing, bool) -> bool;
     display = "SDL_GetDisplayForWindow", fn(Thing) -> u32;
     display_mode = "SDL_GetCurrentDisplayMode", fn(u32) -> *const DisplayMode;
+    first_display = "SDL_GetPrimaryDisplay", fn() -> u32;
+    desktop_mode = "SDL_GetDesktopDisplayMode", fn(u32) -> *const DisplayMode;
     properties = "SDL_GetWindowProperties", fn(Thing) -> u32;
     pointer = "SDL_GetPointerProperty", fn(u32, *const c_char, Thing) -> Thing;
     surface = "SDL_Vulkan_CreateSurface", fn(Thing, Thing, *const c_void, *mut u64) -> bool;
@@ -60,10 +62,17 @@ functions! {
     sound_goes = "SDL_ResumeAudioStreamDevice", fn(Thing) -> bool;
     sound_put = "SDL_PutAudioStreamData", fn(Thing, *const c_void, i32) -> bool;
     sound_close = "SDL_DestroyAudioStream", fn(Thing);
+    sound_list = "SDL_GetAudioPlaybackDevices", fn(*mut i32) -> *mut u32;
+    sound_name = "SDL_GetAudioDeviceName", fn(u32) -> *const c_char;
+    free = "SDL_free", fn(Thing);
 }
 static DOORS: OnceLock<Result<Doors, String>> = OnceLock::new();
 fn sdl() -> &'static Doors {
     DOORS.get().and_then(|d| d.as_ref().ok()).expect("SDL is loaded first")
+}
+/// Whether the library is there and could be loaded.
+pub fn loaded() -> bool {
+    DOORS.get().is_some_and(|d| d.is_ok())
 }
 fn why() -> String {
     // SAFETY: SDL's own text, copied at once.
@@ -124,6 +133,13 @@ struct DisplayMode {
     rate: f32,
 }
 
+/// How many points the system's first screen has, as the desktop has it set. By the program's first thread.
+pub fn desktop() -> Option<[u32; 2]> {
+    // SAFETY: SDL's own memory, read at once.
+    let m = unsafe { (sdl().desktop_mode)((sdl().first_display)()).as_ref()? };
+    let n = m.size.map(|n| (n.max(0) as f32 * m.density.max(1.0)).round() as u32);
+    (n[0] >= 320 && n[1] >= 200).then_some(n)
+}
 impl Window {
     /// How many pictures a second the display it is on shows (0: not known). By the program's first thread.
     pub fn rate(self) -> f32 {
@@ -342,6 +358,20 @@ pub fn channels(device: u32) -> Option<u32> {
     let (mut s, mut n) = (Spec::default(), 0);
     // SAFETY: filled by SDL.
     unsafe { (sdl().sound_format)(device, &mut s, &mut n) }.then_some(s.channels.max(1) as u32)
+}
+/// The devices that can play, by number and name.
+pub fn sounds() -> Vec<(u32, String)> {
+    let mut n = 0;
+    // SAFETY: SDL's list, copied and given back; its texts are copied at once.
+    unsafe {
+        let l = (sdl().sound_list)(&mut n);
+        if l.is_null() {
+            return Vec::new();
+        }
+        let out = (0..n.max(0) as usize).map(|i| *l.add(i)).map(|d| (d, (sdl().sound_name)(d))).map(|(d, t)| (d, if t.is_null() { String::new() } else { CStr::from_ptr(t).to_string_lossy().into_owned() })).collect();
+        (sdl().free)(l.cast());
+        out
+    }
 }
 pub struct Sound(Thing);
 // SAFETY: SDL locks a stream itself.

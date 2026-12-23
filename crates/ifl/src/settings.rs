@@ -1,0 +1,261 @@
+//! The port's settings: which there are, what they do, and putting them into use. They lie in `settings.ini` in the port's own folder and may
+//! be changed there while the game runs; the game's own options stay where they are, in the game.
+//!
+//! What is wished on the command line counts for that run alone. Test runs have a folder, and so settings, of their own.
+
+use crate::say;
+use settings::{Kind, Setting, Settings};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::time::{Duration, Instant};
+
+const fn now(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
+    Setting { key, label, help, kind, default, next_start: false }
+}
+const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
+    Setting { next_start: true, ..now(key, label, kind, default, help) }
+}
+static ALL: [Setting; 16] = [
+    later("display.resolution", "Resolution", Kind::Size(&["display"]), "display", "How large the picture is: as large as the screen (display), or any size and shape."),
+    now(
+        "display.frame_limit",
+        "Frame rate limit",
+        Kind::Number(&["display", "none"], 20, 1000),
+        "display",
+        "The most pictures a second: as many as the screen shows (display), as many as the PC can make (none), or a number. The game keeps its speed at each.",
+    ),
+    now(
+        "display.v_sync",
+        "V-Sync",
+        Kind::Choice(&["on", "fast", "off"]),
+        "on",
+        "On: pictures change in step with the screen, without tearing. Fast: at each step the newest picture, without tearing. Off: at once, with the least delay; it may tear.",
+    ),
+    now(
+        "display.pictures_between",
+        "Pictures between frames",
+        Kind::Choice(&["off", "auto", "1", "2", "3"]),
+        "off",
+        "Between two of the game's frames the scene is drawn again for where the camera is by then, so that movement is smoother. Auto: as many as the graphics card has time for.",
+    ),
+    later(
+        "graphics.render_scale",
+        "Render scale",
+        Kind::Number(&[], 25, 200),
+        "100",
+        "How large the scene is drawn, in percent of the resolution. Less is faster; DLSS, FSR or XeSS bring it back to the full size. The menus keep their size.",
+    ),
+    now(
+        "graphics.smoothing",
+        "Edge smoothing",
+        Kind::Choice(&["game", "dlss", "fsr", "xess"]),
+        "game",
+        "What smooths edges, and enlarges a smaller scene: the game's own way, NVIDIA's DLSS (GeForce RTX cards), AMD's FSR or Intel's XeSS (all cards).",
+    ),
+    now("graphics.sharpening", "Sharpening", Kind::Number(&[], 0, 100), "0", "How much fine detail is brought out. 0 is off."),
+    now("controls.mouse_sensitivity", "Mouse sensitivity", Kind::Number(&[], 1, 500), "100", "How far the mouse turns the camera. It turns it directly: no acceleration, no smoothing, no dead zone."),
+    now("controls.mouse_sensitivity_up_down", "Mouse sensitivity, up and down", Kind::Number(&["same"], 1, 500), "same", "The same for looking up and down: as sideways (same), or a number of its own."),
+    now("controls.mouse_invert_sideways", "Invert the mouse, sideways", Kind::Switch, "off", "The mouse to the right turns the camera to the left."),
+    now("controls.mouse_invert_up_down", "Invert the mouse, up and down", Kind::Switch, "off", "The mouse forward looks down."),
+    now("sound.device", "Sound device", Kind::Text, "", "Which device plays: the system's own choice, followed when it changes (nothing here), or a device by its name or a part of it. The log lists them."),
+    now(
+        "sound.speakers",
+        "Speakers",
+        Kind::Choice(&["auto", "stereo", "surround"]),
+        "auto",
+        "Auto: as many as the device has; the system's 3D sound for headphones counts as surround. Stereo and surround: always so.",
+    ),
+    now("sound.volume", "Volume", Kind::Number(&[], 0, 100), "100", "How loud everything is, in percent. The game's own options have music, voices and effects one by one."),
+    now("sound.mute_behind", "Mute in the background", Kind::Switch, "on", "Nothing is heard while another program is in front."),
+    now("game.hold_behind", "Pause in the background", Kind::Switch, "off", "The game stands still while another program is in front."),
+];
+
+/// What stands at the beginning of a section.
+const NOTES: [(&str, &str); 2] = [
+    (
+        "keys",
+        "Keys and mouse buttons for what the game does, several between commas. Keys by their place, as they are called on an American keyboard: W, 1, Space, Enter,
+Shift, LeftShift, Up, F1, Numpad0, Minus ... The mouse: Mouse1 (left), Mouse2 (right), Mouse3 (the middle one), Mouse4 and Mouse5 (at the side), WheelUp,
+WheelDown. Shift+, Ctrl+ or Alt+ before one: only with that key held. In menus Enter always confirms, Escape and Backspace go back, the arrow keys go about.",
+    ),
+    (
+        "controller",
+        "The same for a controller's buttons, by their places on an Xbox controller: A, B, X, Y, LB, RB, LT, RT, LS, RS (the sticks pressed), Up, Down, Left, Right,
+Start, Back, Guide, Share, Touchpad, Paddle1 to Paddle4.",
+    ),
+];
+/// All of them: those above, and a control's keys and buttons each (`pads::CONTROLS`).
+fn all() -> &'static [Setting] {
+    let one = |section: &str, c: &crate::pads::Control, fits: fn(&str) -> Result<String, String>, default| Setting {
+        key: format!("{section}.{}", c.name).leak(),
+        ..now("", c.label, Kind::Checked(fits), default, "")
+    };
+    let keys = crate::pads::CONTROLS.iter().map(|c| one("keys", c, keys::fit, c.keys));
+    let buttons = crate::pads::CONTROLS.iter().filter(|c| !c.pad.is_empty()).map(|c| one("controller", c, keys::fit_pad, c.pad));
+    ALL.iter().copied().chain(keys).chain(buttons).collect::<Vec<_>>().leak()
+}
+
+static SETTINGS: OnceLock<Settings> = OnceLock::new();
+pub fn get() -> &'static Settings {
+    SETTINGS.get().expect("read at the start")
+}
+/// The limit was set by the command line or by a list of steps, for this run: the settings leave it alone.
+pub static LIMIT_SET: AtomicBool = AtomicBool::new(false);
+
+/// Reads them, once, before anything asks. Nothing is in use yet (`begin`).
+pub fn open(own: &Path) {
+    let (s, wrong) = Settings::open(all(), "inFAMOUS First Light: the port's settings. They may be changed here while the game runs.", &NOTES, &own.join("settings.ini"));
+    wrong.iter().for_each(|w| say!("settings: {w}"));
+    let _ = SETTINGS.set(s);
+}
+/// Everything into use, after the card and the window are there and the wishes for this run are known (`Settings::only_now`).
+pub fn begin() {
+    let s = get();
+    let l = s.not_as_they_come();
+    say!("settings: {}{}", if l.is_empty() { "all as they come".into() } else { l.join(", ") }, if s.first() { " (no file yet)" } else { "" });
+    // (The player finds them all in the file, from the first start on. In a test run's folder there is one only if the test brings it.)
+    if s.first()
+        && !crate::window::TEST.load(Relaxed)
+        && let Err(e) = s.keep()
+    {
+        say!("settings: {e}");
+    }
+    // (What the card does begins as the game has it: only what is wished otherwise costs anything.)
+    let as_it_comes = |s: &Setting| (s.key.starts_with("graphics.") || s.key == "display.pictures_between") && get().get(s.key) == s.default;
+    s.list().iter().filter(|s| !as_it_comes(s)).for_each(|s| put(s.key));
+}
+/// How large the picture is, and how large the scene is drawn: from the next start of the display (`screen`: the screen's size, if it is known).
+pub fn sizes(screen: Option<[u32; 2]>) -> ([u32; 2], [u32; 2]) {
+    let s = get();
+    let out = s.size("display.resolution").or(screen.map(|n| n.map(|n| n / 2 * 2))).unwrap_or([1920, 1080]);
+    let by = scale(s.number("graphics.render_scale").unwrap_or(100));
+    (out, out.map(|n| (n as f64 * by / 2.0).round() as u32 * 2))
+}
+/// A render scale's share. (The makers' own ratios for 67, 58 and 33.)
+pub fn scale(percent: i32) -> f64 {
+    match percent {
+        67 => 1.0 / 1.5,
+        58 => 1.0 / 1.724,
+        33 => 1.0 / 3.0,
+        n => n as f64 / 100.0,
+    }
+}
+/// The limit as it is now: with `display` it goes with the screen's rate.
+pub fn limit() {
+    let Some(s) = SETTINGS.get().filter(|_| !LIMIT_SET.load(Relaxed)) else { return };
+    let n = match s.get("display.frame_limit").as_str() {
+        "none" => 0,
+        "display" => Some(crate::window::display_rate()).filter(|n| *n > 0).unwrap_or(60_000),
+        n => n.parse::<u32>().unwrap_or(60) * 1000,
+    };
+    crate::display::LIMIT.store(n, Relaxed);
+}
+
+/// Puts one into use as it is now.
+fn put(key: &str) {
+    let s = get();
+    let number = |k: &str| s.number(k).unwrap_or(0);
+    let r = match key {
+        "display.frame_limit" => {
+            limit();
+            Ok(())
+        }
+        "display.v_sync" => {
+            *crate::window::MODE.lock().unwrap() = match s.get(key).as_str() {
+                "off" => gpu::Present::Immediate,
+                "fast" => gpu::Present::Newest,
+                _ => gpu::Present::Wait,
+            };
+            Ok(())
+        }
+        // (`--no-card`: nothing is drawn.)
+        k if (k == "display.pictures_between" || k.starts_with("graphics.")) && draw::card().is_none() => Ok(()),
+        "display.pictures_between" => crate::between::step(&[s.get(key).as_str()]),
+        "graphics.smoothing" => crate::upscaler::choose(match s.get(key).as_str() { "game" => "off", m => m }),
+        "graphics.sharpening" => crate::upscaler::sharpen(number(key) as u32),
+        k if k.starts_with("controls.mouse_") => {
+            let sideways = number("controls.mouse_sensitivity") as f64 / 100.0;
+            let up = s.number("controls.mouse_sensitivity_up_down").map_or(sideways, |n| n as f64 / 100.0);
+            let way = |k: &str| if s.on(k) { -1.0 } else { 1.0 };
+            crate::mouse::sensitivity([sideways * way("controls.mouse_invert_sideways"), up * way("controls.mouse_invert_up_down")]);
+            Ok(())
+        }
+        "sound.volume" => {
+            crate::audio::VOLUME.store(number(key) as u32, Relaxed);
+            Ok(())
+        }
+        "sound.mute_behind" => {
+            crate::audio::MUTE_BEHIND.store(s.on(key), Relaxed);
+            Ok(())
+        }
+        "game.hold_behind" => {
+            crate::window::HOLD_BEHIND.store(s.on(key), Relaxed);
+            Ok(())
+        }
+        // (`audio.rs` sees itself that the device is to be another; sizes count from the next start.)
+        _ => Ok(()),
+    };
+    if let Err(e) = r {
+        say!("settings: {key}: {e}");
+    }
+}
+/// Changes one, at once and in the file.
+pub fn set(key: &str, value: &str) -> Result<(), String> {
+    if get().set(key, value)? {
+        say!("settings: {key} = {}", get().get(key));
+        if key == "display.frame_limit" {
+            LIMIT_SET.store(false, Relaxed);
+        }
+        put(key);
+    }
+    Ok(())
+}
+/// Now and then: whether the player has changed the file.
+pub fn look() {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let Some(s) = SETTINGS.get() else { return };
+    {
+        let mut l = LAST.lock().unwrap();
+        if l.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        *l = Some(Instant::now());
+    }
+    let (changed, wrong) = s.look();
+    wrong.iter().for_each(|w| say!("settings: {w}"));
+    for k in changed {
+        say!("settings: {k} = {} (from the file)", s.get(k));
+        put(k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_setting_is_whole() {
+        let all = all();
+        for s in all {
+            assert_eq!(settings::fit(s, s.default).as_deref(), Ok(s.default), "{}", s.key);
+            let section = s.key.split('.').next().unwrap();
+            assert!(s.key.split('.').count() == 2 && !s.label.is_empty(), "{}", s.key);
+            assert!(s.help.ends_with(['.', ')']) || s.help.is_empty() && NOTES.iter().any(|n| n.0 == section), "{}", s.key);
+            assert_eq!(all.iter().filter(|o| o.key == s.key).count(), 1, "{}", s.key);
+        }
+        // (Sections stand together in the file.)
+        let sections: Vec<&str> = all.iter().map(|s| s.key.split('.').next().unwrap()).collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for s in sections {
+            assert!(seen.last() == Some(&s) || !seen.contains(&s), "{s} stands in two places");
+            seen.push(s);
+        }
+    }
+    #[test]
+    fn a_smaller_scene_has_whole_pairs_of_points() {
+        let size = |n: u32, p: i32| (n as f64 * scale(p) / 2.0).round() as u32 * 2;
+        assert_eq!((size(2560, 67), size(1440, 67)), (1706, 960));
+        assert_eq!((size(3840, 50), size(2160, 50)), (1920, 1080));
+        assert_eq!(size(2560, 100), 2560);
+    }
+}

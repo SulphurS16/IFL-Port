@@ -103,6 +103,13 @@ pub fn choose(name: &str) -> Result<(), String> {
         c.0
     };
     let make = move || {
+        // (One after another, each until the one before it is gone too: the makers' libraries aren't made for two threads at once. Intel's takes more than a
+        // second to begin; whoever goes through the choices faster than that had it fault. What is no longer wished for by then isn't made.)
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        if CHOSEN.lock().unwrap().0 != turn {
+            return;
+        }
         // (Before the engine has opened its display there are no sizes.)
         while sizes().0.0 == 0 {
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -116,8 +123,8 @@ pub fn choose(name: &str) -> Result<(), String> {
                 Err(e) => return say!("{}: {e}", m.vendor_name()),
             },
         };
-        let chosen = CHOSEN.lock().unwrap();
-        if chosen.0 != turn {
+        // (Another wish since: its turn comes after this one.)
+        if CHOSEN.lock().unwrap().0 != turn {
             return;
         }
         let ratio = out.0 as f32 / render.0.max(1) as f32;
@@ -140,7 +147,6 @@ pub fn choose(name: &str) -> Result<(), String> {
                 old
             }
         };
-        drop(chosen);
         // (What it was may still be at work on the card.)
         if old.is_some() {
             k.g.wait(k.g.next_submission() - 1);
@@ -213,7 +219,7 @@ host::for_game! {
         // the motion the upscaler needs), and the part of the picture its view shows.
         unsafe {
             let view = *(host::at(0x81a41f8) as *const usize);
-            if view == 0 || !on() && between::share() <= 1 {
+            if view == 0 || !on() && !between::looks_wider() {
                 return;
             }
             let mut part = ((view + 0x5ac) as *const [f32; 4]).read_unaligned();

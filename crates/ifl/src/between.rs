@@ -3,9 +3,11 @@
 //!
 //! **Where the camera goes on to is known**: the game works out a frame's camera right after the world's update (0x649df0 in its main loop),
 //! before it makes anything to draw, while the card is still at the frame before. So the pictures after a frame lie exactly on the way from
-//! its camera to the next one's; nothing is guessed, and no frame of the game's comes later for it. What moves by itself goes on as it
-//! went from the frame before to this one, that part of the way further: things and characters by the places the frame gives for its motion
-//! blur, particles by what their programs note (`draw::Moves`).
+//! its camera to the next one's; nothing is guessed, and no frame of the game's comes later for it. Things and characters are there by
+//! then too: each draw is noted with the joint of an object it hangs on (`Drawn`), and that joint is the next frame's as soon as that one's
+//! camera is known. So a thing lies on the way to where it will be, as the camera does. Only where that can't be told in time does it go on as it
+//! went from the frame before to this one, that part of the way further, and particles do, which the card moves (by what their programs note:
+//! `draw::Moves`).
 //!
 //! **Each picture follows the one that was in its place after the frame before** (the first after a frame the first, and so on): the images
 //! that carry something from frame to frame are kept for each place (`again`), and the "frame before" of its constants is that
@@ -23,6 +25,10 @@
 //!
 //! (After another port of the author's, `native/{between,follow,things}.rs`, and another port of theirs, `render/between.rs`: `docs/PROVENANCE.md`.)
 
+// (Four floats go in a vector register, as the game's code passes them.)
+#![allow(improper_ctypes_definitions)]
+
+use crate::moves::Four;
 use crate::say;
 use draw::again::{Changes, Follow, MOST, Rows};
 use draw::list::{Made, Set};
@@ -206,6 +212,9 @@ enum How {
     /// Four rows, something fixed times the way back from the picture; or three of them (a point's x, y and 1).
     Back,
     Back3,
+    /// The same as `Back`, but to places from the camera's own: of a step that takes the eye to be where places are given from. In the game's own frames it
+    /// is; in a picture between it has gone on (`Between::follow_light`).
+    FromEye,
     /// Four rows, the way back from the picture (from a texture's place: `true`) times something fixed.
     BackTo(bool),
     /// Three rows, from corner to corner of what the camera sees, in the world.
@@ -237,6 +246,9 @@ const fn all(slot: u8, size: u64, at: usize, how: How) -> Rule {
 const fn of(program: &'static str, slot: u8, size: u64, at: usize, how: How) -> Rule {
     Rule { program: Some(program), slot, size, at, how }
 }
+/// The step that lights everything solid, tile by tile, and the slots it has the lamps' two lists in.
+const LIGHTS: &str = "0f91cbadbd07d886";
+const LIGHTS_LAMPS: [u8; 2] = [9, 10];
 /// (The engine's own blocks by slot and size, whatever program reads them; full-screen steps by their program.)
 const RULES: &[Rule] = &[
     all(0, 240, 0, How::View),
@@ -252,10 +264,10 @@ const RULES: &[Rule] = &[
     // (Several programs have the way back at 80: that its third row leads to the picture's near corner tells it from anything else.)
     of("38e3bf42b07080b6", 12, 128, 0, How::To),
     all(12, 128, 80, How::Back3),
-    // The light of the frame in tiles.
-    of("0f91cbadbd07d886", 0, 5584, 0, How::Ahead),
-    of("0f91cbadbd07d886", 0, 5584, 32, How::Back),
-    of("0f91cbadbd07d886", 0, 5584, 304, How::Directions(330)),
+    // The light of the frame in tiles: the way the camera looks, places from the eye, the tiles' sides (planes through the eye).
+    of(LIGHTS, 0, 5584, 0, How::Ahead),
+    of(LIGHTS, 0, 5584, 32, How::FromEye),
+    of(LIGHTS, 0, 5584, 304, How::Directions(330)),
     // Lamps, for how much of them is seen (0x233df0).
     of("8b673dd9373b4d62", 12, 64, 0, How::Lamp),
     // The fog against its last picture, the motion of all that stands still.
@@ -290,52 +302,92 @@ impl Thing {
         unsafe { std::slice::from_raw_parts(self.at as *const f32, if self.record { 41 } else { 80 }) }
     }
 }
-/// Something that moves by itself: its place in the frame and in the frame before (from the frame's origin both), and the turn from one to
+/// A way from one place to another: how a thing turns about its own place, and where it goes.
+type Step = (M3, V3);
+const STAYS: Step = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+/// None: it was put somewhere else, or changed its size.
+fn step_to(from: &M4, to: &M4) -> Option<Step> {
+    let way: V3 = std::array::from_fn(|i| to[3][i] - from[3][i]);
+    let far = way.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !far.is_finite() || far > 150.0 {
+        return None;
+    }
+    let three = |m: &M4| -> M4 { std::array::from_fn(|r| std::array::from_fn(|c| if r < 3 && c < 3 { m[r][c] } else { (r == c) as u32 as f64 })) };
+    // (A row of a place turned: `from` times the turn.)
+    let t = mul(&inverse(&three(from))?, &three(to));
+    let turn: M3 = std::array::from_fn(|r| std::array::from_fn(|c| t[r][c]));
+    let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| turn[r][k] * turn[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
+    even.then_some((turn, way))
+}
+/// What takes a thing at `at` a part `f` of a step further: turned about its own place, then on its way.
+fn along(step: &Step, at: &[f64; 4], f: f64) -> M4 {
+    let turn = part(&step.0, f);
+    let mut o = four(&turn);
+    for c in 0..3 {
+        let turned: f64 = (0..3).map(|k| at[k] * turn[k][c]).sum();
+        o[3][c] = at[c] - turned + f * step.1[c];
+    }
+    o
+}
+/// Something that moves by itself: its place in the frame and in the frame before (from the frame's origin both), and the step from one to
 /// the other.
 struct Moving {
     now: M4,
     before: M4,
-    turn: M3,
+    step: Step,
+    /// The step to the next frame, once that is known.
+    next: Option<Step>,
+}
+/// Whether two places are the same, but for the last digits.
+fn still(a: &M4, b: &M4) -> bool {
+    let far = (0..3).map(|i| (a[3][i] - b[3][i]).powi(2)).sum::<f64>().sqrt();
+    let of = |f: &dyn Fn(f64, f64) -> f64| (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).fold(0.0f64, |m, (r, c)| m.max(f(a[r][c], b[r][c]).abs()));
+    far < 2e-3 && of(&|x, y| x - y) / of(&|x, _| x).max(1e-9) < 2e-5
 }
 impl Moving {
     /// None: it stood still, or was put somewhere else, or changed its size.
     fn new(now: M4, before: M4) -> Option<Moving> {
-        let way: V3 = std::array::from_fn(|i| now[3][i] - before[3][i]);
-        let far = way.iter().map(|x| x * x).sum::<f64>().sqrt();
-        let three = |m: &M4| -> M3 { std::array::from_fn(|r| std::array::from_fn(|c| m[r][c])) };
-        let (n, b) = (three(&now), three(&before));
-        let size = n.iter().flatten().fold(0.0f64, |a, x| a.max(x.abs()));
-        let turned_by = n.iter().flatten().zip(b.iter().flatten()).fold(0.0f64, |a, (x, y)| a.max((x - y).abs())) / size.max(1e-9);
-        if !far.is_finite() || far > 150.0 || far < 2e-3 && turned_by < 2e-5 {
+        if still(&now, &before) {
             return None;
         }
-        // (A row of a place turned: `before` times the turn.)
-        let back = inverse(&four(&b))?;
-        let t = mul(&back, &four(&n));
-        let turn: M3 = std::array::from_fn(|r| std::array::from_fn(|c| t[r][c]));
-        let even = (0..3).all(|r| (0..3).all(|c| ((0..3).map(|k| turn[r][k] * turn[c][k]).sum::<f64>() - (r == c) as u32 as f64).abs() < 0.02));
-        if !even {
-            return None;
-        }
-        Some(Moving { now, before, turn })
+        Some(Moving { step: step_to(&before, &now)?, now, before, next: None })
     }
-    /// What takes it from where it is in the frame (`now`; else from where it was the frame before) a part `f` of its step further.
-    fn on(&self, now: bool, f: f64) -> M4 {
-        let turn = part(&self.turn, f);
-        let at = if now { &self.now[3] } else { &self.before[3] };
-        let mut o = four(&turn);
-        // (Turned about its own place, then on its way.)
-        for c in 0..3 {
-            let turned: f64 = (0..3).map(|k| at[k] * turn[k][c]).sum();
-            o[3][c] = at[c] - turned + f * (self.now[3][c] - self.before[3][c]);
+    /// What moved in the frame's step, or moves in the next one: `by` takes it there. With `ahead` that is known, and without `by` it stands; what is put
+    /// somewhere else by the next frame stays until then. None: it stands all the time.
+    fn of(now: M4, before: M4, by: Option<&M4>, ahead: bool) -> Option<Moving> {
+        let next = by.map(|by| step_to(&now, &mul(&now, by)).unwrap_or(STAYS)).or(ahead.then_some(STAYS));
+        match Moving::new(now, before) {
+            Some(m) => Some(Moving { next, ..m }),
+            None => by.map(|_| Moving { now, before, step: STAYS, next }),
         }
-        o
+    }
+    /// What takes it from where it is in the frame (`now`; else from where it was the frame before) a part `f` of its last step further.
+    fn on(&self, now: bool, f: f64) -> M4 {
+        along(&self.step, if now { &self.now[3] } else { &self.before[3] }, f)
+    }
+    /// What takes it from where it is in the frame to where it is in a picture: `part` of the way to the next frame, or where that way isn't
+    /// known so many shares of its last step.
+    fn further(&self, part: f64, shares: f64) -> M4 {
+        match &self.next {
+            Some(s) => along(s, &self.now[3], part),
+            None => self.on(true, shares),
+        }
+    }
+    /// How it has turned by then.
+    fn turned(&self, by: f64, shares: f64) -> M3 {
+        self.next.as_ref().map_or_else(|| part(&self.step.0, shares), |s| part(&s.0, by))
+    }
+    /// How far it has gone by then.
+    fn gone(&self, part: f64, shares: f64) -> V3 {
+        self.next.map_or_else(|| self.step.1.map(|x| x * shares), |s| s.1.map(|x| x * part))
     }
 }
 /// Bones (three rows of four numbers each, places in the world) as the frame has them and as the frame before had them.
 struct Bones {
     now: Vec<[f32; 4]>,
     before: Vec<[f32; 4]>,
+    /// The next frame's; none: they aren't known.
+    next: Vec<[f32; 4]>,
     /// Where the card reads those now, and those before.
     to: Vec<(u64, bool)>,
 }
@@ -350,6 +402,10 @@ struct Lamp {
     shape: M4,
     /// Where it is on the picture, as the glare's record says it (from 0 to 1, down).
     at: [f64; 2],
+    /// Which lamp of the game's it is (`Notes::glows`), and whether it is seen in a mirror; its way to the next frame, once that is known.
+    glow: Option<(u32, bool)>,
+    next: Option<V3>,
+    /// How it goes on where that isn't known.
     way: Way,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -422,6 +478,8 @@ struct Part {
     glares: Vec<Glare>,
     /// The plane that cuts a draw's triangles, in the picture's space, and where the card reads it.
     planes: Vec<(u64, [f32; 4])>,
+    /// Where the lights' step reads which of the lamps' lists: the words that say so, and where those are on the card.
+    lists: Vec<(u64, usize, [u32; 4])>,
     seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<draw::quick::Quick>>,
     /// Bytes carried along: from where in the game's memory, by where they went.
     from: QuickMap<usize, usize>,
@@ -437,6 +495,7 @@ impl Part {
         self.lamps.clear();
         self.glares.clear();
         self.planes.clear();
+        self.lists.clear();
     }
 }
 
@@ -457,6 +516,7 @@ fn read_rules(text: &str) -> Result<Vec<Rule>, String> {
             "thing" => How::Thing,
             "back" => How::Back,
             "back3" => How::Back3,
+            "fromeye" => How::FromEye,
             "backto" => How::BackTo(false),
             "placeto" => How::BackTo(true),
             "rays" => How::Rays,
@@ -520,14 +580,32 @@ struct Next {
     view: Vec<u8>,
     /// The last frames, and by how much the game's clock went on to each of them (seconds; slow motion is in it).
     steps: [(u64, f32); 4],
+    /// The last frames, and what moved in the step to each of them.
+    known: [Notes; 4],
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0); 4] });
+/// What is noted of a frame while its draws are made, for the pictures after it.
+#[derive(Default)]
+struct Notes {
+    frame: u64,
+    drawn: Vec<Vec<Drawn>>,
+    people: Vec<Person>,
+    lamps: Vec<LampOf>,
+    glows: Vec<Glow>,
+    lit: Lit,
+}
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2] } } }; 4] });
 static CAME: Condvar = Condvar::new();
 /// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
 const PATIENCE: Duration = Duration::from_millis(200);
 
 host::ours! {
     cameras(also): 0x649df0, fn(usize), cameras_;
+    place_before(also): 0x1d3a00, fn(*mut f32, usize, usize, usize, Four) -> *mut f32, place_before_;
+    record_one(also): 0x1c92f0, fn(usize, u32, u32, u32, usize, usize, usize), record_one_;
+    record_two(also): 0x1c9810, fn(usize, usize, usize, usize, usize), record_two_;
+    record_three(also): 0x1c9d10, fn(usize, usize, usize, usize, usize), record_three_;
+    object_lamp(also): 0x1ca550, fn(usize, usize, usize, usize), object_lamp_;
+    lamp_seen(also): 0x1dc090, fn(usize) -> usize, lamp_seen_;
 }
 host::for_game! {
     /// The world has been updated: every camera gets its place, the scene's view with it.
@@ -536,7 +614,7 @@ host::for_game! {
         if on() {
             let view = scene_view();
             let mut n = NEXT.lock().unwrap();
-            *WIDER.lock().unwrap() = if share() > 1 { wider(&n.view, &view) } else { [0.0; 2] };
+            *WIDER.lock().unwrap() = if looks_wider() { wider(&n.view, &view) } else { [0.0; 2] };
             (n.of, n.view) = (n.handed + 1, view);
             // SAFETY: a number of the program's own data: clock 0's step (`docs/ENGINE.md`, Time).
             let step = unsafe { *((host::at(0xf297a0) + 8) as *const f32) };
@@ -547,9 +625,250 @@ host::for_game! {
         }
     }
 }
+
+/// A joint of an object, as it is in a frame. (`docs/ENGINE.md`, "Where a draw's place comes from".) It lies there until the world is updated again: by the
+/// time the next frame's camera is known it is the next frame's.
+#[derive(Clone, Copy)]
+struct Joint {
+    object: usize,
+    number: u32,
+    /// Where it is, in the world: three axes and its place, four numbers each.
+    now: [f32; 16],
+    /// What tells the object from another one that may lie there by then: its joints, its owner, how many bones it has.
+    joints: usize,
+    owner: usize,
+    count: u32,
+}
+impl Joint {
+    /// The joint a part of an object hangs on (or a lamp on it).
+    ///
+    /// # Safety
+    /// An object of the engine's while a frame's draws are made of it, and one of its parts.
+    unsafe fn of(object: usize, part: usize) -> Joint {
+        // SAFETY: as the caller says.
+        unsafe {
+            let word = |at: usize| *((object + at) as *const usize);
+            let (number, joints) = (*((part + 0x1a) as *const u16) as u32, word(0x30));
+            Joint { object, number, now: *((joints + 64 * number as usize) as *const [f32; 16]), joints, owner: word(0x88), count: *((object + 0x54) as *const u16) as u32 }
+        }
+    }
+    /// Where it is by now, wherever that is.
+    fn looked_at(&self) -> Option<[f32; 16]> {
+        look::<16>(self.joints + 64 * self.number as usize)
+    }
+    /// Whether its object is still the one it was.
+    fn is_there(&self) -> bool {
+        let mut b = [0u8; 0x90];
+        let word = |b: &[u8], at: usize| usize::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        sys::memory::peek(self.object, &mut b) && word(&b, 0x30) == self.joints && word(&b, 0x88) == self.owner && u16::from_le_bytes([b[0x54], b[0x55]]) as u32 == self.count
+    }
+    /// What takes a place that is given from a frame's origin (`world` leads from there into the world, `back` back) and hangs on the joint to where it is
+    /// by now. None: it stands, or nobody knows.
+    fn goes(&self, world: &M4, back: &M4) -> Option<M4> {
+        let next = self.looked_at().filter(|n| *n != self.now)?;
+        let (now, next) = (m4(&self.now), m4(&next));
+        if still(&now, &next) || !self.is_there() {
+            return None;
+        }
+        Some(mul(&mul(&mul(world, &inverse(&now)?), &next), back))
+    }
+}
+/// A draw as the engine puts it down for a frame, whatever it is for: its place from the frame's origin, and the joint it hangs on.
+#[derive(Clone, Copy)]
+struct Drawn {
+    place: [f32; 12],
+    on: Joint,
+}
+/// Each of the threads that make draws has a list of its own; those that were read, to be filled again.
+type Drawings = Mutex<Vec<Drawn>>;
+static DRAWINGS: Mutex<Vec<&'static Drawings>> = Mutex::new(Vec::new());
+static EMPTY: Mutex<Vec<Vec<Drawn>>> = Mutex::new(Vec::new());
+thread_local! {
+    static MINE: &'static Drawings = {
+        let l: &'static Drawings = Box::leak(Box::default());
+        DRAWINGS.lock().unwrap().push(l);
+        l
+    };
+}
+/// The record that was made last in a thread's list of them (`to`: where they lie +0x78, how many +0x88; 128 bytes each: the object +0x10, its part +0x18, the
+/// place +0x40).
+fn note(to: usize) {
+    if share() <= 1 {
+        return;
+    }
+    // SAFETY: the engine's own list, which this thread alone fills, and what the engine's own function has just read to fill it.
+    let d = unsafe {
+        let n = *((to + 0x88) as *const i32);
+        let at = *((to + 0x78) as *const usize) + (n - 1).max(0) as usize * 0x80;
+        let place = &*((at + 0x40) as *const [f32; 16]);
+        Drawn { place: std::array::from_fn(|i| place[i / 3 * 4 + i % 3]), on: Joint::of(*((at + 0x10) as *const usize), *((at + 0x18) as *const usize)) }
+    };
+    MINE.with(|l| l.lock().unwrap().push(d));
+}
+/// Somebody whose bones the card reads twice in a frame, as they are and as they were: where the game has those (by the two together somebody is found:
+/// one alone could be left over from a frame before).
+#[derive(Clone, Copy)]
+struct Person {
+    bones: (usize, usize),
+    of: Joint,
+}
+static PEOPLE: Mutex<Vec<Person>> = Mutex::new(Vec::new());
+impl Person {
+    /// The first `n` bones for the card as the joints are by now (as 0x4b2620 makes them): what leads back from a bone to its joint at rest, and where that
+    /// one is.
+    fn bones(&self, n: usize) -> Option<Vec<[f32; 4]>> {
+        if n == 0 || n > self.of.count as usize {
+            return None;
+        }
+        let rest = look_word(look_word(look_word(self.of.owner + 0x3f0)? + 0x10)? + 0x80)?;
+        let (mut back, mut joints) = (vec![0.0; 12 * n], vec![0.0; 16 * n]);
+        if !look_into(rest, &mut back) || !look_into(self.of.joints + 64, &mut joints) {
+            return None;
+        }
+        Some(back.chunks_exact(12).zip(joints.chunks_exact(16)).flat_map(|(b, j)| card_bone(b, j)).collect())
+    }
+}
+/// A lamp of an object that moved: where it is (from the frame's origin, to find its entry by), what it hangs on, and where that joint was the frame before.
+struct LampOf {
+    at: [u32; 3],
+    of: Joint,
+    before: [f32; 16],
+}
+static LAMPS: Mutex<Vec<LampOf>> = Mutex::new(Vec::new());
+/// A lamp with a glare (class 0x76) that a view of the frame looks for: where it is, in the world, and what it hangs on (nought: nothing).
+#[derive(Clone, Copy)]
+struct Glow {
+    lamp: usize,
+    on: usize,
+    at: [f32; 3],
+}
+static GLOWS: Mutex<Vec<Glow>> = Mutex::new(Vec::new());
+impl Glow {
+    /// As the engine works it out each time somebody asks (0x68f280): from its own place on a joint of what it hangs on.
+    fn of(lamp: usize) -> Option<Glow> {
+        let on = {
+            let mut b = [0; 8];
+            sys::memory::peek(lamp + 0x38, &mut b).then(|| usize::from_le_bytes(b))?
+        };
+        // (Which joint +0xec, whether it hangs on one +0xf0, its place there or in the world +0x120.)
+        let own = look::<16>(lamp + 0xec)?;
+        let p = [own[13], own[14], own[15]];
+        if on == 0 || own[1].to_bits() & 0xff == 0 {
+            return Some(Glow { lamp, on: 0, at: p });
+        }
+        let joint = look::<16>((look_word(on + 0x288)? as isize + 0x40 * (own[0].to_bits() as i32 as isize + 1)) as usize)?;
+        Some(Glow { lamp, on, at: std::array::from_fn(|c| (0..3).map(|k| p[k] * joint[4 * k + c]).sum::<f32>() + joint[12 + c]) })
+    }
+}
+/// The frame's lamps: how many (one that shines nowhere comes behind them), how many there is room for, where their two lists lie, how large the picture is
+/// that their planes are given for.
+#[derive(Clone, Copy, Default)]
+struct Lit {
+    count: usize,
+    room: usize,
+    lists: [usize; 2],
+    size: [i32; 2],
+}
+/// Bytes of a lamp in the two: how it shines (its place first, a cone's way at +0x30), and where (its place, its reach, four planes).
+const LAMP: [usize; 2] = [176, 80];
+static LISTED: Mutex<Lit> = Mutex::new(Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2] });
+/// The frame's lists of lamps are done (0x1927c0, which forgets where they lie): so many lamps, there.
+pub fn lamps(count: usize, room: usize, lists: [usize; 2]) {
+    if share() > 1 {
+        // SAFETY: the engine's own numbers: how large the scene is drawn.
+        let size = unsafe { *(host::at(0xf8_4ee0) as *const [i32; 2]) };
+        *LISTED.lock().unwrap() = Lit { count, room, lists, size };
+    }
+}
+host::for_game! {
+    /// Where a draw's thing was the frame before: into `to` (four rows), from its object, the part of it and the part's mesh.
+    fn place_before_(to: *mut f32, object: usize, part: usize, mesh: usize, origin: Four) -> *mut f32 {
+        let r = own::place_before()(to, object, part, mesh, origin);
+        // (Asked for in the step that draws how far everything moved, which reads somebody's bones at +8 and +0x10.)
+        // SAFETY: what the engine's own function has just read.
+        unsafe {
+            let bones = *((object + 8) as *const (usize, usize));
+            if share() > 1 && *((object + 0x54) as *const u16) > 1 && bones.0 != 0 && bones.1 != 0 {
+                PEOPLE.lock().unwrap().push(Person { bones, of: Joint::of(object, part) });
+            }
+        }
+        r
+    }
+    fn record_one_(to: usize, a: u32, b: u32, flags: u32, pass: usize, object: usize, part: usize) {
+        own::record_one()(to, a, b, flags, pass, object, part);
+        note(to);
+    }
+    fn record_two_(to: usize, pass: usize, view: usize, object: usize, part: usize) {
+        own::record_two()(to, pass, view, object, part);
+        note(to);
+    }
+    fn record_three_(to: usize, order: usize, pass: usize, object: usize, part: usize) {
+        own::record_three()(to, order, pass, object, part);
+        note(to);
+    }
+    /// Whether a lamp with a glare is there to be seen: asked for each before its shape is drawn that the card counts (0x1c2370).
+    fn lamp_seen_(lamp: usize) -> usize {
+        let r = own::lamp_seen()(lamp);
+        if r & 0xff != 0 && share() > 1
+            && let Some(g) = Glow::of(lamp)
+        {
+            GLOWS.lock().unwrap().push(g);
+        }
+        r
+    }
+    /// An object's lamp is added to those a thread has found so far (`to`: how many at +0xa0, how they shine at +0x90).
+    fn object_lamp_(to: usize, pass: usize, object: usize, lamp: usize) {
+        // SAFETY: the engine's own list, which this thread alone fills, and the object the lamp is on, as the engine's own function reads them.
+        let count = || unsafe { *((to + 0xa0) as *const i32) };
+        let were = count();
+        own::object_lamp()(to, pass, object, lamp);
+        let n = count();
+        if share() > 1 && n != were && n > 0 {
+            unsafe {
+                let of = Joint::of(object, lamp);
+                let word = |at: usize| *((object + at) as *const usize);
+                // (The object's own place before; the joints before are there when something moved.)
+                let before = match (of.number, word(0x38)) {
+                    (0, _) => *(word(0x48) as *const [f32; 16]),
+                    (_, 0) => of.now,
+                    (j, was) => *((*((was + 8) as *const usize) + 64 * (j as usize - 1)) as *const [f32; 16]),
+                };
+                {
+                    let entry = *((to + 0x90) as *const usize) + (n - 1) as usize * LAMP[0];
+                    LAMPS.lock().unwrap().push(LampOf { at: *(entry as *const [u32; 3]), of, before });
+                }
+            }
+        }
+    }
+}
+/// Numbers of the game's, read by the system: what the object that had them was may be gone by now.
+fn look<const N: usize>(at: usize) -> Option<[f32; N]> {
+    let mut to = [0.0f32; N];
+    look_into(at, &mut to).then_some(to)
+}
+fn look_into(at: usize, to: &mut [f32]) -> bool {
+    // SAFETY: plain numbers either way.
+    sys::memory::peek(at, unsafe { std::slice::from_raw_parts_mut(to.as_mut_ptr().cast::<u8>(), 4 * to.len()) })
+}
+fn look_word(at: usize) -> Option<usize> {
+    let mut b = [0; 8];
+    sys::memory::peek(at, &mut b).then(|| usize::from_le_bytes(b)).filter(|a| *a != 0)
+}
+/// A bone as the card reads it, three rows: each has one of the world's axes for the three of the bone's and for its place.
+fn card_bone(back: &[f32], joint: &[f32]) -> [[f32; 4]; 3] {
+    std::array::from_fn(|c| std::array::from_fn(|k| (0..3).map(|j| back[4 * j + k] * joint[4 * j + c]).sum::<f32>() + if k == 3 { joint[12 + c] } else { 0.0 }))
+}
 /// How much further to each side the engine looks for what a frame shows (parts of half the picture), so that nothing is missing along the
 /// edge that the pictures after it turn to: the next camera isn't known yet, so it is taken to go on as it went, somewhat faster.
 static WIDER: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+/// For tests: so many hundredths of a degree at least (a frame is to be drawn for a camera that far away: `between wide`), and whether the lights' step gets
+/// its places from the picture's eye (`between eye`, to compare).
+static WIDE: AtomicU32 = AtomicU32::new(0);
+static NO_EYE: AtomicU8 = AtomicU8::new(0);
+/// Whether the engine is to look for more than the frame itself shows.
+pub fn looks_wider() -> bool {
+    share() > 1 || WIDE.load(Relaxed) > 0
+}
 fn wider(last: &[u8], now: &[u8]) -> [f32; 2] {
     let (Some(l), Some(n)) = (View::read(last), View::read(now)) else { return [0.0; 2] };
     if !n.follows(&l) {
@@ -558,7 +877,7 @@ fn wider(last: &[u8], now: &[u8]) -> [f32; 2] {
     let far = (0..3).map(|i| (n.eye[i] - l.eye[i]).powi(2)).sum::<f64>().sqrt();
     let cos = ((0..3).map(|i| (0..3).map(|k| n.axes[i][k] * l.axes[i][k]).sum::<f64>()).sum::<f64>() - 1.0) / 2.0;
     // (Something two metres away goes by at the side as fast as the way says.)
-    let more = 0.3f64.to_radians() + 1.25 * cos.clamp(-1.0, 1.0).acos() + (far / 200.0).atan();
+    let more = (0.3f64.to_radians() + 1.25 * cos.clamp(-1.0, 1.0).acos() + (far / 200.0).atan()).max((WIDE.load(Relaxed) as f64 / 100.0).to_radians());
     [0x5a0, 0x5a4].map(|at| {
         let half = f32::from_le_bytes(now[at..at + 4].try_into().unwrap()) as f64;
         (((half.atan() + more).min(1.45).tan() / half.max(1e-3)) - 1.0).clamp(0.0, 1.0) as f32
@@ -602,11 +921,36 @@ fn longer(frame: u64) -> f64 {
 fn share_of_step(part: f64, longer: f64) -> f64 {
     (part * longer).min(1.5)
 }
-/// Since this was last asked: how many steps of things were compared with the ones before them, and how far off those were as a forecast, as they are and as
-/// long as the clock says (centimetres, summed). Test runs only.
-static FORECAST: Mutex<(u64, f64, f64)> = Mutex::new((0, 0.0, 0.0));
-pub fn forecast() -> (u64, f64, f64) {
-    std::mem::take(&mut *FORECAST.lock().unwrap())
+/// How well the next places of things were foreseen, since this was last asked. Test runs only.
+#[derive(Default)]
+pub struct Foreseen {
+    /// Steps compared with the ones before them, and how far off those were as a forecast, as they are and as long as the clock says (centimetres, summed).
+    pub steps: u64,
+    pub as_last: f64,
+    pub by_clock: f64,
+    /// How many of them had been known ahead, and how far off that was.
+    pub known: u64,
+    pub off: f64,
+    /// Parts that were found by the object they belong to alone; how often the next places were read too late to count.
+    pub parts: u64,
+    pub late: u64,
+    /// Lamps that went along with something; what noting all this takes of the game's own time (nanoseconds).
+    pub lamps: u64,
+    pub noting: u64,
+    /// Draws noted, and joints they hang on; microseconds to look those up, and to lay everything on its way after that.
+    pub draws: u64,
+    pub joints: u64,
+    pub looking: u64,
+    pub laying: u64,
+    /// Lamps of the frames, those noted on objects, those with glares.
+    pub lit: [u64; 3],
+    /// The laying out by its parts (microseconds): what moves, shadows, all ways to the picture, people, lamps, light.
+    pub parts_of_it: [u64; 6],
+}
+static FORESEEN: Mutex<Foreseen> =
+    Mutex::new(Foreseen { steps: 0, as_last: 0.0, by_clock: 0.0, known: 0, off: 0.0, parts: 0, late: 0, lamps: 0, noting: 0, draws: 0, joints: 0, looking: 0, laying: 0, lit: [0; 3], parts_of_it: [0; 6] });
+pub fn foreseen() -> Foreseen {
+    std::mem::take(&mut *FORESEEN.lock().unwrap())
 }
 /// The camera of the frame after `frame`, waited for until then. None: it hasn't come, or that frame has come without one (the game's
 /// clock stands still).
@@ -631,7 +975,18 @@ pub fn noted(frame: u64, shown: usize) -> (Vec<u8>, Vec<Wanted>) {
         // (An upscaler wants to know the camera, and so does the watch over the pictures.)
         return if crate::upscaler::on() || crate::watching::on() { (scene_view(), Vec::new()) } else { Default::default() };
     }
-    NEXT.lock().unwrap().handed = frame;
+    {
+        let t = Instant::now();
+        let drawn = {
+            let mut empty = EMPTY.lock().unwrap();
+            DRAWINGS.lock().unwrap().iter().map(|l| std::mem::replace(&mut *l.lock().unwrap(), empty.pop().unwrap_or_default())).filter(|l| !l.is_empty()).collect()
+        };
+        let notes = Notes { frame, drawn, people: std::mem::take(&mut *PEOPLE.lock().unwrap()), lamps: std::mem::take(&mut *LAMPS.lock().unwrap()), glows: std::mem::take(&mut *GLOWS.lock().unwrap()), lit: std::mem::take(&mut *LISTED.lock().unwrap()) };
+        let mut n = NEXT.lock().unwrap();
+        n.handed = frame;
+        n.known[frame as usize % 4] = notes;
+        FORESEEN.lock().unwrap().noting += t.elapsed().as_nanos() as u64;
+    }
     CAME.notify_all();
     let notes = scene_view();
     let t = std::mem::take(&mut *TEST.lock().unwrap());
@@ -791,6 +1146,8 @@ pub fn step(words: &[&str]) -> Result<(), String> {
         ["keep", name] => t.keep = Some(name.to_string()),
         ["with", name] => t.with = Some(name.to_string()),
         ["look", name] => t.look = Some(name.to_string()),
+        ["wide", degrees] => WIDE.store((degrees.parse::<f64>().map_err(|e| e.to_string())? * 100.0) as u32, Relaxed),
+        ["eye", on @ ("on" | "off")] => NO_EYE.store((*on == "off") as u8, Relaxed),
         ["rules", file] => {
             let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             *TRIED.lock().unwrap() = Some(read_rules(&text)?);
@@ -826,6 +1183,21 @@ struct Past {
     part: f64,
 }
 
+/// Where things are in the next frame (`Between::look_ahead`). Not `known`: that couldn't be told in time.
+#[derive(Default)]
+struct Ahead {
+    known: bool,
+    /// By a joint's number: which of `ways` it goes (`STANDS`: none).
+    of: Vec<u32>,
+    /// What takes a place that hangs on a joint to where it is in the next frame, given from this one's origin both.
+    ways: Vec<M4>,
+    /// People's bones, by where the game has this frame's and those of the one before.
+    bones: Vec<((usize, usize), Vec<[f32; 4]>)>,
+    /// The same as `ways` for the lamps on objects, and how far those with glares go (by their number in the notes; none: nobody knows).
+    lamps: Vec<Option<M4>>,
+    glows: Vec<Option<V3>>,
+}
+const STANDS_STILL: u32 = u32::MAX;
 #[derive(Default)]
 struct Between {
     frame: u64,
@@ -837,6 +1209,21 @@ struct Between {
     remembered: Option<View>,
     parts: Vec<Mutex<Part>>,
     moving: Vec<Moving>,
+    /// What was noted while the frame was made: its draws with what they hang on, people, lamps.
+    notes: Notes,
+    /// The joints its draws hang on, each once, and which of them each draw's is.
+    joints: Vec<Joint>,
+    whose: Vec<u32>,
+    /// What is known of the next frame.
+    ahead: Ahead,
+    /// Joints that lamps hang on, as things, and those lamps: where their two entries are on the card, their place (its fourth number, and their reach) and a
+    /// cone's way.
+    carrying: Vec<Moving>,
+    carried: Vec<([u64; 2], [[f32; 4]; 3])>,
+    /// All lamps once more, as the lights' step is to find them: places from the picture's own eye (`carrying`'s number, for those that go along).
+    from_eye: Vec<([u64; 2], [[f32; 4]; 3], Option<u32>)>,
+    /// From a point of the picture that the lamps' planes are given for to the picture.
+    points: M4,
     /// Things that move, in the maps they cast their shadows into: the thing's number, the light's matrix and the way back from it.
     casting: Vec<(u32, M4, M4)>,
     /// Lamps with glares, and the glares' records: of each the words as the frame has them and which lamp's it is.
@@ -847,8 +1234,9 @@ struct Between {
     bones: Vec<Bones>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
     room: Room,
-    /// How far each thing went in the last frame, by where it was then (for `forecast`).
+    /// How far each thing went in the last frame, by where it was then; and how far those that are known ahead were to go in this one (for `forecast`).
     went: QuickMap<(i32, i32, i32), [f32; 3]>,
+    told_of: QuickMap<(i32, i32, i32), [f32; 3]>,
 }
 
 /// What of one list follows the camera, or may move.
@@ -867,6 +1255,15 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
             let at = u.piece.from + u.at as usize + e.at as usize * 4;
             // SAFETY: the draw's own record, which stays as it is until the frame's last picture is done.
             p.planes.push((u.piece.card(at), unsafe { *(at as *const [f32; 4]) }));
+        }
+        if program.name == LIGHTS
+            && let Some(u) = uniforms.first()
+        {
+            for (e, list) in shader.record.iter().filter(|e| e.kind == SlotKind::Buffer).filter_map(|e| Some((e, LIGHTS_LAMPS.iter().position(|s| *s == e.slot)?))) {
+                let at = u.piece.from + u.at as usize + e.at as usize * 4;
+                // SAFETY: as above.
+                p.lists.push((u.piece.card(at), list, unsafe { *(at as *const [u32; 4]) }));
+            }
         }
         for (c, u) in shader.constants.iter().zip(uniforms.iter().skip(1)) {
             if u.piece.from == 0 || !rules.iter().any(|r| r.slot == c.slot && r.size == u.size) {
@@ -893,7 +1290,7 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
                     let shape = mul(&way, &scene.back);
                     if affine(&shape) && way[3][3] > 1e-3 {
                         let at = [0.5 + 0.5 * way[3][0] / way[3][3], 0.5 - 0.5 * way[3][1] / way[3][3]];
-                        p.lamps.push(Lamp { to: card, shape, at, way: Way::Stands });
+                        p.lamps.push(Lamp { to: card, shape, at, glow: None, next: None, way: Way::Stands });
                     }
                     continue;
                 }
@@ -949,7 +1346,7 @@ fn ours(was: &[f32], how: How, scene: &Scene) -> bool {
     let same = |w: &[f32], m: &M4| (0..4).all(|r| [0, 1, 3].iter().all(|&c| close(w[4 * r + c] as f64, m[r][c], m[r].iter().fold(0.0, |a: f64, x| a.max(x.abs())))));
     match how {
         How::View => same(was, &scene.shifted) || same(was, &scene.absolute),
-        How::Back => {
+        How::Back | How::FromEye => {
             let l = mul(&m4(was), &scene.shifted);
             l[3][3].is_finite() && l[3][3].abs() > 1e-9 && close(l[3][3], 1.0, 1.0) && l[0][3].abs() < 1e-3 && l[0][1].abs() < 1e-3 * l[0][0].abs().max(1e-6)
         }
@@ -1020,12 +1417,13 @@ fn bones(k: &'static Card, m: &Made, s: &Set, p: &mut Part) {
 }
 
 impl Between {
-    /// Holds the steps of this frame's things against the ones before them, as they were and `longer` times as long.
+    /// Holds the steps of this frame's things against the ones before them, as they were and `longer` times as long, and against what had been
+    /// known ahead of them.
     fn compare(&mut self, longer: f64) {
-        let near = |p: [f32; 3]| -> (i32, i32, i32) { let k = p.map(|x| (x * 8.0).round() as i32); (k[0], k[1], k[2]) };
         let bones = self.bones.iter().flat_map(|b| b.now.as_chunks::<3>().0.iter().zip(b.before.as_chunks::<3>().0).step_by(8)).map(|(n, w)| ([0, 1, 2].map(|r| n[r][3]), [0, 1, 2].map(|r| w[r][3])));
         let things = self.moving.iter().map(|m| ([0, 1, 2].map(|c| m.now[3][c] as f32), [0, 1, 2].map(|c| m.before[3][c] as f32)));
-        let (mut went, mut sum) = (QuickMap::default(), (0u64, 0.0, 0.0));
+        let mut went = QuickMap::default();
+        let mut sum = FORESEEN.lock().unwrap();
         for (now, was) in things.chain(bones) {
             let step: [f32; 3] = std::array::from_fn(|i| now[i] - was[i]);
             let far = |by: f64, s: &[f32; 3]| (0..3).map(|i| (step[i] as f64 - by * s[i] as f64).powi(2)).sum::<f64>().sqrt();
@@ -1034,18 +1432,93 @@ impl Between {
                 continue;
             }
             if let Some(last) = self.went.get(&near(was)) {
-                sum = (sum.0 + 1, sum.1 + far(1.0, last), sum.2 + far(longer, last));
+                sum.steps += 1;
+                sum.as_last += far(1.0, last);
+                sum.by_clock += far(longer, last);
+            }
+            if let Some(told) = self.told_of.get(&near(was)) {
+                sum.known += 1;
+                sum.off += far(1.0, told);
             }
             went.insert(near(now), step);
         }
         self.went = went;
-        let mut f = FORECAST.lock().unwrap();
-        *f = (f.0 + sum.0, f.1 + sum.1, f.2 + sum.2);
+    }
+    /// Where all that was drawn is in the next frame: its camera is known, so the world has been updated, and the objects' joints are that frame's. They are
+    /// until it is handed over; read later than that, nothing of it counts.
+    fn look_ahead(&mut self, k: &'static Card, view: &View) {
+        const AT_ONCE: usize = 128;
+        let (world, back) = (moved(view.origin), moved(view.origin.map(|x| -x)));
+        let mut a = std::mem::take(&mut self.ahead);
+        let (joints, notes) = (&self.joints, &self.notes);
+        let runs = joints.len().div_ceil(AT_ONCE);
+        // (Each of the people once: they are noted with every piece of clothing.)
+        let mut people: Vec<&Person> = Vec::new();
+        for p in &notes.people {
+            if !people.iter().any(|x| x.bones == p.bones) {
+                people.push(p);
+            }
+        }
+        let found: Vec<Mutex<Vec<(u32, M4)>>> = (0..runs).map(|_| Mutex::default()).collect();
+        let bones: Vec<Mutex<Option<Vec<[f32; 4]>>>> = people.iter().map(|_| Mutex::default()).collect();
+        let lamps: Mutex<Vec<Option<M4>>> = Mutex::default();
+        let glows: Mutex<Vec<Option<V3>>> = Mutex::default();
+        k.together(runs + people.len() + 2, &|r| {
+            if r < runs {
+                let first = r * AT_ONCE;
+                let l = joints[first..].iter().take(AT_ONCE).enumerate().filter_map(|(i, j)| Some(((first + i) as u32, j.goes(&world, &back)?))).collect();
+                *found[r].lock().unwrap() = l;
+            } else if let Some(p) = people.get(r - runs) {
+                *bones[r - runs].lock().unwrap() = Some(p).filter(|p| p.of.is_there()).and_then(|p| p.bones(p.of.count as usize));
+            } else if r - runs == people.len() {
+                *lamps.lock().unwrap() = notes.lamps.iter().map(|l| l.of.goes(&world, &back)).collect();
+            } else {
+                let far = |g: &Glow| -> Option<V3> {
+                    // (Hung on something else by then, or put somewhere else: nobody knows.)
+                    let next = Glow::of(g.lamp).filter(|x| x.on == g.on)?;
+                    let s: V3 = std::array::from_fn(|i| next.at[i] as f64 - g.at[i] as f64);
+                    s.iter().all(|x| x.abs() < 150.0).then_some(s)
+                };
+                *glows.lock().unwrap() = notes.glows.iter().map(far).collect();
+            }
+        });
+        a.of.clear();
+        a.of.resize(joints.len(), STANDS_STILL);
+        a.ways.clear();
+        for (n, by) in found.into_iter().flat_map(|l| l.into_inner().unwrap()) {
+            a.of[n as usize] = a.ways.len() as u32;
+            a.ways.push(by);
+        }
+        a.bones.clear();
+        a.bones.extend(people.iter().zip(bones).filter_map(|(p, b)| Some((p.bones, b.into_inner().unwrap()?))));
+        (a.lamps, a.glows) = (lamps.into_inner().unwrap(), glows.into_inner().unwrap());
+        a.known = NEXT.lock().unwrap().handed == self.frame;
+        if !a.known {
+            a = Ahead::default();
+            FORESEEN.lock().unwrap().late += 1;
+        }
+        self.ahead = a;
+    }
+    /// Keeps how far things are to go, for the next frame to say how far that was off (`compare`).
+    fn tell(&mut self) {
+        self.told_of.clear();
+        for m in &self.moving {
+            if let Some(s) = &m.next {
+                self.told_of.insert(near([0, 1, 2].map(|c| m.now[3][c] as f32)), s.1.map(|x| x as f32));
+            }
+        }
+        for b in &self.bones {
+            for (n, x) in b.now.as_chunks::<3>().0.iter().zip(b.next.as_chunks::<3>().0).step_by(8) {
+                self.told_of.insert(near([0, 1, 2].map(|r| n[r][3])), [0, 1, 2].map(|r| x[r][3] - n[r][3]));
+            }
+        }
     }
 
     /// Gathers what of the frame's constants follows the camera, and what moves by itself: that the frame itself says, by the places and
     /// bones of the frame before that it is given for the step which draws how far everything moved (0x4dafd0 and others).
-    fn gather(&mut self, k: &'static Card, lists: &[Made], view: &View, rows: &mut Rows) {
+    /// (While the game works on the next frame.)
+    fn collect(&mut self, k: &'static Card, lists: &[Made], view: &View) {
+        self.ahead = Ahead::default();
         let shifted = view.shifted();
         let Some(back) = inverse(&shifted) else { return };
         let scene = Scene { absolute: mul(&moved(view.origin.map(|x| -x)), &shifted), shifted, back };
@@ -1066,15 +1539,110 @@ impl Between {
             *run = from..i;
         }
         let parts = &self.parts;
-        k.together(RUNS, &|r| {
+        let drawn = &self.notes.drawn;
+        let joints: Mutex<(Vec<Joint>, Vec<u32>)> = Mutex::new((std::mem::take(&mut self.joints), std::mem::take(&mut self.whose)));
+        k.together(RUNS + 1, &|r| {
+            if r == RUNS {
+                // Each joint once.
+                let mut l = joints.lock().unwrap();
+                let (joints, whose) = &mut *l;
+                (joints.clear(), whose.clear());
+                let mut known: QuickMap<(usize, u32), u32> = Default::default();
+                for d in drawn.iter().flatten() {
+                    let n = *known.entry((d.on.object, d.on.number)).or_insert_with(|| {
+                        joints.push(d.on);
+                        joints.len() as u32 - 1
+                    });
+                    whose.push(n);
+                }
+                return;
+            }
             let mut p = parts[r].lock().unwrap();
             p.clear();
             lists[runs[r].clone()].iter().for_each(|m| gather(k, m, &scene, rules, &mut p));
         });
         drop(tried);
-        self.follow_things(rows);
+        (self.joints, self.whose) = joints.into_inner().unwrap();
+    }
+    /// What moves by itself and where it goes, by what is known of the next frame or else by what the frame says of the one before; and all that hangs on it.
+    fn follow(&mut self, k: &'static Card, lists: &[Made], view: &View, rows: &mut Rows) {
+        let mut t = Instant::now();
+        let mut took = |i: usize| {
+            let now = Instant::now();
+            FORESEEN.lock().unwrap().parts_of_it[i] += (now - std::mem::replace(&mut t, now)).as_micros() as u64;
+        };
+        self.follow_things(k, rows, &mut took);
         self.follow_bones(k, lists);
+        took(3);
         self.follow_lamps(view);
+        took(4);
+        self.follow_light(k, view, rows);
+        took(5);
+        // (The lists go back to those who fill them.)
+        let mut empty = EMPTY.lock().unwrap();
+        for mut l in self.notes.drawn.drain(..).take(64_usize.saturating_sub(empty.len())) {
+            l.clear();
+            empty.push(l);
+        }
+    }
+
+    /// The light of the frame's lamps. By four planes each a lamp's tiles and points of the picture are chosen, and those are given in the picture's own
+    /// points: another camera needs others (else a lamp lights what it doesn't reach, or doesn't light what it does, along the edges of its reach). What
+    /// hangs on something that moves goes along with it.
+    ///
+    /// The step that lights everything solid works out the way to the eye, the depth and the tiles from places as if the eye were where they are given from.
+    /// So it gets its places from the picture's eye (`How::FromEye`), and the lamps too: a copy of its own of both lists, in the room behind the frame's
+    /// lamps. (Its reflections' boxes, metres large, stay where they are.) Else highlights and mirrored light on wet ground lay a few points off in every
+    /// picture between while the camera moved.
+    fn follow_light(&mut self, k: &'static Card, view: &View, rows: &mut Rows) {
+        self.carrying.clear();
+        self.carried.clear();
+        self.from_eye.clear();
+        let lit = self.notes.lit;
+        let [w, h] = lit.size.map(|x| x as f64);
+        let (Some(shine), Some(place)) = (k.address(lit.lists[0]), k.address(lit.lists[1])) else { return };
+        if lit.count == 0 || w < 1.0 || h < 1.0 {
+            return;
+        }
+        // (As 0x190860 has it: from a point's number to the middle of that point.)
+        self.points = [[2.0 / w, 0.0, 0.0, 0.0], [0.0, -2.0 / h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0 / w - 1.0, 1.0 - 1.0 / h, 0.0, 1.0]];
+        let moves: QuickMap<[u32; 3], u32> = self.notes.lamps.iter().enumerate().map(|(n, l)| (l.at, n as u32)).collect();
+        let back = moved(view.origin.map(|x| -x));
+        let first = (1 + 4 * self.moving.len() + self.casting.len()) as u32;
+        let lists: Vec<_> = self.parts.iter().flat_map(|p| p.lock().unwrap().lists.clone()).collect();
+        // (The copy ends where the lists do, behind the lamp that shines nowhere.)
+        let copy = lit.room.checked_sub(lit.count).filter(|c| *c > lit.count && !lists.is_empty() && NO_EYE.load(Relaxed) == 0);
+        if let Some(c) = copy {
+            for (to, list, was) in &lists {
+                let at = (was[0] as u64 | (was[1] as u64 & 0xffff) << 32) + (c * LAMP[*list]) as u64;
+                rows.add(*to, &[[at as u32, was[1] & 0xffff_0000 | (at >> 32) as u32, was[2], was[3]].map(f32::from_bits)], None, false);
+            }
+        }
+        for i in 0..lit.count {
+            // SAFETY: the engine's lists, which it fills anew only after the next frame (it has two of each).
+            let (s, p) = unsafe { (&*((lit.lists[0] + i * LAMP[0]) as *const [[f32; 4]; 11]), &*((lit.lists[1] + i * LAMP[1]) as *const [[f32; 4]; 5])) };
+            let to = [shine + (i * LAMP[0]) as u64, place + (i * LAMP[1]) as u64];
+            let mover = moves.get(&[s[0][0], s[0][1], s[0][2]].map(f32::to_bits)).and_then(|n| {
+                let l = &self.notes.lamps[*n as usize];
+                Moving::of(mul(&m4(&l.of.now), &back), mul(&m4(&l.before), &back), self.ahead.lamps.get(*n as usize).and_then(|w| w.as_ref()), self.ahead.known)
+            });
+            let changes = [s[0], p[0], s[3]];
+            let goes = mover.map(|m| {
+                self.carrying.push(m);
+                self.carried.push((to, changes));
+                self.carrying.len() as u32 - 1
+            });
+            let by = goes.map_or(first, |n| first + 1 + n);
+            rows.add(to[1] + 16, &p[1..], Some(by), false);
+            if let Some(c) = copy {
+                let to = [to[0] + (c * LAMP[0]) as u64, to[1] + (c * LAMP[1]) as u64];
+                rows.add(to[1] + 16, &p[1..], Some(by), false);
+                rows.add(to[0] + 16, &s[1..3], None, false);
+                rows.add(to[0] + 64, &s[4..], None, false);
+                self.from_eye.push((to, changes, goes));
+            }
+        }
+        FORESEEN.lock().unwrap().lamps += self.carrying.len() as u64;
     }
 
     /// The lamps with glares: how each goes on, and which record is whose.
@@ -1103,6 +1671,22 @@ impl Between {
                 _ => Way::Stands,
             };
         }
+        // Whose they are. (A mirrored one goes with the one it mirrors.)
+        let glows = &self.notes.glows;
+        let glow = |p: &V3| {
+            let far = |g: &Glow| apart(&std::array::from_fn(|i| g.at[i] as f64 - view.origin[i]), p);
+            glows.iter().enumerate().map(|(n, g)| (n as u32, far(g))).filter(|x| x.1 < 0.5).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0)
+        };
+        for l in lamps.iter_mut().filter(|l| !mirrored(l)) {
+            l.glow = glow(&place(l)).map(|n| (n, false));
+        }
+        for i in (0..lamps.len()).filter(|&i| mirrored(&lamps[i])).collect::<Vec<_>>() {
+            let p = place(&lamps[i]);
+            lamps[i].glow = lamps.iter().find(|l| !mirrored(l) && l.glow.is_some() && (place(l)[0] - p[0]).hypot(place(l)[1] - p[1]) < 0.5).and_then(|l| l.glow).map(|g| (g.0, true));
+        }
+        for l in &mut lamps {
+            l.next = l.glow.and_then(|(n, mirrored)| self.ahead.glows.get(n as usize).copied().flatten().map(|s| [s[0], s[1], if mirrored { -s[2] } else { s[2] }]));
+        }
         self.lamps_were = (self.frame, lamps.iter().filter(|l| !mirrored(l)).map(|l| std::array::from_fn(|i| l.shape[3][i] + view.origin[i])).collect());
         self.glares.clear();
         for g in &glares {
@@ -1116,27 +1700,30 @@ impl Between {
         }
         self.lamps = lamps;
     }
-    /// Where a lamp is, a part `on` of its step further.
-    fn lamp_at(&self, l: &Lamp, on: f64) -> V3 {
+    /// Where a lamp is, `part` of the way to the next frame (where that way isn't known: so many shares of its last step further).
+    fn lamp_at(&self, l: &Lamp, part: f64, shares: f64) -> V3 {
         let p: V3 = [l.shape[3][0], l.shape[3][1], l.shape[3][2]];
+        if let Some(s) = &l.next {
+            return std::array::from_fn(|i| p[i] + part * s[i]);
+        }
         match l.way {
             Way::Stands => p,
-            Way::Step(s) => std::array::from_fn(|i| p[i] + on * s[i]),
-            Way::With(n, false) => changed(&p, &self.moving[n as usize].on(true, on)),
+            Way::Step(s) => std::array::from_fn(|i| p[i] + shares * s[i]),
+            Way::With(n, false) => changed(&p, &self.moving[n as usize].further(part, shares)),
             // (Its own lamp's way, up and down the other way round: from what the thing's own place does, a turn aside.)
             Way::With(n, true) => {
-                let m = &self.moving[n as usize];
-                let s: V3 = std::array::from_fn(|i| m.now[3][i] - m.before[3][i]);
-                [p[0] + on * s[0], p[1] + on * s[1], p[2] - on * s[2]]
+                let s = self.moving[n as usize].gone(part, shares);
+                [p[0] + s[0], p[1] + s[1], p[2] - s[2]]
             }
         }
     }
 
-    fn follow_things(&mut self, rows: &mut Rows) {
+    fn follow_things(&mut self, k: &'static Card, rows: &mut Rows, took: &mut dyn FnMut(usize)) {
         self.moving.clear();
         self.casting.clear();
         self.grid.clear();
-        let parts: Vec<_> = self.parts.iter().map(|p| p.lock().unwrap()).collect();
+        let locked: Vec<_> = self.parts.iter().map(|p| p.lock().unwrap()).collect();
+        let parts: Vec<&Part> = locked.iter().map(|p| &**p).collect();
         // Things are found by their place, by the cells of a grid of a tenth of a metre.
         let cell = |p: &[f32; 3], off: [f32; 3]| -> (i32, i32, i32) {
             let c: [i32; 3] = std::array::from_fn(|i| ((p[i] + off[i]) / 10.0).floor() as i32);
@@ -1147,20 +1734,59 @@ impl Between {
             (0..3).all(|i| (m.now[3][i] - place[3][i] as f64).abs() < 0.05) && (0..3).all(|r| (0..3).all(|c| (m.now[r][c] - place[r][c] as f64).abs() < 1e-3 * size))
         };
         let near = |m: &Moving, t: &Thing| stands(m, &t.place);
-        for t in parts.iter().flat_map(|p| &p.things).filter(|t| t.says) {
-            if self.grid.get(&cell(&t.place[3], [0.0; 3])).is_some_and(|l| l.iter().any(|&n| near(&self.moving[n as usize], t))) {
-                continue;
-            }
-            let now: M4 = std::array::from_fn(|r| std::array::from_fn(|c| if c < 3 { t.place[r][c] as f64 } else { (r == 3) as u32 as f64 }));
-            if let Some(m) = Moving::new(now, m4(&t.words()[16..32])) {
-                let n = self.moving.len() as u32;
-                let mut cells: Vec<(i32, i32, i32)> = (0..8).map(|c| cell(&t.place[3], std::array::from_fn(|i| if c >> i & 1 == 0 { -0.05 } else { 0.05 }))).collect();
-                cells.sort_unstable();
-                cells.dedup();
-                cells.into_iter().for_each(|c| self.grid.entry(c).or_default().push(n));
-                self.moving.push(m);
+        let mut unsaid = 0;
+        let cells = |p: &[f32; 3]| -> Vec<(i32, i32, i32)> {
+            let mut l: Vec<_> = (0..8).map(|c| cell(p, std::array::from_fn(|i| if c >> i & 1 == 0 { -0.05 } else { 0.05 }))).collect();
+            l.sort_unstable();
+            l.dedup();
+            l
+        };
+        // The draws whose joints go on to somewhere, by their place (the same thing is drawn in several steps).
+        let notes = std::mem::take(&mut self.notes);
+        let mut going: QuickMap<(i32, i32, i32), Vec<(&[f32; 12], u32)>> = Default::default();
+        if !self.ahead.ways.is_empty() {
+            for (d, w) in notes.drawn.iter().flatten().zip(&self.whose) {
+                let (way, at) = (self.ahead.of[*w as usize], [d.place[9], d.place[10], d.place[11]]);
+                if way == STANDS_STILL || !at.iter().all(|x| x.abs() < 1e7) {
+                    continue;
+                }
+                let has = |l: &Vec<(&[f32; 12], u32)>| l.iter().any(|x| x.1 == way && *x.0 == d.place);
+                if !going.get(&cell(&at, [0.0; 3])).is_some_and(has) {
+                    cells(&at).into_iter().for_each(|c| going.entry(c).or_default().push((&d.place, way)));
+                }
             }
         }
+        let ways = std::mem::take(&mut self.ahead.ways);
+        let way_from = |place: &[[f32; 3]; 4]| -> Option<&M4> {
+            let size = place[..3].iter().flatten().fold(1e-3f32, |a, x| a.max(x.abs()));
+            let same = |p: &[f32; 12]| (0..3).all(|i| (p[9 + i] - place[3][i]).abs() < 0.05) && (0..9).all(|i| (p[i] - place[i / 3][i % 3]).abs() < 1e-3 * size);
+            going.get(&cell(&place[3], [0.0; 3]))?.iter().find(|x| same(x.0)).map(|x| &ways[x.1 as usize])
+        };
+        let four = |place: &[[f32; 3]; 4]| -> M4 { std::array::from_fn(|r| std::array::from_fn(|c| if c < 3 { place[r][c] as f64 } else { (r == 3) as u32 as f64 })) };
+        // What the frame says moved, and what it doesn't: a car's glass, pillars that rise in a scene ... Those only the next frame shows to move.
+        for says in [true, false] {
+            for t in parts.iter().flat_map(|p| &p.things).filter(|t| t.says == says) {
+                let at = cell(&t.place[3], [0.0; 3]);
+                if !says && !going.contains_key(&at) || self.grid.get(&at).is_some_and(|l| l.iter().any(|&n| near(&self.moving[n as usize], t))) {
+                    continue;
+                }
+                let now = four(&t.place);
+                let before = if says { m4(&t.words()[16..32]) } else { now };
+                if let Some(m) = Moving::of(now, before, way_from(&t.place), self.ahead.known) {
+                    let n = self.moving.len() as u32;
+                    cells(&t.place[3]).into_iter().for_each(|c| self.grid.entry(c).or_default().push(n));
+                    self.moving.push(m);
+                    unsaid += !says as u64;
+                }
+            }
+            if going.is_empty() {
+                break;
+            }
+        }
+        FORESEEN.lock().unwrap().parts += unsaid;
+        drop(going);
+        (self.notes, self.ahead.ways) = (notes, ways);
+        took(0);
         // What moves, in the maps of shadows: a map's draws don't say whose it is, but only by the right light's matrix does a way into it
         // lead back to where something stands.
         let mut lights: Vec<(M4, M4)> = Vec::new();
@@ -1170,57 +1796,80 @@ impl Between {
                 lights.push((to, back));
             }
         }
-        for c in parts.iter().flat_map(|p| &p.casts).filter(|_| !lights.is_empty()) {
-            // SAFETY: the game's constants, which stay as they are until the frame's last picture is done.
-            let w = unsafe { std::slice::from_raw_parts(c.at as *const f32, 16) };
-            for (to, back) in &lights {
-                let at: [f64; 4] = std::array::from_fn(|c| (0..4).map(|k| w[12 + k] as f64 * back[k][c]).sum());
-                let at3 = [at[0] as f32, at[1] as f32, at[2] as f32];
-                if (at[3] - 1.0).abs() > 1e-3 || !at3.iter().all(|x| x.abs() < 1e7) {
-                    continue;
+        // Whose shadow a way into a map is: found by several threads, each for some of the lists.
+        let (grid, moving) = (&self.grid, &self.moving);
+        let whose: Vec<Mutex<Vec<(&Cast, u32, usize)>>> = parts.iter().map(|_| Mutex::default()).collect();
+        if !lights.is_empty() {
+            k.together(parts.len(), &|r| {
+                let mut l = whose[r].lock().unwrap();
+                for c in &parts[r].casts {
+                    // SAFETY: the game's constants, which stay as they are until the frame's last picture is done.
+                    let w = unsafe { std::slice::from_raw_parts(c.at as *const f32, 16) };
+                    for (i, (_, back)) in lights.iter().enumerate() {
+                        let at: [f64; 4] = std::array::from_fn(|c| (0..4).map(|k| w[12 + k] as f64 * back[k][c]).sum());
+                        let at3 = [at[0] as f32, at[1] as f32, at[2] as f32];
+                        if (at[3] - 1.0).abs() > 1e-3 || !at3.iter().all(|x| x.abs() < 1e7) {
+                            continue;
+                        }
+                        let Some(near) = grid.get(&cell(&at3, [0.0; 3])) else { continue };
+                        let m = mul(&m4(w), back);
+                        let place = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c] as f32));
+                        if let Some(n) = near.iter().copied().find(|&n| stands(&moving[n as usize], &place)) {
+                            l.push((c, n, i));
+                            break;
+                        }
+                    }
                 }
-                let Some(n) = self.grid.get(&cell(&at3, [0.0; 3])).and_then(|near| {
-                    let m = mul(&m4(w), back);
-                    let place = std::array::from_fn(|r| std::array::from_fn(|c| m[r][c] as f32));
-                    near.iter().copied().find(|&n| stands(&self.moving[n as usize], &place))
-                }) else { continue };
-                let i = self.casting.iter().position(|x| x.0 == n && x.1 == *to).unwrap_or_else(|| {
-                    self.casting.push((n, *to, *back));
-                    self.casting.len() - 1
-                });
-                rows.add(c.to, w.as_chunks::<4>().0, Some((1 + 4 * self.moving.len() + i) as u32), false);
-                break;
-            }
+            });
         }
+        let mut casting: Vec<(u32, M4, M4)> = Vec::new();
+        for (c, n, light) in whose.into_iter().flat_map(|l| l.into_inner().unwrap()) {
+            let (to, back) = &lights[light];
+            let i = casting.iter().position(|x| x.0 == n && x.1 == *to).unwrap_or_else(|| {
+                casting.push((n, *to, *back));
+                casting.len() - 1
+            });
+            // SAFETY: as above.
+            let w = unsafe { std::slice::from_raw_parts(c.at as *const f32, 16) };
+            rows.add(c.to, w.as_chunks::<4>().0, Some((1 + 4 * moving.len() + i) as u32), false);
+        }
+        took(1);
         // Everything's way to the picture; of what moves its places and normals too. (The matrices: `matrices`.)
         let any = |w: &[f32]| w.iter().any(|x| *x != 0.0);
         let four_rows = |w: &[f32]| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| w[4 * r + c])) };
-        for t in parts.iter().flat_map(|p| &p.things) {
-            let w = t.words();
-            let by = if self.moving.is_empty() { None } else { self.grid.get(&cell(&t.place[3], [0.0; 3])).and_then(|l| l.iter().copied().find(|&n| near(&self.moving[n as usize], t))) };
-            let first = by.map(|n| 1 + 4 * n);
-            if t.record {
-                rows.add(t.to + 36, &four_rows(&w[9..25]), Some(first.unwrap_or(0)), false);
+        let made: Vec<Mutex<Rows>> = parts.iter().map(|_| Mutex::default()).collect();
+        k.together(parts.len(), &|r| {
+            let rows = &mut *made[r].lock().unwrap();
+            for t in &parts[r].things {
+                let w = t.words();
+                let by = if moving.is_empty() { None } else { grid.get(&cell(&t.place[3], [0.0; 3])).and_then(|l| l.iter().copied().find(|&n| near(&moving[n as usize], t))) };
+                let first = by.map(|n| 1 + 4 * n);
+                if t.record {
+                    rows.add(t.to + 36, &four_rows(&w[9..25]), Some(first.unwrap_or(0)), false);
+                    if let Some(first) = first {
+                        rows.add(t.to + 100, &four_rows(&w[25..41]), Some(first + 1), false);
+                        let normals: [[f32; 4]; 3] = std::array::from_fn(|r| [w[3 * r], w[3 * r + 1], w[3 * r + 2], 0.0]);
+                        rows.add(t.to, &normals, Some(first + 2), true);
+                    }
+                    continue;
+                }
+                rows.add(t.to + 176, &four_rows(&w[44..60]), Some(first.unwrap_or(0)), false);
                 if let Some(first) = first {
-                    rows.add(t.to + 100, &four_rows(&w[25..41]), Some(first + 1), false);
-                    let normals: [[f32; 4]; 3] = std::array::from_fn(|r| [w[3 * r], w[3 * r + 1], w[3 * r + 2], 0.0]);
-                    rows.add(t.to, &normals, Some(first + 2), true);
-                }
-                continue;
-            }
-            rows.add(t.to + 176, &four_rows(&w[44..60]), Some(first.unwrap_or(0)), false);
-            if let Some(first) = first {
-                if any(&w[..12]) {
-                    rows.add(t.to, &four_rows(&w[..16]), Some(first + 1), false);
-                }
-                if t.says {
-                    rows.add(t.to + 64, &four_rows(&w[16..32]), Some(first + 3), false);
-                }
-                if any(&w[32..44]) {
-                    rows.add(t.to + 128, &four_rows(&w[32..48])[..3], Some(first + 2), false);
+                    if any(&w[..12]) {
+                        rows.add(t.to, &four_rows(&w[..16]), Some(first + 1), false);
+                    }
+                    if t.says {
+                        rows.add(t.to + 64, &four_rows(&w[16..32]), Some(first + 3), false);
+                    }
+                    if any(&w[32..44]) {
+                        rows.add(t.to + 128, &four_rows(&w[32..48])[..3], Some(first + 2), false);
+                    }
                 }
             }
-        }
+        });
+        made.into_iter().for_each(|m| rows.append(&m.into_inner().unwrap()));
+        self.casting = casting;
+        took(2);
     }
 
     /// Characters: of two lots of bones a draw has, those now are the ones the rest of the frame is drawn with.
@@ -1244,7 +1893,9 @@ impl Between {
             }
         }
         for (a, b, n) in pairs {
-            let (now, before) = if singles.contains(&b) && !singles.contains(&a) { (b, a) } else { (a, b) };
+            // (Which are those now: the person says it, or the rest of the frame, which is drawn with them alone.)
+            let person = self.notes.people.iter().find(|p| p.bones == (a, b) || p.bones == (b, a)).map(|p| p.bones);
+            let (now, before) = person.unwrap_or(if singles.contains(&b) && !singles.contains(&a) { (b, a) } else { (a, b) });
             // SAFETY: the game's bones, which stay as they are until the frame's last picture is done.
             let read = |at: usize| unsafe { std::slice::from_raw_parts(at as *const [f32; 4], n / 16) }.to_vec();
             let (x, y) = (read(now), read(before));
@@ -1252,11 +1903,25 @@ impl Between {
                 continue;
             }
             let to = |at: usize, was: bool| places.get(&at).into_iter().flatten().map(move |t| (*t, was));
-            self.bones.push(Bones { now: x, before: y, to: to(now, false).chain(to(before, true)).collect() });
+            let next = self.ahead.bones.iter().find(|b| b.0 == (now, before) && b.1.len() >= x.len()).map_or(Vec::new(), |b| b.1[..x.len()].to_vec());
+            self.bones.push(Bones { now: x, before: y, next, to: to(now, false).chain(to(before, true)).collect() });
         }
     }
 }
 
+/// What makes of planes that are given for the points of the frame's picture (rows, the fourth number the other way round; 0x1909f0) those for another
+/// picture's: `points` leads from a point's number to the picture, `back` from the new picture to the frame's.
+fn planes(points: &M4, back: &M4) -> draw::again::Matrix {
+    let Some(numbers) = inverse(points) else { return small(&ONE) };
+    let m = mul(&mul(points, back), &numbers);
+    let sign = |i: usize| if i == 3 { -1.0 } else { 1.0 };
+    std::array::from_fn(|r| std::array::from_fn(|c| (m[c][r] * sign(r) * sign(c)) as f32))
+}
+/// The cell of an eighth of a centimetre that a place is in.
+fn near(p: [f32; 3]) -> (i32, i32, i32) {
+    let k = p.map(|x| (x * 8.0).round() as i32);
+    (k[0], k[1], k[2])
+}
 fn small(m: &M4) -> draw::again::Matrix {
     m.map(|r| r.map(|x| x as f32))
 }
@@ -1266,6 +1931,10 @@ impl Follow for Between {
         let t = Instant::now();
         self.pictures.clear();
         (self.frame, self.view) = (f.number, View::read(&f.notes));
+        self.notes = match &mut NEXT.lock().unwrap().known[f.number as usize % 4] {
+            n if n.frame == f.number => std::mem::take(n),
+            _ => Default::default(),
+        };
         let n = match MODE.load(Relaxed) {
             AUTO => self.room.frame(k),
             n => {
@@ -1302,18 +1971,16 @@ impl Follow for Between {
             self.pictures.push(planned(to, name));
         }
         if !self.pictures.is_empty() {
-            self.gather(k, lists, &view, rows);
+            self.collect(k, lists, &view);
+            self.follow(k, lists, &view, rows);
             say!("between: frame {}: {} places follow the camera, {} things (in {} maps' places) and {} characters move, in {} us", f.number, rows.len(), self.moving.len(), self.casting.len(), self.bones.len(), t.elapsed().as_micros());
             return self.pictures.len();
         }
         if n == 0 || f.shown.is_none() {
             return 0;
         }
-        self.gather(k, lists, &view, rows);
+        self.collect(k, lists, &view);
         COUNTS[5].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-        if crate::watching::on() {
-            self.compare(longer(f.number - 1));
-        }
         let waited = Instant::now();
         let next = next_view(f.number, t + PATIENCE);
         COUNTS[4].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
@@ -1328,6 +1995,23 @@ impl Follow for Between {
             COUNTS[2].fetch_add(1, Relaxed);
             return 0;
         }
+        let t = Instant::now();
+        self.look_ahead(k, &view);
+        let looked = t.elapsed();
+        self.follow(k, lists, &view, rows);
+        {
+            let mut f = FORESEEN.lock().unwrap();
+            f.lit = [f.lit[0] + self.notes.lit.count as u64, f.lit[1] + self.notes.lamps.len() as u64, f.lit[2] + self.notes.glows.len() as u64];
+            f.draws += self.whose.len() as u64;
+            f.joints += self.joints.len() as u64;
+            f.looking += looked.as_micros() as u64;
+            f.laying += (t.elapsed() - looked).as_micros() as u64;
+        }
+        if crate::watching::on() {
+            self.compare(longer(f.number - 1));
+            self.tell();
+        }
+        COUNTS[5].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         // (Nothing would be different in them.)
         let still = (0..3).all(|i| (next.eye[i] - view.eye[i]).abs() < 1e-3 && (0..3).all(|c| (next.axes[i][c] - view.axes[i][c]).abs() < 1e-6));
         if still && self.moving.is_empty() && self.bones.is_empty() {
@@ -1369,15 +2053,40 @@ impl Follow for Between {
         (out.on, out.most) = (on as f32, FURTHEST);
         out.matrices.push(small(&forth));
         for t in &self.moving {
-            let at = t.on(true, on);
+            let at = t.further(f, on);
             out.matrices.push(small(&mul(&mul(&back, &at), &new)));
             out.matrices.push(small(&at));
-            out.matrices.push(small(&four(&part(&t.turn, on))));
+            out.matrices.push(small(&four(&t.turned(f, on))));
             out.matrices.push(small(&t.on(false, past)));
         }
         // (Then its way into each map it casts a shadow into.)
         for (n, to, back) in &self.casting {
-            out.matrices.push(small(&within(&self.moving[*n as usize].on(true, on), to, back)));
+            out.matrices.push(small(&within(&self.moving[*n as usize].further(f, on), to, back)));
+        }
+        // (Then the lamps' planes, `follow_light`: of all that stand, of each that goes along with something.)
+        out.matrices.push(planes(&self.points, &ahead));
+        // (Without room for the copy the step keeps the frame's eye, for its places as for the lamps.)
+        let eye: V3 = std::array::from_fn(|i| if self.from_eye.is_empty() { 0.0 } else { to.eye[i] - view.eye[i] });
+        for (at, [shine, place, way], goes) in &self.from_eye {
+            let by = goes.map_or(ONE, |n| self.carrying[n as usize].further(f, on));
+            let put = |r: &[f32; 4], w: f64| -> [f32; 4] {
+                let m: [f64; 3] = std::array::from_fn(|c| (0..3).map(|k| r[k] as f64 * by[k][c]).sum::<f64>() + w * (by[3][c] - eye[c]));
+                [m[0] as f32, m[1] as f32, m[2] as f32, r[3]]
+            };
+            out.rows.add(at[0], &[put(shine, 1.0)], None, false);
+            out.rows.add(at[0] + 48, &[put(way, 0.0)], None, false);
+            out.rows.add(at[1], &[put(place, 1.0)], None, false);
+        }
+        for (m, (to, [shine, place, way])) in self.carrying.iter().zip(&self.carried) {
+            let by = m.further(f, on);
+            out.matrices.push(planes(&self.points, &mul(&mul(&new_back, &inverse(&by).unwrap_or(ONE)), &now)));
+            let put = |r: &[f32; 4], w: f64| -> [f32; 4] {
+                let m: [f64; 3] = std::array::from_fn(|c| (0..3).map(|k| r[k] as f64 * by[k][c]).sum::<f64>() + w * by[3][c]);
+                [m[0] as f32, m[1] as f32, m[2] as f32, r[3]]
+            };
+            out.rows.add(to[0], &[put(shine, 1.0)], None, false);
+            out.rows.add(to[0] + 48, &[put(way, 0.0)], None, false);
+            out.rows.add(to[1], &[put(place, 1.0)], None, false);
         }
         let parts: Vec<_> = self.parts.iter().map(|p| p.lock().unwrap()).collect();
         for b in parts.iter().flat_map(|p| &p.blocks) {
@@ -1399,6 +2108,7 @@ impl Follow for Between {
                 }
                 How::To => put(0, &mul(&m4(&b.was), &forth), 4),
                 How::Back => put(0, &mul(&m4(&b.was), &behind), 4),
+                How::FromEye => put(0, &mul(&mul(&m4(&b.was), &behind), &moved(eye.map(|x| -x))), 4),
                 How::Back3 => {
                     for r in 0..3 {
                         (0..4).for_each(|c| w[4 * r + c] = (0..4).map(|k| b.was[4 * r + k] as f64 * behind[k][c]).sum::<f64>() as f32);
@@ -1453,7 +2163,7 @@ impl Follow for Between {
             }
         }
         // Lamps and their glares.
-        let places: Vec<V3> = self.lamps.iter().map(|l| self.lamp_at(l, on)).collect();
+        let places: Vec<V3> = self.lamps.iter().map(|l| self.lamp_at(l, f, on)).collect();
         for (l, p) in self.lamps.iter().zip(&places) {
             let mut m = l.shape;
             m[3][..3].copy_from_slice(p);
@@ -1480,16 +2190,18 @@ impl Follow for Between {
         if f != 0.0 {
             let mut l: Vec<[f32; 4]> = Vec::new();
             for b in &self.bones {
-                let mut further = |from: &[[f32; 4]], f: f32| {
+                // (From somewhere, a part of the way that leads from `a` to `b`.)
+                let mut further = |from: &[[f32; 4]], a: &[[f32; 4]], b: &[[f32; 4]], f: f32| {
                     l.clear();
-                    for (bone, (n, w)) in from.as_chunks::<3>().0.iter().zip(b.now.as_chunks::<3>().0.iter().zip(b.before.as_chunks::<3>().0)) {
+                    for (bone, (a, b)) in from.as_chunks::<3>().0.iter().zip(a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0)) {
                         // (A bone that was put somewhere else stays where it is.)
-                        let near = (0..3).all(|r| (n[r][3] - w[r][3]).abs() < 100.0);
-                        l.extend((0..3).map(|r| -> [f32; 4] { std::array::from_fn(|c| if near { bone[r][c] + f * (n[r][c] - w[r][c]) } else { bone[r][c] }) }));
+                        let near = (0..3).all(|r| (b[r][3] - a[r][3]).abs() < 100.0);
+                        l.extend((0..3).map(|r| -> [f32; 4] { std::array::from_fn(|c| if near { bone[r][c] + f * (b[r][c] - a[r][c]) } else { bone[r][c] }) }));
                     }
                     l.clone()
                 };
-                let (now, was) = (further(&b.now, on as f32), further(&b.before, past as f32));
+                let now = if b.next.is_empty() { further(&b.now, &b.before, &b.now, on as f32) } else { further(&b.now, &b.now, &b.next, f as f32) };
+                let was = further(&b.before, &b.before, &b.now, past as f32);
                 b.to.iter().for_each(|(to, before)| out.rows.add(*to, if *before { &was } else { &now }, None, false));
             }
         }
@@ -1615,6 +2327,78 @@ mod tests {
             assert!((p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9, "{p:?} {q:?}");
         }
         assert!(a.rays(&a).unwrap().iter().flatten().zip(ONE3.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-12));
+    }
+
+    #[test]
+    fn a_thing_goes_to_where_its_object_is_in_the_next_frame() {
+        let at = |a: f64, x: f64| -> M4 { [[a.cos(), a.sin(), 0.0, 0.0], [-a.sin(), a.cos(), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 20.0, -3.0, 1.0]] };
+        // It went 10 cm and turned a little; to the next frame it goes back by 4 and turns the other way.
+        let mut m = Moving::new(at(0.3, 1010.0), at(0.2, 1000.0)).unwrap();
+        close(&mul(&m.now, &m.further(0.5, 0.75)), &at(0.375, 1017.5), 1e-9);
+        m.next = step_to(&m.now, &at(0.1, 1006.0));
+        close(&mul(&m.now, &m.further(1.0, 0.75)), &at(0.1, 1006.0), 1e-9);
+        close(&mul(&m.now, &m.further(0.5, 0.75)), &at(0.2, 1008.0), 1e-9);
+        assert_eq!(m.gone(0.25, 9.0).map(f64::round), [-1.0, 0.0, 0.0]);
+        // (Where it came from stays what it was.)
+        close(&mul(&m.before, &m.on(false, 1.0)), &m.now, 1e-9);
+        // Something that stood and rises now; that stops now; that nobody knows more of; that stands all the time; that is put somewhere else.
+        let by = moved([0.0, 0.0, 30.0]);
+        let (a, b) = (at(0.2, 1000.0), at(0.3, 1010.0));
+        let m = Moving::of(a, a, Some(&by), true).unwrap();
+        close(&mul(&m.now, &m.further(0.5, 9.0)), &mul(&a, &moved([0.0, 0.0, 15.0])), 1e-9);
+        close(&m.on(false, 0.5), &ONE, 1e-12);
+        close(&Moving::of(b, a, None, true).unwrap().further(0.5, 9.0), &ONE, 1e-12);
+        close(&mul(&b, &Moving::of(b, a, None, false).unwrap().further(0.5, 1.0)), &at(0.4, 1020.0), 1e-9);
+        assert!(Moving::of(a, a, None, true).is_none() && Moving::of(a, a, None, false).is_none());
+        close(&Moving::of(b, a, Some(&moved([900.0, 0.0, 0.0])), true).unwrap().further(0.5, 9.0), &ONE, 1e-12);
+        // Put somewhere else, or larger: no step.
+        assert!(step_to(&m.now, &at(0.3, 2000.0)).is_none());
+        let mut large = at(0.3, 1010.0);
+        large[..3].iter_mut().flatten().for_each(|x| *x *= 1.5);
+        assert!(step_to(&m.now, &large).is_none());
+        // Its joint's way in the world moves what hangs on it from the frame's origin.
+        let (origin, joint, next) = ([500.0, 100.0, 0.0], at(0.3, 1500.0), at(0.5, 1520.0));
+        let hangs = [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [7.0, -5.0, 1.0, 1.0]];
+        let seen = |j: &M4| mul(&mul(&hangs, j), &moved(origin.map(|x: f64| -x)));
+        let by = mul(&mul(&mul(&moved(origin), &inverse(&joint).unwrap()), &next), &moved(origin.map(|x| -x)));
+        close(&mul(&seen(&joint), &by), &seen(&next), 1e-9);
+    }
+
+    #[test]
+    fn a_lamps_planes_go_with_the_camera_and_the_lamp() {
+        let ahead: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Looking along the first axis: the picture's right is the second one, turned, its height the third; near 10.
+        let lens: M4 = [[0.0, 0.0, 0.0, 1.0], [-1.2, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 10.0, 0.0]];
+        let view = View { axes: ahead, eye: [0.0; 3], origin: [0.0; 3], plain: lens, shift: ONE };
+        let (s, c) = 0.2f64.sin_cos();
+        let to = view.at(&[[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], [30.0, -5.0, 2.0]);
+        let (w, h) = (1920.0, 1080.0);
+        let points: M4 = [[2.0 / w, 0.0, 0.0, 0.0], [0.0, -2.0 / h, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0 / w - 1.0, 1.0 - 1.0 / h, 0.0, 1.0]];
+        // The engine's own way (0x1909f0): a plane of the world times the way back from the picture's points, its fourth number the other way round.
+        let engines = |v: &View, p: [f64; 4]| -> [f64; 4] {
+            let b = mul(&points, &inverse(&v.shifted()).unwrap());
+            let q: [f64; 4] = std::array::from_fn(|i| (0..4).map(|j| b[i][j] * p[j]).sum());
+            [q[0], q[1], q[2], -q[3]]
+        };
+        let times = |p: [f64; 4], m: &draw::again::Matrix| -> [f64; 4] { std::array::from_fn(|c| (0..4).map(|r| p[r] * m[r][c] as f64).sum()) };
+        let same = |a: [f64; 4], b: [f64; 4]| (0..4).for_each(|i| assert!((a[i] - b[i]).abs() < 1e-4 * (1.0 + b[i].abs()), "{a:?} {b:?}"));
+        let (now, new_back) = (view.shifted(), inverse(&to.shifted()).unwrap());
+        let plane = [0.6, 0.0, 0.8, -500.0];
+        same(times(engines(&view, plane), &planes(&points, &mul(&new_back, &now))), engines(&to, plane));
+        // A lamp that goes 40 along the first axis takes its plane along: 0.6 times 40 further out.
+        let by = moved([40.0, 0.0, 0.0]);
+        let back = mul(&mul(&new_back, &inverse(&by).unwrap()), &now);
+        same(times(engines(&view, plane), &planes(&points, &back)), engines(&to, [0.6, 0.0, 0.8, -524.0]));
+    }
+
+    #[test]
+    fn a_bone_for_the_card() {
+        // Back to the joint at rest (three rows, the last number of each its place), then as the joint is: a point of the bone lands where both say.
+        let back = [1.0f32, 0.0, 0.0, -10.0, 0.0, 1.0, 0.0, -20.0, 0.0, 0.0, 1.0, -30.0];
+        let joint = [0.0f32, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 100.0, 200.0, 300.0, 1.0];
+        let bone = card_bone(&back, &joint);
+        let p = [11.0f32, 20.0, 30.0, 1.0];
+        assert_eq!(bone.map(|r| (0..4).map(|k| r[k] * p[k]).sum::<f32>()), [100.0, 201.0, 300.0]);
     }
 
     #[test]
