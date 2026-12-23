@@ -76,6 +76,8 @@ pub struct Card {
     counted_next: AtomicU64,
     own: Own,
     samplers: RwLock<quick::QuickMap<[u32; 4], u32>>,
+    /// How much finer levels of surfaces' textures are taken than their size asks for (a float, 0 or less), set before anything is drawn.
+    pub lod_bias: std::sync::atomic::AtomicU32,
     strange: Mutex<HashSet<(usize, String)>>,
     jobs: Mutex<VecDeque<Job>>,
     more: Condvar,
@@ -388,6 +390,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         counted_next: AtomicU64::new(0),
         own: Own::new(g)?,
         samplers: RwLock::default(),
+        lod_bias: std::sync::atomic::AtomicU32::new(0),
         strange: Mutex::default(),
         jobs: Mutex::default(),
         more: Condvar::new(),
@@ -508,7 +511,13 @@ impl Card {
         if let Some(n) = self.samplers.read().get(w) {
             return *n;
         }
-        let n = self.g.sampler(&formats::sampler(w)).unwrap_or_else(|e| {
+        let mut d = formats::sampler(w);
+        // (Where the scene is drawn smaller than shown, surfaces keep the detail they have at the size shown: those are the ones read with several
+        // looks along their slant.)
+        if d.anisotropy > 1 {
+            d.bias = (f32::from_bits(d.bias) + f32::from_bits(self.lod_bias.load(std::sync::atomic::Ordering::Relaxed))).to_bits();
+        }
+        let n = self.g.sampler(&d).unwrap_or_else(|e| {
             gpu::say(2, &e);
             0
         });

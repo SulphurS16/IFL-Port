@@ -75,8 +75,10 @@ pub fn choose(name: &str) -> Result<(), String> {
             say!("{} for pictures of {}x{} from {}x{}, ready after {} ms", method.name_for(render, out), out.0, out.1, render.0, render.1, t.elapsed().as_millis());
         }
         ON.store(step.is_some(), Relaxed);
-        let places = Places { out: vec!["3ddf85b3b5b529b7", "e6b8894ecd195846", "0a1257b1a0d96422"], at: "5ec50125440a821e", color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1) };
-        let old = k.put_instead(places, step.map(|step| Box::new(InPlace { step, last: None, dt: 16.7, said: false }) as Box<dyn Instead>));
+        let old = match step {
+            Some(step) => k.put_instead(places(false), Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false }))),
+            None => k.put_instead(places(true), Plain::new(k)),
+        };
         drop(chosen);
         // (What it was may still be at work on the card.)
         if old.is_some() {
@@ -84,6 +86,54 @@ pub fn choose(name: &str) -> Result<(), String> {
         }
     };
     std::thread::Builder::new().name("upscaler".into()).spawn(make).map(drop).map_err(|e| e.to_string())
+}
+
+/// The game's steps by their programs: edges found and weighed (SMAA), blended, put together with the frame before. (`kept`: all of them are made, and
+/// what comes in is behind them.)
+fn places(kept: bool) -> Places {
+    let out = if kept { Vec::new() } else { vec!["3ddf85b3b5b529b7", "e6b8894ecd195846", "0a1257b1a0d96422"] };
+    Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger() }
+}
+
+/// The scene is drawn in another size than what is shown: until an upscaler is chosen, the finished picture is scaled plainly.
+pub fn scaled() {
+    if let Some(k) = draw::card() {
+        k.put_instead(places(true), Plain::new(k));
+    }
+}
+
+/// The game's own finished picture, brought to the size that is shown.
+struct Plain {
+    screen: screen::Screen,
+    to: draw::instead::Larger,
+    /// The picture as the program reads it.
+    seen: Option<(u32, gpu::Slots, gpu::View)>,
+}
+impl Plain {
+    fn new(k: &'static Card) -> Option<Box<dyn Instead>> {
+        let to = crate::display::larger()?;
+        match screen::Screen::new(k.g) {
+            Ok(screen) => Some(Box::new(Plain { screen, to, seen: None })),
+            Err(e) => {
+                say!("the picture can't be scaled: {e}");
+                None
+            }
+        }
+    }
+}
+impl Instead for Plain {
+    fn record(&mut self, k: &'static Card, c: &mut gpu::Commands, s: &Found, _place: usize, _f: &Frame) -> Result<(), String> {
+        let d = s.was.image.desc;
+        if self.seen.as_ref().is_none_or(|x| x.0 != s.was.number) {
+            let v = k.g.view(s.was.image, &gpu::ViewDesc { kind: gpu::ViewKind::D2, format: d.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gpu::IDENTITY, usage: gpu::usage::SAMPLED })?;
+            let slots = k.g.slots(1)?;
+            k.g.put(&[(slots.first, &v, false)]);
+            self.seen = Some((s.was.number, slots, v));
+        }
+        let size = (self.to.color.width, self.to.color.height);
+        let look = screen::Look { bicubic: true, ..Default::default() };
+        self.screen.draw(c, self.seen.as_ref().unwrap().1.first, (d.width, d.height), &self.to.color.view, size, screen::place((d.width, d.height), size, false), &look)
+    }
 }
 
 host::ours! {
@@ -164,7 +214,7 @@ impl Instead for InPlace {
             fov_y: 2.0 * word(0x5a4).atan(),
         };
         if !std::mem::replace(&mut self.said, true) {
-            say!("{} makes the picture: near {} m, {:.1} degrees high, drawn {:.3} {:.3} points off", self.step.method.name(), ask.near, ask.fov_y.to_degrees(), ask.jitter.0, ask.jitter.1);
+            say!("{} makes the picture: near {} m, {:.1} degrees high, drawn {:.3} {:.3} points off", self.step.method.name_for(self.step.key.render, self.step.key.output), ask.near, ask.fov_y.to_degrees(), ask.jitter.0, ask.jitter.1);
         }
         self.step.record(c, &ask)
     }

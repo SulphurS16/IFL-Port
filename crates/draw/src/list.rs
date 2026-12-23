@@ -47,6 +47,8 @@ pub struct Uniform {
 pub struct ImageUse {
     pub held: &'static Held,
     pub writes: bool,
+    /// Which word of the stage's record names it (its first uniform buffer).
+    pub word: u32,
 }
 /// A stretch of memory by the card's addresses.
 #[derive(Clone, Copy)]
@@ -392,7 +394,7 @@ impl List {
                     let Some(l) = look(e.slot, writes) else { continue };
                     record[at] = l.entry;
                     if let Some(h) = l.held.filter(|h| writes || h.drawn) {
-                        m.images.push(ImageUse { held: h, writes });
+                        m.images.push(ImageUse { held: h, writes, word: at as u32 });
                     }
                 }
                 Kind::Sampler => record[at] = k.sampler(&slots.samplers[i]),

@@ -35,7 +35,7 @@
 //!   between auto | off | 0 to 3    (pictures between the game's frames: as many as there is room for, none, so many; and for tests
 //!                                  same <name>, keep <name>, with <name>, rules <file>: `between.rs`)
 //!   upscale off | dlss | fsr | xess   (in the place of the game's anti-aliasing: `upscaler.rs`)
-//!   shows wait | newest | at once  (how frames wait for the display, for comparing)
+//!   shows wait | newest | at once  (how frames wait for the display, for comparing)       asleep on | off   (as if it took no pictures)
 //!   mouse <dx> <dy>                (the mouse moves so many counts, right and down more: mouse look, `mouse.rs`)
 
 use crate::pads::NOW;
@@ -86,6 +86,7 @@ enum Step {
     Trace(bool),
     Constants(String, u32),
     Shows(gpu::Present),
+    Asleep(bool),
     Upscale(String),
     Between(Vec<String>),
     Cores(sys::cores::Plan),
@@ -156,6 +157,7 @@ fn step(line: &str) -> Result<Step, String> {
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, w => return Err(format!("apart all, one, batch or hold, not {w}")) }),
         "marks" => Step::CardMarks(match word(1)? { "card" => true, "thread" => false, w => return Err(format!("marks card or thread, not {w}")) }),
         "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32),
+        "asleep" => Step::Asleep(word(1)? == "on"),
         "shows" => {
             Step::Shows(match w[1..] {
                 ["wait"] => gpu::Present::Wait,
@@ -358,6 +360,7 @@ fn play(line: &str, s: Step) {
                 say!("upscale: {e}");
             }
         }
+        Step::Asleep(on) => screen::window::ASLEEP.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Shows(how) => *crate::window::MODE.lock().unwrap() = how,
         Step::Between(words) => {
             if let Err(e) = crate::between::step(&words.iter().map(String::as_str).collect::<Vec<_>>()) {

@@ -18,7 +18,7 @@ pub use query::Query;
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, Image, Slots, View};
-pub use swapchain::{Present, Presented, Surface, Swapchain};
+pub use swapchain::{Present, Refusal, Surface, Swapchain};
 pub use wide::Wide;
 
 use crate::{Caps, gpu_log};
@@ -144,7 +144,6 @@ pub(crate) enum Garbage {
     /// With its address, and what it counted as on its way.
     Buffer(vk::Buffer, Memory, u64, u64),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
-    Swapchain(vk::SwapchainKHR, Vec<vk::Semaphore>),
 }
 
 /// A structure with one switch (or a second one, left off), for extensions newer than the bindings.
@@ -855,12 +854,6 @@ impl Gpu {
                     Garbage::Pipeline(p, parts) => {
                         self.dev.destroy_pipeline(p, None);
                         drop(parts);
-                    }
-                    Garbage::Swapchain(s, sems) => {
-                        self.swap.destroy_swapchain(s, None);
-                        for s in sems {
-                            self.dev.destroy_semaphore(s, None);
-                        }
                     }
                 }
             }

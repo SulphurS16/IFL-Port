@@ -1,11 +1,12 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
 //!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window]
-//!       [--size <width>x<height>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess]
+//!       [--size <width>x<height>] [--render <percent>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
 //!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies] [--helpers <n>] [--programs <folder>]
 //!
-//! `--size`: of the picture, 1920x1080 as on the PS4 if not given; `--between`: pictures between the game's frames, as many as there is room for, or so many; `--upscale`: in the place of the game's
+//! `--size`: of the picture, 1920x1080 as on the PS4 if not given; `--render`: how large the scene is drawn for it, each way (100; 67, 58, 50
+//! and 33 are the upscalers' quality, balanced, performance and ultra performance); `--between`: pictures between the game's frames, as many as there is room for, or so many; `--upscale`: in the place of the game's
 //! anti-aliasing (its library lies in the folder `upscalers` beside the program). Both until there are pages for them in the game's menus.
 //! `--test`: the window stays behind all others, nothing is heard, and no device of the player's is looked at.
 //! The lines from the third on are for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
@@ -76,9 +77,10 @@ struct Wishes {
     programs: Option<PathBuf>,
     between: Option<String>,
     upscale: Option<String>,
+    render: Option<f64>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None };
+    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, upscale: None, render: None };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
@@ -96,6 +98,7 @@ fn wishes() -> Result<Wishes, String> {
                 let size = size.ok_or("--size needs a width and a height, as 2560x1440")?;
                 *display::WISHED.lock().unwrap() = (size, size);
             }
+            "--render" => w.render = Some(value()?.parse().ok().filter(|p| (25.0..=200.0).contains(p)).ok_or("--render needs a number from 25 to 200")?),
             "--between" => w.between = Some(value()?),
             "--upscale" => w.upscale = Some(value()?),
             "--no-card" => w.no_card = true,
@@ -163,6 +166,13 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
     k.work.check.on.store(w.check_memory, std::sync::atomic::Ordering::Relaxed);
+    if let Some(p) = w.render {
+        let mut s = display::WISHED.lock().unwrap();
+        // (The makers' own ratios for 67 and 58; to whole pairs of points.)
+        let by = [(67.0, 1.0 / 1.5), (58.0, 1.0 / 1.724), (33.0, 1.0 / 3.0)].iter().find(|x| x.0 == p).map_or(p / 100.0, |x| x.1);
+        s.1 = s.0.map(|n| (n as f64 * by / 2.0).round() as u32 * 2);
+        k.lod_bias.store(((by.log2()).min(0.0) as f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(n) = &w.between {
         between::step(&[n])?;
     }

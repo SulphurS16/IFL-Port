@@ -54,6 +54,19 @@ mod at {
 const OTHERS: usize = 0xfe;
 /// The sizes to begin with: of what is shown, and of the picture the scene is drawn as. (All else the engine works out from these two.)
 pub static WISHED: Mutex<([u32; 2], [u32; 2])> = Mutex::new(([1920, 1080], [1920, 1080]));
+/// Where a frame goes on from the anti-aliasing on, where the scene is drawn in another size than what is shown.
+static LARGER: std::sync::OnceLock<draw::instead::Larger> = std::sync::OnceLock::new();
+pub fn larger() -> Option<draw::instead::Larger> {
+    LARGER.get().copied()
+}
+fn larger_is(t: &'static Targets) {
+    let Some(k) = draw::card() else { return };
+    let (c, z) = (&t.all[0], &t.all[t.depth.max(0) as usize]);
+    match (k.images.color(&c.color, &k.work), k.images.depth(&z.depth, &k.work)) {
+        (Ok(color), Ok(depth)) => drop(LARGER.set(draw::instead::Larger { color, depth, entry: k.images.look(&c.read.0, &k.work).entry })),
+        (a, b) => say!("no target as large as what is shown: {}", a.err().or(b.err()).unwrap_or_default()),
+    }
+}
 /// The size of what is shown, and of the picture the scene is drawn as.
 pub const SIZES: fn() -> ((u32, u32), (u32, u32)) = || {
     let d = host::at(0x11362d0);
@@ -213,8 +226,9 @@ for_game! {
         let sizes = [out, render, render, half(render, 1), quarter, half(quarter, 1), half(quarter, 2), half(quarter, 3), half(quarter, 4), tiles, render, render, half(render, 1)];
         put(d + at::SIZES, sizes);
         put(d + at::LARGEST, sizes);
-        // How far the HUD stays away from the edges.
-        put(host::at(0x1f272c0), [1920i32, 1080, 16, 16]);
+        // The space the interface is laid out in, by which every camera's width goes too (its height stays: a wider screen shows more at the
+        // sides), and how far it stays away from the edges.
+        put(host::at(0x1f272c0), [(1080.0 * out[0] as f64 / out[1] as f64).round() as i32, 1080, 16, 16]);
         put(d + at::SAFE_AREA_FIXED, 0u8);
     }
     /// What the processor writes for the card; then what both write, if it isn't enough. (None: the engine leaves the thing out.)
@@ -263,6 +277,15 @@ for_game! {
         // (Of the main one only the first three channels are drawn.)
         put(d + at::MAIN + 0x24, 7u32);
         at::SHOWN.iter().for_each(|o| make(*o, 0, &[0x2040_0001], 0));
+        if get::<[u32; 2]>(d + at::OUT) != get::<[u32; 2]>(d + at::RENDER) {
+            // (The scene is drawn smaller than what is shown: the interface goes into one as large as that. As the main one, with a depth of its own.)
+            // SAFETY: the engine's own form of targets, empty as it begins with them; kept for good.
+            let t: &'static mut Targets = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+            let wishes = [0x1000_0001, DEPTH];
+            theirs::targets_of_kind()(t, 0, 2, wishes.as_ptr(), 0x2f, 0, 0, 1, 1);
+            larger_is(t);
+            crate::upscaler::scaled();
+        }
         for i in 0..OTHERS {
             let c = d + at::OTHERS + i * at::OTHERS_SIZE;
             theirs::context_new()(c);

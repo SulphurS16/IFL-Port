@@ -154,6 +154,8 @@ pub struct Player {
     /// Where a step of the port's own comes in the place of some of the frame's (`instead`), and the recording up to there once it was met.
     known: Option<std::sync::Arc<Known>>,
     before: Option<Submission>,
+    /// All that comes now comes after it.
+    after: bool,
     /// `Card::look` as it was when the lists began, and its pictures.
     look: Option<crate::LookAt>,
     looked: Vec<(Picture, PathBuf, f32, u32)>,
@@ -194,7 +196,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), known: None, before: None, look: k.look.lock().clone(), looked: Vec::new() })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), known: None, before: None, after: false, look: k.look.lock().clone(), looked: Vec::new() })
     }
     /// Leaves out the steps a step of the port's own takes the place of, and cuts the recording there (`Played::before`).
     pub(crate) fn instead(&mut self, known: Option<&std::sync::Arc<Known>>) {
@@ -213,6 +215,7 @@ impl Player {
         (self.wrote, self.depth_seen_before) = (false, false);
         self.flushed.clear();
         self.now += 1;
+        self.after = true;
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
@@ -360,6 +363,8 @@ impl Player {
     pub fn play(&mut self, m: &Made) {
         self.ahead.clear();
         self.counts.across.iter_mut().zip(m.across).for_each(|(a, b)| *a += b);
+        // (Lists behind the one with the step's place come after it.)
+        self.after |= self.known.as_ref().is_some_and(|k| k.after(m));
         for (i, op) in m.ops.iter().enumerate() {
             match *op {
                 Op::Draw { made: NONE } | Op::Run { made: NONE } => self.counts.lost += 1,
@@ -368,6 +373,12 @@ impl Player {
                     What::LeftOut => {}
                     What::Here if self.before.is_none() => self.cut(),
                     What::Here => {}
+                    What::Behind => {
+                        self.draw(m, i, made);
+                        if self.before.is_none() {
+                            self.cut();
+                        }
+                    }
                 },
                 Op::Run { made } => self.run(m, &m.runs[made as usize]),
                 Op::Mark { at, value, bytes } => self.mark(at, value, bytes),
@@ -649,6 +660,19 @@ impl Player {
         let d = &m.draws[made as usize];
         let s = &m.stands[d.stand as usize];
         let sets = [Some(&m.sets[d.vertex as usize]), m.sets.get(d.pixel as usize)];
+        // (The frame goes on in a larger target: `instead`.)
+        let moved = self.known.as_ref().filter(|_| self.after).and_then(|k| k.moved);
+        let larger = moved.and_then(|x| x.stand(s));
+        let s = larger.as_ref().unwrap_or(s);
+        if let Some(x) = moved {
+            for t in sets.iter().flatten() {
+                for i in m.images[t.images.0 as usize..t.images.1 as usize].iter().filter(|i| std::ptr::eq(i.held, x.from) && !i.writes) {
+                    let r = &m.uniforms[t.uniforms.0 as usize];
+                    // SAFETY: the stage's record, which the processor wrote for this frame alone; the card reads it once this is handed over.
+                    unsafe { ((r.piece.from + r.at as usize) as *mut u32).add(i.word as usize).write_volatile(x.to.entry) };
+                }
+            }
+        }
         let images = |s: &Set| &m.images[s.images.0 as usize..s.images.1 as usize];
         let writes_depth = s.depth.is_some() && (s.raster.depth_write && s.raster.depth_test || s.raster.stencil && s.raster.stencil_write != 0 || s.clears != (None, None));
         let mut changes = self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
