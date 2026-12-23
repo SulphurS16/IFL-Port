@@ -1,0 +1,80 @@
+//! Mouse look: the mouse turns the game's own camera, raw: no curve, no smoothing, no acceleration and no limit of speed, and the same
+//! at every frame rate.
+//!
+//! Each frame 0x171410 turns the player camera's heading and pitch (`docs/ENGINE.md`, Cameras): it works out the turning speeds from
+//! the stick, turns the angles by them, and hands both back to its one caller (0x171c00), which keeps them at +0x330 and +0x340 of the
+//! camera's object. Ours lets the game do all of that, then adds to the angles it hands back what the mouse moved since, at so many
+//! radians a count: the stick works as before, and the mouse turns the camera by exactly its movement, however long the frames last.
+//! The pitch stays within what the game's camera allows.
+//!
+//! Test runs never read the real mouse: `mouse <dx> <dy>` in a list of steps moves it.
+
+use host::ours;
+use std::f64::consts::{PI, TAU};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// What the mouse moved since the camera last took it, in its own counts (right and down are more).
+static MOVED: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+/// The camera's object as the game last turned it (for tests: `camera` in a place).
+pub static CAMERA: AtomicU64 = AtomicU64::new(0);
+/// Radians a count of the mouse turns the camera (to become a setting).
+const RADIANS: f64 = 0.0012;
+/// The pitch the game's camera reaches with the stick, in radians of its own angle (+0x334: less looks up; measured 2026-12-23,
+/// -83.2 to 87.5 degrees, `tools/mouse.py`).
+const PITCH: [f32; 2] = [-1.4526, 1.5277];
+
+/// The mouse moved so many counts (from the window, or from a list of steps in test runs).
+pub fn moved(dx: f64, dy: f64) {
+    let mut m = MOVED.lock().unwrap();
+    m.0 += dx;
+    m.1 += dy;
+}
+
+ours! {
+    turn(also): 0x171410, fn(u64, u64, u64, u64, *mut [f32; 2], *mut [f32; 2], f32, f32), turn_;
+}
+host::for_game! {
+    fn turn_(camera: u64, a: u64, b: u64, c: u64, angles: *mut [f32; 2], speeds: *mut [f32; 2], x: f32, y: f32) {
+        turn(camera, a, b, c, angles, speeds, x, y)
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn turn(camera: u64, a: u64, b: u64, c: u64, angles: *mut [f32; 2], speeds: *mut [f32; 2], x: f32, y: f32) {
+    own::turn()(camera, a, b, c, angles, speeds, x, y);
+    CAMERA.store(camera, Relaxed);
+    let (dx, dy) = std::mem::take(&mut *MOVED.lock().unwrap());
+    if (dx == 0.0 && dy == 0.0) || angles.is_null() {
+        return;
+    }
+    // SAFETY: where the one caller of 0x171410 takes the angles from, just written by the game's own function.
+    let a = unsafe { &mut *angles };
+    // (Right turns the heading down, as the stick does; up, less on the mouse's axis, looks up, less on the camera's.)
+    a[0] = ((a[0] as f64 - dx * RADIANS + PI).rem_euclid(TAU) - PI) as f32;
+    a[1] = pitched(a[1], (dy * RADIANS) as f32);
+}
+/// The pitch moved by the mouse: never past the camera's limits by it, nor pulled back from beyond them where the game put it.
+fn pitched(p: f32, by: f32) -> f32 {
+    let to = p + by;
+    if by > 0.0 && to > PITCH[1] {
+        p.max(PITCH[1])
+    } else if by < 0.0 && to < PITCH[0] {
+        p.min(PITCH[0])
+    } else {
+        to
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_mouse_stops_at_the_pitchs_limits_and_pulls_nothing_back() {
+        assert_eq!(pitched(0.0, 0.5), 0.5);
+        assert_eq!(pitched(1.5, 0.5), PITCH[1]);
+        assert_eq!(pitched(-1.4, -0.5), PITCH[0]);
+        // (Beyond a limit where the game put it: the mouse doesn't pull it back, but may turn it inwards.)
+        assert_eq!(pitched(1.6, 0.1), 1.6);
+        assert_eq!(pitched(1.6, -0.2), 1.6 - 0.2);
+    }
+}

@@ -24,6 +24,7 @@ mod graphics;
 mod log;
 mod look;
 mod memory;
+mod mouse;
 mod moves;
 mod movies;
 mod packages;
@@ -174,7 +175,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), movies::table(), packages::table(), saves::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table()].concat();
+    let mut table = [compute::table(), display::table(), files::table(), graphics::table(), memory::table(), mouse::table(), movies::table(), packages::table(), saves::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }

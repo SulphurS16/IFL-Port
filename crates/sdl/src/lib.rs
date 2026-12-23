@@ -39,6 +39,7 @@ functions! {
     event = "SDL_WaitEventTimeout", fn(*mut Raw, i32) -> bool;
     cursor_shows = "SDL_ShowCursor", fn() -> bool;
     cursor_hides = "SDL_HideCursor", fn() -> bool;
+    relative_mouse = "SDL_SetWindowRelativeMouseMode", fn(Thing, bool) -> bool;
     pad_open = "SDL_OpenGamepad", fn(u32) -> Thing;
     pad_close = "SDL_CloseGamepad", fn(Thing);
     pad_name = "SDL_GetGamepadName", fn(Thing) -> *const c_char;
@@ -138,6 +139,10 @@ impl Window {
     /// Over the whole screen, without changing how the screen is set.
     pub fn fullscreen(self, on: bool) {
         unsafe { (sdl().fullscreen)(self.0, on) };
+    }
+    /// The mouse kept to the window, its pointer hidden, and its moves told as they come from the device (for looking round).
+    pub fn relative_mouse(self, on: bool) {
+        unsafe { (sdl().relative_mouse)(self.0, on) };
     }
     /// What Windows calls it; 0 elsewhere.
     pub fn handle(self) -> usize {

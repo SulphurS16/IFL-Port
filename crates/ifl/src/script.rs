@@ -32,6 +32,7 @@
 //!   near <metres>                  (the classes of what stands so near the hero, by their tables, the most first)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
+//!   mouse <dx> <dy>                (the mouse moves so many counts, right and down more: mouse look, `mouse.rs`)
 
 use crate::pads::NOW;
 use crate::{display, files, say};
@@ -100,6 +101,7 @@ enum Step {
     Near(f32),
     Goto(String, f32, f32),
     Film(String, u32, u32, u32),
+    Mouse(f64, f64),
     More,
     End,
 }
@@ -180,6 +182,7 @@ fn step(line: &str) -> Result<Step, String> {
         "objects" => Step::Objects(rest()),
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
+        "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
         "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
         "more" => Step::More,
         "end" => Step::End,
@@ -364,6 +367,7 @@ fn play(line: &str, s: Step) {
             }
         }
         Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),
+        Step::Mouse(dx, dy) => crate::mouse::moved(dx, dy),
         Step::More => {}
         Step::End => {
             crate::film::done();

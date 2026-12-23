@@ -5,7 +5,7 @@
 //! stands there is the next address": `1f2a240*+1a308` is what the code reads as `*(*(base + 0x1f2a240) + 0x1a308)`. A name may stand
 //! first: `hero` (the hero's object), `player` (the object of the hero's states: the neon reserve at +0x1a308 and as much as it can
 //! hold at +0x1a310, the recovery after a hit), `source<n>` (the nth nearest power source of the last `sources`), `object<n>` (the nth
-//! nearest object of the last `objects`).
+//! nearest object of the last `objects`), `camera` (the player camera's object: its heading and pitch at +0x330, their speeds at +0x340).
 //!
 //! After another port of the author's (`crates/iss/src/probe.rs` there, the author's own work), made to fit this game's places.
 
@@ -47,6 +47,12 @@ pub fn place(text: &str) -> Result<usize, String> {
         at = player() as usize;
         if at == 0 {
             return Err("the hero's states aren't there".into());
+        }
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("camera") {
+        at = crate::mouse::CAMERA.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        if at == 0 {
+            return Err("the camera hasn't turned yet".into());
         }
         rest = r;
     } else if let Some(r) = rest.strip_prefix("hero") {

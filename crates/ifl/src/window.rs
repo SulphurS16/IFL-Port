@@ -116,20 +116,30 @@ pub fn run(until: impl Fn() -> bool) {
             Some(sdl::Event::Focus(on)) => {
                 IN_FRONT.store(on, Relaxed);
                 say!("the window is {}", if on { "in front" } else { "not in front any more" });
+                // (While in front, the mouse turns the game's camera: `mouse.rs`. Test runs never take it.)
+                if !test {
+                    w.relative_mouse(on);
+                }
             }
             // Alt and Enter, or F11. (USB's numbers for keys.)
             Some(sdl::Event::Key { code, mods, down: true, again: false }) if !test && (code == 68 || code == 40 && mods & 0x300 != 0) => {
                 full = !full;
                 w.fullscreen(full);
             }
-            Some(sdl::Event::Mouse { .. } | sdl::Event::Button { .. }) => moved = Instant::now(),
+            Some(sdl::Event::Mouse { by, .. }) => {
+                moved = Instant::now();
+                if !test && IN_FRONT.load(Relaxed) {
+                    crate::mouse::moved(by.0 as f64, by.1 as f64);
+                }
+            }
+            Some(sdl::Event::Button { .. }) => moved = Instant::now(),
             _ => {}
         }
         if let Some(e) = e.filter(|_| !test) {
             pads::device(e);
         }
-        // The pointer goes when it rests.
-        let show = moved.elapsed() < Duration::from_secs(2);
+        // The pointer goes when it rests (and while the mouse looks round, SDL keeps it hidden itself).
+        let show = moved.elapsed() < Duration::from_secs(2) && !IN_FRONT.load(Relaxed);
         if show != shows && !test {
             shows = show;
             sdl::cursor(show);
