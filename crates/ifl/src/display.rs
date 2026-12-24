@@ -526,7 +526,7 @@ for_game! {
     fn draws_a_job(pass: i32) -> i32 {
         let its = own::draws_a_job()(pass);
         let most = SPLIT.load(Relaxed);
-        if most == 0 || contexts_used() > SPLIT_UNTIL { its } else { its.min(most as i32) }
+        if most == 0 || contexts_used() > SPLIT_UNTIL || SPLIT_EACH.load(Relaxed) && frames() / 4 % PASSES != pass as u64 { its } else { its.min(most as i32) }
     }
     /// Where a piece (its first and last draw at +0x18) is cut. The engine doesn't look whether it has a context left for the next one, and past the 254th it writes
     /// over other memory: once few are left the cut comes at the very end, as the engine itself has it where everything left is of one material.
@@ -541,7 +541,11 @@ for_game! {
     /// corners, depth and stencil are treated, the targets); all else the console's card simply still had from the commands before. Our lists begin as new, so the
     /// piece gets it from the context it was cut from. (Without that every second piece of the decals was drawn without blending: white sheets on the ground.)
     fn context_from(d: usize, from: usize, state: usize) -> usize {
-        CUT_FROM.set(from);
+        // (`state` is the engine's note of how things stand. Where it lies in another context than `from`, which then only gives the order, that one is meant.)
+        let whose = state.wrapping_sub(0xde48);
+        let others = whose.wrapping_sub(d + at::OTHERS);
+        let is_one = others < OTHERS * at::OTHERS_SIZE && others % at::OTHERS_SIZE == 0 || [d + at::FIRST, d + at::LAST].contains(&whose);
+        CUT_FROM.set(if is_one { whose } else { from });
         let c = own::context_from()(d, from, state);
         CUT_FROM.set(0);
         c
@@ -550,6 +554,12 @@ for_game! {
     /// told at the end of the list before.)
     fn go_on_as(c: usize, state: *const u32) {
         own::go_on_as()(c, state);
+        // (First the targets: binding them also says which colours are written, and which part of them. The game's first pass, depth alone, has switched all colours off
+        // since; when the targets came last its second pieces wrote into them, and whatever they had drawn shone pure white.)
+        let targets: usize = get(state as usize + 32);
+        if targets != 0 {
+            theirs::bind()(c, targets, (state as usize + 40) as *const i32);
+        }
         // (A piece of a pass goes on with everything its context was told before the cut, blending for one: `context_from`.)
         let from = CUT_FROM.get();
         if from != 0 {
@@ -566,10 +576,6 @@ for_game! {
             s.stencil_ops = w[5];
         }
         s.stencil_refs = [w[7]; 2];
-        let targets: usize = get(state as usize + 32);
-        if targets != 0 {
-            theirs::bind()(c, targets, (state as usize + 40) as *const i32);
-        }
     }
 
     fn begin(d: usize, flags: u32) {
@@ -688,6 +694,9 @@ thread_local! {
 /// How many draws one of the engine's jobs writes down at most (`split <n>` in a list of steps; 0: the game's own way), how many of its contexts may be in use for
 /// that, and the most that were in one frame.
 pub static SPLIT: AtomicU32 = AtomicU32::new(150);
+/// For development (`split <n> each`): only one pass is cut so in a frame, for four frames each, so that a film shows which one doesn't bear it.
+pub static SPLIT_EACH: AtomicBool = AtomicBool::new(false);
+const PASSES: u64 = 42;
 const SPLIT_UNTIL: u32 = 160;
 /// With so many in use no pass is cut any further. (As many cuts as there are threads can be under way at that moment; what isn't cut from a pass takes a few more.)
 const CUT_UNTIL: u32 = 190;
@@ -780,7 +789,8 @@ fn pace(_d: usize) {
         say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records{more}{}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20, crate::begins::told());
         let w = crate::compute::waited();
         let ms = |i: usize| w[i] as f64 / 1e3 / of as f64;
-        say!("  at most {} of the engine's {OTHERS} contexts in use", CONTEXTS.swap(0, Relaxed));
+        let left = draw::card().map_or(0, |k| k.programs.left_there.load(Relaxed));
+        say!("  at most {} of the engine's {OTHERS} contexts in use; {left} programs of packages left on the disk until somebody asks", CONTEXTS.swap(0, Relaxed));
         say!("  the main thread waited for the particles {:.2} ms a frame before their results, {:.2} behind them, {:.2} before the next frame; {:.0} of their lights a frame, {} had no place", ms(0), ms(1), ms(2), w[3] as f64 / of as f64, w[4]);
         if crate::files::TELL.load(Relaxed) {
             crate::memory::tell();

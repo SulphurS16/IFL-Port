@@ -208,6 +208,10 @@ impl Store {
     pub fn key(&self, name: &[u8]) -> Option<Vec<u8>> {
         self.get(&named(NAME, name))
     }
+    /// Whether there is one under that name, without reading it.
+    pub fn has_key(&self, name: &[u8]) -> bool {
+        self.places.read().contains_key(&named(NAME, name)[..])
+    }
     pub fn keep_key(&self, name: &[u8], key: &[u8]) {
         self.try_put(&named(NAME, name), key);
     }

@@ -20,12 +20,11 @@ mod at {
     pub const MARK: usize = 0x1b8c;
     pub const PROGRAM: usize = 0x1b90;
 }
-// (`pause`: so many microseconds, awake. `lamps_keep`: so many places in both lists of lamps, from where on, how many there were. `let_go`: what nobody holds any more.
+// (`lamps_keep`: so many places in both lists of lamps, from where on, how many there were. `let_go`: what nobody holds any more.
 // The engine's jobs: memory until the frame's end, a list of them, on they go.)
 theirs! {
     mark_take: 0x18d220, fn(usize, u64) -> u32;
     mark_give: 0x18d240, fn(usize, i32);
-    pause: 0x60bb40, fn(u32);
     lamps_keep: 0x1925e0, fn(usize, i32, *mut usize, *mut usize) -> i32;
     let_go: 0xbc930, fn(usize);
     job_memory: 0x29f790, fn(usize, u32, u32) -> usize;
@@ -247,7 +246,7 @@ pub fn settle() {
     let reached = || unsafe { (mark(*word(q, at::MARK)) as *const u32).read_volatile() } >= until;
     timed(2, || {
         while !reached() {
-            theirs::pause()(50);
+            rest(50);
         }
     });
     let (waits, turn) = {
@@ -337,6 +336,17 @@ fn look_through(particles: usize, l: &[usize]) {
 
 // SAFETY, for all of these: `q` is the engine's one queue.
 for_game! {
+    /// Waits so many microseconds, awake (the engine between two looks at whether something is done; above 500 it sleeps). It read the clock without rest, which on a
+    /// processor with two threads to a core takes from what runs on the other one, often a worker it waits for.
+    fn rest(us: u32) {
+        if us > 500 {
+            return std::thread::sleep(std::time::Duration::from_micros(us as u64));
+        }
+        let (since, us) = (Instant::now(), us as u128);
+        while since.elapsed().as_micros() < us {
+            (0..4).for_each(|_| std::hint::spin_loop());
+        }
+    }
     fn wait(q: usize, more: usize) {
         let at = TAKING.lock().unwrap().at;
         if !LATER.load(Relaxed) {
@@ -474,6 +484,7 @@ ours! {
     take_in (also): 0x4809a0, fn(usize), take_in;
     take_in_one (also): 0x486ff0, fn(usize), take_in_one;
     ends (also): 0x480f20, fn(usize), ends;
+    rest: 0x60bb40, fn(u32), rest;
     create: 0x18d3e0, fn(usize, u32, u32), create;
     gone: 0x18d5e0, fn(usize), gone;
     program: 0x18d6c0, fn(usize, usize), program;

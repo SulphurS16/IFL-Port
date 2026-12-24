@@ -139,6 +139,8 @@ impl Planned {
     }
 }
 
+/// Whether programs may stay on the disk until they are asked for (`programs all` in a list of steps: none, to compare).
+pub static LEAVE: AtomicBool = AtomicBool::new(true);
 /// A wait for something of the programs this long (in microseconds) goes into the log with what it was.
 const LONG_WAIT: u64 = 20_000;
 
@@ -238,6 +240,8 @@ pub struct Programs {
     pub better_made: AtomicUsize,
     /// Counts the times programs were forgotten (`changed`): what a list found before holds while it stays the same.
     pub changes: AtomicU64,
+    /// How many programs named by packages were left on the disk until somebody asks (`soon`).
+    pub left_there: AtomicU64,
     pub formats_on: AtomicBool,
     /// Where what is made is kept, and what all names there begin with: which translator made it, for a card that can what.
     store: Option<Arc<Store>>,
@@ -359,6 +363,7 @@ impl Programs {
             made: AtomicUsize::new(0),
             better_made: AtomicUsize::new(0),
             changes: AtomicU64::new(0),
+            left_there: AtomicU64::new(0),
             formats_on: AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
             store,
             mark,
@@ -860,11 +865,28 @@ impl Programs {
         };
         self.g.caps.parts && self.part(Use::plain(p), kind, self.formats_of(words)).is_some()
     }
+    /// Whether the store has all of it that can be made without a draw.
+    fn on_disk(&self, p: &'static Program) -> bool {
+        let kind = match p.source.stage {
+            Stage::Compute => COMPUTE,
+            _ if !self.g.caps.parts => return false,
+            Stage::Pixel => PIXEL_PART,
+            _ => FRONT_PART,
+        };
+        LEAVE.load(Relaxed) && self.store.as_ref().is_some_and(|s| s.has_key(&self.name(&Use::plain(p), kind, &[])))
+    }
     /// A program the game will use soon.
     pub fn soon(&self, p: &'static Program) {
         if !p.asked.swap(true, Relaxed) {
             let used = self.seen.lock().used.contains(&p.name);
-            self.ask(Task::Program(p), if used { 1 } else { 2 });
+            // (One nobody was ever seen to use, finished on the disk already, stays there until somebody asks: it is there in less than a millisecond then, and
+            // the driver keeps a quarter of a megabyte for each it has. A place in the city names some 4,000 such.)
+            if used || !self.on_disk(p) {
+                self.ask(Task::Program(p), if used { 1 } else { 2 });
+            } else {
+                self.left_there.fetch_add(1, Relaxed);
+                return;
+            }
         }
         self.corners_ahead(p);
     }

@@ -113,8 +113,10 @@ enum Step {
     CardMarks(bool),
     /// Whether what the card found out about the particles is taken in once the frame is handed over, or where the game has it; whether their lights are checked (`compute`).
     Settles((bool, bool)),
+    /// Whether programs of packages stay on the disk until they are asked for, where play isn't known to use them.
+    Programs(bool),
     /// How many draws one of the engine's jobs writes down at most (0: as the game has it).
-    Split(u32),
+    Split(u32, bool),
     Apart(u8),
     Trace(bool),
     Constants(String, u32),
@@ -227,7 +229,8 @@ fn step(line: &str) -> Result<Step, String> {
         "carry" => Step::Carry(word(1)? == "on"),
         "trace" => Step::Trace(word(1)? == "on"),
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, w => return Err(format!("apart all, one, batch or hold, not {w}")) }),
-        "split" => Step::Split(number(1, None)? as u32),
+        "split" => Step::Split(number(1, None)? as u32, w.get(2) == Some(&"each")),
+        "programs" => Step::Programs(match word(1)? { "all" => false, "asked" => true, w => return Err(format!("programs all or asked, not {w}")) }),
         "settles" => Step::Settles(match word(1)? { "later" => (true, false), "check" => (true, true), "own" => (false, false), w => return Err(format!("settles later, own or check, not {w}")) }),
         "marks" => Step::CardMarks(match word(1)? { "card" => true, "thread" => false, w => return Err(format!("marks card or thread, not {w}")) }),
         "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32),
@@ -578,7 +581,11 @@ fn play(line: &str, s: Step) {
         }
         Step::Cores(p) => say!("{}", sys::cores::settle(p)),
         Step::Apart(m) => drop(draw::card().map(|k| k.apart_mode.store(m, std::sync::atomic::Ordering::Relaxed))),
-        Step::Split(n) => display::SPLIT.store(n, std::sync::atomic::Ordering::Relaxed),
+        Step::Programs(asked) => draw::programs::LEAVE.store(asked, std::sync::atomic::Ordering::Relaxed),
+        Step::Split(n, each) => {
+            display::SPLIT.store(n, std::sync::atomic::Ordering::Relaxed);
+            display::SPLIT_EACH.store(each, std::sync::atomic::Ordering::Relaxed);
+        }
         Step::Settles((later, checked)) => {
             crate::compute::LATER.store(later, std::sync::atomic::Ordering::Relaxed);
             crate::compute::CHECKED.store(checked, std::sync::atomic::Ordering::Relaxed);
