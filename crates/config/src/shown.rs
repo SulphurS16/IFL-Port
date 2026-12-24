@@ -28,6 +28,10 @@ pub trait Here {
     fn framed(&self) -> bool {
         false
     }
+    /// Whether the graphics card's driver can be told to keep its clocks up (as far as is known).
+    fn boost(&self) -> bool {
+        true
+    }
     /// Pictures a second of the screen, in thousandths (0: not known).
     fn rate(&self) -> u32 {
         0
@@ -39,6 +43,7 @@ pub fn offered(s: &Setting, now: &str, here: &dyn Here) -> Vec<String> {
     let words = |l: &[&str]| l.iter().map(|w| w.to_string()).collect::<Vec<_>>();
     let mut l: Vec<String> = match (s.kind, s.key) {
         (Kind::Switch, _) => words(&["off", "on"]),
+        (Kind::Choice(l), "display.low_latency") => words(l).into_iter().filter(|w| w != "boost" || here.boost()).collect(),
         (Kind::Choice(l), _) => words(l),
         (Kind::Number(w, ..), "display.frame_limit") => words(w).into_iter().chain([30, 60, 90, 120, 144, 165, 240].map(|n| n.to_string())).collect(),
         (Kind::Size(w), _) => {
@@ -51,7 +56,7 @@ pub fn offered(s: &Setting, now: &str, here: &dyn Here) -> Vec<String> {
             l.dedup();
             words(w).into_iter().chain(l.iter().map(|[w, h]| format!("{w}x{h}"))).collect()
         }
-(Kind::Number(w, ..), "display.hdr_brightness") => words(w).into_iter().chain([75, 100, 125, 150, 200, 250, 300, 400].map(|n| n.to_string())).collect(),
+        (Kind::Number(w, ..), "display.hdr_brightness") => words(w).into_iter().chain([75, 100, 125, 150, 200, 250, 300, 400].map(|n| n.to_string())).collect(),
         (Kind::Number(w, ..), "display.refresh_rate") => words(w).into_iter().chain(here.rates().iter().map(|n| n.to_string())).collect(),
         (Kind::Text, "saves.folder") => std::iter::once(String::new()).chain(crate::keeping::systems().map(|p| p.display().to_string())).collect(),
         (Kind::Number(w, ..), "saves.backups") => words(w).into_iter().chain([5, 10, 20, 50, 100].map(|n| n.to_string())).collect(),
@@ -81,6 +86,7 @@ pub fn called(s: &Setting, value: &str, here: &dyn Here) -> String {
             n => format!("{own} ({})", (n as f64 / 1e3).round()),
         },
         ("display.v_sync", "fast") => say("Fast").into(),
+        ("display.low_latency", "boost") => format!("{} + Boost", say("On")),
         ("display.overlay", "rate") => "FPS".into(),
         ("display.overlay", "all") => say("Everything").into(),
         ("display.pictures_between", "1") => say("One").into(),

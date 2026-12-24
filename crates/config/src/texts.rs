@@ -83,10 +83,10 @@ const HELP: [(&str, [&str; 4]); 48] = [
         "O brilho da imagem em uma tela com HDR.\n\nComo na área de trabalho: o branco é tão brilhante quanto no resto desta tela.\n\n100 %: como no PS4, onde era feito para uma sala escura.",
     ]),
     ("display.low_latency", [
-        "Each frame begins as late as it can, so that what you do is seen sooner: with V-Sync, and when the graphics card is the slow part.",
-        "Chaque image commence le plus tard possible, pour que vos actions se voient plus tôt : avec la V-Sync, et quand la carte graphique est la partie lente.",
-        "Cada cuadro empieza lo más tarde posible, para que lo que haces se vea antes: con V-Sync, y cuando la tarjeta gráfica es la parte lenta.",
-        "Cada quadro começa o mais tarde possível, para que o que você faz apareça antes: com V-Sync, e quando a placa de vídeo é a parte lenta.",
+        "Each frame begins as late as it can, so that what you do is seen sooner: with V-Sync, and when the graphics card is the slow part.\n\nBoost: NVIDIA cards also keep their clocks up. Takes more power.",
+        "Chaque image commence le plus tard possible, pour que vos actions se voient plus tôt : avec la V-Sync, et quand la carte graphique est la partie lente.\n\nBoost : les cartes NVIDIA gardent aussi leurs fréquences élevées. Consomme davantage.",
+        "Cada cuadro empieza lo más tarde posible, para que lo que haces se vea antes: con V-Sync, y cuando la tarjeta gráfica es la parte lenta.\n\nBoost: las tarjetas NVIDIA además mantienen altas sus frecuencias. Consume más energía.",
+        "Cada quadro começa o mais tarde possível, para que o que você faz apareça antes: com V-Sync, e quando a placa de vídeo é a parte lenta.\n\nBoost: as placas NVIDIA também mantêm os clocks altos. Consome mais energia.",
     ]),
     ("display.pictures_between", [
         "Draws up to three more pictures between two of the game's frames, for smoother movement.\n\nAuto: as many as the graphics card has time for.",

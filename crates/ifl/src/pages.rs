@@ -502,6 +502,9 @@ impl config::shown::Here for Device {
     fn framed(&self) -> bool {
         crate::window::framed()
     }
+    fn boost(&self) -> bool {
+        draw::card().is_none_or(|k| k.g.caps.steady)
+    }
     fn rate(&self) -> u32 {
         crate::window::display_rate()
     }

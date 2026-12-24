@@ -73,6 +73,8 @@ pub struct Caps {
     pub sparse: bool,
     /// It can be told when a picture handed to the window is on the screen (`Swapchain::on_screen`).
     pub present_wait: bool,
+    /// The driver can be told to keep the device's clocks up while a window of ours shows pictures (`STEADY`).
+    pub steady: bool,
     /// Triangles can be sorted for rays and rays sent from programs (`Gpu::tree`, `Commands::build`), and what the memory a build works in must be a
     /// multiple of.
     pub rays: bool,

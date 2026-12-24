@@ -111,7 +111,8 @@ fn put(key: &str) {
             Ok(())
         }
         "display.low_latency" => {
-            crate::begins::ON.store(s.on(key), Relaxed);
+            crate::begins::ON.store(s.get(key) != "off", Relaxed);
+            gpu::STEADY.store(s.get(key) == "boost", Relaxed);
             Ok(())
         }
         "display.overlay" => {

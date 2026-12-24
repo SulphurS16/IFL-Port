@@ -20,8 +20,9 @@ pub enum Present {
     Immediate,
 }
 
-/// The card's clocks are kept up while a window of ours shows pictures, where the driver has the means (`VK_NV_low_latency2`'s boost).
-pub static STEADY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The card's clocks are kept up while a window of ours shows pictures, where the driver has the means (`VK_NV_low_latency2`'s boost, `Caps::steady`): a card with little to do goes down and
+/// up again every few seconds, each time with a new speed of its link to the PC and a new clock of its memory.
+pub static STEADY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Surface {
     raw: vk::SurfaceKHR,

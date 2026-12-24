@@ -512,6 +512,7 @@ impl Gpu {
                     && families_of(pdev)[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                     && !without("sparse"),
                 present_wait: f_numbers.present_id != 0 && f_waits.present_wait != 0,
+                steady: steady && f_numbers.present_id != 0 && f_waits.present_wait != 0,
                 rays: rays && f_trees.acceleration_structure != 0 && f_rays.ray_query != 0,
                 scratch_align: (p_trees.min_acceleration_structure_scratch_offset_alignment as u64).max(16),
             };
@@ -770,7 +771,7 @@ impl Gpu {
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 on_screen: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
-                steady: (caps.present_wait && steady).then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
+                steady: caps.steady.then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 loops: ash::ext::attachment_feedback_loop_dynamic_state::Device::new(&instance, &dev),
