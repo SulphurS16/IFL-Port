@@ -15,6 +15,7 @@ gpu = { path = "../gpu" }
 host = { path = "../host" }
 keys = { path = "../keys" }
 latency = { path = "../latency" }
+pages = { path = "../pages" }
 sys = { path = "../sys" }
 video = { path = "../video" }
 screen = { path = "../screen" }

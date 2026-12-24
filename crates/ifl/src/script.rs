@@ -128,6 +128,13 @@ enum Step {
     Particles(bool),
     WatchParticles(u32, f32),
     Menus,
+    Menu(String),
+    Page(String),
+    Sounds(bool),
+    Point(f32, f32),
+    Click,
+    Notch(f32),
+    Letters(bool),
     Objects(String),
     Near(f32),
     Goto(String, f32, f32),
@@ -253,6 +260,13 @@ fn step(line: &str) -> Result<Step, String> {
         "particles" if w.get(1) == Some(&"watch") => Step::WatchParticles(number(2, Some(300.0))? as u32, number(3, Some(300.0))? as f32),
         "particles" => Step::Particles(w.get(1) == Some(&"records")),
         "menus" => Step::Menus,
+        "menu" => Step::Menu(word(1)?.into()),
+        "page" => Step::Page(word(1)?.into()),
+        "sounds" => Step::Sounds(word(1)? == "on"),
+        "point" => Step::Point(number(1, None)? as f32, number(2, None)? as f32),
+        "click" => Step::Click,
+        "notch" => Step::Notch(number(1, Some(1.0))? as f32),
+        "letters" => Step::Letters(word(1)? == "on"),
         "objects" => Step::Objects(rest()),
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
@@ -507,6 +521,25 @@ fn play(line: &str, s: Step) {
         Step::Sources => {
             if let Err(e) = crate::probe::sources() {
                 say!("sources: {e}");
+            }
+        }
+        Step::Page(name) => {
+            if let Err(e) = crate::pages::show(Some(&name[..]).filter(|n| *n != "off")) {
+                say!("page {name}: {e}");
+            }
+        }
+        Step::Point(x, y) => crate::pages::point(Some([x, y])),
+        Step::Sounds(on) => crate::sounds::TELL.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Click => {
+            crate::pages::click(true);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            crate::pages::click(false);
+        }
+        Step::Notch(by) => crate::pages::wheel(by),
+        Step::Letters(on) => crate::paper::TRIAL.store(on as u32, std::sync::atomic::Ordering::Relaxed),
+        Step::Menu(name) => {
+            if let Err(e) = crate::probe::menu(&name) {
+                say!("menu {name}: {e}");
             }
         }
         Step::Menus => {

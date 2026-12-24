@@ -11,7 +11,7 @@
 
 use crate::say;
 use crate::warp::there;
-use host::game_fn;
+use host::{game_fn, theirs};
 use std::sync::Mutex;
 
 /// The object of the hero's states: the game's own pointer to it, beside the hero's (0x2c2d92 reads it to fill the reserve).
@@ -60,6 +60,17 @@ pub fn place(text: &str) -> Result<usize, String> {
         if at == 0 {
             return Err("the hero isn't in the world".into());
         }
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix("ui") {
+        // (A thing of the menus by its name, 16 digits, and, after a dot, which one of that name.)
+        let name = r.get(..16).and_then(|h| u64::from_str_radix(h, 16).ok()).ok_or("ui wants a name of 16 digits")?;
+        let mut r = &r[16..];
+        let mut k = 0;
+        if let Some(x) = r.strip_prefix('.') {
+            let (v, n) = numbered(x);
+            (k, r) = (v, &x[n..]);
+        }
+        at = *crate::menus::things(name).get(k).ok_or("no such thing is loaded")?;
         rest = r;
     } else if let Some(r) = rest.strip_prefix("source") {
         let (k, n) = numbered(r);
@@ -330,6 +341,86 @@ pub fn menus() -> Result<(), String> {
     let _ = std::fs::write(crate::places::own().join(format!("menus{n}.txt")), lines.join("\n"));
     Ok(())
 }
+
+// (A text by its number, the hash of its name: of the entry, at 8 its name and, behind that one's end, the words.)
+// (And where a thing without a place of its own stands in the world, or on the screen.)
+theirs! {
+    look_up: 0x6057d0, fn(usize, u64, usize) -> usize;
+    stands: 0x68d7f0, fn(*mut [[f32; 4]; 4], usize) -> usize;
+    strong: 0x637f50, fn(usize, i32) -> f32;
+}
+/// The texts in every language the packages brought.
+const TEXTS: u32 = 0x81f7430;
+/// Name and words of a text.
+fn words_of(number: u64) -> Option<(String, String)> {
+    let e = if number == u64::MAX { 0 } else { theirs::look_up()(host::at(TEXTS), number, 0) };
+    // SAFETY: the game's own entry, found just now on its main thread.
+    (e != 0).then(|| unsafe {
+        let p = *((e + 8) as *const *const std::ffi::c_char);
+        let name = std::ffi::CStr::from_ptr(p);
+        let words = std::ffi::CStr::from_ptr(p.add(name.to_bytes().len() + 1));
+        (name.to_string_lossy().into_owned(), words.to_string_lossy().replace('\n', "\\n"))
+    })
+}
+/// The menu on top of their stack (`menu <name>`): its items, its actions, and every text on the things that hang on it, with where it is, its font,
+/// size and colours. Into `<own folder>/menu-<name>.txt`.
+pub fn menu(name: &str) -> Result<(), String> {
+    let lines = there(move || -> Result<Vec<String>, String> {
+        let four = |at: usize| word(at).map(|w| w as u32 as i32);
+        let called = |o: usize| -> Result<String, String> { Ok(if o == 0 { "none".into() } else { format!("{o:x} name {:016x}", word(word(o + 0x28)? as usize + 0x18)?) }) };
+        let mut l = Vec::new();
+        let m = word(host::at(0x1f5e708))? as usize;
+        if m != 0 {
+            l.push(format!("menu {}: in focus {:x}, the stick {:x}, no buttons {}, pad {:x}", called(m)?, word(m + 0x638)?, four(m + 0x640)?, four(m + 0x670)?, word(m + 0x5d8)?));
+            for i in 0..four(m + 0x610)?.clamp(0, 500) as usize {
+                let e = word(m + 0x608)? as usize + i * 16;
+                l.push(format!("  item {:x}: {}", word(e)?, called(word(e + 8)? as usize)?));
+            }
+            for i in 0..four(m + 0x628)?.clamp(0, 2000) as usize {
+                let e = word(m + 0x620)? as usize + i * 0x18;
+                l.push(format!("  action kind {} buttons {:x} from {:x} to {:x}", four(e)?, four(e + 4)?, word(e + 8)?, word(e + 16)?));
+            }
+        }
+        // Every text on the things of the menus and the HUD.
+        let lists = host::at(0x8187ec0) + 0x18178;
+        for class in 0x2a..0x3c {
+            let mut o = word(lists + class * 16)? as usize;
+            let mut n = 0;
+            while o != 0 && n < 20_000 {
+                n += 1;
+                let mut b = word(o + 0x2f8)? as usize;
+                while b != 0 {
+                    if word(word(b)? as usize + 0x28)? as usize == host::at(TEXT_BOX) {
+                        let number = word(b + 0x1a0)?;
+                        let p = word(b + 0x1a8)? as usize;
+                        // SAFETY: the engine's kind of text: how many hold it, then the letters with their end.
+                        let own = if p == 0 { String::new() } else { unsafe { std::ffi::CStr::from_ptr((p + 2) as *const std::ffi::c_char) }.to_string_lossy().into_owned() };
+                        let shown = match words_of(number) {
+                            Some((name, words)) => format!("{name} \"{words}\""),
+                            None => format!("own text \"{own}\""),
+                        };
+                        let mut m = [[0f32; 4]; 4];
+                        theirs::stands()(&mut m, b);
+                        let strong = theirs::strong()(o, four(b + 0xec)?);
+                        l.push(format!(
+                            "text {shown} on {}, box {b:x} joint {} name {:016x}: at {:.1} {:.1} ({:.3} {:.3}), from {:.1} {:.1} to {:.1} {:.1}, strong {strong:.2}, across {} down {}, font {}, size {:.1}, flags {:x}, drawn {}, lines {}, {:.1} wide, colours {:08x} {:08x}",
+                            called(o)?, four(b + 0xec)?, word(word(b + 0x28)? as usize + 0x18)?, m[3][0], m[3][1], m[0][0], m[1][1], float(b + 0x214)?, float(b + 0x218)?, float(b + 0x21c)?, float(b + 0x220)?,
+                            four(b + 0x1cc)?, four(b + 0x1d0)?, four(b + 0x1d4)?, float(b + 0x194)?, four(b + 0x230)?, four(b + 0x24c)?, four(b + 0x170)?, float(b + 0x188)?, four(b + 0x1dc)?, four(b + 0x1e0)?
+                        ));
+                    }
+                    b = word(b + 0x40)? as usize;
+                }
+                o = word(o + 0x88)? as usize;
+            }
+        }
+        Ok(l)
+    })??;
+    say!("menu {name}: {} lines", lines.len());
+    let _ = std::fs::write(crate::places::own().join(format!("menu-{name}.txt")), lines.join("\n"));
+    Ok(())
+}
+/// What tells the class of a box with a text: the function behind +0x28 of its table (it returns 0x8f).
+const TEXT_BOX: u32 = 0x34f080;
 
 /// The particles' manager: its emitters in two tables (at +0x260 and +0x290: where their addresses stand, how many), each emitter's
 /// systems in a list from +0x30 behind that, the next at +0xb0 (0x4809a0 walks them so once a frame).

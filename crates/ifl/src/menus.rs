@@ -78,6 +78,46 @@ static LEFT: LazyLock<Mutex<HashMap<usize, Vec<u32>>>> = LazyLock::new(Default::
 pub fn open() -> bool {
     get::<usize>(host::at(at::TOP)) != 0
 }
+/// Names of the engine's menus and things of them (its hashes): the pause menu, its page of options, the title's menu.
+pub const PAUSE: u64 = 0x0db7_e58f_9dc7_b9e7;
+pub const OPTIONS: u64 = 0xbc27_aa6a_2e13_1849;
+pub const TITLE: u64 = 0x002c_f6fa_4d5b_ea5b;
+fn name_of(o: usize) -> u64 {
+    let about: usize = if o == 0 { 0 } else { get(o + 0x28) };
+    if about == 0 { 0 } else { get(about + 0x18) }
+}
+/// The menu on top of their stack: its name (nought: none is open).
+pub fn top_name() -> u64 {
+    name_of(get(host::at(at::TOP)))
+}
+/// The things of the menus' plainest class (0x2a) with a name. For the game's main thread.
+pub fn things(name: u64) -> Vec<usize> {
+    // (The engine's lists by class: a word each, the next object at +0x88.)
+    let mut o: usize = get(host::at(0x8187ec0) + 0x18178 + 0x2a * 16);
+    let mut l = Vec::new();
+    for _ in 0..20_000 {
+        if o == 0 {
+            break;
+        }
+        if name_of(o) == name {
+            l.push(o);
+        }
+        o = get(o + 0x88);
+    }
+    l
+}
+pub fn thing(name: u64) -> Option<usize> {
+    things(name).first().copied()
+}
+/// How strong a thing is drawn, with all that hangs on it (its own share, 0 to 1).
+pub fn strength(o: usize) -> f32 {
+    get(o + 0x50c)
+}
+pub fn set_strength(o: usize, to: f32) {
+    if strength(o) != to {
+        put(o + 0x50c, to);
+    }
+}
 fn at_title() -> bool {
     let name: usize = get(host::at(at::WORLD));
     // SAFETY: a text of the engine's, with its end.

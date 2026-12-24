@@ -94,7 +94,7 @@ Start, Back, Guide, Share, Touchpad, Paddle1 to Paddle4.",
     ),
 ];
 /// All of them: those above, and a control's keys and buttons each (`pads::CONTROLS`).
-fn all() -> &'static [Setting] {
+pub fn all() -> &'static [Setting] {
     let one = |section: &str, c: &crate::pads::Control, fits: fn(&str) -> Result<String, String>, default| Setting {
         key: format!("{section}.{}", c.name).leak(),
         ..now("", c.label, Kind::Checked(fits), default, "")

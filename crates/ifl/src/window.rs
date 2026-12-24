@@ -6,7 +6,7 @@ use draw::{Card, Show};
 use gpu::{IDENTITY, Present, Slots, View, ViewDesc, ViewKind, usage};
 use screen::window::Shown;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// For tests: behind all other windows, without a sound, and no device of the player's is looked at.
@@ -135,11 +135,35 @@ impl Show for Frames {
     }
 }
 
+/// The first screen's size, as the desktop has it (nought: not known).
+static SCREEN: AtomicU64 = AtomicU64::new(0);
+pub fn screen_size() -> Option<[u32; 2]> {
+    let s = SCREEN.load(Relaxed);
+    (s != 0).then_some([(s >> 32) as u32, s as u32])
+}
+/// In menus the mouse is a pointer, in play it looks round.
+fn points() -> bool {
+    crate::pages::open() || crate::menus::open()
+}
+/// Where the pointer is, in the menus' units: 1080 to the picture's height, from its middle, up is up.
+fn pointed((x, y): (f32, f32)) -> [f32; 2] {
+    let (picture, _) = crate::display::sizes();
+    let r = screen::place(picture, size(), true);
+    let part = |v: f32, from: i32, long: u32| (v - from as f32) / long.max(1) as f32 - 0.5;
+    [part(x, r.x, r.width) * 1080.0 * picture.0 as f32 / picture.1.max(1) as f32, -part(y, r.y, r.height) * 1080.0]
+}
+/// The player wants to end the game (a page of the settings).
+static QUIT: AtomicBool = AtomicBool::new(false);
+pub fn quit() {
+    say!("the player quits");
+    QUIT.store(true, Relaxed);
+}
+
 /// The window's events, until `until` says it is over or the player closes it.
 pub fn run(until: impl Fn() -> bool) {
     let Some(w) = WINDOW.get().copied() else {
         // (Controllers come and go without a window too.)
-        while !until() {
+        while !until() && !QUIT.load(Relaxed) {
             crate::settings::look();
             if TEST.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -150,10 +174,14 @@ pub fn run(until: impl Fn() -> bool) {
         return;
     };
     let test = TEST.load(Relaxed);
+    if let Some([x, y]) = sdl::desktop() {
+        SCREEN.store((x as u64) << 32 | y as u64, Relaxed);
+    }
     let mut full = false;
+    let mut looks = false;
     let (mut moved, mut shows) = (Instant::now(), true);
     let mut asked: Option<Instant> = None;
-    while !until() {
+    while !until() && !QUIT.load(Relaxed) {
         let e = sdl::next(50);
         // (The window may go to another display, and that to another rate.)
         if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
@@ -173,12 +201,8 @@ pub fn run(until: impl Fn() -> bool) {
             Some(sdl::Event::Focus(on)) => {
                 IN_FRONT.store(on, Relaxed);
                 say!("the window is {}", if on { "in front" } else { "not in front any more" });
-                // (While in front, the mouse turns the game's camera: `mouse.rs`. Test runs never take it.)
-                if !test {
-                    w.relative_mouse(on);
-                    if !on {
-                        pads::let_all_go();
-                    }
+                if !test && !on {
+                    pads::let_all_go();
                 }
             }
             // Alt and Enter, or F11. (USB's numbers for keys.)
@@ -186,12 +210,22 @@ pub fn run(until: impl Fn() -> bool) {
                 full = !full;
                 w.fullscreen(full);
             }
-            Some(sdl::Event::Mouse { by, .. }) => {
+            Some(sdl::Event::Mouse { at, by }) => {
                 moved = Instant::now();
                 if !test && IN_FRONT.load(Relaxed) {
-                    crate::mouse::moved(by.0 as f64, by.1 as f64);
+                    if looks {
+                        crate::mouse::moved(by.0 as f64, by.1 as f64);
+                    } else {
+                        crate::pages::point(Some(pointed(at)));
+                    }
                 }
             }
+            // (On a page of the settings the left button and the wheel are the pointer's, unless the page waits for one to be pressed.)
+            Some(sdl::Event::Button { number: 1, down }) if !test && crate::pages::open() && !pads::waits() => {
+                moved = Instant::now();
+                crate::pages::click(down);
+            }
+            Some(sdl::Event::Wheel { y, .. }) if !test && crate::pages::open() && !pads::waits() => crate::pages::wheel(y),
             Some(sdl::Event::Button { number, down }) => {
                 moved = Instant::now();
                 if !test {
@@ -206,8 +240,17 @@ pub fn run(until: impl Fn() -> bool) {
         if let Some(e) = e.filter(|_| !test) {
             pads::device(e);
         }
+        // While in front, the mouse turns the game's camera (`mouse.rs`), and in menus it points. Test runs never take it.
+        let now = !test && IN_FRONT.load(Relaxed) && !points();
+        if now != looks {
+            looks = now;
+            w.relative_mouse(looks);
+            if looks {
+                crate::pages::point(None);
+            }
+        }
         // The pointer goes when it rests (and while the mouse looks round, SDL keeps it hidden itself).
-        let show = moved.elapsed() < Duration::from_secs(2) && !IN_FRONT.load(Relaxed);
+        let show = moved.elapsed() < Duration::from_secs(3) && !looks;
         if show != shows && !test {
             shows = show;
             sdl::cursor(show);
