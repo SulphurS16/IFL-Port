@@ -171,7 +171,9 @@ fn tell(what: Result<String, String>) {
 /// The saves of the chosen backup take the place of those there are.
 pub fn bring_back() {
     let c = chosen();
-    let r = saves::restore(&c.at, &folder(), &own("saves-backups"), SystemTime::now(), MOST.load(Relaxed).max(1) as usize);
+    // (Not in the middle of what the game writes.)
+    let r = crate::saves::at_rest(|| saves::restore(&c.at, &folder(), &own("saves-backups"), SystemTime::now(), MOST.load(Relaxed).max(1) as usize));
+    let r = r.unwrap_or_else(|| Err(std::io::Error::other("the game is saving")));
     tell(r.map(|()| format!("{}  {}", words("These saves are back:"), c.label)).map_err(|e| e.to_string()));
 }
 /// A save from elsewhere goes to the first place of the player's own that is free.

@@ -496,6 +496,7 @@ for_game! {
         put(d + at::IN_FRAME, 1u8);
         put(d + at::CHANGED, 0u8);
         change_sizes(d);
+        crate::effects::look();
         crate::hud::look();
         let (first, last) = (d + at::FIRST, d + at::LAST);
         theirs::context_reset()(first);

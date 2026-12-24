@@ -4,9 +4,10 @@
 //! edges and grain the picture gets (0x1f95a0), and its steps read that record. The player's share is taken right there; a step whose share is nought the engine
 //! leaves out itself where it does so for scenes without it.
 //!
-//! Shadow maps have their sizes in the program's data, and all that draws or reads them goes by those numbers; finer ones count from the next start, when the
-//! engine makes its targets.
+//! Shadow maps have their sizes in the program's data, and all that draws or reads them goes by those numbers. The engine makes four sets of them when it
+//! starts, which every shadow is drawn into in turn, with a description of its own made for each frame: so finer ones take their places between two frames.
 
+use crate::targets::{self, Targets};
 use host::{for_game, ours};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -33,30 +34,60 @@ pub fn set(key: &str, hundredths: u32) -> bool {
     i.is_some()
 }
 
-/// How many times finer each way the shadow maps are to be.
-static FINER: AtomicU32 = AtomicU32::new(1);
-pub fn shadows(times: u32) {
-    FINER.store(times, Relaxed);
+/// How fine the shadow maps are to be each way, in halves of the PS4's, and how fine they are.
+static FINE: AtomicU32 = AtomicU32::new(2);
+static ARE: AtomicU32 = AtomicU32::new(2);
+pub fn shadows(halves: u32) {
+    FINE.store(halves, Relaxed);
 }
-/// Where the sizes stand, and the largest each is to become: the sun's (2048 on the PS4), the lamps' (2048, four of them), the rain's (1024).
-const MAPS: [(u32, i32); 3] = [(0xef8e5c, 8192), (0xef8e6c, 4096), (0xef8e60, 2048)];
+/// Where the sizes stand, how large the PS4's are, the largest each is to become: the sun's (four a frame, each further off; the first has a size of its own),
+/// the lamps' (four in a set), the rain's.
+const MAPS: [(u32, u32, u32); 4] = [(0xef8e5c, 2048, 8192), (0xef8e68, 2048, 8192), (0xef8e6c, 2048, 4096), (0xef8e60, 1024, 2048)];
+/// The engine's sets of them, and which of the sizes each goes by.
+const SETS: [(u32, usize); 4] = [(0xf97cc0, 0), (0xf99af0, 2), (0xf9a27c, 3), (0xf9aa08, 3)];
+fn sizes_now() -> [u32; 4] {
+    let halves = FINE.load(Relaxed);
+    ARE.store(halves, Relaxed);
+    MAPS.map(|(at, its, most)| {
+        let n = (its * halves / 2).min(most);
+        // SAFETY: the program's own number, read by nobody else at these two moments.
+        unsafe { *(host::at(at) as *mut u32) = n };
+        n
+    })
+}
 /// Before the engine makes them, once.
 pub fn before_the_maps() {
-    let by = FINER.load(Relaxed) as i32;
-    if by > 1 {
-        for (at, most) in MAPS {
-            // SAFETY: the program's own numbers, before anybody has read them.
-            unsafe {
-                let n = host::at(at) as *mut i32;
-                *n = (*n * by).min(most);
-            }
-        }
+    sizes_now();
+}
+/// Between two frames: other maps in their places, if they are to be finer or coarser from now on.
+pub fn look() {
+    if FINE.load(Relaxed) == ARE.load(Relaxed) {
+        return;
     }
+    // (Nothing on its way may meet maps of another size.)
+    if draw::card().is_some_and(|k| !k.all_through()) {
+        return;
+    }
+    let sizes = sizes_now();
+    for (o, which) in SETS {
+        targets::maps_again(host::at(o) as *mut Targets, sizes[which]);
+    }
+    crate::say!("shadow maps: the sun's {}, the lamps' {}, the rain's {} points each way", sizes[0], sizes[2], sizes[3]);
+}
+
+/// How far off the sun's shadows are drawn, in hundredths of the game's own.
+static REACH: AtomicU32 = AtomicU32::new(100);
+pub fn reach(hundredths: u32) {
+    REACH.store(hundredths, Relaxed);
 }
 
 /// Of the engine's object: where the record begins.
 const RECORD: usize = 0x90;
 for_game! {
+    /// How far off the sun's shadows end: the scene's own wish, or 200 m.
+    fn sun_reach(sun: usize) -> f32 {
+        own::sun_reach()(sun) * REACH.load(Relaxed) as f32 / 100.0
+    }
     /// The frame's effects are worked out.
     fn worked_out(o: usize) {
         own::worked_out()(o);
@@ -72,5 +103,6 @@ for_game! {
     }
 }
 ours! {
+    sun_reach (also): 0x2d4d50, fn(usize) -> f32, sun_reach;
     worked_out (also): 0x1f95a0, fn(usize), worked_out;
 }

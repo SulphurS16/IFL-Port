@@ -16,7 +16,7 @@ const fn now(key: &'static str, label: &'static str, kind: Kind, default: &'stat
 const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
     Setting { next_start: true, ..now(key, label, kind, default, help) }
 }
-static ALL: [Setting; 40] = [
+static ALL: [Setting; 41] = [
     now(
         "display.window",
         "Window",
@@ -99,13 +99,14 @@ static ALL: [Setting; 40] = [
         "game",
         "How sharp the ground and walls stay where you see them at a slant: as in the game, or with anisotropic filtering of at least so much.",
     ),
-    later(
+    now(
         "graphics.shadows",
         "Shadow detail",
-        Kind::Choice(&["game", "high", "highest"]),
+        Kind::Choice(&["low", "game", "high", "highest"]),
         "game",
-        "How fine shadows are: as on the PS4, with maps twice as fine, or four times as fine for the sun's.",
+        "How fine shadows are: half as fine as on the PS4, as there, with maps twice as fine, or four times as fine for the sun's.",
     ),
+    now("graphics.shadow_distance", "Shadow distance", Kind::Number(&[], 50, 300), "100", "How far off the sun's shadows are drawn, in percent of the game's own distance."),
     now("graphics.detail_distance", "Detail distance", Kind::Number(&[], 50, 300), "100", "How far off things keep their detail, and are drawn at all, in percent of the game's own distance."),
     now("graphics.motion_blur", "Motion blur", Kind::Number(&[], 0, 100), "100", "How much of the game's motion blur there is, in percent. 0 is off; so for the five below."),
     now("graphics.depth_of_field", "Depth of field", Kind::Number(&[], 0, 100), "100", "How much what the game's camera isn't focused on is blurred: in scenes, and while aiming."),
@@ -181,6 +182,19 @@ pub fn all() -> &'static [Setting] {
     let keys = crate::pads::CONTROLS.iter().map(|c| one("keys", c, keys::fit, c.keys));
     let buttons = crate::pads::CONTROLS.iter().filter(|c| !c.pad.is_empty()).map(|c| one("controller", c, keys::fit_pad, c.pad));
     ALL.iter().copied().chain(keys).chain(buttons).collect::<Vec<_>>().leak()
+}
+
+/// The graphics' quality at one stroke: a name, and what the settings that make it up are then. The first is for modest PCs, the second as on the PS4.
+pub const QUALITY: [(&str, [(&str, &str); 4]); 4] = [
+    ("low", [("graphics.texture_filtering", "game"), ("graphics.shadows", "low"), ("graphics.shadow_distance", "60"), ("graphics.detail_distance", "70")]),
+    ("game", [("graphics.texture_filtering", "game"), ("graphics.shadows", "game"), ("graphics.shadow_distance", "100"), ("graphics.detail_distance", "100")]),
+    ("high", [("graphics.texture_filtering", "16x"), ("graphics.shadows", "high"), ("graphics.shadow_distance", "100"), ("graphics.detail_distance", "100")]),
+    ("highest", [("graphics.texture_filtering", "16x"), ("graphics.shadows", "highest"), ("graphics.shadow_distance", "200"), ("graphics.detail_distance", "200")]),
+];
+/// Which of them the settings are now, if one.
+pub fn quality() -> Option<usize> {
+    let s = get();
+    QUALITY.iter().position(|q| q.1.iter().all(|(k, v)| s.get(k) == *v))
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();
@@ -304,7 +318,11 @@ fn put(key: &str) {
         }
         k if k.starts_with("graphics.") && crate::effects::set(k, number(k) as u32) => Ok(()),
         "graphics.shadows" => {
-            crate::effects::shadows(match s.get(key).as_str() { "high" => 2, "highest" => 4, _ => 1 });
+            crate::effects::shadows(match s.get(key).as_str() { "low" => 1, "high" => 4, "highest" => 8, _ => 2 });
+            Ok(())
+        }
+        "graphics.shadow_distance" => {
+            crate::effects::reach(number(key) as u32);
             Ok(())
         }
         "graphics.texture_filtering" => {

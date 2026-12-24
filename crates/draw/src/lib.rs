@@ -93,6 +93,10 @@ pub struct Card {
     apart_jobs: Mutex<VecDeque<Job>>,
     apart_more: Condvar,
     apart_handed: AtomicU64,
+    /// Up to which of them the marks are written, and which list of the main queue was the last that belonged here but had to go there (it makes a new depth
+    /// image ready). The console did them one after the other: so do the marks and the work of what comes before and after such a one.
+    apart_marked: AtomicU64,
+    apart_over: AtomicU64,
     apart_watched: Mutex<VecDeque<Watched>>,
     apart_watch: Condvar,
     /// Held by each of the threads apart while it makes a list (`apart_makers`); taken whole when the program ends. How they share the
@@ -194,6 +198,8 @@ struct Job {
     /// On the main queue: how many lists apart from the frames were handed over before (their submissions are waited for). Apart: how
     /// many lists of the main queue were.
     apart_before: u64,
+    /// Apart: the list of this queue's that had to go over the main one last (its number there): this one comes after it.
+    follows: u64,
     /// What waited to be sent when it was handed over; apart, also what was then still on its way in submissions on the main queue.
     taken: Option<(work::Waiting, Vec<work::Flying>)>,
     /// Its number, counted as they were handed over (on each queue: apart, the submission it becomes).
@@ -286,6 +292,8 @@ struct Watched {
     submitted: u64,
     /// The frame it belongs to (0: none).
     number: u64,
+    /// Of a list that belongs to the other queue: its marks come after those of so many lists there.
+    after_apart: u64,
 }
 
 static CARD: OnceLock<&'static Card> = OnceLock::new();
@@ -432,6 +440,8 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         apart_jobs: Mutex::default(),
         apart_more: Condvar::new(),
         apart_handed: AtomicU64::new(0),
+        apart_marked: AtomicU64::new(0),
+        apart_over: AtomicU64::new(0),
         apart_watched: Mutex::default(),
         apart_watch: Condvar::new(),
         apart_going: RwLock::default(),
@@ -641,7 +651,7 @@ impl Card {
                 }
                 self.trace(|| format!("h {n} {} {} {}", us(ticks), lists.iter().map(|l| l.ops.len()).sum::<usize>(), std::thread::current().name().unwrap_or("?")));
                 // (Its `apart_before`: how many lists of the main queue were handed over before it.)
-                q.push_back(Job { lists, frame, handed, ticks, apart_before: self.main_handed.load(Relaxed), taken: Some(taken), id: n });
+                q.push_back(Job { lists, frame, handed, ticks, apart_before: self.main_handed.load(Relaxed), follows: self.apart_over.load(Relaxed), taken: Some(taken), id: n });
                 drop(q);
                 if self.apart_mode.load(Relaxed) == APART_ONE {
                     self.apart_more.notify_all();
@@ -659,7 +669,10 @@ impl Card {
         let id = self.main_handed.fetch_add(1, Relaxed) + 1;
         let w = self.work.take_on_main(id);
         let apart_before = self.apart_handed.load(Relaxed);
-        q.push_back(Job { lists, frame, handed, ticks, apart_before, taken: Some((w, Vec::new())), id });
+        if frame.is_none() && self.g.has_apart() {
+            self.apart_over.store(id, Relaxed);
+        }
+        q.push_back(Job { lists, frame, handed, ticks, apart_before, follows: 0, taken: Some((w, Vec::new())), id });
         drop(q);
         self.more.notify_one();
     }
@@ -859,7 +872,7 @@ impl Card {
                 Ok(submission) => {
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
-                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), number: j.frame.as_ref().map_or(0, |f| f.number), submitted });
+                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), number: j.frame.as_ref().map_or(0, |f| f.number), after_apart: if j.frame.is_none() && self.g.has_apart() { j.apart_before } else { 0 }, submitted });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
@@ -884,6 +897,12 @@ impl Card {
         c.waits += counts.waits;
         c.lost += counts.lost;
         c.across.iter_mut().zip(counts.across).for_each(|(a, b)| *a += b);
+    }
+    /// Waits until a queue has come so far, the marks written too: seldom, and then not for long.
+    fn reached(&self, queue: &AtomicU64, n: u64) {
+        while queue.load(std::sync::atomic::Ordering::Acquire) < n && !self.ending() {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
     }
     /// Waits until the lists apart up to `n` are submitted.
     fn wait_for_apart(&self, n: u64) {
@@ -1022,6 +1041,8 @@ impl Card {
                 }
             };
             let times = if commands.is_empty() { None } else { times };
+            // (One before it went over the main queue: this one's work and marks come after that one's.)
+            self.reached(&self.main_done, j.follows);
             self.offer(Some(Unit {
                 number: j.id,
                 main_before: j.apart_before,
@@ -1094,10 +1115,13 @@ impl Card {
                 let trail: Vec<(u32, String)> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.trail)).collect();
                 let parts = run.iter().map(|u| (u.times, u.number, u.list.0, u.list.1)).collect();
                 let steps = (!trail.is_empty()).then(|| self.own_folder.join(format!("apart-{submission}-steps.txt")));
-                self.apart_watched.lock().push_back(Watched { submission, times: None, job: 0, handed: run[0].handed, marks, frame: None, between: false, pictures: Vec::new(), steps, trail, asked: Vec::new(), parts, submitted, number: 0 });
+                self.apart_watched.lock().push_back(Watched { submission, times: None, job: 0, handed: run[0].handed, marks, frame: None, between: false, pictures: Vec::new(), steps, trail, asked: Vec::new(), parts, submitted, number: 0, after_apart: 0 });
                 self.apart_watch.notify_one();
             }
-            Err(e) => gpu::say(2, &e),
+            Err(e) => {
+                gpu::say(2, &e);
+                self.apart_marked.fetch_max(last, std::sync::atomic::Ordering::Release);
+            }
         }
         *self.apart_sent.lock() = last;
         self.apart_sent_now.notify_all();
@@ -1279,6 +1303,8 @@ impl Card {
             }
             self.tell_trail(&w.trail, false, w.steps);
             w.asked.iter().for_each(|q| self.g.forget(gpu::Query::Samples, *q));
+            // (Two queues, one count: a mark written late would take the game's count back, and it would wait for ever for what was there already.)
+            self.reached(&self.apart_marked, w.after_apart);
             for m in w.marks {
                 // SAFETY: the game's memory. Whoever waits for a mark reads it in one go.
                 match m {
@@ -1286,6 +1312,9 @@ impl Card {
                     Mark::Number { at, value, .. } => unsafe { std::ptr::write_volatile(at as *mut u32, value as u32) },
                     Mark::Time { at } => unsafe { std::ptr::write_volatile(at as *mut u64, (self.time)()) },
                 }
+            }
+            if let Some(last) = w.parts.last() {
+                self.apart_marked.fetch_max(last.1, std::sync::atomic::Ordering::Release);
             }
             if w.frame.is_none() && w.parts.is_empty() {
                 self.counts.lock().apart_done += w.handed.elapsed().as_micros() as u64;
@@ -1340,7 +1369,7 @@ impl Card {
                 }
             }
             if lane == gpu::Lane::Main {
-                self.main_done.fetch_max(w.job, std::sync::atomic::Ordering::Relaxed);
+                self.main_done.fetch_max(w.job, std::sync::atomic::Ordering::Release);
                 self.main_sent.lock().retain(|x| x.0 > w.job);
             } else if self.apart_mode.load(std::sync::atomic::Ordering::Relaxed) == APART_HOLD {
                 self.offer(None);

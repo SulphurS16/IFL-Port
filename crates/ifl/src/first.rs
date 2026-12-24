@@ -40,10 +40,9 @@ fn size_of(d: &Device) -> usize {
 /// The settings that aren't to be as they come.
 pub fn choose(d: &Device) -> Vec<(&'static str, String)> {
     let n = size_of(d);
-    let mut l = vec![("graphics.texture_filtering", ["4x", "8x", "16x", "16x"][n].to_string())];
-    if n == 3 {
-        l.push(("graphics.shadows", "high".into()));
-    }
+    let quality = &crate::settings::QUALITY;
+    let as_it_comes = &quality[1].1;
+    let mut l: Vec<(&str, String)> = quality[[0, 1, 1, 2][n]].1.iter().filter(|x| !as_it_comes.contains(x)).map(|(k, v)| (*k, v.to_string())).collect();
     // As many points as the scene may have: a card of 16 GB and more is taken to be quick enough for 4K.
     let most: u64 = [1_100_000, 2_100_000, 3_700_000, if d.video >= 15_000 { 8_300_000 } else { 4_000_000 }][n];
     let points = d.picture[0] as u64 * d.picture[1] as u64;

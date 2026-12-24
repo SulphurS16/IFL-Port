@@ -54,6 +54,29 @@ mod flag {
     pub const CUBE: u32 = 0x800_0000;
 }
 
+/// The engine's number for the shadow maps' memory, and how fine one can become each way (`effects.rs`): their places have room for that from the start.
+const SHADOWS: u32 = 0x2b;
+const FINEST: u32 = 8192;
+/// A set of depth maps is made anew in the place it has, so many points each way. (Between two frames, the card at rest.)
+pub fn maps_again(o: *mut Targets, size: u32) {
+    // SAFETY: the engine's own object.
+    let o = unsafe { &mut *o };
+    let Some(k) = draw::card() else { return };
+    let layers = o.depth_layers;
+    for t in o.all.iter_mut().take(o.count.max(0) as usize).filter(|t| t.flags & flag::DEPTH != 0) {
+        let place = t.depth.address();
+        k.images.forget((place as usize) << 8, ((place as usize) << 8) + 1, &k.work);
+        t.depth_sizes[0] = (gnm::layout::rows(size, size, 32).slice * layers as u64) as u32;
+        t.depth = Depth::new(size, size, layers, place, None);
+        t.read = words::of_target(size, size, layers, Format::of_depth(3), place, false);
+        if let Err(e) = k.images.depth(&t.depth, &k.work) {
+            crate::say!("a shadow map can't be made: {e}");
+        }
+        number(&mut t.read);
+        (o.width, o.height) = (size, size);
+    }
+}
+
 /// While the sets of the engine's sizes are gone through before a change: where their targets lie.
 static LISTED: Mutex<Option<Vec<usize>>> = Mutex::new(None);
 /// All sets of the engine's sizes are made anew: `each` goes through them, twice. First the images there are go, then `change` sets the new sizes, then others
@@ -128,8 +151,10 @@ for_game! {
                     return shared;
                 }
                 *size = n as u32;
-                // (Finer shadow maps than the PS4's go there too: the engine's own memory has no room for them.)
-                let own = if (largest || n > 64 << 20) && !near { crate::memory::for_target(n as usize) } else { None };
+                // (Shadow maps go there too, with room for finer ones than the PS4's.)
+                let maps = tag == SHADOWS && f & flag::DEPTH != 0;
+                let room = if maps { gnm::layout::rows(FINEST, FINEST, bits).slice * layers as u64 } else { n };
+                let own = if (largest || maps) && !near { crate::memory::for_target(room as usize) } else { None };
                 (own.unwrap_or_else(|| take(near, n, tag)) >> 8) as u32
             };
             if f & flag::DEPTH == 0 {

@@ -364,7 +364,9 @@ fn page(name: &'static str) -> Page {
                 vec![heading("Display")],
                 of(&["display.window", "display.monitor", "display.resolution", "display.refresh_rate", "display.frame_limit", "display.v_sync", "display.low_latency", "display.pictures_between", "display.overlay"]),
                 vec![heading("Graphics")],
-                of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening", "graphics.texture_filtering", "graphics.shadows", "graphics.detail_distance"]),
+                of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening"]),
+                vec![quality()],
+                of(&["graphics.texture_filtering", "graphics.shadows", "graphics.shadow_distance", "graphics.detail_distance"]),
                 vec![heading("Effects")],
                 of(&["graphics.motion_blur", "graphics.depth_of_field", "graphics.bloom", "graphics.lens_flares", "graphics.vignette", "graphics.film_grain"]),
             ]
@@ -426,6 +428,36 @@ fn page(name: &'static str) -> Page {
         ),
     };
     Page { name: name.into(), title: say(title).into(), rows }
+}
+
+/// The graphics' quality at one stroke: a row that stands for several settings.
+fn quality() -> Row {
+    let now = settings::quality();
+    let text = match now.map(|i| settings::QUALITY[i].0) {
+        Some("low") => "Low",
+        Some("game") => "As on the PS4",
+        Some("high") => "High",
+        Some(_) => "Highest",
+        None => "Custom",
+    };
+    let what = What::Choice { text: say(text).into(), before: now.is_none_or(|i| i > 0), after: now.is_none_or(|i| i + 1 < settings::QUALITY.len()) };
+    Row::new(QUALITY, say("Quality"), say("Sets texture filtering, shadows and detail distance at one stroke: for a modest PC, as on the PS4, or beyond it. Each can be changed on its own, too."), what)
+}
+const QUALITY: &str = "quality";
+/// So many steps further (none by those names now: from the one as on the PS4 on), or back to that one.
+fn turn_quality(by: Option<i32>) {
+    let l = &settings::QUALITY;
+    let to = match (by, settings::quality()) {
+        (Some(by), Some(i)) => (i as i32 + by).clamp(0, l.len() as i32 - 1) as usize,
+        (Some(by), None) if by > 0 => 2,
+        (Some(_), None) => 0,
+        (None, _) => 1,
+    };
+    for (key, value) in l[to].1 {
+        if let Err(e) = settings::set(key, value) {
+            crate::say!("pages: {e}");
+        }
+    }
 }
 
 /// A list of saves or backups: each row with what pressing it does.
@@ -500,7 +532,7 @@ fn called(s: &Setting, value: &str) -> String {
         ("game.prompts", "playstation") => "PlayStation".into(),
         ("graphics.smoothing" | "graphics.texture_filtering" | "graphics.shadows", "game") => say("The game's own").into(),
         ("graphics.texture_filtering", v) => v.into(),
-        ("graphics.shadows", v) => say(if v == "high" { "High" } else { "Highest" }).into(),
+        ("graphics.shadows", "highest") => say("Highest").into(),
         ("graphics.smoothing", "dlss") => "NVIDIA DLSS".into(),
         ("graphics.smoothing", "fsr") => "AMD FSR".into(),
         ("graphics.smoothing", "xess") => "Intel XeSS".into(),
@@ -677,6 +709,8 @@ pub fn draw() -> Vec<Draw> {
             Done::Refuse => 0,
         };
         match d {
+            Done::Turn(id, by) if id == QUALITY => turn_quality(Some(*by)),
+            Done::Reset(id) if id == QUALITY => turn_quality(None),
             Done::Turn(id, by) => {
                 if let Some(x) = of(id) {
                     set(id, turned(x, *by));

@@ -26,7 +26,7 @@ pub fn help(key: &str) -> Option<&'static str> {
     HELP.iter().find(|h| h.0 == key).map(|h| h.1[language()])
 }
 
-const HELP: [(&str, [&str; 4]); 40] = [
+const HELP: [(&str, [&str; 4]); 41] = [
     ("display.window", [
         "Borderless: over the whole screen, and quick to leave.\n\nWindowed: in a frame.\n\nExclusive: the screen is the game's alone, with the resolution and refresh rate chosen here.\n\nAlt+Enter and F11 change between a window and the whole screen.",
         "Sans bordure : sur tout l'écran, et facile à quitter.\n\nFenêtre : dans un cadre.\n\nExclusif : l'écran n'est qu'au jeu, avec la résolution et la fréquence choisies ici.\n\nAlt+Entrée et F11 passent de la fenêtre au plein écran.",
@@ -108,10 +108,16 @@ const HELP: [(&str, [&str; 4]); 40] = [
         "Quão nítidos ficam o chão e as paredes vistos de lado (filtragem anisotrópica). Custa pouco na maioria das placas de vídeo.",
     ]),
     ("graphics.shadows", [
-        "How fine shadows are: as on the PS4, twice as fine, or four times as fine for the sun's.",
-        "La finesse des ombres : comme sur PS4, deux fois plus fines, ou quatre fois pour celles du soleil.",
-        "Qué tan finas son las sombras: como en la PS4, el doble de finas, o cuatro veces en las del sol.",
-        "Quão finas são as sombras: como no PS4, duas vezes mais finas, ou quatro vezes nas do sol.",
+        "How fine shadows are: half as fine as on the PS4, as there, twice as fine, or four times as fine for the sun's.",
+        "La finesse des ombres : deux fois moins fines que sur PS4, comme sur PS4, deux fois plus fines, ou quatre fois pour celles du soleil.",
+        "Qué tan finas son las sombras: la mitad que en la PS4, como en ella, el doble de finas, o cuatro veces en las del sol.",
+        "Quão finas são as sombras: metade do PS4, como nele, duas vezes mais finas, ou quatro vezes nas do sol.",
+    ]),
+    ("graphics.shadow_distance", [
+        "How far off the sun's shadows are drawn. 100 is as on the PS4.",
+        "Jusqu'à quelle distance les ombres du soleil sont affichées. 100 : comme sur PS4.",
+        "Hasta qué distancia se dibujan las sombras del sol. 100 es como en la PS4.",
+        "Até que distância as sombras do sol são desenhadas. 100 é como no PS4.",
     ]),
     ("graphics.detail_distance", [
         "How far off things keep their detail, and are drawn at all. 100 is as on the PS4; more needs a faster PC.",
@@ -268,6 +274,12 @@ const WORDS: &[[&str; 4]] = &[
     ["Sharpening", "Netteté", "Nitidez", "Nitidez"],
     ["Texture filtering", "Filtrage des textures", "Filtrado de texturas", "Filtragem de texturas"],
     ["Shadow detail", "Détail des ombres", "Detalle de sombras", "Detalhe das sombras"],
+    ["Shadow distance", "Distance des ombres", "Distancia de las sombras", "Distância das sombras"],
+    ["Quality", "Qualité", "Calidad", "Qualidade"],
+    ["Sets texture filtering, shadows and detail distance at one stroke: for a modest PC, as on the PS4, or beyond it. Each can be changed on its own, too.", "Règle d'un coup le filtrage des textures, les ombres et la distance de détail : pour un PC modeste, comme sur PS4, ou au-delà. Chacun peut aussi être changé seul.", "Ajusta de una vez el filtrado de texturas, las sombras y la distancia de detalle: para una PC modesta, como en la PS4 o más allá. Cada uno también se puede cambiar por separado.", "Ajusta de uma vez a filtragem de texturas, as sombras e a distância de detalhe: para um PC modesto, como no PS4 ou além dele. Cada um também pode ser mudado sozinho."],
+    ["As on the PS4", "Comme sur PS4", "Como en la PS4", "Como no PS4"],
+    ["Custom", "Personnalisé", "Personalizada", "Personalizada"],
+    ["Low", "Bas", "Bajo", "Baixo"],
     ["High", "Élevé", "Alto", "Alto"],
     ["Highest", "Maximal", "Máximo", "Máximo"],
     ["Detail distance", "Distance de détail", "Distancia de detalle", "Distância de detalhe"],

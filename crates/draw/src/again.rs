@@ -369,7 +369,7 @@ impl Card {
         // (What went a step since the last frame goes on; how far it is on its way now.)
         let ways = self.ways(&j.lists).filter(|w| std::mem::replace(&mut h.step, w.step) != w.step && n > 0);
         let (mut gone, mut most) = (0.0, 0.0);
-        let mut watched = vec![Watched { submission: main, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: false, pictures: std::mem::take(&mut kept.pictures), trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), number: frame.number, submitted }];
+        let mut watched = vec![Watched { submission: main, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: false, pictures: std::mem::take(&mut kept.pictures), trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), number: frame.number, after_apart: 0, submitted }];
         for i in 0..n {
             let Some(f) = follow.as_mut() else { break };
             h.changes.rows.clear();
@@ -392,7 +392,7 @@ impl Card {
                 Ok((submission, pictures)) => {
                     (gone, most) = (h.changes.on, h.changes.most);
                     self.show(&frame, Some((i as u32 + 1, f.moment(i))));
-                    watched.push(Watched { submission, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: true, pictures, trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), number: frame.number, submitted: sys::time::ticks() });
+                    watched.push(Watched { submission, times, job: j.id, handed: j.handed, marks: Vec::new(), frame: None, between: true, pictures, trail: Vec::new(), asked: Vec::new(), steps: None, parts: Vec::new(), number: frame.number, after_apart: 0, submitted: sys::time::ticks() });
                 }
                 Err(e) => {
                     gpu::say(2, &format!("a picture between frames: {e}"));

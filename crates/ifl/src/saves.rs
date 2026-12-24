@@ -19,6 +19,18 @@ static OPEN: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn all() -> PathBuf {
     crate::keeping::folder()
 }
+/// Does something to all saves while the game has none of them open, which waits meanwhile. (None: one stays open too long.)
+pub fn at_rest<T>(what: impl FnOnce() -> T) -> Option<T> {
+    for _ in 0..300 {
+        let open = OPEN.lock().unwrap();
+        if open.is_none() {
+            return Some(what());
+        }
+        drop(open);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    None
+}
 /// A file of the open save, to read or to write.
 pub fn file(rest: &Path, write: bool) -> Option<PathBuf> {
     let p = OPEN.lock().unwrap().as_ref()?.join(rest);
@@ -265,8 +277,16 @@ for_game! {
     fn fine() -> i32 {
         0
     }
+    /// Is there a save of Second Son's on this console, and how far is Delsin in it? With one the arenas can be played as him, with the powers he has there. The
+    /// port's players get him as he is at that game's end: 4, the furthest of five steps. (2: the search is done.)
+    fn second_son(search: usize) -> u32 {
+        // SAFETY: the engine's own object of its thread for saves.
+        unsafe { *((search + 0x20018) as *mut u32) = 4 };
+        2
+    }
 }
 ours! {
+    second_son: 0x229bb0, fn(usize) -> u32, second_son;
     open: 0x22a890, fn(*mut Opened, i32, *const usize, *const usize, *const u8), open;
     ask: 0x227d90, fn(*const u32, *mut [u8; 32]) -> u64, ask;
 }
