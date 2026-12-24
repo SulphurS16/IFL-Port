@@ -52,7 +52,13 @@ struct Own {
     wide: Option<Wide>,
     /// Pages that have memory.
     backed: Vec<bool>,
+    /// Stretches nothing lies in any more: from; to, a number of its own, whether what is behind them is on its way back.
+    left: BTreeMap<usize, (usize, u64, bool)>,
+    count: u64,
 }
+/// Once this program uses so much of what the system leaves it of the card (tenths), memory behind what has left goes back. (Until then it stays for what comes next: putting some behind
+/// pages takes the driver a while each time.)
+const TIGHT: u64 = 7;
 
 pub struct Space {
     g: &'static Gpu,
@@ -73,6 +79,8 @@ pub struct Space {
     side: crate::Side,
     /// Bytes of video memory behind the map.
     pub twins: AtomicU64,
+    /// Bytes of it that went back so far.
+    pub returned: AtomicU64,
     /// Microseconds spent making memory ready for the card: while packages were loaded, and when something first drew with it.
     pub readied: [AtomicU64; 2],
 }
@@ -106,7 +114,7 @@ impl Space {
         let piece: &'static Piece = Box::leak(Box::new(Piece { from: own.0, to: own.1, buffer, twin: true }));
         let n = (own.1 - own.0).div_ceil(PAGE);
         let backed = vec![wide.is_none(); n];
-        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), writes_bones: AtomicBool::new(false), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, side, twins: AtomicU64::new(0), readied: Default::default() })
+        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), writes_bones: AtomicBool::new(false), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed, left: BTreeMap::new(), count: 0 }), taken, side, twins: AtomicU64::new(0), returned: AtomicU64::new(0), readied: Default::default() })
     }
 
     fn region(&self, address: usize) -> Option<&Region> {
@@ -238,6 +246,8 @@ impl Space {
             gpu::say(1, &format!("a buffer at {address:#x}, which nobody took"));
             return None;
         };
+        // (What came there keeps the memory the one before it had.)
+        o.left.retain(|a, x| x.0 <= from || *a >= to);
         let backed = &o.backed;
         for (a, b) in self.runs(r, from, to, |i| !backed[i - r.page]) {
             let wide = o.wide.as_ref()?;
@@ -267,6 +277,49 @@ impl Space {
         Some(o.piece)
     }
 
+    /// What lay there has left for good, and the card is through with it as far as the game knows. Where the card's memory is tight, what stands behind it goes back, once nothing that was
+    /// recorded can reach for it any more: pictures between two frames are drawn from a frame's recordings after the game counts it as done. (Until 2026-12-24 it stayed, for whatever came to
+    /// the same place: 478 MB in the city, 1.1 GB after nine missions.)
+    pub fn leave(&'static self, from: usize, to: usize) {
+        self.forget(from, to);
+        if self.region(from).is_none_or(|r| !r.own) {
+            return;
+        }
+        let mut o = self.own.lock();
+        if o.wide.is_none() {
+            return;
+        }
+        o.count += 1;
+        let n = o.count;
+        o.left.insert(from, (to, n, false));
+        if self.g.memory_budget().is_some_and(|(most, used)| used * 10 > most * TIGHT) {
+            for (&from, x) in o.left.iter_mut().filter(|x| !x.1.2) {
+                x.2 = true;
+                let n = x.1;
+                self.g.later(Box::new(move || self.give_back(from, n)));
+            }
+        }
+    }
+    fn give_back(&self, from: usize, n: u64) {
+        let Some(r) = self.region(from) else { return };
+        let mut guard = self.own.lock();
+        let o = &mut *guard;
+        // (Something else came there meanwhile.)
+        let Some(&(to, _, _)) = o.left.get(&from).filter(|x| x.1 == n) else { return };
+        o.left.remove(&from);
+        let Some(wide) = &o.wide else { return };
+        let to = (to - r.from).next_multiple_of(PAGE).min(r.to - r.from);
+        match self.g.unback(wide, &o.piece.buffer, (from - r.from) as u64, to as u64) {
+            Ok(l) => {
+                for (at, size) in l {
+                    o.backed[at as usize / PAGE..(at + size) as usize / PAGE].fill(false);
+                    self.twins.fetch_sub(size, Relaxed);
+                    self.returned.fetch_add(size, Relaxed);
+                }
+            }
+            Err(e) => gpu::say(1, &e),
+        }
+    }
     /// The processor wrote there: the card gets the same, where it has the rest.
     pub fn wrote(&self, from: usize, to: usize, w: &Work) {
         let Some(r) = self.region(from).filter(|r| r.own) else { return };

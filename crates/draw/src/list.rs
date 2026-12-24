@@ -108,8 +108,8 @@ pub struct Made {
     /// Bytes its draws and runs read where the card reads across the bus (indices, vertices, buffers, constants), and bytes carried
     /// along instead (`carry`).
     pub across: [u64; 5],
-    /// What was carried along: from where in the game's memory, to where in the frame's records, how many bytes.
-    pub carried: Vec<(usize, usize, usize)>,
+    /// What was carried along: from where in the game's memory, to where in the frame's records, how many bytes, and whether it is of a kind the card never writes.
+    pub carried: Vec<(usize, usize, usize, bool)>,
 }
 impl Made {
     pub fn clear(&mut self) {
@@ -138,7 +138,7 @@ struct Along {
     /// before at most slots.)
     at_slots: [[(usize, usize, usize); 20]; 3],
     /// Copies to make when the list is handed over: from, to, bytes.
-    copies: Vec<(usize, usize, usize)>,
+    copies: Vec<(usize, usize, usize, bool)>,
     copied: u64,
     frame: u64,
 }
@@ -211,7 +211,7 @@ fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: us
     let Along { records, carried, copies, copied, .. } = along;
     Some(*carried.entry((a, n, constants)).or_insert_with(|| {
         let to = if constants { crate::RECORDS.take(records, n, k.uniform_align) as usize } else { crate::RECORDS.take(records, n + 256, 256) as usize + a % 256 };
-        copies.push((a, to, n));
+        copies.push((a, to, n, sure));
         *copied += n as u64;
         to
     }))

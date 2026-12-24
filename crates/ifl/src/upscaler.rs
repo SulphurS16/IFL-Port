@@ -236,14 +236,27 @@ impl Instead for Plain {
 
 host::ours! {
     shift(also): 0x51c840, fn(usize), shift_;
+    card_time(also): 0x1c5e80, fn(usize) -> f32, card_time_;
+}
+thread_local! {
+    /// The engine settles whether it smooths with the frame before.
+    static SETTLES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 host::theirs! {
     view_part: 0x65c250, fn(usize, *const [f32; 4]);
 }
 host::for_game! {
+    /// How long the card took for its last frame, in thousandths of a thirtieth of a second. Once that is nearly all of it, the engine leaves its smoothing out, for the PS4 to keep its 30
+    /// frames, and takes it up again when there is room: on a slow card, or with much set high, edges would go to and fro between smooth and jagged. Here the smoothing is the player's
+    /// choice. (The particles, the only others that ask, still get fewer then.)
+    fn card_time_(o: usize) -> f32 {
+        if SETTLES.get() { 0.0 } else { own::card_time()(o) }
+    }
     /// Where within a point the frame is drawn: the game's choice, or the upscaler's next place.
     fn shift_(o: usize) {
+        SETTLES.set(true);
         own::shift()(o);
+        SETTLES.set(false);
         // SAFETY: as the game's own function does it: that it smooths with the frame before (in some scenes it doesn't: here it always does, for
         // the motion the upscaler needs), and the part of the picture its view shows.
         unsafe {

@@ -153,6 +153,9 @@ pub(crate) enum Garbage {
     Buffer(vk::Buffer, Memory, u64, u64),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
     Tree(vk::AccelerationStructureKHR),
+    Memory(Memory),
+    /// Something to be done then.
+    Call(Box<dyn FnOnce() + Send>),
 }
 
 /// A structure with one switch (or a second one, left off), for extensions newer than the bindings.
@@ -938,6 +941,10 @@ impl Gpu {
         self.garbage.put(g, [main + 8, if self.apart.is_some() { apart + 8 } else { 0 }]);
     }
 
+    /// Has `f` done (by the cleaner's thread) once nothing recorded until now is still to be sent, and the device is done with all of it.
+    pub fn later(&self, f: Box<dyn FnOnce() + Send>) {
+        self.retire(Garbage::Call(f));
+    }
     /// Has what the device no longer uses freed. Called once a frame.
     pub fn collect(&self) {
         *self.clean.0.lock() = true;
@@ -986,6 +993,8 @@ impl Gpu {
                         drop(parts);
                     }
                     Garbage::Tree(t) => self.trees.destroy_acceleration_structure(t, None),
+                    Garbage::Memory(m) => self.memory.free(&self.dev, m),
+                    Garbage::Call(f) => f(),
                 }
             }
         }

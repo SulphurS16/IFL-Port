@@ -113,17 +113,17 @@ pub fn part(at: usize, size: usize) {
     }
     // (None should be left there.)
     if PARTS.lock().unwrap().contains_key(&at) {
-        part_gone(at);
+        part_gone(at, 0);
     }
     lies(at, at + size);
     PARTS.lock().unwrap().insert(at, at + size);
 }
-/// The game gives a part's place back; the card is through with it.
-pub fn part_gone(at: usize) {
+/// The game gives a part's place back; the card is through with it. `slot`: how long the place is, where it is longer than what lay there.
+pub fn part_gone(at: usize, slot: usize) {
     let Some(to) = PARTS.lock().unwrap().remove(&at) else { return };
     // (Nobody of ours reads there when this is through.)
     if let Some(k) = draw::card() {
-        k.forget(at, to);
+        k.left(at, to.max(at + slot));
     }
     {
         let mut p = PIXELS.lock().unwrap();

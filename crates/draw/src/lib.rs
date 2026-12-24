@@ -733,12 +733,16 @@ impl Card {
         /// Bytes for which it pays to wake the helpers, and how many pieces a thread takes at once.
         const BIG: usize = 128 << 10;
         const AT_ONCE: usize = 64;
-        let all: Vec<&(usize, usize, usize)> = lists.iter().flat_map(|l| &l.carried).collect();
-        let one = |l: &[&(usize, usize, usize)]| {
-            for &&(from, to, n) in l {
-                // (Bytes a program of the card's writes are never carried once that is known; were a copy made of them before, here it shows.)
-                if self.space.card_wrote(from, from + n) && self.space.card_wrote_exactly(from, from + n) {
-                    gpu::say(2, &format!("bytes carried along with draws that a program writes: {from:#x}, {n} bytes"));
+        let all: Vec<&(usize, usize, usize, bool)> = lists.iter().flat_map(|l| &l.carried).collect();
+        let one = |l: &[&(usize, usize, usize, bool)]| {
+            for &&(from, to, n, sure) in l {
+                // (Bytes a program of the card's writes are never carried once that is known; were a copy made of them before, here it shows. People's bones may lie where a counter lay in some
+                // frame before.)
+                if !sure && self.space.card_wrote(from, from + n) && self.space.card_wrote_exactly(from, from + n) {
+                    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                        gpu::say(2, &format!("bytes carried along with draws that a program writes: {from:#x}, {n} bytes"));
+                    }
                 }
                 // SAFETY: the game's memory that draws read, as long as they say; new memory of the frame's records, as large.
                 unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
@@ -863,6 +867,13 @@ impl Card {
         self.images.forget(from, to, &self.work);
         if self.space.own(from) {
             self.space.forget(from, to);
+        }
+    }
+    /// What lay there has left for good (`Space::leave`).
+    pub fn left(&'static self, from: usize, to: usize) {
+        self.forget(from, to);
+        if self.space.own(from) {
+            self.space.leave(from, to);
         }
     }
     /// Textures that lie there have other pixels now, all of them (a movie's next picture): they stay what they are.

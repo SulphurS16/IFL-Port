@@ -305,11 +305,11 @@ for_game! {
     fn slot_back(o: usize, what: usize) {
         // SAFETY: the engine's own note of a place to give back.
         let (at, kind) = unsafe { (*((what + 0x10) as *const usize), *((what + 0xc) as *const i8)) };
-        side::part_gone(at);
+        let slot = if kind & 15 < 3 { unsafe { *((host::at(0xbd8340) + (kind & 15) as usize * 4) as *const i32) as usize } } else { 0 };
+        side::part_gone(at, slot);
         // (One in the PC's own memory stays there, for another part some time: until then it needs none. The engine gives it back only when no frame looks there any more.)
         if in_main(kind) && at != 0 {
-            let size: i32 = unsafe { *((host::at(0xbd8340) + (kind & 15) as usize * 4) as *const i32) };
-            let (from, to) = (at.next_multiple_of(memory::PAGE), (at + size as usize) & !(memory::PAGE - 1));
+            let (from, to) = (at.next_multiple_of(memory::PAGE), (at + slot) & !(memory::PAGE - 1));
             if to > from {
                 memory::forget(from, to - from);
             }
@@ -318,12 +318,12 @@ for_game! {
         own::slot_back()(o, what)
     }
     fn heap_back(heap: usize, at: usize) -> u64 {
-        side::part_gone(at);
+        side::part_gone(at, 0);
         own::heap_back()(heap, at)
     }
     fn clothes_back(o: usize, what: usize) {
         // SAFETY: as above.
-        side::part_gone(unsafe { *((what + 0x10) as *const usize) });
+        side::part_gone(unsafe { *((what + 0x10) as *const usize) }, 0);
         own::clothes_back()(o, what)
     }
     fn the_heap() -> usize {

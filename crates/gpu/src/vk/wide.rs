@@ -2,7 +2,7 @@
 //! where nothing lies they read zeros, and what they write there is lost.
 
 use super::memory::{Kind, Memory};
-use super::{Buffer, Gpu, err};
+use super::{Buffer, Garbage, Gpu, err};
 use ash::vk;
 use parking_lot::Mutex;
 use std::sync::atomic::Ordering::*;
@@ -57,5 +57,39 @@ impl Gpu {
         })?;
         w.behind.lock().push((at, m));
         Ok(())
+    }
+    /// Takes the memory from behind a stretch again, as far as it was put there within it: where it was. The caller's word: nothing that was sent or is still to be sent reaches for it before
+    /// `back` puts some there again.
+    pub fn unback(&'static self, w: &Wide, b: &Buffer, from: u64, to: u64) -> Result<Vec<(u64, u64)>, String> {
+        let gone: Vec<(u64, Memory)> = {
+            let mut l = w.behind.lock();
+            let (gone, stays) = std::mem::take(&mut *l).into_iter().partition(|(at, m)| *at >= from && at + m.size <= to);
+            *l = stays;
+            gone
+        };
+        if gone.is_empty() {
+            return Ok(Vec::new());
+        }
+        let binds: Vec<vk::SparseMemoryBind> = gone.iter().map(|(at, m)| vk::SparseMemoryBind::default().resource_offset(*at).size(m.size)).collect();
+        let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(b.raw).binds(&binds)];
+        let r = self.with_queue(|q| {
+            let n = [self.bound.load(Acquire) + 1];
+            let s = [self.binds];
+            let mut t = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&n);
+            let info = [vk::BindSparseInfo::default().buffer_binds(&buffers).signal_semaphores(&s).push_next(&mut t)];
+            // SAFETY: the queue is held; the caller's word.
+            err("memory taken from behind a buffer", unsafe { self.dev.queue_bind_sparse(q, &info, vk::Fence::null()) })?;
+            self.bound.store(n[0], Release);
+            Ok::<_, String>(())
+        });
+        if let Err(e) = r {
+            // (It stays where it was.)
+            w.behind.lock().extend(gone);
+            return Err(e);
+        }
+        // (Everything sent from now on waits until that is done; so once some of it is through, the memory is free for others.)
+        let places = gone.iter().map(|(at, m)| (*at, m.size)).collect();
+        gone.into_iter().for_each(|(_, m)| self.retire(Garbage::Memory(m)));
+        Ok(places)
     }
 }
