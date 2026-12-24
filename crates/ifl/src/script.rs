@@ -111,6 +111,8 @@ enum Step {
     Carry(bool),
     OneMaker(bool),
     CardMarks(bool),
+    /// Whether what the card found out about the particles is taken in once the frame is handed over, or where the game has it; whether their lights are checked (`compute`).
+    Settles((bool, bool)),
     Apart(u8),
     Trace(bool),
     Constants(String, u32),
@@ -223,6 +225,7 @@ fn step(line: &str) -> Result<Step, String> {
         "carry" => Step::Carry(word(1)? == "on"),
         "trace" => Step::Trace(word(1)? == "on"),
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, w => return Err(format!("apart all, one, batch or hold, not {w}")) }),
+        "settles" => Step::Settles(match word(1)? { "later" => (true, false), "check" => (true, true), "own" => (false, false), w => return Err(format!("settles later, own or check, not {w}")) }),
         "marks" => Step::CardMarks(match word(1)? { "card" => true, "thread" => false, w => return Err(format!("marks card or thread, not {w}")) }),
         "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32),
         "asleep" => Step::Asleep(word(1)? == "on"),
@@ -403,6 +406,21 @@ fn frames_until(until: u64) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+/// Has `tools/alone.ps1` watch what else is at work on this PC, from the first `alone` on until no copy of the port runs any more. (Where that script isn't, nobody
+/// watches, and a run is never alone.)
+fn looks_for_others() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let script = Path::new("tools/alone.ps1");
+        if script.is_file() {
+            let mut c = std::process::Command::new("powershell");
+            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script).arg(crate::places::own());
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // (no window of its own)
+            let _ = c.spawn();
+        }
+    });
+}
 /// Waits until the game has begun two frames since the one `from`: on a busy PC a frame may take longer than a button is held, and the game would never see it.
 /// (Not where it draws none: while it loads, or stands still.)
 fn seen_since(from: u64) {
@@ -494,6 +512,7 @@ fn play(line: &str, s: Step) {
         Step::Images => draw::card().into_iter().flat_map(|k| k.images.told()).take(60).for_each(|l| say!("  {l}")),
         Step::Trophy(n) => crate::trophies::as_if(n),
         Step::Alone(most) => {
+            looks_for_others();
             let (t, mut since) = (Instant::now(), None::<Instant>);
             while since.is_none_or(|s| s.elapsed().as_secs_f64() < 4.0) && t.elapsed().as_secs_f64() < most {
                 since = if alone() { since.or(Some(Instant::now())) } else { None };
@@ -556,6 +575,10 @@ fn play(line: &str, s: Step) {
         }
         Step::Cores(p) => say!("{}", sys::cores::settle(p)),
         Step::Apart(m) => drop(draw::card().map(|k| k.apart_mode.store(m, std::sync::atomic::Ordering::Relaxed))),
+        Step::Settles((later, checked)) => {
+            crate::compute::LATER.store(later, std::sync::atomic::Ordering::Relaxed);
+            crate::compute::CHECKED.store(checked, std::sync::atomic::Ordering::Relaxed);
+        }
         Step::CardMarks(on) => drop(draw::card().map(|k| k.card_marks.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
         Step::Tasks => crate::warp::list(&crate::places::get().own.join("tasks.txt")),
@@ -713,6 +736,7 @@ fn play(line: &str, s: Step) {
         Step::Hdr(how) => {
             display::HDR_ANYWAY.store(how == "on", std::sync::atomic::Ordering::Relaxed);
             display::HDR_AS_IF.store(how == "there", std::sync::atomic::Ordering::Relaxed);
+            display::HDR_ASKED.store(how == "real", std::sync::atomic::Ordering::Relaxed);
         }
         Step::Collect(how) => crate::probe::collect(&how),
         Step::Pool(at) => {

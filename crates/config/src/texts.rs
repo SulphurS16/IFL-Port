@@ -43,7 +43,7 @@ pub fn help(key: &str) -> Option<&'static str> {
     HELP.iter().find(|h| h.0 == key).map(|h| h.1[language()])
 }
 
-const HELP: [(&str, [&str; 4]); 46] = [
+const HELP: [(&str, [&str; 4]); 47] = [
     ("game.folder", ["The folder your copy of the game lies in.", "Le dossier où se trouve votre copie du jeu.", "La carpeta donde está tu copia del juego.", "A pasta onde está a sua cópia do jogo."]),
     ("display.window", [
         "Borderless: over the whole screen, and quick to leave.\n\nWindowed: in a frame.\n\nExclusive: the screen is the game's alone, with the resolution and refresh rate chosen here.\n\nAlt+Enter and F11 change between a window and the whole screen.",
@@ -229,6 +229,12 @@ const HELP: [(&str, [&str; 4]); 46] = [
         "El volumen de todo. La música, las voces y los efectos tienen su propio volumen en las opciones del juego.",
         "O volume de tudo. Música, vozes e efeitos têm volumes próprios nas opções do jogo.",
     ]),
+    ("sound.controller", [
+        "What the PS4's controller plays from its own speaker is heard with everything else.\n\nOff: it isn't heard.",
+        "Ce que la manette de la PS4 joue par son propre haut-parleur s'entend avec tout le reste.\n\nDésactivé : on ne l'entend pas.",
+        "Lo que el control de la PS4 reproduce por su propio altavoz se oye con todo lo demás.\n\nNo: no se oye.",
+        "O que o controle do PS4 toca pelo próprio alto-falante é ouvido com todo o resto.\n\nDesligado: não é ouvido.",
+    ]),
     ("sound.mute_behind", [
         "No sound while another program is in front.",
         "Aucun son tant qu'un autre programme est au premier plan.",
@@ -342,6 +348,7 @@ const WORDS: &[[&str; 4]] = &[
     ["Sound device", "Périphérique audio", "Dispositivo de sonido", "Dispositivo de som"],
     ["Speakers", "Haut-parleurs", "Altavoces", "Alto-falantes"],
     ["Volume", "Volume", "Volumen", "Volume"],
+    ["Controller's sounds", "Sons de la manette", "Sonidos del control", "Sons do controle"],
     ["Mute in the background", "Muet en arrière-plan", "Silenciar en segundo plano", "Silenciar em segundo plano"],
     ["Language", "Langue", "Idioma", "Idioma"],
     ["Button prompts", "Touches affichées", "Botones en pantalla", "Botões na tela"],

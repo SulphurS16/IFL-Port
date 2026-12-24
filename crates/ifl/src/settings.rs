@@ -175,6 +175,10 @@ fn put(key: &str) {
             crate::audio::VOLUME.store(number(key) as u32, Relaxed);
             Ok(())
         }
+        "sound.controller" => {
+            crate::audio::controllers_sounds(s.on(key));
+            Ok(())
+        }
         "sound.mute_behind" => {
             crate::audio::MUTE_BEHIND.store(s.on(key), Relaxed);
             Ok(())

@@ -460,7 +460,7 @@ impl Player {
         for (i, op) in m.ops.iter().enumerate() {
             // (Marks and the like in between go with either.)
             if let Some(o) = &self.alone
-                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Seen { .. })
+                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Seen { .. })
             {
                 let when = if o.contains(&(list, i)) { When::Once } else { When::Always };
                 self.turn(when);
@@ -496,6 +496,7 @@ impl Player {
                 Op::Flush { at, size, targets } => self.flush(at, size, targets),
                 Op::Copy { to, from, size } => self.copy(to, from, size),
                 Op::Fill { to, value, size } => self.fill(to, value, size),
+                Op::Gather { table, parts, to, places, words } => self.gather(table, parts, to, places, words),
                 Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
                 Op::Seen { end: true, .. } => {
                     self.count(false);
@@ -617,6 +618,25 @@ impl Player {
             self.wait(Access::CopyTo, Access::All);
         }
         self.step_done(|_| format!("copy {n}"));
+    }
+    /// What several programs wrote brought together, by a program of the port's (`own/gather.comp`): after all that was handed over before.
+    fn gather(&mut self, table: usize, parts: u32, to: [usize; 2], places: u32, words: [u32; 2]) {
+        let k = self.k;
+        let (Some(t), Some(a), Some(b)) = (k.address(table), k.address(to[0]), k.address(to[1])) else {
+            self.counts.lost += 1;
+            return;
+        };
+        self.step_as(&k.gathers(table, parts, to, places, words), true);
+        self.wait(Access::Compute, Access::Compute);
+        self.c.barriers();
+        self.c.pipeline(&k.own.gather);
+        self.told.compute = 0;
+        let l = t + gnm::record::lots_at(words) as u64;
+        let two = |x: u64| [x as u32, (x >> 32) as u32];
+        self.c.words(0, &[two(l), two(t), two(a), two(b), words, [parts, places]].concat());
+        self.c.dispatch(1, 1, 1);
+        self.wait(Access::Compute, Access::All);
+        self.step_done(|_| format!("gather {parts} into {places}"));
     }
     fn fill(&mut self, to: Place, value: u32, size: u32) {
         let Some((b, at)) = self.place(to) else {

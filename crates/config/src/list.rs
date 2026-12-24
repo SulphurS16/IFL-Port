@@ -10,7 +10,7 @@ const fn now(key: &'static str, label: &'static str, kind: Kind, default: &'stat
 const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
     Setting { next_start: true, ..now(key, label, kind, default, help) }
 }
-static ALL: [Setting; 46] = [
+static ALL: [Setting; 47] = [
     now(
         "display.window",
         "Window",
@@ -130,6 +130,7 @@ static ALL: [Setting; 46] = [
         "Auto: as many as the device has; the system's 3D sound for headphones counts as surround. Stereo and surround: always so.",
     ),
     now("sound.volume", "Volume", Kind::Number(&[], 0, 100), "100", "How loud everything is, in percent. The game's own options have music, voices and effects one by one."),
+    now("sound.controller", "Controller's sounds", Kind::Switch, "on", "What the PS4's controller plays from its own speaker is heard with everything else. Off: it isn't heard."),
     now("sound.mute_behind", "Mute in the background", Kind::Switch, "on", "Nothing is heard while another program is in front."),
     later("game.folder", "Your copy of the game", Kind::Text, "", "The folder it lies in, a whole path: the one with CUSA00575 and CUSA00575-patch in it. The launcher asks for it."),
     later(

@@ -262,19 +262,7 @@ impl List {
     }
     /// What was written down; the list goes on as things stand. `empty`: memory for what comes next.
     pub fn hand_over(&mut self, mut empty: Made) -> Made {
-        // (What is carried along, as the game left it for the card. Bytes a program of the card's writes are never carried once that
-        // is known; were a copy made of them before, here it shows.)
-        if let Some(k) = crate::card() {
-            for &(from, _, n) in &self.along.copies {
-                if k.space.card_wrote(from, from + n) && k.space.card_wrote_exactly(from, from + n) {
-                    gpu::say(2, &format!("bytes carried along with draws that a program writes: {from:#x}, {n} bytes"));
-                }
-            }
-        }
-        for &(from, to, n) in &self.along.copies {
-            // SAFETY: the game's memory that draws read, as long as they say; new memory of the frame's records, as large.
-            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
-        }
+        // (What goes along is copied by whoever makes the commands: `Card::bring_along`.)
         self.made.carried.append(&mut self.along.copies);
         self.along.carried.clear();
         empty.clear();

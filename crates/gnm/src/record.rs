@@ -140,6 +140,8 @@ pub enum Op {
     Wait { at: usize, mask: u32, how: u32, value: u32 },
     Copy { to: Place, from: Place, size: u32 },
     Fill { to: Place, value: u32, size: u32 },
+    /// Things that programs of the card wrote brought together (`Gathering`): its table, how many parts, the two arrays they go into and how many places those have.
+    Gather { table: usize, parts: u32, to: [usize; 2], places: u32, words: [u32; 2] },
     /// How many samples passed the depth test so far, at the beginning and at the end of what is counted.
     Seen { at: usize, end: bool },
     /// Compute work: what comes after needs what came before (the engine says so where it does).
@@ -148,6 +150,26 @@ pub enum Op {
     /// memory must be finished, for what reads it after (the engine says so where it reads what it drew). `targets` all ones: all of
     /// it, for everything.
     Flush { at: usize, size: usize, targets: u32 },
+}
+
+/// One lot of things to be gathered: two arrays of records that go together, a longer and a shorter one, and where the card counted them, all by its own
+/// addresses; how many there can be at most.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Lot {
+    pub longer: u64,
+    pub shorter: u64,
+    pub count: u64,
+    pub most: u32,
+    pub none: u32,
+}
+/// The table of `Op::Gather`: an empty record of each kind, then the lots.
+pub fn lots(table: usize, parts: u32, words: [u32; 2]) -> &'static [Lot] {
+    // SAFETY: what `Context::gather` wrote, there until the card has done the frame.
+    unsafe { std::slice::from_raw_parts((table + lots_at(words)) as *const Lot, parts as usize) }
+}
+pub fn lots_at(words: [u32; 2]) -> usize {
+    ((words[0] + words[1]) as usize * 4).next_multiple_of(16)
 }
 
 pub struct Context {
@@ -213,6 +235,22 @@ impl Context {
         if size > 0 {
             self.ops.push(Op::Copy { to, from, size });
         }
+    }
+    /// The things of all these lots one behind the other, as many of each as the card counted, into `places` places of two arrays; the places left get the empty
+    /// records (of so many words as those have).
+    pub fn gather(&mut self, lots: &[Lot], empty: [&[u32]; 2], to: [usize; 2], places: u32) {
+        let words = empty.map(|e| e.len() as u32);
+        let table = self.memory(lots_at(words) + size_of_val(lots), 16);
+        if table.is_null() {
+            return;
+        }
+        // SAFETY: memory just taken, of that size.
+        unsafe {
+            std::ptr::copy_nonoverlapping(empty[0].as_ptr(), table as *mut u32, empty[0].len());
+            std::ptr::copy_nonoverlapping(empty[1].as_ptr(), (table as *mut u32).add(empty[0].len()), empty[1].len());
+            std::ptr::copy_nonoverlapping(lots.as_ptr(), table.add(lots_at(words)) as *mut Lot, lots.len());
+        }
+        self.ops.push(Op::Gather { table: table as usize, parts: lots.len() as u32, to, places, words });
     }
     pub fn fill(&mut self, to: Place, value: u32, size: u32) {
         if size > 0 {

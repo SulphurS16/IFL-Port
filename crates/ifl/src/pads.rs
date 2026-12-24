@@ -426,6 +426,65 @@ fn from_sdl(s: &sdl::Stand, layout: &Layout) -> Stand {
     }
 }
 
+/// How a controller is held in space: its axes (right, up from its face, towards the player) in the room's, as x, y, z, w. The console's library works that out
+/// from how fast it turns, about its own axes, and from where the earth pulls: which way is up is right in the long run, the heading is only what it turned.
+#[derive(Clone, Copy)]
+struct Held3 {
+    q: [f32; 4],
+    last: Option<std::time::Instant>,
+}
+static IN_SPACE: Mutex<Held3> = Mutex::new(Held3 { q: [0.0, 0.0, 0.0, 1.0], last: None });
+/// Both turns, the second one first.
+fn and(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+/// A turn about an axis, by its length in radians.
+fn about(v: [f32; 3]) -> [f32; 4] {
+    let l = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let k = if l > 1e-9 { (l * 0.5).sin() / l } else { 0.5 };
+    [v[0] * k, v[1] * k, v[2] * k, (l * 0.5).cos()]
+}
+fn turned(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let r = and(and(q, [v[0], v[1], v[2], 0.0]), [-q[0], -q[1], -q[2], q[3]]);
+    [r[0], r[1], r[2]]
+}
+/// So many seconds on: `turning` in radians a second about its own axes, `pushed` in times the earth's pull along them.
+fn held_after(q: [f32; 4], turning: [f32; 3], pushed: [f32; 3], seconds: f32) -> [f32; 4] {
+    let mut q = and(q, about(turning.map(|x| x * seconds)));
+    // (Only while the hand doesn't push it about much itself; half of what is wrong goes in half a second.)
+    let g = pushed.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if (0.8..1.2).contains(&g) {
+        let up = turned(q, pushed.map(|x| x / g));
+        // (What turns that up to the room's: about up x (0, 1, 0). Held upside down there is no such axis: any one level.)
+        let axis = [-up[2], 0.0, up[0]];
+        let l = axis[0].hypot(axis[2]);
+        let (axis, angle) = if l > 1e-6 { (axis.map(|x| x / l), l.atan2(up[1])) } else { ([1.0, 0.0, 0.0], if up[1] > 0.0 { 0.0 } else { std::f32::consts::PI }) };
+        let part = 1.0 - (-seconds / 0.7).exp();
+        q = and(about(axis.map(|x| x * angle * part)), q);
+    }
+    let l = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+    q.map(|x| x / l)
+}
+/// The same for the controller that plays, at each look the game takes.
+fn in_space(n: &Stand) -> [f32; 4] {
+    let mut h = IN_SPACE.lock().unwrap();
+    let now = std::time::Instant::now();
+    // (One without such sensors, and the keyboard, is level.)
+    if n.turning == Stand::REST.turning && n.pushed == Stand::REST.pushed {
+        *h = Held3 { q: [0.0, 0.0, 0.0, 1.0], last: None };
+        return h.q;
+    }
+    if let Some(l) = h.last.replace(now) {
+        h.q = held_after(h.q, n.turning, n.pushed, (now - l).as_secs_f32().min(0.1));
+    }
+    h.q
+}
+
 /// The console's record of a controller's state.
 #[repr(C)]
 struct State {
@@ -471,7 +530,7 @@ for_game! {
         unsafe {
             let touch = |i: usize| n.fingers[i].map_or([0; 2], |(x, y)| [x as u32 | (y as u32) << 16, i as u32 + 1]);
             let touches = [n.fingers.iter().flatten().count() as u32, 0, touch(0)[0], touch(0)[1], touch(1)[0], touch(1)[1]];
-            to.write_unaligned(State { buttons: n.buttons, sticks: n.sticks, triggers: n.triggers, _a: [0; 2], turned: [0.0, 0.0, 0.0, 1.0], pushed: n.pushed, turning: n.turning, touches, connected: 1, _b: [0; 3], time, _more: [0; 16], count: 1, _c: [0; 15] });
+            to.write_unaligned(State { buttons: n.buttons, sticks: n.sticks, triggers: n.triggers, _a: [0; 2], turned: in_space(&n), pushed: n.pushed, turning: n.turning, touches, connected: 1, _b: [0; 3], time, _more: [0; 16], count: 1, _c: [0; 15] });
         }
         0
     }
@@ -529,6 +588,37 @@ mod tests {
         keys.iter().for_each(|k| h.key(*k, true));
         mouse.iter().for_each(|b| h.button(*b, true));
         h.look()
+    }
+    #[test]
+    fn a_controller_in_space() {
+        let level = [0.0, 0.0, 0.0, 1.0];
+        let near = |a: [f32; 4], b: [f32; 4]| (a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>().abs() - 1.0).abs() < 1e-3;
+        // Turned to the left for a quarter of a turn, level: the pull stays along its own up, and nothing is put right.
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let mut q = level;
+        for _ in 0..100 {
+            q = held_after(q, [0.0, quarter, 0.0], [0.0, 1.0, 0.0], 0.01);
+        }
+        assert!(near(q, about([0.0, quarter, 0.0])), "{q:?}");
+        // Its far edge lifted by half a radian, within half a second, with the pull going along: right at once.
+        let mut q = level;
+        for i in 0..50 {
+            let a = (i + 1) as f32 * 0.01;
+            q = held_after(q, [1.0, 0.0, 0.0], [0.0, a.cos(), -a.sin()], 0.01);
+        }
+        assert!(near(q, about([0.5, 0.0, 0.0])), "{q:?}");
+        // Picked up tilted: after a few seconds it is known.
+        let mut q = level;
+        for _ in 0..500 {
+            q = held_after(q, [0.0; 3], [0.0, 0.6f32.cos(), -0.6f32.sin()], 0.01);
+        }
+        assert!(near(q, about([0.6, 0.0, 0.0])), "{q:?}");
+        // Upside down is held so too.
+        let mut q = level;
+        for _ in 0..1000 {
+            q = held_after(q, [0.0; 3], [0.0, -1.0, 0.0], 0.01);
+        }
+        assert!(turned(q, [0.0, -1.0, 0.0])[1] > 0.999, "{q:?}");
     }
     #[test]
     fn keys_and_mouse_buttons_press_the_controllers_buttons() {

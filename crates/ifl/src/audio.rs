@@ -118,20 +118,57 @@ fn give(to: &mut [f32]) {
     drop(w);
     TAKEN.notify_one();
 }
-/// A piece for the device, in its channels: front left and right, centre, deep, behind left and right, beside left and right.
-fn put(s: &[f32], has: usize, wants: usize) {
+/// Both fronts at once are heard as loudly as one alone at this part of it each.
+const PART: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// A piece for the device, in its channels: front left and right, centre, deep, behind left and right, beside left and right. `hand`: what the game has for the
+/// speaker in the controller, one channel, heard from the middle (short, or empty, where there is nothing).
+fn put(s: &[f32], has: usize, wants: usize, hand: &[f32]) {
     let mut w = WAITING.lock().unwrap();
-    for f in s.chunks_exact(has) {
+    for (k, f) in s.chunks_exact(has).enumerate() {
+        let from = w.len();
         match (has, wants) {
             (8, 2) => {
                 // (Centre and sides go to both fronts at equal loudness; the deep channel is left out, as the standard says.)
-                const PART: f32 = std::f32::consts::FRAC_1_SQRT_2;
                 let side = |i: usize| (f[i] + PART * (f[2] + f[4 + i] + f[6 + i])).clamp(-1.0, 1.0);
                 w.extend([side(0), side(1)]);
             }
             (h, n) if h == n => w.extend(f),
             _ => w.extend((0..wants).map(|i| if i < 2 { f[i.min(has - 1)] } else { 0.0 })),
         }
+        if let Some(x) = hand.get(k).filter(|x| **x != 0.0) {
+            let to = if wants > 2 { 2..3 } else { 0..wants };
+            let part = if to.len() == 2 { PART } else { 1.0 };
+            to.for_each(|i| w[from + i] = (w[from + i] + x * part).clamp(-1.0, 1.0));
+        }
+    }
+}
+/// What the game has for the speaker in the controller, until the next piece for everything else goes out; whether something is heard from it, and how loud it was.
+struct InHand {
+    waits: VecDeque<f32>,
+    sounds: bool,
+    loudest: f32,
+}
+static IN_HAND: Mutex<InHand> = Mutex::new(InHand { waits: VecDeque::new(), sounds: false, loudest: 0.0 });
+/// Those sounds are heard with the others (`sound.controller`).
+static HEARD: AtomicBool = AtomicBool::new(true);
+pub fn controllers_sounds(on: bool) {
+    HEARD.store(on, Relaxed);
+}
+fn for_the_hand(s: &[f32]) {
+    let mut h = IN_HAND.lock().unwrap();
+    let l = s.iter().fold(0f32, |a, b| a.max(b.abs()));
+    if (l > 0.0005) != h.sounds {
+        h.sounds = !h.sounds;
+        if h.sounds {
+            say!("sound: something for the controller's speaker");
+        } else {
+            say!("sound: nothing more for the controller's speaker (at most {:.3})", std::mem::take(&mut h.loudest));
+        }
+    }
+    h.loudest = h.loudest.max(l);
+    // (A few pieces at most: when nobody takes the others nothing piles up here.)
+    if h.waits.len() < 4 * SAMPLES {
+        h.waits.extend(s);
     }
 }
 
@@ -192,10 +229,16 @@ for_game! {
             let mut heard = None;
             for i in 0..n as usize {
                 let (port, piece) = unsafe { *list.add(i) };
-                // (What goes to a controller's speaker has no place to go yet.)
                 let Some(Some(p)) = o.ports.get((port - 1) as usize) else { continue };
+                if p.kind != 0 && p.channels == 1 && !piece.is_null() {
+                    for_the_hand(unsafe { std::slice::from_raw_parts(piece, SAMPLES) });
+                }
                 if p.kind == 0 && heard.is_none() {
-                    heard = device().inspect(|n| put(unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) }, p.channels, *n));
+                    let mut hand: Vec<f32> = { let mut h = IN_HAND.lock().unwrap(); let n = h.waits.len().min(SAMPLES); h.waits.drain(..n).collect() };
+                    if !HEARD.load(Relaxed) {
+                        hand.clear();
+                    }
+                    heard = device().inspect(|n| put(unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) }, p.channels, *n, &hand));
                 }
                 if p.kind == 0 {
                     let s = unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) };
@@ -407,6 +450,13 @@ mod tests {
         assert_eq!(named("headphones", &l).map(|d| d.0), Some(2));
         assert_eq!(named("realtek", &l).map(|d| d.0), Some(1));
         assert_eq!((named("", &l), named("tv", &l)), (None, None));
+        // The speaker in the hand: heard from the middle, by two speakers or the centre one, and never beyond the loudest.
+        put(&[0.5; 16], 8, 2, &[0.2]);
+        let w: Vec<f32> = WAITING.lock().unwrap().drain(..).collect();
+        assert!((w[0] - w[2] - 0.0).abs() < 1e-6 && w[0] == 1.0, "{w:?}");
+        put(&[0.1; 16], 8, 8, &[0.2]);
+        let w: Vec<f32> = WAITING.lock().unwrap().drain(..).collect();
+        assert_eq!((w[1], w[2], w[10]), (0.1, 0.1 + 0.2, 0.1));
         assert_eq!((speakers("auto", 2), speakers("auto", 6), speakers("auto", 8), speakers("stereo", 8), speakers("surround", 2)), (2, 8, 8, 2, 8));
     }
 }

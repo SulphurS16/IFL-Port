@@ -441,7 +441,8 @@ impl Card {
         for x in carried {
             if put && h.copies.get(&(x.number, i)).is_none_or(|y| y.0.desc != x.image.desc) {
                 let new = self.g.image(&x.image.desc)?;
-                c.image(&new, Access::Nothing, Access::CopyTo);
+                // (Into the layout it is kept in, whichever that is: the copy takes it from there and back, `Commands::image`.)
+                c.image(&new, Access::Nothing, Access::All);
                 h.copies.insert((x.number, i), (new, frame));
             }
         }

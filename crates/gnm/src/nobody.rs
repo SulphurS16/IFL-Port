@@ -50,6 +50,8 @@ impl Nobody {
                         (Place::Counters(t), Place::Counters(f)) => (0..n / 4).for_each(|i| self.counters[Self::counter(t, i)] = self.counters[Self::counter(f, i)]),
                     }
                 }
+                // (Without a card nobody counted anything.)
+                Op::Gather { .. } => {}
                 Op::Fill { to, value, size } => {
                     let n = size as usize / 4;
                     match to {

@@ -11,6 +11,7 @@ pub mod images;
 pub mod instead;
 pub mod list;
 pub mod picture;
+mod places;
 pub mod play;
 pub mod programs;
 pub mod rays;
@@ -28,6 +29,7 @@ use crate::space::{Piece, Space};
 use crate::work::Work;
 use gpu::{Buffer, Gpu};
 pub use list::{List, Made};
+use list::BufferUse;
 pub use programs::Number;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashSet, VecDeque};
@@ -186,12 +188,13 @@ struct Own {
     quads: gpu::Pipeline,
     rows: gpu::Pipeline,
     ways: gpu::Pipeline,
+    gather: gpu::Pipeline,
 }
 impl Own {
     fn new(g: &'static Gpu) -> Result<Own, String> {
         let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
         let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
-        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))? })
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))? })
     }
 }
 
@@ -612,39 +615,97 @@ impl Card {
     pub fn empty(&self) -> Made {
         self.empty.lock().pop().unwrap_or_default()
     }
-    /// What the runs and copies of these lists touch.
-    fn needs(&self, lists: &[Made]) -> work::Needs {
+    /// What the runs and copies of these lists touch, where that may meet what waits. None: nothing waits.
+    fn needs(&self, lists: &[Made]) -> Option<work::Needs> {
         use gnm::record::{Op, Place};
         /// (Some programs are given descriptions of all there is: nobody knows what they read.)
         const WHOLE: u64 = 64 << 20;
-        let mut n = work::Needs::default();
-        for m in lists {
-            n.images.extend(m.images.iter().map(|i| i.held.image as *const gpu::Image as usize));
-            n.bytes.extend(m.buffers.iter().map(|b| (b.from, b.to)));
-            n.bytes.extend(m.uniforms.iter().map(|u| u.piece.buffer.address + u.at).zip(&m.uniforms).map(|(a, u)| (a, a + u.size)));
-            n.bytes.extend(m.runs.iter().filter_map(|r| if let list::Groups::Indirect(p, at) = r.groups { Some((p.buffer.address + at, p.buffer.address + at + 12)) } else { None }));
-            for op in &m.ops {
-                let l = match *op {
-                    Op::Copy { to, from, size } => [Some((to, size)), Some((from, size))],
-                    Op::Fill { to, size, .. } => [Some((to, size)), None],
-                    _ => continue,
-                };
-                for (p, size) in l.into_iter().flatten() {
-                    if let Place::Memory(a) = p
-                        && let Some(x) = self.space.find(a, &self.work)
-                    {
-                        n.bytes.push((x.card(a), x.card(a) + size as u64));
-                    }
+        // (Looked up before what waits is: memory the card has never had is sent for it now.)
+        let mut copied = Vec::new();
+        for op in lists.iter().flat_map(|m| &m.ops) {
+            let l = match *op {
+                Op::Copy { to, from, size } => [Some((to, size)), Some((from, size))],
+                Op::Fill { to, size, .. } => [Some((to, size)), None],
+                Op::Gather { table, parts, to, places, words } => {
+                    copied.extend(self.gathers(table, parts, to, places, words).iter().map(|x| (x.from, x.to)));
+                    continue;
+                }
+                _ => continue,
+            };
+            for (p, size) in l.into_iter().flatten() {
+                if let Place::Memory(a) = p
+                    && let Some(x) = self.space.find(a, &self.work)
+                {
+                    copied.push((x.card(a), x.card(a) + size as u64));
                 }
             }
         }
-        if n.bytes.iter().any(|b| b.1 - b.0 >= WHOLE) {
+        let waits = self.work.waits()?;
+        let mut n = work::Needs::default();
+        let mut whole = false;
+        let mut touched = |from: u64, to: u64| {
+            whole |= to - from >= WHOLE;
+            if waits.meet(from, to) {
+                n.bytes.push((from, to));
+            }
+        };
+        copied.into_iter().for_each(|x| touched(x.0, x.1));
+        for m in lists {
+            if waits.images {
+                n.images.extend(m.images.iter().map(|i| i.held.image as *const gpu::Image as usize));
+            }
+            m.buffers.iter().for_each(|b| touched(b.from, b.to));
+            for u in &m.uniforms {
+                let a = u.piece.buffer.address + u.at;
+                touched(a, a + u.size);
+            }
+            for r in &m.runs {
+                if let list::Groups::Indirect(p, at) = r.groups {
+                    touched(p.buffer.address + at, p.buffer.address + at + 12);
+                }
+            }
+        }
+        if whole {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| gpu::say(1, "a list apart may reach for any memory: all that waits goes with it"));
-            n.all = true;
         }
-        n.all |= self.take_all.load(std::sync::atomic::Ordering::Relaxed);
-        n
+        n.all = whole || self.take_all.load(std::sync::atomic::Ordering::Relaxed);
+        Some(n)
+    }
+    /// What goes along with these lists, copied from the game's memory into the frame's records, where their draws and runs look for it: as the game left it for the
+    /// card, which it keeps as it is until the card says it is done. (Until 2026-12-24 the game's own threads did that as they handed a list over: 1.8 MB a frame.)
+    fn bring_along(&self, lists: &[Made], together: bool) {
+        /// Bytes for which it pays to wake the helpers, and how many pieces a thread takes at once.
+        const BIG: usize = 128 << 10;
+        const AT_ONCE: usize = 64;
+        let all: Vec<&(usize, usize, usize)> = lists.iter().flat_map(|l| &l.carried).collect();
+        let one = |l: &[&(usize, usize, usize)]| {
+            for &&(from, to, n) in l {
+                // (Bytes a program of the card's writes are never carried once that is known; were a copy made of them before, here it shows.)
+                if self.space.card_wrote(from, from + n) && self.space.card_wrote_exactly(from, from + n) {
+                    gpu::say(2, &format!("bytes carried along with draws that a program writes: {from:#x}, {n} bytes"));
+                }
+                // SAFETY: the game's memory that draws read, as long as they say; new memory of the frame's records, as large.
+                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n) };
+            }
+        };
+        if together && all.iter().map(|x| x.2).sum::<usize>() >= BIG {
+            let parts: Vec<_> = all.chunks(AT_ONCE).collect();
+            self.crew.run(parts.len(), &|i| one(parts[i]));
+        } else {
+            one(&all);
+        }
+    }
+    /// What bringing things together touches (`Op::Gather`).
+    pub(crate) fn gathers(&self, table: usize, parts: u32, to: [usize; 2], places: u32, words: [u32; 2]) -> Vec<BufferUse> {
+        let one = |from: u64, n: u64, writes: bool| BufferUse { from, to: from + n, writes, loose: false, stride: 0 };
+        let size = |things: u32, k: usize| things as u64 * words[k] as u64 * 4;
+        let mut l: Vec<BufferUse> = (0..2).filter_map(|k| Some(one(self.address(to[k])?, size(places, k), true))).collect();
+        l.extend(self.address(table).map(|t| one(t, (gnm::record::lots_at(words) + parts as usize * size_of::<gnm::record::Lot>()) as u64, false)));
+        for x in gnm::record::lots(table, parts, words) {
+            l.extend([one(x.longer, size(x.most, 0), false), one(x.shorter, size(x.most, 1), false), one(x.count, 4, false)]);
+        }
+        l
     }
     /// Lists to be drawn, after all before them. A frame takes what waits to be sent to the card as it is handed over, a list apart what it needs of that: what
     /// the game wrote before is seen by it, and by all handed over later, on either queue.
@@ -653,7 +714,7 @@ impl Card {
         let (handed, ticks) = (std::time::Instant::now(), sys::time::ticks());
         let _one_at_a_time = self.handing.lock();
         if frame.is_none() && self.g.has_apart() {
-            let needs = self.work.waits().then(|| self.needs(&lists));
+            let needs = self.needs(&lists);
             let mut q = self.apart_jobs.lock();
             if let Some(taken) = self.work.take_apart(self.main_done.load(Relaxed), self.g.apart_compute_only(), needs) {
                 let n = self.apart_handed.fetch_add(1, Relaxed) + 1;
@@ -797,6 +858,7 @@ impl Card {
                 }
             };
             let _going = self.going.lock();
+            self.bring_along(&j.lists, makers() > 1);
             if let Some(to) = j.frame.as_mut().and_then(|f| f.tell.take()) {
                 match tell::frame(self, &j.lists, &to) {
                     Ok(()) => gpu::say(0, &format!("the frame is written down in {}", to.display())),
@@ -1007,6 +1069,7 @@ impl Card {
             let popped = sys::time::ticks();
             let _going = self.apart_going.read();
             let t = std::time::Instant::now();
+            self.bring_along(&j.lists, false);
             let (waiting, flying) = j.taken.take().unwrap_or_default();
             // (What it sends needs what lists on the main queue still send to the same places: their memory and images.)
             let (sends, sends_images) = waiting.targets();

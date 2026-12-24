@@ -50,7 +50,19 @@ impl Spans {
     }
 }
 
-/// What a list reads and writes on the card: stretches of its memory, images; `all`: it may reach for anything.
+/// Where what waits goes: the first and the last place of the card's memory, and whether images are among it.
+#[derive(Clone, Copy)]
+pub struct Bounds {
+    pub from: u64,
+    pub to: u64,
+    pub images: bool,
+}
+impl Bounds {
+    pub fn meet(&self, from: u64, to: u64) -> bool {
+        from < self.to && self.from < to
+    }
+}
+/// What a list reads and writes on the card, of what may meet something that waits: stretches of its memory, images; `all`: it may reach for anything.
 #[derive(Default)]
 pub struct Needs {
     pub bytes: Vec<(u64, u64)>,
@@ -210,9 +222,11 @@ impl Work {
         drop(gone);
     }
 
-    /// Whether anything waits.
-    pub fn waits(&self) -> bool {
-        !self.waiting.lock().is_empty()
+    /// Where what waits goes, if anything does.
+    pub fn waits(&self) -> Option<Bounds> {
+        let l = self.waiting.lock();
+        let (from, to) = l.bytes.iter().map(|b| b.span()).fold((u64::MAX, 0), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        (!l.is_empty()).then_some(Bounds { from, to, images: !l.new.is_empty() || !l.pixels.is_empty() })
     }
     /// Records all that waits.
     pub fn play(&self, c: &mut Commands) {
@@ -258,14 +272,19 @@ impl Work {
             let of = |i: &Image| (n.all || wanted(i)) && !depth(i);
             w.new = l.new.extract_if(.., |i| of(i)).collect();
             w.pixels = l.pixels.extract_if(.., |p| of(p.image)).collect();
-            // (From the last written to the first: what an earlier one shares with a later one that goes has to go before it.)
-            let mut spans = Spans::default();
-            n.bytes.iter().for_each(|b| spans.add(*b));
+            // (From the last written to the first: what an earlier one shares with a later one that goes has to go before it. Mostly little waits and less is
+            // needed of it: then one look at each pair is quicker than putting the needs in order.)
+            let mut going = Spans::default();
+            let few = n.bytes.len() * l.bytes.len() <= 1 << 15;
+            if !few {
+                n.bytes.iter().for_each(|b| going.add(*b));
+            }
             let mut goes = vec![false; l.bytes.len()];
             for (b, goes) in l.bytes.iter().zip(&mut goes).rev() {
-                if n.all || spans.meets(b.span()) {
+                let s = b.span();
+                if n.all || few && n.bytes.iter().any(|x| s.0 < x.1 && x.0 < s.1) || going.meets(s) {
                     *goes = true;
-                    spans.add(b.span());
+                    going.add(s);
                 }
             }
             let mut goes = goes.into_iter();
@@ -314,6 +333,8 @@ impl Work {
                 Source::Words(words) => c.write_buffer(&b.to.buffer, b.offset, words),
             }
         }
+        // (Those with a layout of their own go back into it.)
+        w.new.iter().filter(|i| i.apart()).for_each(|i| c.image(i, Access::CopyTo, Access::All));
         c.buffers(Access::CopyTo, Access::All);
         c.barriers();
     }

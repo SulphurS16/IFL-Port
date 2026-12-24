@@ -4,6 +4,7 @@
 //! from the moment the game gives it an address, so that a program's textures are found without searching. What the game changes in a
 //! T# afterwards makes it another look, found by its words.
 
+use crate::places::{Lies, Places};
 use crate::formats;
 use crate::work::{Pixels, Work};
 use gnm::words::{Color, Depth, Texture, kind};
@@ -126,13 +127,18 @@ impl Look {
 
 #[derive(Default)]
 struct All {
-    /// By where they begin; several can lie at one place.
-    images: BTreeMap<usize, Vec<&'static Held>>,
-    /// The longest: how far back one that covers an address may begin.
-    longest: usize,
+    images: Places<&'static Held>,
     /// Depth images by where their stencil lies.
     stencils: BTreeMap<usize, &'static Held>,
     number: u32,
+}
+impl Lies for &'static Held {
+    fn lies(&self) -> (usize, usize) {
+        (self.from, self.to)
+    }
+    fn is(&self, other: &Self) -> bool {
+        std::ptr::eq(*self, *other)
+    }
 }
 
 pub struct Images {
@@ -347,7 +353,8 @@ impl Images {
         let mut all = self.all.write();
         let deep = t.kind() == kind::D3;
         let (w, h, slices, mips) = (t.width(), t.height(), t.slices(), t.mips());
-        if let Some(l) = all.images.get(&at) {
+        let l = all.images.at(at);
+        if !l.is_empty() {
             let family = |f: gpu::Format| if f.class() == FormatClass::Block { f.srgb_pair().map_or(f, |p| p.0) } else { f.family() };
             let fits = |x: &&Held| {
                 let d = x.image.desc;
@@ -411,12 +418,11 @@ impl Images {
         let (drawn, order) = (drawn.is_some(), drawn.unwrap_or(PLAIN));
         let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, biased, less, sent: AtomicBool::new(drawn), number: all.number, read: Default::default(), written: Default::default(), targets: Mutex::default() }));
         k.new_image(image);
-        if let Some(o) = all.images.range(..to).next_back().and_then(|o| o.1.iter().rev().find(|o| o.to > from && (o.drawn || drawn) && to - from >= 64 << 10)) {
+        if let Some(o) = all.images.before(to).iter().rev().find(|o| o.to > from && (o.drawn || drawn) && to - from >= 64 << 10) {
             let say = |x: &Held| format!("{} ({}x{}x{} {} at {:#x}{})", x.number, x.image.desc.width, x.image.desc.height, x.image.desc.layers, x.image.desc.format.name(), x.from, if x.drawn { "" } else { ", from a file" });
             gpu::say(1, &format!("image {} shares memory with {}", say(x), say(o)));
         }
-        all.images.entry(from).or_default().push(x);
-        all.longest = all.longest.max(to - from);
+        all.images.put(x);
         if stencil != 0 {
             all.stencils.insert(stencil, x);
         }
@@ -498,12 +504,11 @@ impl Images {
             let d = x.image.desc;
             x.drawn && !x.is_depth() && (d.width, d.height) == (w, h) && d.format.family() == format.family() && d.layers > last && x.order == order
         };
-        if let Some(x) = all.images.get(&at).and_then(|l| l.iter().rev().find(|x| fits(x))) {
+        if let Some(x) = all.images.at(at).iter().rev().find(|x| fits(x)) {
             return self.target(x, 0, first, last + 1 - first, format);
         }
         // A level of a texture.
-        let from = at.saturating_sub(all.longest);
-        for x in all.images.range(from..=at).rev().flat_map(|x| x.1.iter()).filter(|x| !x.drawn && x.to > at && x.image.desc.usage & usage::COLOR != 0 && x.image.desc.format.family() == format.family()) {
+        for x in all.images.over(at, at + 1).rev().filter(|x| !x.drawn && x.image.desc.usage & usage::COLOR != 0 && x.image.desc.format.family() == format.family()) {
             if let Some((mip, layer)) = self.place(x, c, at) {
                 return self.target(x, mip, layer, 1, format);
             }
@@ -530,7 +535,7 @@ impl Images {
         let stencil = if t.has_stencil() { (t.stencil_address() as usize) << 8 } else { 0 };
         let mut all = self.all.write();
         let fits = |x: &&'static Held| x.is_depth() && (x.image.desc.width, x.image.desc.height) == (w, h) && x.image.desc.layers > last && (stencil == 0 || x.stencil == stencil);
-        let x = match all.images.get(&at).and_then(|l| l.iter().rev().find(|x| fits(x))) {
+        let x = match all.images.at(at).iter().rev().find(|x| fits(x)) {
             Some(x) => *x,
             None => {
                 let format = if stencil != 0 { gpu::Format(20) } else { gpu::Format::D32F };
@@ -572,17 +577,16 @@ impl Images {
     /// All that is drawn: where it lies, its number, what it is.
     pub fn drawn(&self) -> Vec<(usize, u32, String)> {
         let all = self.all.read();
-        all.images.iter().flat_map(|(at, l)| l.iter().map(|x| (*at, *x))).filter(|x| x.1.drawn).map(|(at, x)| (at, x.number, format!("{at:x}-{}x{}x{}-{}", x.image.desc.width, x.image.desc.height, x.image.desc.layers, x.image.desc.format.name()))).collect()
+        all.images.all().filter(|x| x.drawn).map(|x| (x.from, x)).map(|(at, x)| (at, x.number, format!("{at:x}-{}x{}x{}-{}", x.image.desc.width, x.image.desc.height, x.image.desc.layers, x.image.desc.format.name()))).collect()
     }
     /// The image drawn last at a place, for showing it.
     pub fn at(&self, address: usize) -> Option<&'static Held> {
-        self.all.read().images.get(&address)?.iter().rev().find(|x| x.drawn).copied()
+        self.all.read().images.at(address).iter().rev().find(|x| x.drawn).copied()
     }
 
     /// The textures from the game's memory that lie in a stretch of it.
     pub fn over(&self, from: usize, to: usize) -> Vec<&'static Held> {
-        let all = self.all.read();
-        all.images.range(from.saturating_sub(all.longest)..to).flat_map(|x| x.1.iter().copied()).filter(|x| x.to > from && !x.drawn).collect()
+        self.all.read().images.over(from, to).filter(|x| !x.drawn).collect()
     }
     /// A texture gets its pixels from the game's memory again: the processor wrote there.
     pub fn renew(&self, x: &'static Held, k: &Work) {
@@ -605,18 +609,8 @@ impl Images {
     /// All that lay there is gone, or something else comes.
     pub fn forget(&self, from: usize, to: usize, k: &Work) {
         let mut all = self.all.write();
-        let back = from.saturating_sub(all.longest);
-        let mut gone = Vec::new();
-        for l in all.images.range_mut(back..to).map(|x| x.1) {
-            l.retain(|x| {
-                let hit = x.to > from;
-                if hit {
-                    gone.push(*x);
-                }
-                !hit
-            });
-        }
-        all.images.retain(|_, l| !l.is_empty());
+        let gone: Vec<&'static Held> = all.images.over(from, to).collect();
+        gone.iter().for_each(|x| all.images.take(x));
         if !gone.is_empty() {
             self.changes.fetch_add(1, Release);
         }
@@ -658,7 +652,7 @@ impl Images {
     /// What there is, by kind and size, the most memory first (for development): how many, and their megabytes.
     pub fn told(&self) -> Vec<String> {
         let mut by: BTreeMap<(bool, u32, String), (usize, u64)> = BTreeMap::new();
-        for x in self.all.read().images.values().flatten() {
+        for x in self.all.read().images.all() {
             let d = x.image.desc;
             let side = d.width.max(d.height);
             let e = by.entry((x.drawn, side.next_power_of_two(), format!("{}{}", d.format.name(), if d.layers > 1 { " in layers" } else if d.kind == ImageKind::D3 { " deep" } else { "" }))).or_default();
@@ -669,6 +663,6 @@ impl Images {
         l.into_iter().map(|((drawn, side, kind), (n, b))| format!("{} up to {side}: {n} of {kind}, {} MB", if drawn { "drawn" } else { "from files" }, b >> 20)).collect()
     }
     pub fn count(&self) -> (usize, usize) {
-        (self.all.read().images.values().map(|l| l.len()).sum(), self.by_words.read().len())
+        (self.all.read().images.all().count(), self.by_words.read().len())
     }
 }

@@ -133,7 +133,8 @@ impl Show for Frames {
         let look = screen::Look { coded: d.format.family().0 == 23, ..Default::default() };
         let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &look, when, of));
         crate::display::HDR_TAKEN.store(self.window.takes_hdr(), Relaxed);
-        crate::display::HDR_THERE.store(self.window.offers_hdr(), Relaxed);
+        // (Tests take the author's display as an ordinary one however it is set just then, unless they ask.)
+        crate::display::HDR_THERE.store(self.window.offers_hdr() && (!TEST.load(Relaxed) || crate::display::HDR_ASKED.load(Relaxed)), Relaxed);
         if let Err(e) = r && !std::mem::replace(&mut self.told, true) {
             say!("the window: {e}");
         }
@@ -307,7 +308,9 @@ pub fn run(until: impl Fn() -> bool) {
         // (The window may go to another display, and that to another rate.)
         if asked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             asked = Some(Instant::now());
-            let now = (w.rate() * 1e3) as u32;
+            // (Asleep it says 60, awake 165: tests have the latter always, so that one can be held against another. IFL_RATE for any other.)
+            let now = if test { std::env::var("IFL_RATE").ok().and_then(|v| v.parse().ok()).unwrap_or(165.08) } else { w.rate() };
+            let now = (now * 1e3) as u32;
             if RATE.swap(now, Relaxed) != now {
                 say!("the display shows {:.2} pictures a second", now as f64 / 1e3);
                 crate::settings::limit();
