@@ -87,12 +87,17 @@ pub fn all() -> Vec<Shown> {
     let shown = |n: usize| {
         let earned = l.get(&(n as u32)).map(|t| UNIX_EPOCH + std::time::Duration::from_secs(*t));
         if HIDDEN.contains(&n) && earned.is_none() {
-            return Shown { name: texts::say("Hidden trophy").into(), asks: texts::say("It tells of the story, and shows once you have earned it.").into(), earned };
+            return Shown { name: texts::say("Hidden Trophy").into(), asks: texts::say("Its name shows once you earn it.").into(), earned };
         }
         let text = |t: &str| crate::menus::named(t).unwrap_or_else(|| format!("{n}"));
         Shown { name: text(NAMES[n].0), asks: text(NAMES[n].1), earned }
     };
     (0..NAMES.len()).map(shown).collect()
+}
+
+/// How many are earned, of how many.
+pub fn count() -> (usize, usize) {
+    (EARNED.lock().unwrap().len(), NAMES.len())
 }
 
 /// One is earned. (Again: nothing happens.)
@@ -189,7 +194,7 @@ pub fn draw() -> Vec<Draw> {
     drop(l);
     let strength = (t / COMES).min((STANDS - t) / COMES).clamp(0.0, 1.0);
     let (title, body) = (Style { font: 1, size: 40.0 }, Style { font: 0, size: 32.0 });
-    let head = texts::say("Trophy earned").to_uppercase();
+    let head = texts::say("Trophy Earned").to_uppercase();
     let letters = crate::paper::Theirs;
     let wide = letters.width(title, &head).max(letters.width(body, &text)) + 56.0;
     // (On the left, beside the sign for the directional buttons: on the right callers have their picture. It slides in from the side.)

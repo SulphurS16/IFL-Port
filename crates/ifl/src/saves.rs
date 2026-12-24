@@ -146,7 +146,7 @@ impl Asked {
                 let title = match what { 1 => "Save Game", 2 => "Load Game", _ => "Delete a Save" };
                 let mut l = Vec::new();
                 if new {
-                    l.push(one("New save", "Keeps the saves that are there."));
+                    l.push(one("New Save", "Keeps the saves that are there."));
                 }
                 l.extend(names.iter().map(|n| kept(n)));
                 match ask(Question { title: say(title).into(), text: String::new(), answers: l }) {
@@ -170,16 +170,16 @@ impl Asked {
                 let (text, two) = match n {
                     1 => ("There is no save.", false),
                     2 => ("Is this the one?", true),
-                    3 => ("There is a save in this place already. Write over it?", true),
-                    4 | 8 => ("There is not enough room on the disk for the save.", false),
-                    6 => ("This save is broken and can't be read.", false),
-                    _ => ("Something went wrong with the saves.", false),
+                    3 => ("Write over this save?", true),
+                    4 | 8 => ("The disk is too full to save.", false),
+                    6 => ("This save is damaged.", false),
+                    _ => ("Something is wrong with the saves.", false),
                 };
                 let l = if two { vec![one("Yes", ""), one("No", "")] } else { vec![one("OK", "")] };
                 (ask(Question { title: String::new(), text: say(text).into(), answers: l }) == Some(0)) as u64
             }
             Asked::Error(n) => {
-                let text = format!("{} (0x{n:08x})", say("Something went wrong with the saves."));
+                let text = format!("{} (0x{n:08x})", say("Something is wrong with the saves."));
                 (ask(Question { title: String::new(), text, answers: vec![one("OK", "")] }) == Some(0)) as u64
             }
         }
@@ -193,7 +193,7 @@ fn kept(name: &str) -> crate::pages::Answer {
     let label = lines.next().unwrap_or(name).to_string();
     let time = std::fs::metadata(folder.join("dis.dat")).and_then(|m| m.modified()).ok().and_then(sys::time::on_the_wall);
     let right = time.map_or(String::new(), |[y, m, d, h, min]| format!("{y}-{m:02}-{d:02}  {h:02}:{min:02}"));
-    let kind = config::texts::say(if name.contains("Auto") { "Written by the game itself at a checkpoint." } else { "Written by you." });
+    let kind = config::texts::say(if name.contains("Auto") { "Saved by the game at a checkpoint." } else { "Saved by you." });
     let more: Vec<&str> = lines.collect();
     crate::pages::Answer { label, right, help: [more.join("\n"), kind.into()].join("\n").trim().into() }
 }

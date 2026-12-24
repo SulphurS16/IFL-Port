@@ -9,9 +9,11 @@
 //! (`Larger`) instead of the one the step's result was for: what the engine draws there after (its interface), and what looks at it.
 
 use crate::images::{Held, Target};
-use crate::list::{Made, NONE, Stand};
+use crate::flat::Flat;
+use crate::list::{Corners, Made, NONE, Stand};
 use crate::programs::Program;
 use crate::{Card, Frame};
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// The steps by the names of their pixel programs, and where among what they read the step in their place finds what it needs.
@@ -28,6 +30,8 @@ pub struct Places {
     pub depth: &'static str,
     /// Where the frame goes on from the step on.
     pub larger: Option<Larger>,
+    /// The step wants to know where flat particles changed the lit picture.
+    pub flat: Option<Arc<Flat>>,
 }
 /// A target of the size that is shown, with a depth of its own, and its number in the card's table for those who look at it.
 #[derive(Clone, Copy)]
@@ -37,7 +41,7 @@ pub struct Larger {
     pub entry: u32,
 }
 /// What a frame gives the step.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Found {
     pub color: &'static Held,
     pub motion: &'static Held,
@@ -48,6 +52,15 @@ pub struct Found {
     pub was: &'static Held,
     /// Where the steps would have left this frame's picture for the next frame's to take for the one before.
     pub before: Option<&'static Held>,
+    /// Where flat particles changed the lit picture (`Places::flat`), and whether there were any: else what it says is of a frame before.
+    pub flat: Option<(Arc<Flat>, bool)>,
+}
+/// The flat particles of a frame: the first and the last draw of them (its list, by where that lies, and its number there), and the lit picture they are drawn into.
+pub(crate) struct Particles {
+    pub flat: Arc<Flat>,
+    pub first: (usize, u32),
+    pub last: (usize, u32),
+    pub lit: &'static Held,
 }
 /// Another step (None: the game's own again), waiting for a frame's end, and where the one before goes then.
 pub(crate) struct Next {
@@ -76,6 +89,7 @@ pub(crate) struct Known {
     /// The list the last of the steps is in: the lists of a frame lie one after another.
     list: *const Made,
     pub moved: Option<Moved>,
+    pub particles: Option<Particles>,
 }
 /// From the step on, what draws to a target draws to another, and what looks at it looks at that.
 #[derive(Clone, Copy)]
@@ -130,6 +144,23 @@ impl Moved {
     }
 }
 
+/// The draws of a frame that put flat particles into its lit picture: each a four of corners for as many as the card counted.
+fn particles(lists: &[Made], flat: &Arc<Flat>) -> Option<Particles> {
+    let (mut first, mut last) = (None, None);
+    for m in lists {
+        for (i, d) in m.draws.iter().enumerate().filter(|x| matches!(x.1.corners, Corners::Indirect { indices: None, .. }) && x.1.pixel != NONE) {
+            if let Some(t) = m.stands[d.stand as usize].colors[0].filter(|t| flat.fits(t.held.image)) {
+                let at = (m as *const Made as usize, i as u32, t.held);
+                first = first.or(Some(at));
+                // (All of them into one: another picture's would say nothing of this one.)
+                last = Some(at).filter(|l| std::ptr::eq(l.2, first.unwrap().2)).or(last);
+            }
+        }
+    }
+    let (f, l) = (first?, last?);
+    Some(Particles { flat: flat.clone(), first: (f.0, f.1), last: (l.0, l.1), lit: f.2 })
+}
+
 impl Card {
     /// Puts a step in the place of some of the frame's, from the next frame on; None: the game's own again. What was there before (the card may
     /// still be at it). Waits for the end of a frame: one that was begun with a step is ended with it.
@@ -174,7 +205,7 @@ impl Card {
         }
         let i = self.instead.lock();
         let (p, _) = i.as_ref()?;
-        let mut known = Known { out: Vec::new(), at: Vec::new(), kept: p.kept, list: std::ptr::null(), moved: None };
+        let mut known = Known { out: Vec::new(), at: Vec::new(), kept: p.kept, list: std::ptr::null(), moved: None, particles: None };
         let (mut color, mut motion, mut depth, mut was, mut before) = (None, None, None, None, None);
         for m in lists.iter().rev() {
             for d in m.draws.iter().rev() {
@@ -210,7 +241,9 @@ impl Card {
         }
         let was = was?;
         known.moved = p.larger.map(|to| Moved { from: was, to });
-        Some((Found { color: color?, motion: motion?, depth: depth?, to: p.larger.map_or(was, |l| l.color.held), was, before }, known))
+        known.particles = p.flat.as_ref().and_then(|f| particles(lists, f));
+        let flat = p.flat.clone().map(|f| (f, known.particles.is_some()));
+        Some((Found { color: color?, motion: motion?, depth: depth?, to: p.larger.map_or(was, |l| l.color.held), was, before, flat }, known))
     }
 
     /// The step's commands for a frame or a picture after it.

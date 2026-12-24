@@ -327,3 +327,16 @@ pub fn shortcut(at: &std::path::Path, name: &str, program: &std::path::Path, ico
     let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=\"{}\"\nPath={}\n{icon}Categories=Game;\nTerminal=false\n", program.display(), folder.display());
     std::fs::write(at, text).map_err(|e| e.to_string())
 }
+
+/// (No words of the system's own that a program could have without a toolkit: whoever writes brings a font.)
+pub struct Words;
+impl Words {
+    pub fn new() -> Option<Words> {
+        None
+    }
+    pub fn width(&self, _: &str, _: f32, _: bool) -> f32 {
+        0.0
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn write(&self, _: &mut [u8], _: [u32; 2], _: &str, _: [f32; 2], _: f32, _: bool, _: [f32; 4], _: [f32; 4]) {}
+}

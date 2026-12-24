@@ -814,6 +814,9 @@ fn pace(_d: usize) {
         if let Some(m) = crate::moves::report() {
             say!("{m}");
         }
+        if let Some(m) = crate::shake::report() {
+            say!("{m}");
+        }
         let (pieces, loudest) = crate::audio::played();
         say!("  sound: {:.1} s so far, the loudest {loudest:.3}", pieces as f64 * 1024.0 / 48_000.0);
         for (at, is, wanted) in c.waits.drain(..) {

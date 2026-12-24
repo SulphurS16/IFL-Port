@@ -57,6 +57,7 @@
 //!                                  same <name>, keep <name>, with <name>, rules <file>: `between.rs`)
 //!   upscale off | dlss | fsr | xess   (in the place of the game's anti-aliasing: `upscaler.rs`)
 //!   sharpen <0 to 100>            (the picture crisper behind the smoothing or the upscaler, the interface not)
+//!   mask <0 to 1000>              (how much of a change by rain, smoke and fire counts for the upscalers, in hundredths: 400; 0: they aren't told)
 //!   shows wait | newest | at once  (how frames wait for the display, for comparing)       asleep on | off   (as if it took no pictures)
 //!   mouse <dx> <dy>                (the mouse moves so many counts, right and down more: mouse look, `mouse.rs`)
 
@@ -136,6 +137,7 @@ enum Step {
     Asleep(bool),
     Upscale(String),
     Sharpen(u32),
+    Mask(u32),
     Between(Vec<String>),
     Cores(sys::cores::Plan),
     Look(draw::LookAt),
@@ -266,6 +268,7 @@ fn step(line: &str) -> Result<Step, String> {
         }
         "upscale" => Step::Upscale(word(1)?.into()),
         "sharpen" => Step::Sharpen(number(1, None)? as u32),
+        "mask" => Step::Mask(number(1, None)? as u32),
         "between" => Step::Between(w[1..].iter().map(|x| x.to_string()).collect()),
         "cores" => Step::Cores(cores(word(1)?)?),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
@@ -589,6 +592,7 @@ fn play(line: &str, s: Step) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        Step::Mask(n) => draw::flat::STRONG.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::Sharpen(n) => {
             if let Err(e) = crate::upscaler::sharpen(n) {
                 say!("  {e}");

@@ -269,6 +269,12 @@ impl Player {
         self.numbers = true;
         &mut self.c
     }
+    /// For small steps of ours among the frame's draws: no pass is under way, all before is waited for, and what comes next binds anew what it needs.
+    fn between_passes(&mut self) -> &mut Commands {
+        self.outside();
+        (self.told, self.numbers) = (Told::default(), true);
+        &mut self.c
+    }
     /// Draws a step over the whole picture as it is, but for its pixel program: `pipeline` has another one, which gets these words besides.
     pub(crate) fn step_with(&mut self, m: &Made, made: u32, pipeline: &gpu::Pipeline, words: &[u32]) {
         let d = &m.draws[made as usize];
@@ -498,7 +504,17 @@ impl Player {
                 Op::Draw { made: NONE } | Op::Run { made: NONE } => self.counts.lost += 1,
                 Op::Draw { made } if let Some((c, which)) = self.casts.as_ref().and_then(|c| Some((c.clone(), c.is_at(list, made)?))) => self.send(m, made, &c, which),
                 Op::Draw { made } => match self.known.as_ref().map_or(What::Drawn, |k| k.what(m, m.draws[made as usize].pixel)) {
-                    What::Drawn => self.draw(m, i, made),
+                    What::Drawn => {
+                        let known = self.known.clone();
+                        let flat = known.as_ref().and_then(|k| k.particles.as_ref());
+                        if let Some(f) = flat.filter(|f| f.first == (list, made)) {
+                            f.flat.keep(self.between_passes(), f.lit.image);
+                        }
+                        self.draw(m, i, made);
+                        if let Some(f) = flat.filter(|f| f.last == (list, made)) {
+                            f.flat.find(self.between_passes(), f.lit.image);
+                        }
+                    }
                     What::LeftOut => {}
                     What::Here if self.cut.is_none() => self.cut(),
                     What::Here => {}

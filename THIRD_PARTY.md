@@ -17,7 +17,9 @@ Kept as things come in: what, whose, version, license, where it is used, how it 
 | SDL (windows, controllers, sound devices), unchanged, built by `tools/sdl.sh` into its own library file without the parts not used | 3.4.22 | Zlib; its license text goes with the download | `crates/sdl` |
 | AMD FidelityFX FSR 1: the formula of its sharpening step (RCAS), written anew | 1.0 | MIT | `crates/upscale/src/own/sharpen.comp` |
 | Inter, the launcher's font | 4.1 | SIL Open Font License 1.1, `assets/fonts/Inter-LICENSE.txt` goes with the download | `assets/fonts`, `crates/launcher` |
-| fontdue (draws letters), with ttf-parser | 0.9.5 | MIT, Apache-2.0 or Zlib; ttf-parser MIT or Apache-2.0 | `crates/canvas` |
+| ttf-parser (reads the launcher's font), with core_maths, libm | 0.25.1 | MIT or Apache-2.0; core_maths and libm MIT | `crates/canvas` |
+| serde_json, with serde_core, itoa, memchr, zmij (GitHub's answer about the newest release) | 1.0.157 | MIT or Apache-2.0; zmij MIT; memchr MIT or Unlicense | `crates/launcher` |
+| ed25519-compact (checks a release's signature) | 2.8.0 | MIT | `crates/launcher` |
 | windows-sys, with windows-link (Windows); libc, with bitflags (Linux, macOS) | 0.61.2; 0.2.192 | MIT or Apache-2.0 | `crates/sys` |
 
 Fetched by Cargo, versions in `Cargo.lock`. Their license texts are gathered for the first release.

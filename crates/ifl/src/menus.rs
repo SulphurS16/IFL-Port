@@ -160,9 +160,16 @@ pub fn texts_of(o: usize) -> Vec<usize> {
 pub fn each_text(mut f: impl FnMut(usize, usize)) {
     each(|o| texts_of(o).into_iter().for_each(|t| f(o, t)));
 }
+/// The classes of these: the menus' plainest one and all made from it, by the engine's own table of classes (0xdd9a68, 0x80 bytes each: its number, the last of those made from it).
+const CLASSES: std::ops::Range<i32> = 0x2a..0x3c;
+/// Whether an object is one of them at all: a function of its class says which that is.
+pub fn is_a_thing(o: usize) -> bool {
+    // SAFETY: the engine's own object.
+    CLASSES.contains(&unsafe { std::mem::transmute::<usize, host::game_fn!(fn(usize) -> i32)>(get(get::<usize>(o) + 0x28))(o) })
+}
 /// Every thing of the menus and the HUD. For the game's main thread.
 pub fn each(mut f: impl FnMut(usize)) {
-    for class in 0x2a..0x3c {
+    for class in CLASSES.map(|c| c as usize) {
         let mut o: usize = get(host::at(0x8187ec0) + 0x18178 + class * 16);
         for _ in 0..20_000 {
             if o == 0 {

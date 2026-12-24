@@ -26,13 +26,15 @@ struct Place {
     last: Option<u64>,
 }
 /// What one picture is made of. (The game's images stay as long as the program.)
-pub struct Ask {
+pub struct Ask<'a> {
     pub color: &'static Image,
     /// How far each point went; times `mv_scale` in points of the picture, from where it is to where it was.
     pub motion: &'static Image,
     pub mv_scale: (f32, f32),
     /// Reversed: 1 near, 0 far.
     pub depth: &'static Image,
+    /// Where the present picture is to count more than those before it, from 0 to 1, as large as the picture.
+    pub mask: (&'a Image, &'a View),
     pub to: &'static Image,
     /// 0: the frame, else which picture after it.
     pub place: usize,
@@ -59,7 +61,7 @@ impl Step {
         crate::attach(g);
         crate::available(method)?;
         // (The finished picture, as it would be shown but for the HUD.)
-        let key = Key { render, output, ldr: true, exposed: false, masked: false, preset };
+        let key = Key { render, output, ldr: true, exposed: false, masked: true, preset };
         let image = |format: Format, (width, height): (u32, u32)| g.image(&ImageDesc { kind: ImageKind::D2, format, width, height, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::STORAGE, cube: false });
         let both = |i: &Image, format: Format| g.view(i, &ViewDesc { usage: usage::SAMPLED | usage::STORAGE, ..flat(format) });
         const R32F: Format = Format(41);
@@ -106,7 +108,7 @@ impl Step {
     }
 
     /// Records it. What came before is waited for by the caller, and so is this by what follows.
-    pub fn record(&mut self, c: &mut Commands, a: &Ask) -> Result<(), String> {
+    pub fn record(&mut self, c: &mut Commands, a: &Ask<'_>) -> Result<(), String> {
         let size = |i: &Image| (i.desc.width, i.desc.height);
         if size(a.color) != self.key.render || size(a.to) != self.key.output || a.place >= self.places.len() {
             return Err(format!("made for {:?} to {:?}, not {:?} to {:?}", self.key.render, self.key.output, size(a.color), size(a.to)));
@@ -130,7 +132,7 @@ impl Step {
             color: &img(a.color, &self.seen[color].1),
             mv: &img(&self.moved.0, &self.moved.1),
             depth: &img(&self.depth.0, &self.depth.1),
-            mask: None,
+            mask: Some(&img(a.mask.0, a.mask.1)),
             exposure: None,
             output: &img(&self.out.0, &self.out.1),
             size: self.key.render,

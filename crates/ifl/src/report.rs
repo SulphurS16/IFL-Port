@@ -91,5 +91,6 @@ pub fn fault(f: &Fault) {
         }
     }
     crate::tell_the_player(config::exit::CRASH);
+    crate::runs(false);
     std::process::exit(config::exit::CRASH as i32);
 }

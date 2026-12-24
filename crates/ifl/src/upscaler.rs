@@ -13,9 +13,10 @@
 use crate::between::{self, CUT, View};
 use crate::display::sizes;
 use crate::say;
+use draw::flat::Flat;
 use draw::instead::{Found, Instead, Places};
 use draw::{Card, Frame};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::time::Instant;
 use upscale::Method;
@@ -127,7 +128,7 @@ pub fn choose(name: &str) -> Result<(), String> {
         let (out, render) = sizes();
         let step = match method {
             Method::Off => None,
-            m => match Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0) {
+            m => match Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0).and_then(|s| Ok((s, Arc::new(Flat::new(k.g, render)?)))) {
                 Ok(s) => Some(s),
                 Err(e) => return say!("{}: {e}", m.vendor_name()),
             },
@@ -143,15 +144,15 @@ pub fn choose(name: &str) -> Result<(), String> {
         }
         // (Its frames are drawn a little off and say where their camera is: from before its first to after its last.)
         let old = match step {
-            Some(step) => {
+            Some((step, flat)) => {
                 ON.store(true, Relaxed);
                 STANDS.store(true, Relaxed);
-                k.put_instead(places(false), Crisper::behind(k, Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false }))))
+                k.put_instead(places(false, Some(flat)), Crisper::behind(k, Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false }))))
             }
             None => {
                 let own = Crisper::behind(k, Plain::new(k));
                 STANDS.store(own.is_some(), Relaxed);
-                let old = k.put_instead(places(true), own);
+                let old = k.put_instead(places(true, None), own);
                 ON.store(false, Relaxed);
                 old
             }
@@ -166,15 +167,15 @@ pub fn choose(name: &str) -> Result<(), String> {
 
 /// The game's steps by their programs: edges found and weighed (SMAA), blended, put together with the frame before. (`kept`: all of them are made, and
 /// what comes in is behind them.)
-fn places(kept: bool) -> Places {
+fn places(kept: bool, flat: Option<Arc<Flat>>) -> Places {
     let out = if kept { Vec::new() } else { vec!["3ddf85b3b5b529b7", "e6b8894ecd195846", "0a1257b1a0d96422"] };
-    Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger() }
+    Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger(), flat }
 }
 
 /// The pictures are about to get another size, and all frames before are through: what was made for the size before goes at once.
 pub fn leaves() {
     if let Some(k) = draw::card() {
-        drop(k.put_instead_now(places(true), None));
+        drop(k.put_instead_now(places(true, None), None));
         (ON.store(false, Relaxed), STANDS.store(false, Relaxed));
     }
 }
@@ -183,7 +184,7 @@ pub fn sized() {
     let Some(k) = draw::card() else { return };
     let own = Crisper::behind(k, Plain::new(k));
     STANDS.store(own.is_some(), Relaxed);
-    drop(k.put_instead_now(places(true), own));
+    drop(k.put_instead_now(places(true, None), own));
     let now = CHOSEN.lock().unwrap().1;
     if now != Method::Off
         && let Err(e) = choose(["off", "dlss", "fsr", "xess"][now as usize])
@@ -196,7 +197,7 @@ pub fn scaled() {
     if let Some(k) = draw::card() {
         let own = Crisper::behind(k, Plain::new(k));
         STANDS.store(own.is_some(), Relaxed);
-        k.put_instead(places(true), own);
+        k.put_instead(places(true, None), own);
     }
 }
 
@@ -311,6 +312,11 @@ impl Instead for InPlace {
             self.dt = self.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0);
             self.last = Some(now);
         }
+        // (Rain, smoke and fire stand in no picture of how things moved: where they are the present picture counts. A frame without any has said nothing of it.)
+        let (flat, any) = s.flat.as_ref().ok_or("nobody says where the particles are")?;
+        if !any {
+            flat.clear(c);
+        }
         // (The game has centimetres. Its motion is where a point is less where it was, in parts of the picture.)
         let (x, y) = view.shifted_by();
         let ask = Ask {
@@ -318,6 +324,7 @@ impl Instead for InPlace {
             motion: s.motion.image,
             mv_scale: (-(size.width as f32), -(size.height as f32)),
             depth: s.depth.image,
+            mask: flat.mask(),
             to: s.to.image,
             place,
             frame: f.number,

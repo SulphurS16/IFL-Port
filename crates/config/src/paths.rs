@@ -29,6 +29,24 @@ pub struct Paths {
 /// How many logs are kept.
 const LOGS: usize = 10;
 
+/// The file in the player's folder that the game holds locked while it runs. What it says stays there when the PC goes down with it (`RUNNING`), and is taken back at an end.
+pub const LOCK: &str = "running.lock";
+pub const RUNNING: &str = "running";
+/// Whether the game runs just now, and whether it was cut off the last time (told once).
+pub fn last_run(user: &Path) -> (bool, bool) {
+    let Ok(f) = std::fs::File::options().read(true).write(true).open(user.join(LOCK)) else { return (false, false) };
+    if matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return (true, false);
+    }
+    let mut t = String::new();
+    let _ = std::io::Read::read_to_string(&mut &f, &mut t);
+    let cut = t.trim() == RUNNING;
+    if cut {
+        let _ = f.set_len(0);
+    }
+    (false, cut)
+}
+
 impl Paths {
     /// For a program at `exe`, by the rules above.
     pub fn of(exe: &Path) -> Paths {
@@ -158,6 +176,19 @@ mod tests {
         assert_eq!(logs(&p.logs()).len(), LOGS);
         assert!(p.last_log().unwrap().ends_with("19700101-002140.log"));
         assert_eq!(p.makes(), [p.logs()]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn a_run_that_was_cut_off_is_told_once() {
+        let d = std::env::temp_dir().join(format!("ifl-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(last_run(&d), (false, false));
+        std::fs::write(d.join(LOCK), RUNNING).unwrap();
+        let held = std::fs::File::options().write(true).open(d.join(LOCK)).unwrap();
+        held.try_lock().unwrap();
+        assert_eq!(last_run(&d), (true, false));
+        drop(held);
+        assert_eq!((last_run(&d), last_run(&d)), ((false, true), (false, false)));
         std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]

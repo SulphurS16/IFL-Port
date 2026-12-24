@@ -38,7 +38,7 @@ pub struct Setting {
     /// `section.name`, as it stands in the file.
     pub key: &'static str,
     pub label: &'static str,
-    /// What it does, in a sentence or two, for the player. (Nothing: its section's note says it for all of them.)
+    /// What it does, in a short sentence or two, for the player.
     pub help: &'static str,
     pub kind: Kind,
     pub default: &'static str,
@@ -120,6 +120,18 @@ fn may(k: Kind) -> String {
     }
 }
 
+/// The same as short as it goes, for the file.
+fn briefly(k: Kind) -> String {
+    let with = |l: &[&str], last: String| l.iter().map(|w| w.to_string()).chain([last]).collect::<Vec<_>>().join(", ");
+    match k {
+        Kind::Switch => "on, off".into(),
+        Kind::Choice(l) => l.join(", "),
+        Kind::Number(l, from, to) => with(l, format!("{from} to {to}")),
+        Kind::Size(l) => with(l, "a size such as 2560x1440".into()),
+        Kind::Checked(_) | Kind::Text => String::new(),
+    }
+}
+
 /// A file's lines: `[section]`, `name = value`; what follows # or ; at a line's beginning is for whoever reads it.
 fn lines(text: &str) -> Vec<(String, String)> {
     let mut section = String::new();
@@ -153,17 +165,14 @@ fn written(list: &[Setting], (title, notes): (&str, &[(&str, &str)]), values: &B
             notes.iter().filter(|n| n.0 == of).flat_map(|n| n.1.lines()).for_each(|l| o += &format!("# {l}\n"));
             section = of;
         }
-        let when = if s.next_start { " From the next start." } else { "" };
-        let comes = if s.default.is_empty() { "nothing" } else { s.default };
-        if s.help.is_empty() {
-            o += &format!("# {} (it comes as {comes})\n", s.label);
-        } else {
-            o += &format!("# {}: {}{when}\n# ({}; it comes as {comes})\n", s.label, s.help, may(s.kind));
-        }
+        // (A section whose note says how its values look has nothing about that at each.)
+        let may = if matches!(s.kind, Kind::Checked(_) | Kind::Text) { String::new() } else { format!(" ({})", briefly(s.kind)) };
+        let when = if s.next_start { " Needs a restart." } else { "" };
+        o += &format!("# {}{may}. {}{when}\n", s.label, s.help);
         o += &format!("{name} = {}\n", values.get(s.key).map_or(s.default, String::as_str));
     }
     if !unknown.is_empty() {
-        o += "\n# Not known to this version, kept as it was:\n";
+        o += "\n# From another version.\n";
         for (key, v) in unknown {
             let (of, name) = parts(key);
             o += &format!("[{of}]\n{name} = {v}\n");
@@ -419,7 +428,7 @@ impl Settings {
 mod tests {
     use super::*;
     const fn one(key: &'static str, kind: Kind, default: &'static str) -> Setting {
-        Setting { key, label: "One", help: "it does something", kind, default, next_start: false }
+        Setting { key, label: "One", help: "It does something.", kind, default, next_start: false }
     }
     fn shout(v: &str) -> Result<String, String> {
         if v.is_empty() { Err("nothing to shout".into()) } else { Ok(v.to_uppercase()) }
@@ -431,7 +440,7 @@ mod tests {
         one("sound.speakers", Kind::Choice(&["auto", "stereo", "surround"]), "auto"),
         one("sound.device", Kind::Text, ""),
         one("sound.volume", Kind::Number(&[], 0, 100), "100"),
-        Setting { help: "", ..one("words.shout", Kind::Checked(shout), "HO") },
+        one("words.shout", Kind::Checked(shout), "HO"),
     ];
     fn folder(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("settings-test-{}-{name}", std::process::id()));

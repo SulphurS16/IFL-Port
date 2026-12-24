@@ -2,9 +2,10 @@ r"""The download for players, put together and looked through: local/package/IFL
 
   python tools/package.py [--no-build] [--profile dist|release]
 
-Only what is listed here goes in: launcher, game, SDL, FFmpeg's decoder, AMD's and Intel's upscalers with their licences, README.txt, licences. Nothing of the game, no
-keys, nothing of this PC. It is refused when a program holds a path of this PC or its user's name, needs a library that isn't Windows' own or in the download, or when
-anything else lies in the folder. Nothing is published: a release is prepared in the release folder and only when the author asks for it.
+Only what is listed here goes in: launcher, game, SDL, FFmpeg's decoder, AMD's and Intel's upscalers with their licences, README.txt, licences, and the list of all that (files.txt, by which
+the launcher updates and removes the port). Nothing of the game, no keys, nothing of this PC; NVIDIA's DLSS isn't in it (the launcher fetches it from NVIDIA). It is refused when a program
+holds a path of this PC or its user's name, needs a library that isn't Windows' own or in the download, or when anything else lies in the folder. With the author's signing key there
+(`tools/key.sh`) the zip is signed for the launcher's updates. Nothing is published: a release is prepared in the release folder and only when the author asks for it.
 
 Built with Cargo's `dist` profile (one piece; it takes a while). Beside it `<name>-debug` keeps what turns the addresses of a player's report into places in the code
 (`tools/symbols.py`). (After another port of the author's, `tools/build/package.py`.)"""
@@ -25,12 +26,10 @@ SYSTEM = re.compile(r'^(api-ms-win-.*|ext-ms-.*|kernel32|kernelbase|ntdll|user32
                     r'ws2_32|version|dwmapi|uxtheme|propsys|mf.*|avrt|dxgi|d3d12|powrprof|userenv|crypt32|combase|rpcrt4|secur32|synchronization)\.dll$', re.I)
 RUNTIME = re.compile(r'^(msvcp140.*|vcruntime140.*)\.dll$', re.I)
 
-TESTED = """Tested on one PC: Windows 11, an AMD Ryzen 9 5900X, 32 GB of memory, an NVIDIA
-GeForce RTX 4090, by scripts that play the game and look at its pictures.
-Not tested by anybody yet: AMD's and Intel's graphics cards (the port uses
-nothing that only NVIDIA has, except as an extra), small graphics cards, real
-HDR displays, V-Sync, G-SYNC and FreeSync, real controllers, and the game
-played through from start to end."""
+TESTED = """On one PC only, with Windows 11, an AMD Ryzen 9 5900X, 32 GB of memory and an
+NVIDIA GeForce RTX 4090, by scripts that play the game and look at its pictures.
+Nobody has tried it yet on AMD's or Intel's graphics cards, on small ones, on
+HDR displays, with real controllers, or from the game's start to its end."""
 
 
 def stop(why):
@@ -98,7 +97,10 @@ def main(a):
     for f, to in (('sdl.txt', 'SDL3.txt'), ('ffmpeg-LGPL-2.1.txt', 'FFmpeg-LGPL-2.1.txt'), ('libatrac9.txt', 'LibAtrac9.txt')): put(os.path.join(ROOT, 'licenses', f), f'licenses/{to}')
     subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools', 'notices.py'), os.path.join(d, 'licenses', 'NOTICES.txt')], cwd=ROOT, check=True)
     t = open(os.path.join(ROOT, 'docs', 'PLAYER_README.txt'), encoding='utf-8').read().replace('@VERSION@', version).replace('@TESTED@', TESTED)
-    open(os.path.join(d, 'README.txt'), 'w', encoding='utf-8-sig', newline='\r\n').write(t)
+    open(os.path.join(d, 'README.txt'), 'w', encoding='utf-8', newline='\r\n').write(t)
+    files = lambda: sorted(os.path.relpath(os.path.join(b, f), d).replace('\\', '/') for b, _, l in os.walk(d) for f in l)
+    listed = sorted([*files(), 'files.txt'])
+    open(os.path.join(d, 'files.txt'), 'w', encoding='utf-8', newline='\n').write(''.join(f'{f}\n' for f in listed))
 
     # Looked through.
     home, user = os.path.expanduser('~'), os.environ.get('USERNAME', '')
@@ -117,14 +119,15 @@ def main(a):
     if any('nvngx' in f or f.endswith(('.pkg', '.psarc', '.prx', '.sprx', '.trp', '.key')) for f in there): stop('something is in it that must not be')
     z = os.path.join(OUT, name + '.zip')
     with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as out:
-        for base, _, l in os.walk(d):
-            for f in sorted(l):
-                p = os.path.join(base, f); out.write(p, os.path.relpath(p, d).replace('\\', '/'))
+        for f in files(): out.write(os.path.join(d, f), f)
     sha = hashlib.sha256(open(z, 'rb').read()).hexdigest()
-    open(z + '.sha256', 'w').write(f'{sha}  {name}.zip\n')
-    for base, _, l in os.walk(d):
-        for f in sorted(l): print(f'{os.path.getsize(os.path.join(base, f)):>12,}  {os.path.relpath(os.path.join(base, f), d)}')
-    print(f'{z}: {os.path.getsize(z) / 1e6:.1f} MB, SHA-256 {sha}')
+    open(z + '.sha256', 'w', newline='\n').write(f'{sha}  {name}.zip\n')
+    # (Signed with the author's key, which lies outside Git: the launcher takes no other update.)
+    key = os.path.join(ROOT, 'local', 'keys', 'update-signing-key.pem')
+    if os.path.isfile(key):
+        subprocess.run(['openssl', 'pkeyutl', '-sign', '-inkey', key, '-rawin', '-in', z, '-out', z + '.sig'], check=True)
+    for f in files(): print(f'{os.path.getsize(os.path.join(d, f)):>12,}  {f}')
+    print(f'{z}: {os.path.getsize(z) / 1e6:.1f} MB, SHA-256 {sha}{"" if os.path.isfile(key) else ", not signed (no key yet: tools/key.sh)"}')
     # (What reads the addresses in a player's report: stays here.)
     keep = os.path.join(OUT, name + '-debug')
     os.makedirs(keep, exist_ok=True)

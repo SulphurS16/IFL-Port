@@ -66,6 +66,10 @@ functions! {
     url = "SDL_OpenURL", fn(*const c_char) -> bool;
     push = "SDL_PushEvent", fn(*const Raw) -> bool;
     message = "SDL_ShowSimpleMessageBox", fn(u32, *const c_char, *const c_char, Thing) -> bool;
+    scale = "SDL_GetWindowDisplayScale", fn(Thing) -> f32;
+    text_on = "SDL_StartTextInput", fn(Thing) -> bool;
+    text_off = "SDL_StopTextInput", fn(Thing) -> bool;
+    clipboard = "SDL_GetClipboardText", fn() -> *mut c_char;
     cursor_shows = "SDL_ShowCursor", fn() -> bool;
     cursor_hides = "SDL_HideCursor", fn() -> bool;
     relative_mouse = "SDL_SetWindowRelativeMouseMode", fn(Thing, bool) -> bool;
@@ -312,6 +316,28 @@ impl Window {
         // SAFETY: the box is given away.
         unsafe { (sdl().folder)(picked, Box::into_raw(done) as Thing, self.0, from.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()), false) };
     }
+    /// How many pixels the system has for a ninety-sixth of an inch where the window is.
+    pub fn scale(self) -> f32 {
+        let k = unsafe { (sdl().scale)(self.0) };
+        if k > 0.0 { k } else { 1.0 }
+    }
+    /// How large the screen it is on is (the desktop's units).
+    pub fn screen_size(self) -> Option<[i32; 2]> {
+        // SAFETY: SDL's own memory, read at once.
+        unsafe { (sdl().desktop_mode)((sdl().display)(self.0)).as_ref().map(|m| m.size) }
+    }
+    /// So large inside its frame, in the middle of its screen (the desktop's units).
+    pub fn resize(self, width: i32, height: i32) {
+        unsafe {
+            (sdl().size_is)(self.0, width, height);
+            let middle = (0x2FFF_0000 | (sdl().display)(self.0)) as i32;
+            (sdl().place_is)(self.0, middle, middle);
+        }
+    }
+    /// What is typed comes as text (`Event::Text`), until told otherwise.
+    pub fn typing(self, on: bool) {
+        unsafe { if on { (sdl().text_on)(self.0) } else { (sdl().text_off)(self.0) } };
+    }
     /// Its size in pixels. (From any thread: SDL only looks it up.)
     pub fn size(self) -> (u32, u32) {
         let (mut w, mut h) = (0, 0);
@@ -445,6 +471,19 @@ pub fn message(title: &str, text: &str) -> bool {
     // SAFETY: two texts, no window.
     unsafe { (sdl().message)(0x10, c(title).as_ptr(), c(text).as_ptr(), std::ptr::null_mut()) }
 }
+/// The text the player has copied somewhere.
+pub fn clipboard() -> String {
+    // SAFETY: SDL's own text, copied and given back.
+    unsafe {
+        let p = (sdl().clipboard)();
+        if p.is_null() {
+            return String::new();
+        }
+        let t = CStr::from_ptr(p).to_string_lossy().into_owned();
+        (sdl().free)(p.cast());
+        t
+    }
+}
 pub fn cursor(shows: bool) {
     // SAFETY: plain calls, by the first thread.
     unsafe { if shows { (sdl().cursor_shows)() } else { (sdl().cursor_hides)() } };
@@ -459,7 +498,7 @@ impl Raw {
         unsafe { (self.0.as_ptr().add(at) as *const T).read_unaligned() }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The window is closed, or the system asks for an end.
     Quit,
@@ -470,6 +509,10 @@ pub enum Event {
     Focus(bool),
     /// `code`: the key by its place (USB's numbers), `mods`: SDL's bits of shift and the like.
     Key { code: u32, mods: u16, down: bool, again: bool },
+    /// Letters that were typed (`Window::typing`).
+    Text(String),
+    /// Screens came, went or were set otherwise.
+    Displays,
     /// The mouse: where it is, and how far it moved.
     Mouse { at: (f32, f32), by: (f32, f32) },
     /// 1 left, 2 middle, 3 right, 4 and 5 at the side.
@@ -496,6 +539,12 @@ pub fn next(wait: i32) -> Option<Event> {
         0x20e => Event::Focus(true),
         0x20f => Event::Focus(false),
         k @ (0x300 | 0x301) => Event::Key { code: e.get(24), mods: e.get(32), down: k == 0x300, again: e.get::<u8>(37) != 0 },
+        0x303 => Event::Text(match e.get::<*const c_char>(24) {
+            p if p.is_null() => String::new(),
+            // SAFETY: SDL's own text, copied before the next event.
+            p => unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned(),
+        }),
+        0x151..=0x15F => Event::Displays,
         0x400 => Event::Mouse { at: (e.get(28), e.get(32)), by: (e.get(36), e.get(40)) },
         k @ (0x401 | 0x402) => Event::Button { number: e.get(24), down: k == 0x401 },
         0x403 => Event::Wheel { x: e.get(24), y: e.get(28) },

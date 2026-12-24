@@ -22,24 +22,46 @@ const fn control(name: &'static str, label: &'static str, help: &'static str, do
 }
 /// (The game's own words for them, `u_controls_...` in its texts.)
 pub static CONTROLS: [Control; 20] = [
-    control("move_forward", "Move forward", "Walking, running and climbing.", Does::Stick(0, -1), "W", ""),
-    control("move_back", "Move back", "Walking, running and climbing.", Does::Stick(0, 1), "S", ""),
-    control("move_left", "Move left", "Walking, running and climbing.", Does::Stick(-1, 0), "A", ""),
-    control("move_right", "Move right", "Walking, running and climbing.", Does::Stick(1, 0), "D", ""),
-    control("main_attack", "Main attack", "Shoots what is aimed at.", Does::Button(0x200), "Mouse1", "RT"),
-    control("zoom", "Zoom", "Aims closer, for as long as it is held.", Does::Button(0x100), "Mouse2", "LT"),
-    control("heavy_attack", "Heavy attack", "The strong shot.", Does::Button(0x800), "R, Mouse3", "RB"),
-    control("stasis", "Stasis attack", "Holds enemies in the air.", Does::Button(0x400), "Q", "LB"),
-    control("jump", "Jump", "Held in the air, she glides.", Does::Button(0x4000), "Space", "A"),
-    control("dash", "Dash", "A dash through the air or over the ground; held, light speed.", Does::Button(0x2000), "Shift", "B"),
+    control("move_forward", "Move Forward", "Walks, runs and climbs.", Does::Stick(0, -1), "W", ""),
+    control("move_back", "Move Back", "Walks, runs and climbs.", Does::Stick(0, 1), "S", ""),
+    control("move_left", "Move Left", "Walks, runs and climbs.", Does::Stick(-1, 0), "A", ""),
+    control("move_right", "Move Right", "Walks, runs and climbs.", Does::Stick(1, 0), "D", ""),
+    control("main_attack", "Main Attack", "Shoots where you aim.", Does::Button(0x200), "Mouse1", "RT"),
+    control("zoom", "Zoom", "Aims closer while held.", Does::Button(0x100), "Mouse2", "LT"),
+    control("heavy_attack", "Heavy Attack", "Fires a strong shot.", Does::Button(0x800), "R, Mouse3", "RB"),
+    control("stasis", "Stasis Attack", "Holds enemies in the air.", Does::Button(0x400), "Q", "LB"),
+    control("jump", "Jump", "Jumps. Hold it in the air to glide.", Does::Button(0x4000), "Space", "A"),
+    control("dash", "Dash", "Dashes. Hold it for light speed.", Does::Button(0x2000), "Shift", "B"),
     control("melee", "Melee", "Strikes who is near.", Does::Button(0x8000), "F", "X"),
-    control("finisher", "Melee finisher", "Ends a fight at close quarters.", Does::Button(0x1000), "T", "Y"),
-    control("interact", "Interact", "Drains neon, and whatever else the game asks for on the touchpad.", Does::Button(0x10_0000), "E", "Back, Touchpad"),
-    control("singularity", "Neon Singularity", "The strongest power, once it is charged. On a controller: down on the directional buttons.", Does::Button(0x40), "X, Down", "Down"),
-    control("ping", "Ping", "Shows what is near and where to go. On a controller: the left stick pressed.", Does::Button(0x2), "Tab", "LS"),
-    control("pause", "Pause menu", "The map, the upgrades, the challenges and the options.", Does::Button(0x8), "Escape", "Start"),
-    control("up", "Directional button up", "Starts missions, races and graffiti where they stand.", Does::Button(0x10), "G, Up", "Up"),
-    control("left", "Directional button left", "Where the game asks for it.", Does::Button(0x80), "Left", "Left"),
-    control("right", "Directional button right", "Where the game asks for it.", Does::Button(0x20), "Right", "Right"),
-    control("right_stick", "Right stick pressed", "Where the game asks for it.", Does::Button(0x4), "C", "RS"),
+    control("finisher", "Melee Finisher", "Finishes a fight up close.", Does::Button(0x1000), "T", "Y"),
+    control("interact", "Interact", "Drains neon and does the touchpad's part.", Does::Button(0x10_0000), "E", "Back, Touchpad"),
+    control("singularity", "Neon Singularity", "The strongest power once it is charged.", Does::Button(0x40), "X, Down", "Down"),
+    control("ping", "Ping", "Shows what is near and where to go.", Does::Button(0x2), "Tab", "LS"),
+    control("pause", "Pause Menu", "Map, upgrades, challenges and options.", Does::Button(0x8), "Escape", "Start"),
+    control("up", "D-pad Up", "Starts missions, races and graffiti.", Does::Button(0x10), "G, Up", "Up"),
+    control("left", "D-pad Left", "Used where the game asks for it.", Does::Button(0x80), "Left", "Left"),
+    control("right", "D-pad Right", "Used where the game asks for it.", Does::Button(0x20), "Right", "Right"),
+    control("right_stick", "Right Stick (Press)", "Used where the game asks for it.", Does::Button(0x4), "C", "RS"),
 ];
+
+/// A key or a button is this control's from now on (`keys.jump`, `controller.jump`) and no other's: what else had it loses it. The settings and what they are to be.
+pub fn only_there(s: &settings::Settings, key: &str, name: &str) -> Vec<(&'static str, String)> {
+    let section = key.split('.').next().unwrap_or_default();
+    let mut l = Vec::new();
+    for x in s.list().iter().filter(|x| x.key.split('.').next() == Some(section)) {
+        if x.key == key {
+            l.push((x.key, name.to_string()));
+            continue;
+        }
+        let now = s.get(x.key);
+        let left: Vec<&str> = now.split(',').map(str::trim).filter(|n| !n.eq_ignore_ascii_case(name)).collect();
+        if left.join(", ") != now {
+            l.push((x.key, left.join(", ")));
+        }
+    }
+    l
+}
+/// The controls the launcher and the game's pages list: their names in the settings, and what the player reads.
+pub fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    CONTROLS.iter().map(|c| (c.name, c.label))
+}

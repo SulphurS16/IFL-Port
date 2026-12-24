@@ -6,7 +6,7 @@
 
 use crate::{places, say};
 use config::keeping::{BACKUPS, FILE, IMPORT, called, describe, taken};
-use config::texts::say as words;
+use config::texts::{fill, say as words};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -21,6 +21,10 @@ pub fn most(n: u32) {
 static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn own(name: &str) -> PathBuf {
     places::own().join(name)
+}
+/// Where saves from elsewhere are put, as the player reads it.
+pub fn import_folder() -> String {
+    own(IMPORT).display().to_string()
 }
 /// Where the saves lie.
 pub fn folder() -> PathBuf {
@@ -138,7 +142,7 @@ pub fn said() -> String {
     LISTS.lock().unwrap().said.clone()
 }
 fn tell(what: Result<String, String>) {
-    let t = what.unwrap_or_else(|e| format!("{}\n\n{e}", words("That didn't work. Nothing was changed.")));
+    let t = what.unwrap_or_else(|e| e);
     say!("saves: {}", t.replace('\n', " "));
     LISTS.lock().unwrap().said = t;
 }
@@ -148,10 +152,10 @@ pub fn bring_back() {
     // (Not in the middle of what the game writes.)
     let r = crate::saves::at_rest(|| saves::restore(&c.at, &folder(), &own(BACKUPS), SystemTime::now(), MOST.load(Relaxed).max(1) as usize));
     let r = r.unwrap_or_else(|| Err(std::io::Error::other("the game is saving")));
-    tell(r.map(|()| format!("{}  {}", words("These saves are back:"), c.label)).map_err(|e| e.to_string()));
+    tell(r.map(|()| fill("Restored the backup of {}.", &[&c.label])).map_err(|e| fill("The backup can't be put back. Nothing was changed. {}", &[&e.to_string()])));
 }
 /// A save from elsewhere goes to the first place of the player's own that is free.
 pub fn take_over(i: usize) {
     let Some(s) = others().into_iter().nth(i) else { return };
-    tell(taken(&s.at, &folder()).map(|()| format!("{}  {}", words("This save can be loaded now:"), s.label)).map_err(|e| words(&e).into()));
+    tell(taken(&s.at, &folder()).map(|()| fill("{} is imported.", &[&s.label])).map_err(|e| fill("The save can't be imported. {}", &[words(&e)])));
 }

@@ -4,7 +4,7 @@
 //!       [--size <width>x<height>] [--render <percent>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess] [--sharpen <0 to 100>] [--set <setting>=<value>]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
 //!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies] [--helpers <n>] [--programs <folder>]
-//!   ifl --check-game <folder> [--whole]    whether the game in that folder can be played: a line for each part of it, the first one for the whole; ends with the code
+//!   ifl --check-game <folder> [--whole]    whether the game in that folder can be played: what is wrong, a line each, or that nothing is; ends with the code
 //!       that says the same (0: it can). `--whole` reads every byte.
 //!   ifl --probe-hardware [<width>x<height>]    this device in a line, then the settings that suit it, a line each (`setting = value`).
 //!   ifl --prepare [<threads>]    has the graphics driver make what the game will need of it and keeps that (`prepare.rs`); once for each card and driver.
@@ -75,6 +75,7 @@ mod saves;
 mod scenes;
 mod script;
 mod settings;
+mod shake;
 mod side;
 mod signs;
 mod sounds;
@@ -189,6 +190,7 @@ pub fn stop(code: u8, why: Result<i32, &str>) -> ! {
 }
 /// Ends the program in order, whoever asks for it first.
 pub fn leave(code: u8) -> ! {
+    runs(false);
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     std::mem::forget(ONE.lock());
     if let Some(k) = draw::card() {
@@ -202,6 +204,7 @@ fn missing(name: &str) -> ! {
     end(Err(&format!("it calls {name}, which nobody answers")))
 }
 fn cant_start(code: u8, why: &str) -> ! {
+    runs(false);
     say!("can't start: {why}");
     eprintln!("{why}");
     tell_the_player(code);
@@ -221,8 +224,7 @@ pub fn tell_the_player(code: u8) {
     let mut c = std::process::Command::new(beside.join(format!("ifl-launcher{}", std::env::consts::EXE_SUFFIX)));
     if c.current_dir(&beside).args(["--ended", &code.to_string()]).spawn().is_err() {
         // (Without the launcher a box of the system's, if there is as much as that.)
-        let (what, todo) = exit::says(code as u32);
-        let text = format!("{}\n\n{}", config::texts::say(what), config::texts::say(todo));
+        let text = config::texts::say(exit::says(code as u32)).to_string();
         if sdl::loaded() || sdl::load(&[beside]).is_ok() {
             sdl::message(config::NAME, &text);
         }
@@ -270,11 +272,19 @@ fn open_card(w: &Wishes) -> Result<(), String> {
 fn one_at_a_time(paths: &Paths) -> Result<Option<std::fs::File>, (u8, String)> {
     let cant = |e: std::io::Error| (exit::FOLDER, format!("The port's own folder can't be written: {e}"));
     std::fs::create_dir_all(&paths.user).and_then(|_| std::fs::create_dir_all(&paths.made)).map_err(cant)?;
-    let f = std::fs::File::create(paths.user.join("running.lock")).map_err(cant)?;
+    let f = std::fs::File::options().write(true).create(true).truncate(false).open(paths.user.join(config::paths::LOCK)).map_err(cant)?;
     match f.try_lock() {
         Err(std::fs::TryLockError::WouldBlock) => Err((exit::RUNNING, "The game is running already.".into())),
         Err(_) => Ok(None),
         Ok(()) => Ok(Some(f)),
+    }
+}
+static HELD: OnceLock<Option<std::fs::File>> = OnceLock::new();
+/// From now on the file that is held says that the game runs, or no more: the launcher sees by it whether the last run was cut off.
+pub fn runs(on: bool) {
+    use std::io::{Seek, Write};
+    if let Some(Some(mut f)) = HELD.get().map(Option::as_ref) {
+        let _ = f.set_len(0).and_then(|()| f.rewind()).and_then(|()| if on { f.write_all(config::paths::RUNNING.as_bytes()) } else { Ok(()) });
     }
 }
 /// What is asked on the command line instead of playing: answered, and the code to end with.
@@ -294,8 +304,7 @@ fn asked() -> Option<u8> {
         }
         ["--check-game", folder] | ["--check-game", folder, "--whole"] => {
             let l = game::check(Path::new(folder), (a.len() == 3).then_some(&|_, _| true)).unwrap_or_default();
-            println!("{}", game::line(&l));
-            l.iter().for_each(|p| println!("{}: {}", p.name, p.word));
+            game::lines(&l).iter().for_each(|l| println!("{l}"));
             return Some(game::code(&l));
         }
         ["--probe-hardware"] | ["--probe-hardware", _] => {
@@ -309,6 +318,7 @@ fn asked() -> Option<u8> {
             };
             let d = first::of(g, size);
             println!("{}", first::said(&d));
+            first::write_down(g, &Paths::here().made);
             first::choose(&d).iter().for_each(|(k, v)| println!("{k} = {v}"));
         }
         // (`--prepare [<threads>]`)
@@ -374,8 +384,8 @@ fn main() {
     clib::run::end_with(end);
     clib::stdio::places(places::any);
 
-    static HELD: OnceLock<Option<std::fs::File>> = OnceLock::new();
     let _ = HELD.set(one_at_a_time(&paths).unwrap_or_else(|(code, e)| cant_start(code, &e)));
+    runs(true);
     settings::open(&paths, w.safe);
     if std::env::var_os("IFL_HEAP").is_some_and(|v| v == "far") {
         say!("heap: middling pieces lie 4 GB apart");
@@ -385,13 +395,13 @@ fn main() {
     let folder = w.game.clone().unwrap_or_else(|| PathBuf::from(settings::get().get("game.folder")));
     let folders = if folder.as_os_str().is_empty() { Vec::new() } else { game::find(&folder) };
     if folders.is_empty() {
-        cant_start(exit::NO_GAME, "There is no game where the settings say: the folder is needed that has eboot.bin in it, or the two with the game and its update.");
+        cant_start(exit::NO_GAME, exit::says(exit::NO_GAME as u32));
     }
     let t = Instant::now();
-    let parts = game::check(&folder, None).unwrap_or_default();
-    say!("the game's files: {} folders; {} ({:.0} ms)", folders.len(), parts.iter().map(|p| format!("{}: {}", p.name, p.word)).collect::<Vec<_>>().join(", "), t.elapsed().as_secs_f64() * 1e3);
-    if game::state(&parts) == game::State::Wrong {
-        cant_start(game::code(&parts), &game::line(&parts));
+    let wrong = game::check(&folder, None).unwrap_or_default();
+    say!("the game's files: {} folders; {} ({:.0} ms)", folders.len(), game::lines(&wrong).join(" "), t.elapsed().as_secs_f64() * 1e3);
+    if !wrong.is_empty() {
+        cant_start(game::code(&wrong), &game::lines(&wrong).join(" "));
     }
     let program = std::fs::read(folders[0].join("eboot.bin")).unwrap_or_else(|e| cant_start(exit::GAME_UNUSABLE, &format!("The game's program can't be read: {e}")));
     places::set(places::Places { game: folders, own: paths.user, made: paths.made });
@@ -409,6 +419,7 @@ fn main() {
         // (Whoever starts the game past the launcher gets it with the first time's work done all the same.)
         let alone = !test && !w.safe && w.own.is_none() && !TOLD_BY_OTHERS.load(std::sync::atomic::Ordering::Relaxed);
         if alone && draw::card().is_some_and(|k| !k.programs.is_prepared()) && prepare::by_the_launcher() {
+            runs(false);
             say!("the game isn't prepared for this graphics card yet: the launcher does that and starts it then");
             std::process::exit(exit::FINE as i32);
         }
@@ -416,6 +427,10 @@ fn main() {
     window::open().unwrap_or_else(|e| cant_start(exit::START, &e));
     if !w.safe {
         settings::first_start();
+        // (In safe mode the upscalers aren't even looked at.)
+        if let Some(k) = draw::card() {
+            first::write_down(k.g, places::made());
+        }
     }
     let (out, render) = settings::sizes(window::own_size());
     say!("the picture: {}x{}, the scene {}x{}", out[0], out[1], render[0], render[1]);
@@ -442,7 +457,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());

@@ -8,6 +8,7 @@ pub mod ahead;
 pub mod crew;
 pub mod formats;
 pub mod images;
+pub mod flat;
 pub mod instead;
 pub mod list;
 pub mod picture;
@@ -988,7 +989,7 @@ impl Card {
                 && let Some(kept) = self.make_kept(&mut j, &mut nows, times, known)
             {
                 self.counts.lock().making += t.elapsed().as_micros() as u32;
-                self.play_with_pictures(j, kept, times, found.as_ref().map(|f| f.0));
+                self.play_with_pictures(j, kept, times, found.as_ref().map(|f| f.0.clone()));
                 self.instead_changes(false);
                 continue;
             }

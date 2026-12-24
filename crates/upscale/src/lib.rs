@@ -188,14 +188,17 @@ pub fn available(m: Method) -> Result<(), String> {
             if !dlss::has_ngx() {
                 return Err("this NVIDIA driver has no NGX (DLSS needs an RTX card and a recent driver)".into());
             }
-            let beside = exe_dir().is_some_and(|d| d.join("nvngx_dlss.dll").is_file());
-            if beside || has("nvngx_dlss.dll") {
-                Ok(())
-            } else {
-                Err("NVIDIA's nvngx_dlss.dll is not in the upscalers folder".into())
-            }
+            let beside = exe_dir().is_some_and(|d| d.join(NVIDIAS_FILE).is_file());
+            if beside || has(NVIDIAS_FILE) { Ok(()) } else { Err(NO_FILE.into()) }
         }
     }
+}
+/// NVIDIA's own library for DLSS, which isn't part of the port: the player has it from NVIDIA.
+const NVIDIAS_FILE: &str = "nvngx_dlss.dll";
+const NO_FILE: &str = "NVIDIA's nvngx_dlss.dll is not in the upscalers folder";
+/// Whether DLSS could run here if only NVIDIA's file for it were there.
+pub fn lacks_only_the_file() -> bool {
+    available(Method::Dlss).is_err_and(|why| why == NO_FILE)
 }
 
 /// A vendor library from the upscalers folders, loaded (kept for the

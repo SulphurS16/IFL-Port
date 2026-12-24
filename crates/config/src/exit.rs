@@ -36,38 +36,31 @@ pub const CRASH: u8 = 101;
 /// The game's program gave up by itself.
 pub const GAVE_UP: u8 = 102;
 
-/// What a player is told: what happened, what to do. (Both pass through the texts' table, as everything that is shown.)
-pub fn says(code: u32) -> (&'static str, &'static str) {
+/// What a player is told: what happened, and what may help. (It passes through the texts' table, as everything that is shown.)
+pub fn says(code: u32) -> &'static str {
     match u8::try_from(code).unwrap_or(255) {
-        FINE => ("The game was closed.", ""),
-        ARGUMENTS => ("The game was started with a launch option it doesn't know.", "Take your own launch options out and start it again."),
-        CARD_LOST => (
-            "The graphics card stopped working for the game.",
-            "Usually its driver was reset, or an overclock is too much. Update the graphics driver, undo any overclock, and try lower settings.",
-        ),
-        RUNNING => ("The game is running already.", "Look for its window on the taskbar. If there is none, end it in the task manager."),
-        NO_GAME => ("The game's files weren't found.", "Choose the folder of your game again."),
-        GAME_UNUSABLE => ("The game's files can't be used.", "Some may be missing, damaged or still encrypted. Check the game's files to see which."),
-        GAME_VERSION => ("This is another version of the game than the port is for.", "It needs the American version, CUSA00575, with its update 1.04."),
-        GRAPHICS => ("No graphics card here can do what the game needs.", "It needs Vulkan 1.3. Update the graphics driver; a card from about 2016 on should do."),
-        FOLDER => ("The game can't write its own folder.", "The disk may be full, or the folder write-protected."),
-        ADDRESSES => (
-            "There is no room for the game in this PC's memory, or another program is in the way.",
-            "Close other programs, overlays and recording tools and start it again.",
-        ),
-        PROCESSOR => ("This PC's processor is too old for the game.", "It needs AVX, which processors have had since about 2011."),
-        NO_MEMORY => ("The PC has no memory left for the game.", "Close other programs and start it again. If Windows' page file is turned off or small, let Windows manage its size."),
-        CRASH => ("The game crashed.", "Start it again. If it happens again at the same place, try safe mode; the log says more."),
-        GAVE_UP => ("The game stopped because of a fault it noticed itself.", "Start it again. If it happens again, the log says more."),
-        START => ("The game didn't start.", "The log says why."),
-        ENDED => ("The game was ended from outside.", "If it had stopped answering, try safe mode; the log says more."),
-        // (Numbers of the system's own.)
-        _ => ("The game ended unexpectedly.", "Start it again. If it happens again, the log says more."),
+        FINE => "",
+        ENDED => "The game was ended from outside.",
+        ARGUMENTS => "The game was started in a way it doesn't know.",
+        CARD_LOST => "The graphics card stopped answering. A current driver may help.",
+        RUNNING => "The game is already running.",
+        NO_GAME => "The game's files weren't found.",
+        GAME_UNUSABLE => "The game's files aren't right.",
+        GAME_VERSION => "The port needs the American release CUSA00575 with update 1.04.",
+        GRAPHICS => "The game needs Vulkan 1.3. A current graphics driver may help.",
+        FOLDER => "The port can't write to its folder. The disk may be full.",
+        ADDRESSES => "Another program is in the way of the game. Close overlays and try again.",
+        PROCESSOR => "This PC's processor is too old for the game.",
+        NO_MEMORY => "The PC ran out of memory. Close other programs and try again.",
+        START => "The game couldn't start. The logs show what happened.",
+        CRASH => "The game crashed. The logs show what happened.",
+        // (What it noticed itself, and numbers of the system's own.)
+        _ => "The game stopped because of a fault. The logs show what happened.",
     }
 }
 
 /// All there are.
-pub const ALL: [u8; 15] = [FINE, ENDED, ARGUMENTS, CARD_LOST, RUNNING, NO_GAME, GAME_UNUSABLE, GAME_VERSION, GRAPHICS, FOLDER, ADDRESSES, PROCESSOR, START, CRASH, GAVE_UP];
+pub const ALL: [u8; 16] = [FINE, ENDED, ARGUMENTS, CARD_LOST, RUNNING, NO_GAME, GAME_UNUSABLE, GAME_VERSION, GRAPHICS, FOLDER, ADDRESSES, PROCESSOR, START, NO_MEMORY, CRASH, GAVE_UP];
 
 #[cfg(test)]
 mod tests {
@@ -75,9 +68,8 @@ mod tests {
     #[test]
     fn every_reason_has_words_of_its_own() {
         for c in ALL {
-            let (what, todo) = says(c as u32);
-            assert!(!what.is_empty() && (c == FINE || !todo.is_empty()) && what != says(9999).0, "{c}");
-            assert_eq!(ALL.iter().filter(|o| says(**o as u32).0 == what).count(), 1, "{c}");
+            assert!(says(c as u32).is_empty() == (c == FINE), "{c}");
+            assert_eq!(ALL.iter().filter(|o| says(**o as u32) == says(c as u32)).count(), 1, "{c}");
         }
     }
 }

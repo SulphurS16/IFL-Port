@@ -3,7 +3,7 @@
 
 use crate::pads::{Stand, button};
 use crate::paper::Theirs;
-use config::texts::say;
+use config::texts::{fill, say};
 use crate::{menus, settings};
 use ::pages::{Book, Done, Draw, Input, Letters, Look, Page, Rect, Row, Style, What};
 use ::settings::Setting;
@@ -362,59 +362,47 @@ pub fn wheel(by: f32) {
     }
 }
 
-const NAMES: [&str; 14] = ["pc", "display", "mouse", "keys", "controller", "sound", "game", "saves", "backups", "bring", "import", "told", "trophies", "quit"];
-/// A page as it is now, in the player's language.
+const NAMES: [&str; 16] =
+    ["pc", "display", "graphics", "image", "effects", "controls", "general", "saves", "keys", "controller", "backups", "bring", "import", "told", "trophies", "quit"];
+/// A page as it is now, in the player's language. (Which settings stand on which: `config::list::PAGES`, the same in the launcher.)
 fn page(name: &'static str) -> Page {
     let heading = |t: &str| Row::heading(&say(t).to_uppercase());
-    let to = |id: &str, label: &str, help: &str| Row::new(&format!("page {id}"), say(label), say(help), What::Press(String::new()));
-    let of = |keys: &[&str]| keys.iter().filter_map(|k| settings::get().about(k)).map(row).collect::<Vec<_>>();
-    // (Where the game lies is the launcher's to ask.)
-    let section = |s: &str| settings::get().list().iter().filter(|x| x.key.split_once('.').is_some_and(|k| k.0 == s) && x.key != "game.folder").map(row).collect::<Vec<_>>();
+    let press = |id: &str, label: &str, help: &str| Row::new(id, say(label), help, What::Press(String::new()));
+    let to = |id: &str, label: &str, help: &str| press(&format!("page {id}"), label, say(help));
+    let section = |s: &str| settings::get().list().iter().filter(|x| x.key.split_once('.').is_some_and(|k| k.0 == s)).map(row).collect::<Vec<_>>();
     let (title, rows) = match name {
-        "display" => (
-            "Display and Graphics",
-            [
-                vec![heading("Display")],
-                of(&["display.window", "display.monitor", "display.resolution", "display.refresh_rate", "display.frame_limit", "display.v_sync", "display.low_latency", "display.pictures_between", "display.overlay"]),
+        n if let Some(p) = config::list::page(n) => {
+            let shown = |k: &str| match k {
                 // (Only where the screen is set to HDR.)
-                if crate::display::HDR_THERE.load(Relaxed) || crate::display::HDR_AS_IF.load(Relaxed) { of(&["display.hdr_brightness"]) } else { Vec::new() },
-                vec![heading("Graphics")],
-                of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening"]),
-                vec![config::shown::quality_row(settings::get())],
-                of(&["graphics.texture_filtering", "graphics.texture_detail", "graphics.shadows", "graphics.shadow_distance", "graphics.detail_distance"]),
-                // (Only where the card can.)
-                if crate::rays::can() { of(&["graphics.ray_traced_shadows", "graphics.ray_traced_occlusion"]) } else { Vec::new() },
-                vec![heading("Effects")],
-                of(&["graphics.motion_blur", "graphics.depth_of_field", "graphics.bloom", "graphics.lens_flares", "graphics.vignette", "graphics.film_grain"]),
-            ]
-            .concat(),
-        ),
-        "mouse" => ("Mouse", [vec![heading("Mouse")], section("controls")].concat()),
-        "keys" => ("Keyboard and Mouse Buttons", [vec![heading("Keyboard and Mouse Buttons")], section("keys"), vec![all_default("keys", "Every key and mouse button as it was at first.")]].concat()),
-        "controller" => ("Controller", [vec![heading("Controller")], section("controller"), vec![all_default("controller", "Every button as it was at first: as on the PS4.")]].concat()),
-        "sound" => ("Sound", [vec![heading("Sound")], section("sound")].concat()),
-        "game" => ("Interface", [vec![heading("Interface")], section("game")].concat()),
-        "saves" => (
-            "Saves",
-            [
-                vec![heading("Saves")],
-                section("saves"),
-                vec![
-                    to("backups", "Bring back a backup", "Copies of all your saves, made at each start and while you play."),
-                    to("import", "Import a save", "Saves from a PS4 or elsewhere, once they are decrypted: put their folders into saves-import, beside the port's settings."),
-                ],
-            ]
-            .concat(),
-        ),
-        "backups" => ("Bring back a backup", listed("Bring back a backup", "bring", crate::keeping::backups(), "There are no backups yet.")),
-        "import" => ("Import a save", listed("Import a save", "take", crate::keeping::others(), "There is no save in the folder saves-import, beside the port's settings.")),
+                "display.hdr_brightness" => crate::display::HDR_THERE.load(Relaxed) || crate::display::HDR_AS_IF.load(Relaxed),
+                _ => true,
+            };
+            let one = |k: &&str| if *k == config::shown::AT_ONE_STROKE { Some(config::shown::quality_row(settings::get())) } else { settings::get().about(k).map(row) };
+            let mut rows = vec![heading(p.name)];
+            rows.extend(p.keys.iter().filter(|k| shown(k)).filter_map(one));
+            match n {
+                "controls" => rows.extend([
+                    to("keys", "Rebind Keys", "Choose an action, then press its new key or mouse button."),
+                    to("controller", "Rebind Controller", "Choose an action, then press its new controller button."),
+                ]),
+                "saves" => rows.extend([
+                    to("backups", "Restore a Backup", "Puts your saves back as they were."),
+                    press("page import", "Import PS4 Save", &fill("Put decrypted PS4 saves in {}.", &[&crate::keeping::import_folder()])),
+                ]),
+                _ => {}
+            }
+            (p.name, rows)
+        }
+        "keys" => ("Rebind Keys", [vec![heading("Rebind Keys")], section("keys"), vec![all_default("keys", "Puts all keys and mouse buttons back to default.")]].concat()),
+        "controller" => ("Rebind Controller", [vec![heading("Rebind Controller")], section("controller"), vec![all_default("controller", "Puts all controller buttons back to default.")]].concat()),
+        "backups" => ("Restore a Backup", listed("Restore a Backup", "bring", crate::keeping::backups(), say("There is no backup yet."))),
+        "import" => ("Import PS4 Save", listed("Import PS4 Save", "take", crate::keeping::others(), &fill("There is no PS4 save in {}.", &[&crate::keeping::import_folder()]))),
         "bring" => {
             let c = crate::keeping::chosen();
-            let press = |id: &str, label: &str, help: &str| Row::new(id, say(label), help, What::Press(String::new()));
-            let help = format!("{}\n\n{}\n{}", say("Your saves of now are backed up first, then these take their place:"), c.label, c.help);
-            ("Bring back a backup", vec![heading("Bring back these saves?"), press("back", "No", ""), press("restore", "Yes", &help)])
+            let help = format!("{}\n{}\n\n{}", c.label, c.help, say("Your saves of now are backed up first."));
+            ("Restore a Backup", vec![heading("Restore this backup?"), press("back", "No", ""), press("restore", "Yes", &help)])
         }
-        "told" => ("Saves", vec![heading("Saves"), Row::new("back", say("OK"), &crate::keeping::said(), What::Press(String::new()))]),
+        "told" => ("Saves", vec![heading("Saves"), press("back", "OK", &crate::keeping::said())]),
         "trophies" => {
             let l = crate::trophies::all();
             let earned = l.iter().filter(|t| t.earned.is_some()).count();
@@ -425,42 +413,23 @@ fn page(name: &'static str) -> Page {
             }));
             ("Trophies", rows)
         }
-        "quit" => (
-            "Quit Game",
-            vec![
-                heading("Quit Game"),
-                Row::new("back", say("Go on playing"), "", What::Press(String::new())),
-                Row::new(
-                    "quit",
-                    say("Quit to the desktop"),
-                    say("What was not saved is lost. The game saves by itself at every checkpoint, and you can save on the page of options."),
-                    What::Press(String::new()),
-                ),
-            ],
-        ),
-        _ => (
-            "PC Settings",
-            vec![
-                heading("PC Settings"),
-                to("display", "Display and Graphics", "Resolution, frame rate, V-Sync, pictures between frames, DLSS, FSR and XeSS."),
-                to("mouse", "Mouse", "How the mouse turns the camera."),
-                to("keys", "Keyboard and Mouse Buttons", "Which key does what."),
-                to("controller", "Controller", "Which of the controller's buttons does what."),
-                to("sound", "Sound", "The device that plays, speakers, and volume."),
-                to("saves", "Saves", "Where they lie, backups made by themselves, and saves from elsewhere."),
-                to("game", "Interface", "Button prompts, and what happens while another program is in front."),
-                heading("Game"),
-                to("trophies", "Trophies", "Those you have earned, and what the others ask for."),
-                to("quit", "Quit Game", "Ends the game and goes back to the desktop."),
-            ],
-        ),
+        "quit" => ("Quit Game", vec![heading("Quit Game"), press("back", "Keep Playing", ""), press("quit", "Quit to Desktop", say("Ends the game. The last moments may not be saved."))]),
+        _ => {
+            let mut rows = vec![heading("PC Settings")];
+            rows.extend(config::list::PAGES.iter().map(|p| to(p.id, p.name, p.help)));
+            let (earned, all) = crate::trophies::count();
+            rows.push(heading("Game"));
+            rows.push(press("page trophies", "Trophies", &fill("{} of {} trophies earned.", &[&earned.to_string(), &all.to_string()])));
+            rows.push(to("quit", "Quit Game", "Ends the game. The last moments may not be saved."));
+            ("PC Settings", rows)
+        }
     };
     Page { name: name.into(), title: say(title).into(), rows }
 }
 
 /// A row that sets a whole page back (its settings: a part of their names).
 fn all_default(part: &str, help: &str) -> Row {
-    Row::new(&format!("default {part}"), say("All as at first"), say(help), What::Press(String::new()))
+    Row::new(&format!("default {part}"), say("Reset Bindings"), say(help), What::Press(String::new()))
 }
 /// The graphics' quality at one stroke, so many steps further, or as on the PS4.
 fn turn_quality(by: Option<i32>) {
@@ -475,7 +444,7 @@ fn turn_quality(by: Option<i32>) {
 fn listed(title: &str, id: &str, l: Vec<crate::keeping::Shown>, none: &str) -> Vec<Row> {
     let mut rows = vec![Row::heading(&say(title).to_uppercase())];
     if l.is_empty() {
-        rows.push(Row::new("back", say("OK"), say(none), What::Press(String::new())));
+        rows.push(Row::new("back", say("OK"), none, What::Press(String::new())));
     }
     rows.extend(l.into_iter().enumerate().map(|(i, s)| Row::new(&format!("{id} {i}"), &s.label, &s.help, What::Press(s.right))));
     rows
@@ -499,11 +468,8 @@ impl config::shown::Here for Device {
     fn own_size(&self) -> Option<[u32; 2]> {
         crate::window::own_size()
     }
-    fn framed(&self) -> bool {
-        crate::window::framed()
-    }
-    fn boost(&self) -> bool {
-        draw::card().is_none_or(|k| k.g.caps.steady)
+    fn can(&self, what: &str) -> bool {
+        crate::first::can(what)
     }
     fn rate(&self) -> u32 {
         crate::window::display_rate()
@@ -735,18 +701,11 @@ fn drawn() -> (Vec<Draw>, bool) {
     prompts(&l, right, -476.0, strength, &mut out);
     (out, false)
 }
-/// A key or a button is this control's now, and no other's: what else had it loses it.
+/// A key or a button is this control's now, and no other's.
 fn only_there(id: &str, name: &str) {
-    let s = settings::get();
-    let section = id.split('.').next().unwrap_or_default();
-    for x in s.list().iter().filter(|x| x.key != id && x.key.split('.').next() == Some(section)) {
-        let now = s.get(x.key);
-        let left: Vec<&str> = now.split(',').map(str::trim).filter(|n| !n.eq_ignore_ascii_case(name)).collect();
-        if left.join(", ") != now {
-            let _ = settings::set(x.key, &left.join(", "));
+    for (key, value) in config::controls::only_there(settings::get(), id, name) {
+        if let Err(e) = settings::set(key, &value) {
+            crate::say!("pages: {e}");
         }
-    }
-    if let Err(e) = settings::set(id, name) {
-        crate::say!("pages: {e}");
     }
 }

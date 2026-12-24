@@ -65,6 +65,11 @@ fn sign_of(d: &Drawn, mut thing: usize) -> Option<u32> {
         if let Some(n) = d.signs.iter().position(|s| s.thing == thing) {
             return Some(n as u32);
         }
+        // (A text can also belong to something in the world, a screen or a wall. What stands in such a one at the same place is no other thing: followed all the same, the author's
+        // another port stopped in one mission.)
+        if !crate::menus::is_a_thing(thing) {
+            return None;
+        }
         thing = get(thing + at::PARENT);
     }
     None
