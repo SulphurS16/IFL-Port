@@ -7,9 +7,23 @@ use crate::say;
 use host::{for_game, ours, theirs};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+/// What the game's own page of options sounds like (heard with `sounds on`, 2026-12-24): another row, another value, a bar's next step, the page beside, back
+/// again. (What can't be had: c2861db93b0fdc5f.)
+pub const ROW: u64 = 0x8283_4aff_d1f7_cfb8;
+pub const VALUE: u64 = 0x8283_4ad8_bcb1_49a2;
+pub const STEP: u64 = 0xa1b1_d8f0_a8cc_2cae;
+pub const PAGE: u64 = 0x31fe_f635_77e8_102b;
+pub const BACK: u64 = 0x31fe_f635_7809_7fed;
+
 /// For tests: every sound that starts is told, with its number.
 pub static TELL: AtomicBool = AtomicBool::new(false);
 
+/// No sound starts (what the pointer does in one go is heard once).
+pub static QUIET: AtomicBool = AtomicBool::new(false);
+/// A sound's number, or none if it isn't to be heard.
+fn heard(number: u64) -> u64 {
+    if QUIET.load(Relaxed) { u64::MAX } else { number }
+}
 theirs! {
     start: 0x530b10, fn(usize, *const *const [u32; 2], u64);
 }
@@ -27,14 +41,14 @@ for_game! {
         if TELL.load(Relaxed) {
             say!("sound {number:016x}");
         }
-        own::plain()(out, a, b, number)
+        own::plain()(out, a, b, heard(number))
     }
     // (`loud` goes in a register of its own, whatever it is to the engine.)
     fn of_one(loud: f64, out: usize, who: usize, a: usize, number: u64, b: usize, c: u32) -> usize {
         if TELL.load(Relaxed) {
             say!("sound {number:016x} of {who:x}");
         }
-        own::of_one()(loud, out, who, a, number, b, c)
+        own::of_one()(loud, out, who, a, heard(number), b, c)
     }
 }
 ours! {

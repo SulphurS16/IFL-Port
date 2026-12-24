@@ -6,8 +6,8 @@ use crate::paper::Theirs;
 use crate::{menus, say, settings};
 use ::pages::{Book, Done, Draw, Input, Letters, Look, Page, Rect, Row, Style, What};
 use ::settings::{Kind, Setting};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
 /// The rows and the letters as the game's own page of options has them (its things and texts listed by the step `menu`, and measured on a picture: 46 from row
@@ -42,6 +42,118 @@ fn look() -> Look {
     }
 }
 
+/// A question of the game's: a title, a text (or none), and what can be answered.
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    pub answers: Vec<Answer>,
+}
+pub struct Answer {
+    pub label: String,
+    /// What stands at its right.
+    pub right: String,
+    pub help: String,
+}
+/// The question that is on the screen, with where the player is on it, and what was answered (none in it: the player went back).
+static QUESTION: Mutex<Option<(Question, Book, Option<Option<usize>>)>> = Mutex::new(None);
+static ANSWERED: Condvar = Condvar::new();
+/// Asks the player on a page of its own, over everything else, and waits: for whoever of the game's threads needs to know (never its main thread, which draws
+/// the page). Where nothing is drawn it can't be asked: the first answer then.
+pub fn ask(q: Question) -> Option<usize> {
+    // (What is held now, the button that led here, answers nothing.)
+    STATE.lock().unwrap().before = Stand { buttons: !0, ..Stand::REST };
+    let mut l = QUESTION.lock().unwrap();
+    while l.is_some() {
+        l = ANSWERED.wait(l).unwrap();
+    }
+    let b = Book::new(&question_page(&q));
+    *l = Some((q, b, None));
+    let (mut frame, mut since) = (crate::display::frames(), Instant::now());
+    loop {
+        l = ANSWERED.wait_timeout(l, std::time::Duration::from_millis(250)).unwrap().0;
+        let now = crate::display::frames();
+        if now != frame {
+            (frame, since) = (now, Instant::now());
+        }
+        let answer = l.as_ref().and_then(|q| q.2);
+        if answer.is_some() || since.elapsed().as_secs() > 4 {
+            *l = None;
+            ANSWERED.notify_all();
+            if answer.is_none() {
+                say!("a question that can't be shown: answered with the first there is");
+            }
+            return answer.unwrap_or(Some(0));
+        }
+    }
+}
+fn question_page(q: &Question) -> Page {
+    // (A text stands over the answers, in lines of the list's width, and needs no heading.)
+    let mut rows = if q.text.is_empty() { vec![Row::heading(&q.title.to_uppercase())] } else { Vec::new() };
+    rows.extend(q.answers.iter().enumerate().map(|(i, a)| Row::new(&i.to_string(), &a.label, &a.help, What::Press(a.right.clone()))));
+    Page { name: "question".into(), title: q.title.clone(), rows }
+}
+/// The question's page for this frame, if one is asked: over everything, with a shade behind it.
+fn question(s: &mut State, input: &Input) -> Option<Vec<Draw>> {
+    let mut l = QUESTION.lock().unwrap();
+    let (q, book, answer) = l.as_mut().filter(|q| q.2.is_none())?;
+    let page = question_page(q);
+    let mut look = look();
+    // (A text pushes the answers down.)
+    let lines = if q.text.is_empty() { Vec::new() } else { ::pages::draw::wrapped(&Theirs, look.row, &q.text, look.list.right - look.list.left - 90.0) };
+    look.first += lines.len() as f32 * 44.0 + if lines.is_empty() { 0.0 } else { 26.0 };
+    let mut sound = 0;
+    for d in book.work(&page, &look, input) {
+        match d {
+            Done::Press(id) => {
+                *answer = Some(id.parse().ok());
+                sound = crate::sounds::PAGE;
+            }
+            Done::Back => {
+                *answer = Some(None);
+                sound = crate::sounds::BACK;
+            }
+            Done::Chose => sound = crate::sounds::ROW,
+            _ => {}
+        }
+    }
+    crate::sounds::play(sound);
+    // (The game's own page isn't to be seen through this one.)
+    if s.hid.is_none()
+        && let Some(Place::Pause { page, strength }) = here()
+    {
+        s.hid = Some((page, strength));
+    }
+    if let Some((page, _)) = s.hid {
+        menus::set_strength(page, 0.0);
+    }
+    if answer.is_some() {
+        ANSWERED.notify_all();
+        s.shown_again();
+        // (What answered it does nothing else until it is let go.)
+        s.before = Stand { buttons: !0, ..Stand::REST };
+        LET_GO.store(s.now.buttons, Relaxed);
+    }
+    let mut out = panels(1.0, true);
+    for (i, t) in lines.iter().enumerate() {
+        let y = look.list.top - 51.0 - i as f32 * 44.0;
+        out.push(Draw::Text { x: look.list.left + look.heading_in, y, style: look.row, colour: look.headings, text: t.clone(), clip: look.list });
+    }
+    out.extend(book.draw(&page, &look, &Theirs, 1.0));
+    prompts(&[(button::CROSS, "Select"), (button::CIRCLE, "Back")], 760.0, -476.0, 1.0, &mut out);
+    Some(out)
+}
+/// The two panels, as the game's page has them; over other things than the pause menu with a shade behind them.
+fn panels(strength: f32, shade: bool) -> Vec<Draw> {
+    let dark = |a: f32| [0.03, 0.028, 0.028, a * strength];
+    let mut out = Vec::new();
+    if shade {
+        out.push(Draw::Box { at: WHOLE, colour: [0.0, 0.0, 0.0, 0.55 * strength], clip: WHOLE });
+        out.push(Draw::Box { at: Rect::new(-4000.0, -508.0, 4000.0, -452.0), colour: dark(0.7), clip: WHOLE });
+    }
+    out.push(Draw::Box { at: Rect::new(-914.0, -402.0, -4.0, 416.0), colour: dark(if shade { 0.93 } else { 0.84 }), clip: WHOLE });
+    out.push(Draw::Box { at: Rect::new(10.0, -402.0, 914.0, 416.0), colour: dark(if shade { 0.93 } else { 0.84 }), clip: WHOLE });
+    out
+}
 /// Where the pages lie: over the game's own page of options in the pause menu (that thing, and how strong it was), over the title, or anywhere (tests).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Place {
@@ -66,8 +178,14 @@ struct State {
     click: bool,
     held: bool,
     wheel: f32,
+    /// Where the sign stands that opens the pages.
+    sign: Option<Rect>,
     /// Which row waits for a key or a button.
     asked: Option<String>,
+    /// When it last made a sound.
+    ticked: Option<Instant>,
+    /// The game's page that isn't drawn while a question is asked, and how strong it was.
+    hid: Option<(usize, f32)>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     open: Vec::new(),
@@ -81,8 +199,13 @@ static STATE: Mutex<State> = Mutex::new(State {
     click: false,
     held: false,
     wheel: 0.0,
+    sign: None,
     asked: None,
+    ticked: None,
+    hid: None,
 });
+/// Buttons that were held when a page closed: the game doesn't hear them until they are let go.
+static LET_GO: AtomicU32 = AtomicU32::new(0);
 /// The sign for the pages stands on the screen now: its button opens them. And: it was pressed.
 static OFFERED: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
@@ -112,24 +235,63 @@ impl State {
         self.before = Stand { buttons: !0, ..Stand::REST };
         OPEN.store(true, Relaxed);
     }
+    /// What the player did since the last frame.
+    fn input(&mut self, time: f32) -> Input {
+        let (now, before) = (self.now, std::mem::replace(&mut self.before, self.now));
+        let down = |b: u32| now.buttons & b != 0;
+        let pressed = |b: u32| down(b) && before.buttons & b == 0;
+        // (The stick counts from halfway on, one direction at a time.)
+        let stick = |k: usize, way: i32| (now.sticks[k] as i32 - 128) * way > 70 && (now.sticks[k] as i32 - 128).abs() >= (now.sticks[1 - k] as i32 - 128).abs();
+        Input {
+            time,
+            up: down(button::UP) || stick(1, -1),
+            down: down(button::DOWN) || stick(1, 1),
+            left: down(button::LEFT) || stick(0, -1),
+            right: down(button::RIGHT) || stick(0, 1),
+            ok: pressed(button::CROSS),
+            back: pressed(button::CIRCLE),
+            reset: pressed(button::TRIANGLE),
+            pointer: self.pointer,
+            moved: std::mem::take(&mut self.moved),
+            click: std::mem::take(&mut self.click),
+            held: self.held,
+            wheel: std::mem::take(&mut self.wheel),
+        }
+    }
+    /// The game's own page is drawn again, if it is still there.
+    fn shown_again(&mut self) {
+        if let Some((page, strength)) = self.hid.take().filter(|p| menus::thing(menus::OPTIONS) == Some(p.0)) {
+            menus::set_strength(page, strength);
+        }
+    }
     fn close(&mut self) {
         self.open.clear();
         self.asked = None;
         crate::pads::catch(None);
         if let Place::Pause { page, strength } = self.place {
-            menus::set_strength(page, strength);
+            self.hid = Some((page, strength));
+            self.shown_again();
         }
+        LET_GO.store(self.now.buttons, Relaxed);
         self.place = Place::Anywhere;
         OPEN.store(false, Relaxed);
     }
 }
 pub fn open() -> bool {
-    OPEN.load(Relaxed)
+    OPEN.load(Relaxed) || QUESTION.lock().unwrap().is_some()
 }
 /// What the player's hands do, on its way to the game: while a page is open it is the page's, and the game sees them at rest.
-pub fn hands(stand: Stand) -> Stand {
+pub fn hands(mut stand: Stand) -> Stand {
     static HELD: AtomicBool = AtomicBool::new(false);
     if !open() {
+        let still = LET_GO.load(Relaxed) & stand.buttons;
+        LET_GO.store(still, Relaxed);
+        stand.buttons &= !still;
+        for (i, bit) in [button::L2, button::R2].into_iter().enumerate() {
+            if still & bit != 0 {
+                stand.triggers[i] = 0;
+            }
+        }
         // The pages' own button, until it is let go.
         let pressed = stand.buttons & button::TRIANGLE != 0;
         let was = HELD.load(Relaxed);
@@ -147,7 +309,9 @@ pub fn hands(stand: Stand) -> Stand {
     s.now = stand;
     // (The pages beside this one, and the button that ends the pause: the game goes there, and these close.)
     let on = button::L2 | button::R2 | button::OPTIONS;
-    if stand.buttons & on != 0 && s.before.buttons & on == 0 && matches!(s.place, Place::Pause { .. }) && s.asked.is_none() {
+    if OPEN.load(Relaxed)
+        && QUESTION.lock().unwrap().is_none()
+        && stand.buttons & on != 0 && s.before.buttons & on == 0 && matches!(s.place, Place::Pause { .. }) && s.asked.is_none() {
         s.close();
         return stand;
     }
@@ -155,20 +319,37 @@ pub fn hands(stand: Stand) -> Stand {
 }
 /// The mouse's pointer in the menus' units (none: it is gone), its left button and the wheel (up is more).
 pub fn point(at: Option<[f32; 2]>) {
+    crate::pointer::point(at);
     let mut s = STATE.lock().unwrap();
     s.moved |= at.is_some();
     s.pointer = at;
 }
 pub fn click(down: bool) {
     let mut s = STATE.lock().unwrap();
+    if s.open.is_empty() && QUESTION.lock().unwrap().is_none() {
+        // (On the sign that opens the pages, or on the game's own menu.)
+        match s.pointer.filter(|p| s.sign.is_some_and(|r| r.has(*p))) {
+            Some(_) if down => WANTED.store(true, Relaxed),
+            Some(_) => {}
+            None => {
+                drop(s);
+                crate::pointer::click(down);
+            }
+        }
+        return;
+    }
     s.click |= down;
     s.held = down;
 }
 pub fn wheel(by: f32) {
-    STATE.lock().unwrap().wheel += by;
+    if open() {
+        STATE.lock().unwrap().wheel += by;
+    } else {
+        crate::pointer::wheel(by);
+    }
 }
 
-const NAMES: [&str; 7] = ["pc", "display", "mouse", "keys", "controller", "sound", "quit"];
+const NAMES: [&str; 8] = ["pc", "display", "mouse", "keys", "controller", "sound", "game", "quit"];
 /// A page as it is now.
 fn page(name: &'static str) -> Page {
     let to = |id: &str, label: &str, help: &str| Row::new(&format!("page {id}"), label, help, What::Press(String::new()));
@@ -196,7 +377,8 @@ fn page(name: &'static str) -> Page {
                 Row::new("quit", "Quit to the desktop", "What was not saved is lost. The game saves by itself at every checkpoint, and you can save on the page of options.", What::Press(String::new())),
             ],
         ),
-        "sound" => ("Sound", [vec![Row::heading("SOUND")], section("sound"), vec![Row::heading("IN THE BACKGROUND")], section("game")].concat()),
+        "game" => ("Interface", [vec![Row::heading("INTERFACE")], section("game")].concat()),
+        "sound" => ("Sound", [vec![Row::heading("SOUND")], section("sound")].concat()),
         _ => (
             "PC Settings",
             vec![
@@ -205,7 +387,8 @@ fn page(name: &'static str) -> Page {
                 to("mouse", "Mouse", "How the mouse turns the camera."),
                 to("keys", "Keyboard and Mouse Buttons", "Which key does what."),
                 to("controller", "Controller", "Which of the controller's buttons does what."),
-                to("sound", "Sound", "The device that plays, speakers, volume, and what happens while another program is in front."),
+                to("sound", "Sound", "The device that plays, speakers, and volume."),
+                to("game", "Interface", "Button prompts, and what happens while another program is in front."),
                 Row::heading("GAME"),
                 to("quit", "Quit Game", "Ends the game and goes back to the desktop."),
             ],
@@ -252,6 +435,9 @@ fn called(s: &Setting, value: &str) -> String {
         ("display.pictures_between", "1") => "One".into(),
         ("display.pictures_between", "2") => "Two".into(),
         ("display.pictures_between", "3") => "Three".into(),
+        ("game.prompts", "keyboard") => "Keyboard and mouse".into(),
+        ("game.prompts", "xbox") => "Xbox".into(),
+        ("game.prompts", "playstation") => "PlayStation".into(),
         ("graphics.smoothing", "game") => "The game's own".into(),
         ("graphics.smoothing", "dlss") => "NVIDIA DLSS".into(),
         ("graphics.smoothing", "fsr") => "AMD FSR".into(),
@@ -259,18 +445,21 @@ fn called(s: &Setting, value: &str) -> String {
         ("sound.device", "") => "The system's choice".into(),
         (_, "same") => "As sideways".into(),
         (_, "none") => "None".into(),
-        (_, v) if matches!(s.kind, Kind::Number(..)) && s.key != "display.frame_limit" => format!("{v} %"),
+        (_, v) if is_bar(s) => format!("{v} %"),
         (_, v) => {
             let mut c = v.chars();
             c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
         }
     }
 }
+fn is_bar(s: &Setting) -> bool {
+    matches!(s.kind, Kind::Number(..)) && s.key != "display.frame_limit"
+}
 fn row(s: &Setting) -> Row {
     let now = settings::get().get(s.key);
     let what = match s.kind {
         Kind::Checked(_) => What::Keys(if now.is_empty() { "-".into() } else { now }),
-        Kind::Number(_, from, to) if s.key != "display.frame_limit" => {
+        Kind::Number(_, from, to) if is_bar(s) => {
             let full = now.parse::<i32>().map_or(0.0, |n| (n - from) as f32 / (to - from) as f32);
             What::Bar { full, text: called(s, &now) }
         }
@@ -287,7 +476,7 @@ fn row(s: &Setting) -> Row {
 fn turned(s: &Setting, by: i32) -> String {
     let now = settings::get().get(s.key);
     match s.kind {
-        Kind::Number(words, from, to) if s.key != "display.frame_limit" => match now.parse::<i32>() {
+        Kind::Number(words, from, to) if is_bar(s) => match now.parse::<i32>() {
             Ok(n) if n == from && by < 0 && !words.is_empty() => words[0].into(),
             Ok(n) => (n + by).clamp(from, to).to_string(),
             Err(_) if by > 0 => from.to_string(),
@@ -305,44 +494,25 @@ fn pulled(s: &Setting, full: f32) -> Option<String> {
     Some((from + ((to - from) as f32 * full).round() as i32).to_string())
 }
 
-/// A sign for a button, as the player has it in hand: one of the letters of the game's signs, or what is written on a key.
-fn sign(b: u32) -> (&'static str, bool) {
-    use crate::pads::Hand;
-    match (crate::pads::hand(), b) {
-        (Hand::Keys, button::CROSS) => ("Enter", true),
-        (Hand::Keys, button::CIRCLE) => ("Esc", true),
-        (Hand::Keys, button::TRIANGLE) => ("F1", true),
-        (Hand::Xbox, button::CROSS) => ("A", true),
-        (Hand::Xbox, button::CIRCLE) => ("B", true),
-        (Hand::Xbox, button::TRIANGLE) => ("Y", true),
-        (_, button::CIRCLE) => ("\u{f080}", false),
-        (_, button::TRIANGLE) => ("\u{f082}", false),
-        (_, button::CROSS) => ("\u{f083}", false),
-        _ => ("", false),
-    }
-}
 /// What buttons do here, one after another to the left of `right`, as the game writes them on its bar at the bottom.
-fn prompts(list: &[(u32, &str)], right: f32, y: f32, strength: f32, out: &mut Vec<Draw>) {
-    let style = Style { font: 0, size: 30.0 };
+fn prompts(list: &[(u32, &str)], right: f32, y: f32, strength: f32, out: &mut Vec<Draw>) -> Rect {
+    let style = Style { font: 0, size: 36.0 };
     let colour = [0.88, 0.88, 0.88, strength];
     let mut x = right;
     for (b, text) in list.iter().rev() {
         x -= Theirs.width(style, text);
         out.push(Draw::Text { x, y, style, colour, text: text.to_string(), clip: WHOLE });
-        let (s, key) = sign(*b);
-        let w = Theirs.width(style, s);
-        x -= 8.0;
-        if key {
-            let (l, half) = (x - w - 16.0, 14.0);
-            out.push(Draw::Box { at: Rect::new(l, y - half, x, y + half), colour, clip: WHOLE });
-            out.push(Draw::Text { x: l + 8.0, y, style: Style { size: 26.0, ..style }, colour: [0.05, 0.05, 0.05, strength], text: s.into(), clip: WHOLE });
-            x = l;
-        } else {
-            x -= w;
-            out.push(Draw::Text { x, y, style, colour, text: s.into(), clip: WHOLE });
-        }
+        // (The game's own letters for them; with a keyboard or another controller in hand something else stands there: `signs`.)
+        let sign = match *b {
+            button::CIRCLE => "\u{f080}",
+            button::TRIANGLE => "\u{f082}",
+            _ => "\u{f083}",
+        };
+        x -= Theirs.width(style, sign) + 6.0;
+        out.push(Draw::Text { x, y, style, colour, text: sign.into(), clip: WHOLE });
         x -= 34.0;
     }
+    Rect::new(x + 24.0, y - 20.0, right + 10.0, y + 20.0)
 }
 const WHOLE: Rect = Rect::new(-4000.0, -540.0, 4000.0, 540.0);
 
@@ -364,20 +534,28 @@ pub fn draw() -> Vec<Draw> {
     let mut s = STATE.lock().unwrap();
     let time = s.last.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.1));
     let mut out = Vec::new();
+    if QUESTION.lock().unwrap().is_some() {
+        let input = s.input(time);
+        if let Some(l) = question(&mut s, &input) {
+            return l;
+        }
+    }
     let place = here();
     if s.open.is_empty() {
         OFFERED.store(place.is_some(), Relaxed);
+        s.sign = None;
         let Some(p) = place else {
             WANTED.store(false, Relaxed);
             return out;
         };
         if !WANTED.swap(false, Relaxed) {
-            match p {
+            s.sign = Some(match p {
                 Place::Pause { .. } => prompts(&[(button::TRIANGLE, "PC Settings")], 640.0, -476.0, 1.0, &mut out),
                 _ => prompts(&[(button::TRIANGLE, "Settings")], 140.0, -476.0, 1.0, &mut out),
-            }
+            });
             return out;
         }
+        crate::sounds::play(crate::sounds::PAGE);
         s.go("pc", p);
     }
     OFFERED.store(false, Relaxed);
@@ -392,27 +570,7 @@ pub fn draw() -> Vec<Draw> {
     }
     s.strength = (s.strength + time * 8.0).min(1.0);
 
-    let (now, before) = (s.now, s.before);
-    s.before = now;
-    let down = |b: u32| now.buttons & b != 0;
-    let pressed = |b: u32| down(b) && before.buttons & b == 0;
-    // (The stick counts from halfway on, one direction at a time.)
-    let stick = |k: usize, way: i32| (now.sticks[k] as i32 - 128) * way > 70 && (now.sticks[k] as i32 - 128).abs() >= (now.sticks[1 - k] as i32 - 128).abs();
-    let input = Input {
-        time,
-        up: down(button::UP) || stick(1, -1),
-        down: down(button::DOWN) || stick(1, 1),
-        left: down(button::LEFT) || stick(0, -1),
-        right: down(button::RIGHT) || stick(0, 1),
-        ok: pressed(button::CROSS),
-        back: pressed(button::CIRCLE),
-        reset: pressed(button::TRIANGLE),
-        pointer: s.pointer,
-        moved: std::mem::take(&mut s.moved),
-        click: std::mem::take(&mut s.click),
-        held: s.held,
-        wheel: std::mem::take(&mut s.wheel),
-    };
+    let input = s.input(time);
     let set = |id: &str, v: String| {
         if let Err(e) = settings::set(id, &v) {
             say!("pages: {e}");
@@ -433,8 +591,19 @@ pub fn draw() -> Vec<Draw> {
     }
     let name = s.open.last().unwrap().0;
     let done = s.open.last_mut().unwrap().1.work(&page(name), &look, &input);
+    let mut sound = 0;
     for d in &done {
         let of = |id: &str| settings::get().about(id);
+        sound = match d {
+            Done::Chose => crate::sounds::ROW,
+            Done::Turn(id, _) if of(id).is_some_and(is_bar) => crate::sounds::STEP,
+            Done::Pull(..) => crate::sounds::STEP,
+            Done::Turn(..) | Done::Reset(_) | Done::Ask(_) => crate::sounds::VALUE,
+            Done::Press(_) => crate::sounds::PAGE,
+            Done::Back => crate::sounds::BACK,
+            // (Silent where a bar or a list of values ends, as the game's are.)
+            Done::Refuse => 0,
+        };
         match d {
             Done::Turn(id, by) => {
                 if let Some(x) = of(id) {
@@ -469,20 +638,19 @@ pub fn draw() -> Vec<Draw> {
             Done::Chose | Done::Refuse => {}
         }
         if s.open.is_empty() {
+            crate::sounds::play(sound);
             s.close();
             return out;
         }
     }
+    // (A bar that is pulled ticks at most so often.)
+    if sound != 0 && (sound != crate::sounds::STEP || s.ticked.is_none_or(|t| t.elapsed().as_millis() > 70)) {
+        s.ticked = Some(Instant::now());
+        crate::sounds::play(sound);
+    }
     let (strength, place) = (s.strength, s.place);
     let (name, book) = s.open.last().unwrap();
-    // The panels, as the game's page has them; over the title and in tests with a shade over everything behind.
-    let dark = |a: f32| [0.03, 0.028, 0.028, a * strength];
-    if !matches!(place, Place::Pause { .. }) {
-        out.push(Draw::Box { at: WHOLE, colour: [0.0, 0.0, 0.0, 0.45 * strength], clip: WHOLE });
-        out.push(Draw::Box { at: Rect::new(-4000.0, -508.0, 4000.0, -452.0), colour: dark(0.7), clip: WHOLE });
-    }
-    out.push(Draw::Box { at: Rect::new(-914.0, -402.0, -4.0, 416.0), colour: dark(0.84), clip: WHOLE });
-    out.push(Draw::Box { at: Rect::new(10.0, -402.0, 914.0, 416.0), colour: dark(0.84), clip: WHOLE });
+    out.extend(panels(strength, !matches!(place, Place::Pause { .. })));
     let p = page(name);
     out.extend(book.draw(&p, &look, &Theirs, strength));
     let mut l = Vec::new();

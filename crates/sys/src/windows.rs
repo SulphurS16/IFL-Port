@@ -378,3 +378,20 @@ pub fn per_second() -> u64 {
 pub fn clock() -> crate::time::Clock {
     crate::time::Clock::PerformanceCounter
 }
+
+/// Seconds since 1970 by the clock on the wall here.
+pub fn on_the_wall(seconds: u64) -> Option<[u32; 5]> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // (Tenths of a microsecond since 1601.)
+    let t = (seconds + 11_644_473_600).checked_mul(10_000_000)?;
+    let f = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    // SAFETY: plain records, filled by the system.
+    unsafe {
+        let (mut all, mut here): (SYSTEMTIME, SYSTEMTIME) = (std::mem::zeroed(), std::mem::zeroed());
+        if FileTimeToSystemTime(&f, &mut all) == 0 || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &all, &mut here) == 0 {
+            return None;
+        }
+        Some([here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute].map(|n| n as u32))
+    }
+}

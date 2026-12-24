@@ -166,6 +166,10 @@ pub mod time {
     pub fn clock() -> Clock {
         own::clock()
     }
+    /// A moment by the clock on the player's wall: year, month, day, hour, minute.
+    pub fn on_the_wall(t: std::time::SystemTime) -> Option<[u32; 5]> {
+        own::on_the_wall(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+    }
     /// Sleeps until then, to a few microseconds. (The system's own sleep is good to half a millisecond or so: the rest is waited for awake.)
     pub fn sleep_until(then: std::time::Instant) {
         use std::time::{Duration, Instant};

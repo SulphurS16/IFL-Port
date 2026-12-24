@@ -220,12 +220,12 @@ pub fn run(until: impl Fn() -> bool) {
                     }
                 }
             }
-            // (On a page of the settings the left button and the wheel are the pointer's, unless the page waits for one to be pressed.)
-            Some(sdl::Event::Button { number: 1, down }) if !test && crate::pages::open() && !pads::waits() => {
+            // (In menus the left button is the pointer's, on pages with a list the wheel too, unless the page waits for one to be pressed.)
+            Some(sdl::Event::Button { number: 1, down }) if !test && !looks && points() && !pads::waits() => {
                 moved = Instant::now();
                 crate::pages::click(down);
             }
-            Some(sdl::Event::Wheel { y, .. }) if !test && crate::pages::open() && !pads::waits() => crate::pages::wheel(y),
+            Some(sdl::Event::Wheel { y, .. }) if !test && (crate::pages::open() || crate::menus::open() && crate::pointer::scrolls()) && !pads::waits() => crate::pages::wheel(y),
             Some(sdl::Event::Button { number, down }) => {
                 moved = Instant::now();
                 if !test {
@@ -247,6 +247,9 @@ pub fn run(until: impl Fn() -> bool) {
             w.relative_mouse(looks);
             if looks {
                 crate::pages::point(None);
+            } else if IN_FRONT.load(Relaxed) {
+                // (A menu came: the pointer begins in the middle.)
+                w.mouse_to_the_middle();
             }
         }
         // The pointer goes when it rests (and while the mouse looks round, SDL keeps it hidden itself).

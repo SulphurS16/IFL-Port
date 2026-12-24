@@ -10,7 +10,10 @@
 //!   that one, and less above and below, instead of more at the sides as everywhere else.
 
 use host::{for_game, ours, theirs};
+use pages::Rect;
 use std::collections::HashMap;
+use crate::say;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 
 /// Half the PS4's width in the menus' units.
@@ -82,7 +85,7 @@ pub fn open() -> bool {
 pub const PAUSE: u64 = 0x0db7_e58f_9dc7_b9e7;
 pub const OPTIONS: u64 = 0xbc27_aa6a_2e13_1849;
 pub const TITLE: u64 = 0x002c_f6fa_4d5b_ea5b;
-fn name_of(o: usize) -> u64 {
+pub fn name_of(o: usize) -> u64 {
     let about: usize = if o == 0 { 0 } else { get(o + 0x28) };
     if about == 0 { 0 } else { get(about + 0x18) }
 }
@@ -108,6 +111,53 @@ pub fn things(name: u64) -> Vec<usize> {
 }
 pub fn thing(name: u64) -> Option<usize> {
     things(name).first().copied()
+}
+/// The texts on a thing. (Its parts from +0x2f8 on, the next at +0x40; a text by the function that says its class, 0x8f.)
+pub fn texts_of(o: usize) -> Vec<usize> {
+    let mut l = Vec::new();
+    let mut part: usize = get(o + 0x2f8);
+    while part != 0 && l.len() < 500 {
+        if get::<usize>(get::<usize>(part) + 0x28) == host::at(0x34f080) {
+            l.push(part);
+        }
+        part = get(part + 0x40);
+    }
+    l
+}
+/// Every text on the things of the menus and the HUD (all classes made from the menus' plainest one), with its thing. For the game's main thread.
+pub fn each_text(mut f: impl FnMut(usize, usize)) {
+    for class in 0x2a..0x3c {
+        let mut o: usize = get(host::at(0x8187ec0) + 0x18178 + class * 16);
+        for _ in 0..20_000 {
+            if o == 0 {
+                break;
+            }
+            texts_of(o).into_iter().for_each(|t| f(o, t));
+            o = get(o + 0x88);
+        }
+    }
+}
+/// Every one of them is measured anew when it is drawn next. (A text says at +0x249 that it changed.)
+pub fn measure_again() {
+    each_text(|_, t| put(t + 0x249, 1u8));
+}
+/// What a text says: by its number, in the player's language, or in words of its own.
+pub fn words(text: usize) -> String {
+    let (number, own): (u64, usize) = (get(text + 0x1a0), get(text + 0x1a8));
+    // (Of an entry, at 8 its name and, behind that one's end, the words.)
+    let e = if number == u64::MAX { 0 } else { theirs::look_up()(host::at(0x81f7430), number, 0) };
+    // SAFETY: the engine's own texts, with their ends.
+    unsafe {
+        let text = |p: usize| std::ffi::CStr::from_ptr(p as *const std::ffi::c_char);
+        if e != 0 {
+            let name: usize = get(e + 8);
+            text(name + text(name).to_bytes().len() + 1).to_string_lossy().into_owned()
+        } else if own != 0 {
+            text(own + 2).to_string_lossy().into_owned()
+        } else {
+            String::new()
+        }
+    }
 }
 /// How strong a thing is drawn, with all that hangs on it (its own share, 0 to 1).
 pub fn strength(o: usize) -> f32 {
@@ -138,6 +188,9 @@ for_game! {
     /// pause menu's pages do.
     fn joints(o: usize) {
         own::joints()(o);
+        if top_name() == PAUSE && is_theirs(o) {
+            crate::pointer::placed(o);
+        }
         let half = width() * 0.5;
         if half <= PS4 || !is_theirs(o) || get::<u8>(o + at::IN_WORLD) != 0 || get::<u32>(o + at::PEGS) & 0x3f != 0 {
             return;
@@ -161,6 +214,13 @@ for_game! {
             }
         }
     }
+    /// The menu on top is worked, once a frame (0x2e89d0).
+    fn work(menu: usize) {
+        if !crate::pages::open() {
+            crate::pointer::look(menu);
+        }
+        own::work()(menu);
+    }
     /// Shapes of the menus are drawn (0x636e70): a part of the view's list, 0x80 bytes for each, with the shape and where it goes.
     fn shapes(material: usize, part: *const [usize; 4]) {
         let half = width() * 0.5;
@@ -171,6 +231,14 @@ for_game! {
             for i in range as u32 as i32..(range >> 32) as i32 {
                 stretch(list + get::<u16>(order + i as usize * 8) as usize * 0x80, half);
             }
+        }
+        if TELL.load(Relaxed) {
+            // SAFETY: as above.
+            note(unsafe { *part });
+        }
+        if crate::pads::shown() != crate::pads::Hand::PlayStation {
+            // SAFETY: as above.
+            other_prompt(unsafe { *part });
         }
         own::shapes()(material, part)
     }
@@ -183,6 +251,98 @@ for_game! {
         theirs::free_targets()(o + 0x1f98);
         theirs::make_targets()(o + 0x1f98, size[0], size[1], 2, wishes.as_ptr(), 0x2f, others.as_ptr(), host::at(0xf84f54) + get::<i32>(host::at(0xf85664)) as usize * 0xd0, 1, 1);
     }
+}
+/// For tests: the shapes of the menus and the HUD that a frame draws are written down.
+pub static TELL: AtomicBool = AtomicBool::new(false);
+static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// What the next frames draw (`shapes <name>` in a list of steps): of which thing, and the rectangle it takes on the screen, in the menus' units.
+pub fn tell(name: &str) {
+    TOLD.lock().unwrap().clear();
+    TELL.store(true, Relaxed);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    TELL.store(false, Relaxed);
+    let mut l = std::mem::take(&mut *TOLD.lock().unwrap());
+    l.sort();
+    l.dedup();
+    say!("shapes {name}: {}", l.len());
+    let _ = std::fs::write(crate::places::own().join(format!("shapes-{name}.txt")), l.join("\n"));
+}
+fn note([_, view, _, range]: [usize; 4]) {
+    let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
+    let mut l = TOLD.lock().unwrap();
+    for i in range as u32 as i32..(range >> 32) as i32 {
+        let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
+        let owner: usize = get(get::<usize>(entry + 0x10) + 0x88);
+        if owner == 0 || !is_theirs(owner) {
+            continue;
+        }
+        let r = takes(entry);
+        let on: usize = get(owner + at::ON);
+        l.push(format!("{:016x} on {:016x}, world {}: {:.0} {:.0} to {:.0} {:.0}", name_of(owner), name_of(on), get::<u8>(owner + at::IN_WORLD), r.left, r.bottom, r.right, r.top));
+    }
+}
+/// The rectangle a shape in the view's list takes, in the menus' units.
+fn takes(entry: usize) -> Rect {
+    let shape: usize = get(get::<usize>(entry + 0x18));
+    let ([low, high], middle, scale): ([[f32; 3]; 2], [f32; 3], f32) = (get(shape + 0x20), get(shape + 0x38), get(shape + 0x44));
+    let m: [f32; 16] = get(entry + 0x40);
+    let side = |axis: usize| {
+        let (mut a, mut b) = (m[12 + axis], m[12 + axis]);
+        for k in 0..3 {
+            let (x, y) = ((middle[k] + low[k] * scale) * m[k * 4 + axis], (middle[k] + high[k] * scale) * m[k * 4 + axis]);
+            a += x.min(y);
+            b += x.max(y);
+        }
+        (a, b)
+    };
+    let (x, y) = (side(0), side(1));
+    Rect::new(x.0, y.0, x.1, y.1)
+}
+/// The prompt of the HUD that says what a button does here ("Drain Neon"): a picture of the button, moving, over a label. What it was worked out for stands in
+/// it as a control of the engine's (+0x5c8).
+const PROMPT: u64 = 0x9c32_3e2f_0e40_22c4;
+/// The prompt that was drawn in this frame: where its text begins, how strong the picture is drawn, and which sign belongs there.
+static PROMPTED: Mutex<Option<([f32; 2], f32, u32)>> = Mutex::new(None);
+/// With another thing in hand than the console's controller: the button's picture isn't drawn (its shapes are made as small as a point), and `prompt` puts the
+/// player's own key there.
+fn other_prompt([_, view, _, range]: [usize; 4]) {
+    let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
+    for i in range as u32 as i32..(range >> 32) as i32 {
+        let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
+        let owner: usize = get(get::<usize>(entry + 0x10) + 0x88);
+        if owner == 0 || !is_theirs(owner) || name_of(owner) != PROMPT || get::<u8>(owner + at::IN_WORLD) != 0 {
+            continue;
+        }
+        // (Its label is the wide one.)
+        let r = takes(entry);
+        if r.right - r.left > (r.top - r.bottom) * 2.5 {
+            continue;
+        }
+        let Some(text) = texts_of(owner).into_iter().find(|t| get::<i32>(t + 0x170) > 0) else { continue };
+        let mut m = [[0f32; 4]; 4];
+        theirs::stands()(&mut m, text);
+        let left = match get::<i32>(text + 0x1cc) {
+            0 => get::<f32>(text + 0x214),
+            1 => (get::<f32>(text + 0x214) + get::<f32>(text + 0x21c) - get::<f32>(text + 0x188)) * 0.5,
+            _ => get::<f32>(text + 0x21c) - get::<f32>(text + 0x188),
+        };
+        let strong = theirs::strong()(owner, get(get::<usize>(entry + 0x10) + 0xec));
+        // (Nothing stands for the touchpad among the signs the engine gives buttons: a blank key does.)
+        let sign = match theirs::sign_of()(theirs::button_of()(get(owner + 0x5c8))) as u32 & 0xffff {
+            0 => 0xf098,
+            s => s,
+        };
+        let mut p = PROMPTED.lock().unwrap();
+        *p = Some(([m[3][0] + left * m[0][0], m[3][1]], p.map_or(0.0, |x| x.1).max(strong), sign));
+        (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
+    }
+}
+/// What stands there instead: above the text, from where that begins.
+pub fn prompt() -> Vec<pages::Draw> {
+    let Some(([x, y], strong, sign)) = PROMPTED.lock().unwrap().take() else { return Vec::new() };
+    let Some(sign) = char::from_u32(sign).filter(|_| strong > 0.004) else { return Vec::new() };
+    let all = Rect::new(-4000.0, -540.0, 4000.0, 540.0);
+    vec![pages::Draw::Text { x: x - 4.0, y: y + 62.0, style: pages::Style { font: 1, size: 76.0 }, colour: [1.0, 1.0, 1.0, strong], text: sign.to_string(), clip: all }]
 }
 /// Makes a shape as wide as the screen that was made for the PS4's whole width: its box (+0x20 and +0x2c, about +0x38, times +0x44) through
 /// its matrix (+0x40 of its place in the list). Doing it again changes nothing.
@@ -205,12 +365,19 @@ fn stretch(entry: usize, half: f32) {
         (0..4).for_each(|k| put(entry + 0x40 + k * 16, m[k * 4] * by));
     }
 }
+// (`button_of`: the button of one of the engine's controls; `sign_of`: a button's letter.)
 theirs! {
+    stands: 0x68d7f0, fn(*mut [[f32; 4]; 4], usize) -> usize;
+    strong: 0x637f50, fn(usize, i32) -> f32;
+    button_of: 0x182f40, fn(i32) -> u32;
+    sign_of: 0x20b3a0, fn(u32) -> u32;
+    look_up: 0x6057d0, fn(usize, u64, usize) -> usize;
     free_targets: 0x381710, fn(usize);
     make_targets: 0x3817d0, fn(usize, i32, i32, i32, *const u32, u32, *const usize, usize, u32, u32);
 }
 ours! {
     joints (also): 0x526cf0, fn(usize), joints;
+    work (also): 0x2e89d0, fn(usize), work;
     shapes (also): 0x636e70, fn(usize, *const [usize; 4]), shapes;
     map_begins: 0x6877e0, fn(usize), map_begins;
     angle (also): 0x65af10, fn(f32, usize), angle;

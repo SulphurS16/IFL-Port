@@ -13,9 +13,12 @@ use host::ours;
 use std::f64::consts::{PI, TAU};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
-/// What the mouse moved since the camera last took it, in its own counts (right and down are more).
-static MOVED: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+/// What the mouse moved since the camera last took it, in its own counts (right and down are more), and when that was. (While a scene plays the camera takes
+/// nothing: what the mouse did then is over, and doesn't turn it at once afterwards.)
+static MOVED: Mutex<(f64, f64, Option<Instant>)> = Mutex::new((0.0, 0.0, None));
+const OVER: Duration = Duration::from_millis(250);
 /// The camera's object as the game last turned it (for tests: `camera` in a place).
 pub static CAMERA: AtomicU64 = AtomicU64::new(0);
 /// Radians a count of the mouse turns the camera, sideways and up and down; less than nought: the other way round. (The settings' 100 is 0.0012.)
@@ -35,6 +38,13 @@ pub fn moved(dx: f64, dy: f64) {
     m.0 += dx;
     m.1 += dy;
 }
+/// What it moved since the last frame.
+fn since() -> (f64, f64) {
+    let mut m = MOVED.lock().unwrap();
+    let now = Instant::now();
+    let (dx, dy, last) = std::mem::replace(&mut *m, (0.0, 0.0, Some(now)));
+    if last.is_some_and(|t| now - t < OVER) { (dx, dy) } else { (0.0, 0.0) }
+}
 
 ours! {
     turn(also): 0x171410, fn(u64, u64, u64, u64, *mut [f32; 2], *mut [f32; 2], f32, f32), turn_;
@@ -48,7 +58,7 @@ host::for_game! {
 fn turn(camera: u64, a: u64, b: u64, c: u64, angles: *mut [f32; 2], speeds: *mut [f32; 2], x: f32, y: f32) {
     own::turn()(camera, a, b, c, angles, speeds, x, y);
     CAMERA.store(camera, Relaxed);
-    let (dx, dy) = std::mem::take(&mut *MOVED.lock().unwrap());
+    let (dx, dy) = since();
     if (dx == 0.0 && dy == 0.0) || angles.is_null() {
         return;
     }

@@ -3,6 +3,7 @@
 use crate::say;
 use host::for_game;
 use keys::{Bound, Held, Look};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -24,10 +25,15 @@ impl Stand {
 }
 /// The console's names for its buttons.
 pub mod button {
+    pub const L3: u32 = 0x2;
+    pub const R3: u32 = 0x4;
     pub const OPTIONS: u32 = 0x8;
     pub const L2: u32 = 0x100;
     pub const R2: u32 = 0x200;
+    pub const L1: u32 = 0x400;
+    pub const R1: u32 = 0x800;
     pub const SQUARE: u32 = 0x8000;
+    pub const TOUCH: u32 = 0x10_0000;
     pub const UP: u32 = 0x10;
     pub const RIGHT: u32 = 0x20;
     pub const DOWN: u32 = 0x40;
@@ -94,44 +100,46 @@ pub enum Does {
 pub struct Control {
     pub name: &'static str,
     pub label: &'static str,
+    /// What it is good for.
+    pub help: &'static str,
     pub does: Does,
     pub keys: &'static str,
     pub pad: &'static str,
 }
-const fn control(name: &'static str, label: &'static str, does: Does, keys: &'static str, pad: &'static str) -> Control {
-    Control { name, label, does, keys, pad }
+const fn control(name: &'static str, label: &'static str, help: &'static str, does: Does, keys: &'static str, pad: &'static str) -> Control {
+    Control { name, label, help, does, keys, pad }
 }
 /// (The game's own words for them, `u_controls_...` in its texts.)
 pub static CONTROLS: [Control; 20] = [
-    control("move_forward", "Move forward", Does::Stick(0, -1), "W", ""),
-    control("move_back", "Move back", Does::Stick(0, 1), "S", ""),
-    control("move_left", "Move left", Does::Stick(-1, 0), "A", ""),
-    control("move_right", "Move right", Does::Stick(1, 0), "D", ""),
-    control("main_attack", "Main attack", Does::Button(0x200), "Mouse1", "RT"),
-    control("zoom", "Zoom: aim", Does::Button(0x100), "Mouse2", "LT"),
-    control("heavy_attack", "Heavy attack", Does::Button(0x800), "R, Mouse3", "RB"),
-    control("stasis", "Stasis attack", Does::Button(0x400), "Q", "LB"),
-    control("jump", "Jump", Does::Button(0x4000), "Space", "A"),
-    control("dash", "Dash: light speed while held", Does::Button(0x2000), "Shift", "B"),
-    control("melee", "Melee", Does::Button(0x8000), "F", "X"),
-    control("finisher", "Melee finisher", Does::Button(0x1000), "T", "Y"),
-    control("interact", "Interactions: drain neon and the like (the touchpad)", Does::Button(0x10_0000), "E", "Back, Touchpad"),
-    control("singularity", "Neon Singularity (directional button down)", Does::Button(0x40), "X, Down", "Down"),
-    control("ping", "Ping (the right stick pressed)", Does::Button(0x4), "Tab", "RS"),
-    control("pause", "Pause menu", Does::Button(0x8), "Escape", "Start"),
-    control("up", "Directional button up", Does::Button(0x10), "Up", "Up"),
-    control("left", "Directional button left", Does::Button(0x80), "Left", "Left"),
-    control("right", "Directional button right", Does::Button(0x20), "Right", "Right"),
-    control("left_stick", "The left stick pressed", Does::Button(0x2), "C", "LS"),
+    control("move_forward", "Move forward", "Walking, running and climbing.", Does::Stick(0, -1), "W", ""),
+    control("move_back", "Move back", "Walking, running and climbing.", Does::Stick(0, 1), "S", ""),
+    control("move_left", "Move left", "Walking, running and climbing.", Does::Stick(-1, 0), "A", ""),
+    control("move_right", "Move right", "Walking, running and climbing.", Does::Stick(1, 0), "D", ""),
+    control("main_attack", "Main attack", "Shoots what is aimed at.", Does::Button(0x200), "Mouse1", "RT"),
+    control("zoom", "Zoom", "Aims closer, for as long as it is held.", Does::Button(0x100), "Mouse2", "LT"),
+    control("heavy_attack", "Heavy attack", "The strong shot.", Does::Button(0x800), "R, Mouse3", "RB"),
+    control("stasis", "Stasis attack", "Holds enemies in the air.", Does::Button(0x400), "Q", "LB"),
+    control("jump", "Jump", "Held in the air, she glides.", Does::Button(0x4000), "Space", "A"),
+    control("dash", "Dash", "A dash through the air or over the ground; held, light speed.", Does::Button(0x2000), "Shift", "B"),
+    control("melee", "Melee", "Strikes who is near.", Does::Button(0x8000), "F", "X"),
+    control("finisher", "Melee finisher", "Ends a fight at close quarters.", Does::Button(0x1000), "T", "Y"),
+    control("interact", "Interact", "Drains neon, and whatever else the game asks for on the touchpad.", Does::Button(0x10_0000), "E", "Back, Touchpad"),
+    control("singularity", "Neon Singularity", "The strongest power, once it is charged. On a controller: down on the directional buttons.", Does::Button(0x40), "X, Down", "Down"),
+    control("ping", "Ping", "Shows what is near and where to go. On a controller: the left stick pressed.", Does::Button(0x2), "Tab", "LS"),
+    control("pause", "Pause menu", "The map, the upgrades, the challenges and the options.", Does::Button(0x8), "Escape", "Start"),
+    control("up", "Directional button up", "Where the game asks for it.", Does::Button(0x10), "Up", "Up"),
+    control("left", "Directional button left", "Where the game asks for it.", Does::Button(0x80), "Left", "Left"),
+    control("right", "Directional button right", "Where the game asks for it.", Does::Button(0x20), "Right", "Right"),
+    control("right_stick", "Right stick pressed", "Where the game asks for it.", Does::Button(0x4), "C", "RS"),
 ];
 /// In a menu these do the same whatever is set, so that nobody can lock themselves out: Enter, Space and the left mouse button confirm, Escape, Backspace and
 /// the right one go back, the arrows and the wheel go about, Q and E go to the pages beside, F1 and R do what triangle and square do.
-const IN_MENUS: [(keys::Input, u32); 16] = {
+const IN_MENUS: [(keys::Input, u32); 17] = {
     use button::*;
     use keys::Input::{Key, Mouse, Wheel};
     [
         (Key(40), CROSS), (Key(88), CROSS), (Key(44), CROSS), (Mouse(1), CROSS), (Key(41), CIRCLE), (Key(42), CIRCLE), (Mouse(2), CIRCLE), (Key(82), UP), (Key(81), DOWN), (Key(80), LEFT),
-        (Key(79), RIGHT), (Wheel(true), UP), (Wheel(false), DOWN), (Key(20), L2), (Key(8), R2), (Key(58), TRIANGLE),
+        (Key(79), RIGHT), (Wheel(true), UP), (Wheel(false), DOWN), (Key(20), L2), (Key(8), R2), (Key(58), TRIANGLE), (Key(21), SQUARE),
     ]
 };
 /// What the player had in hand last.
@@ -149,6 +157,85 @@ pub fn hand() -> Hand {
         // (Lists of steps press the console's own buttons.)
         _ => Hand::PlayStation,
     }
+}
+/// Buttons of the console's that count as pressed for one look each, one after another, with a look between them where nothing is (a click on their sign; the
+/// way to a row). Only the last one is heard.
+static TAPS: Mutex<(VecDeque<u32>, bool)> = Mutex::new((VecDeque::new(), false));
+pub fn tap(buttons: &[u32]) {
+    TAPS.lock().unwrap().0.extend(buttons);
+}
+/// Whether some are still to come.
+pub fn taps() -> bool {
+    !TAPS.lock().unwrap().0.is_empty()
+}
+fn and_taps(mut s: Stand) -> Stand {
+    if s.buttons & (button::UP | button::DOWN) != 0 || (s.sticks[1] as i32 - 128).abs() > 70 {
+        crate::pointer::let_go();
+    }
+    let mut t = TAPS.lock().unwrap();
+    let b = if t.1 { None } else { t.0.pop_front() };
+    if b.is_some() || t.1 {
+        crate::sounds::QUIET.store(!t.0.is_empty(), Relaxed);
+    }
+    t.1 = b.is_some();
+    let b = b.unwrap_or(0);
+    s.buttons |= b;
+    // (The game reads how far the triggers are in, menus too.)
+    for (i, bit) in [button::L2, button::R2].into_iter().enumerate() {
+        if b & bit != 0 {
+            s.triggers[i] = 255;
+        }
+    }
+    s
+}
+/// Whose signs are shown: what is in hand, or what the player wants always.
+static SIGNS: AtomicU32 = AtomicU32::new(0);
+pub fn show_always(whose: &str) {
+    SIGNS.store(match whose { "keyboard" => 1, "xbox" => 2, "playstation" => 3, _ => 0 }, Relaxed);
+}
+pub fn shown() -> Hand {
+    match SIGNS.load(Relaxed) {
+        1 => Hand::Keys,
+        2 => Hand::Xbox,
+        3 => Hand::PlayStation,
+        _ => hand(),
+    }
+}
+/// What is written on a key's cap.
+fn written(name: &str) -> String {
+    let (with, last) = name.rsplit_once('+').map_or(("", name), |(w, l)| (w, l));
+    let last = match last {
+        "Mouse1" => "LMB",
+        "Mouse2" => "RMB",
+        "Mouse3" => "MMB",
+        "WheelUp" => "Wheel up",
+        "WheelDown" => "Wheel down",
+        "Escape" => "Esc",
+        "Backspace" => "Back",
+        "LeftShift" | "RightShift" => "Shift",
+        "LeftCtrl" | "RightCtrl" => "Ctrl",
+        "LeftAlt" | "RightAlt" => "Alt",
+        n => n,
+    };
+    if with.is_empty() { last.into() } else { format!("{with}+{last}") }
+}
+/// The key that presses one of the console's buttons, as it is written on its cap: in menus theirs, else the first of the player's own.
+pub fn key_for(b: u32, menu: bool) -> Option<String> {
+    let name = |i: keys::Input| written(&keys::Bound { with: 0, input: i }.to_string());
+    if menu && let Some(m) = IN_MENUS.iter().find(|m| m.1 == b) {
+        return Some(name(m.0));
+    }
+    let l = layout();
+    let n = CONTROLS.iter().position(|c| c.does == Does::Button(b))?;
+    Some(l.keys[n].first().map_or("-".into(), |k| written(&k.to_string())))
+}
+/// The four keys for moving, on one cap.
+pub fn moving() -> String {
+    let l = layout();
+    let one = |n: usize| l.keys[n].first().map(|k| k.to_string()).unwrap_or_default();
+    // (Forward, left, back, right: as they lie under the hand.)
+    let four = [0, 2, 1, 3].map(one);
+    if four.iter().all(|k| k.chars().count() == 1) { four.concat() } else { "Move".into() }
 }
 /// A page of the settings waits for a key, or for a controller's button: the next one is its, and nobody else hears it.
 #[derive(Clone, PartialEq, Debug)]
@@ -421,7 +508,7 @@ for_game! {
     }
     fn scePadReadState(_pad: i32, to: *mut State) -> i32 {
         let n = if BY_SCRIPT.load(Relaxed) || crate::window::TEST.load(Relaxed) { and_keyboard(*NOW.lock().unwrap()) } else { devices() };
-        let n = crate::pages::hands(n);
+        let n = crate::pages::hands(and_taps(n));
         let time = clib::time::running().as_micros() as u64;
         unsafe {
             let touch = |i: usize| n.fingers[i].map_or([0; 2], |(x, y)| [x as u32 | (y as u32) << 16, i as u32 + 1]);

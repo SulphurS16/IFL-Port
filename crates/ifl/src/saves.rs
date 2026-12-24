@@ -87,6 +87,104 @@ struct Found {
     put: u32,
 }
 
+/// What the game wants to know, out of the record the PS4's window took.
+#[derive(Debug)]
+enum Asked {
+    /// Which save, to write (1), to read (2) or to delete (3), and whether it may be a new one.
+    Which { what: i32, names: Vec<String>, new: bool },
+    /// A text of the game's: with yes and no, or only to be read.
+    Text { text: String, two: bool },
+    /// One of the PS4's own texts by its number.
+    Told(i32),
+    Error(i32),
+}
+impl Asked {
+    /// # Safety
+    /// The record as the engine has filled it.
+    unsafe fn read(at: usize) -> Option<Asked> {
+        unsafe {
+            let int = |at: usize| (at as *const i32).read_unaligned();
+            let pointer = |at: usize| (at as *const usize).read_unaligned();
+            let text = |p: usize| if p == 0 { String::new() } else { clib::string(p as *const u8) };
+            Some(match int(at + 0x34) {
+                1 => {
+                    let l = pointer(at + 0x48);
+                    let (names, n) = (pointer(l + 0x10), int(l + 0x18).clamp(0, 1024) as usize);
+                    let names = (0..n).map(|i| text(names + i * 32)).collect();
+                    Asked::Which { what: int(at + 0x38), names, new: pointer(l + 0x20) != 0 }
+                }
+                2 => {
+                    let m = pointer(at + 0x50);
+                    Asked::Text { text: text(pointer(m + 8)), two: matches!(int(m), 1 | 3) }
+                }
+                3 => Asked::Told(int(pointer(at + 0x58))),
+                4 => Asked::Error(int(pointer(at + 0x60))),
+                _ => return None,
+            })
+        }
+    }
+    /// Asks the player, and hands the answer on as the window did: 1 for yes or a choice, 0 for no, less for going back.
+    fn answered(self, chosen: *mut [u8; 32]) -> u64 {
+        use crate::pages::{Answer, Question, ask};
+        let one = |label: &str, help: &str| Answer { label: label.into(), right: String::new(), help: help.into() };
+        const BACK: u64 = 0xffff_ffff;
+        match self {
+            Asked::Which { what, names, new } => {
+                let title = match what { 1 => "Save Game", 2 => "Load Game", _ => "Delete a Save" };
+                let mut l = Vec::new();
+                if new {
+                    l.push(one("New save", "Keeps the saves that are there."));
+                }
+                l.extend(names.iter().map(|n| kept(n)));
+                match ask(Question { title: title.into(), text: String::new(), answers: l }) {
+                    None => BACK,
+                    Some(i) => {
+                        if let Some(n) = i.checked_sub(new as usize).and_then(|i| names.get(i)).filter(|_| !chosen.is_null()) {
+                            let mut b = [0u8; 32];
+                            b[..n.len().min(31)].copy_from_slice(&n.as_bytes()[..n.len().min(31)]);
+                            // SAFETY: the engine's room for the name.
+                            unsafe { *chosen = b };
+                        }
+                        1
+                    }
+                }
+            }
+            Asked::Text { text, two } => {
+                let l = if two { vec![one("Yes", ""), one("No", "")] } else { vec![one("OK", "")] };
+                (ask(Question { title: "Saves".into(), text, answers: l }) == Some(0)) as u64
+            }
+            Asked::Told(n) => {
+                let (text, two) = match n {
+                    1 => ("There is no save.", false),
+                    2 => ("Is this the one?", true),
+                    3 => ("There is a save in this place already. Write over it?", true),
+                    4 | 8 => ("There is not enough room on the disk for the save.", false),
+                    6 => ("This save is broken and can't be read.", false),
+                    _ => ("Something went wrong with the saves.", false),
+                };
+                let l = if two { vec![one("Yes", ""), one("No", "")] } else { vec![one("OK", "")] };
+                (ask(Question { title: "Saves".into(), text: text.into(), answers: l }) == Some(0)) as u64
+            }
+            Asked::Error(n) => {
+                let text = format!("Something went wrong with the saves (0x{n:08x}).");
+                (ask(Question { title: "Saves".into(), text, answers: vec![one("OK", "")] }) == Some(0)) as u64
+            }
+        }
+    }
+}
+/// A save as the player knows it: what the game called it, and when it was written.
+fn kept(name: &str) -> crate::pages::Answer {
+    let folder = all().join(name);
+    let about = std::fs::read_to_string(folder.join("about.txt")).unwrap_or_default();
+    let mut lines = about.lines().map(str::trim).filter(|l| !l.is_empty());
+    let label = lines.next().unwrap_or(name).to_string();
+    let time = std::fs::metadata(folder.join("dis.dat")).and_then(|m| m.modified()).ok().and_then(sys::time::on_the_wall);
+    let right = time.map_or(String::new(), |[y, m, d, h, min]| format!("{y}-{m:02}-{d:02}  {h:02}:{min:02}"));
+    let kind = if name.contains("Auto") { "Written by the game itself at a checkpoint." } else { "Written by you." };
+    let more: Vec<&str> = lines.collect();
+    crate::pages::Answer { label, right, help: [more.join("\n"), kind.into()].join("\n").trim().into() }
+}
+
 // SAFETY, for all of these: the engine's own objects.
 for_game! {
     /// Opens a save, to write where it has a title (then it is made if it isn't there), else to read.
@@ -149,11 +247,15 @@ for_game! {
         }
         0
     }
-    /// The PS4's windows about saves (a full disk, a broken save, overwriting): answered with yes until they have a place in the
-    /// game's own picture.
-    fn ask(question: *const u32, _chosen: *mut [u8; 32]) -> u64 {
-        say!("the game asks about a save (kind {}), and gets a yes", unsafe { *question.add(15) });
-        1
+    /// The PS4's windows about saves (which one, one that is there already, a full disk, a broken one): a page in the game's own picture asks the player, and the
+    /// game's thread for saves waits for the answer, as it waited for the window.
+    fn ask(question: *const u32, chosen: *mut [u8; 32]) -> u64 {
+        if !chosen.is_null() {
+            unsafe { *chosen = [0; 32] };
+        }
+        let Some(q) = (unsafe { Asked::read(question as usize + 8) }) else { return 1 };
+        say!("the game asks about a save: {q:?}");
+        q.answered(chosen)
     }
     fn fine() -> i32 {
         0

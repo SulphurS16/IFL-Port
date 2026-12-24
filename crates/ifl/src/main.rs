@@ -40,6 +40,7 @@ mod packages;
 mod pads;
 mod pages;
 mod paper;
+mod pointer;
 mod places;
 mod probe;
 mod psarc;
@@ -48,6 +49,7 @@ mod saves;
 mod scenes;
 mod script;
 mod settings;
+mod signs;
 mod sounds;
 mod steps;
 mod system;
@@ -243,7 +245,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), saves::table(), scenes::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table(), weather::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }

@@ -274,3 +274,16 @@ pub fn per_second() -> u64 {
 pub fn clock() -> crate::time::Clock {
     crate::time::Clock::MonotonicRaw
 }
+
+/// Seconds since 1970 by the clock on the wall here.
+pub fn on_the_wall(seconds: u64) -> Option<[u32; 5]> {
+    let t = seconds as libc::time_t;
+    // SAFETY: a plain record, filled by the system.
+    unsafe {
+        let mut m: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut m).is_null() {
+            return None;
+        }
+        Some([m.tm_year + 1900, m.tm_mon + 1, m.tm_mday, m.tm_hour, m.tm_min].map(|n| n as u32))
+    }
+}

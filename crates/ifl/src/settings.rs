@@ -16,7 +16,7 @@ const fn now(key: &'static str, label: &'static str, kind: Kind, default: &'stat
 const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
     Setting { next_start: true, ..now(key, label, kind, default, help) }
 }
-static ALL: [Setting; 17] = [
+static ALL: [Setting; 18] = [
     later("display.resolution", "Resolution", Kind::Size(&["display"]), "display", "How large the picture is: as large as the screen (display), or any size and shape."),
     now(
         "display.frame_limit",
@@ -76,6 +76,13 @@ static ALL: [Setting; 17] = [
     ),
     now("sound.volume", "Volume", Kind::Number(&[], 0, 100), "100", "How loud everything is, in percent. The game's own options have music, voices and effects one by one."),
     now("sound.mute_behind", "Mute in the background", Kind::Switch, "on", "Nothing is heard while another program is in front."),
+    now(
+        "game.prompts",
+        "Button prompts",
+        Kind::Choice(&["auto", "keyboard", "xbox", "playstation"]),
+        "auto",
+        "Which buttons the game's texts show. Auto: those of what you have in hand, changing as you change it, with your own keys. Or always the same.",
+    ),
     now("game.hold_behind", "Pause in the background", Kind::Switch, "off", "The game stands still while another program is in front."),
 ];
 
@@ -97,7 +104,7 @@ Start, Back, Guide, Share, Touchpad, Paddle1 to Paddle4.",
 pub fn all() -> &'static [Setting] {
     let one = |section: &str, c: &crate::pads::Control, fits: fn(&str) -> Result<String, String>, default| Setting {
         key: format!("{section}.{}", c.name).leak(),
-        ..now("", c.label, Kind::Checked(fits), default, "")
+        ..now("", c.label, Kind::Checked(fits), default, c.help)
     };
     let keys = crate::pads::CONTROLS.iter().map(|c| one("keys", c, keys::fit, c.keys));
     let buttons = crate::pads::CONTROLS.iter().filter(|c| !c.pad.is_empty()).map(|c| one("controller", c, keys::fit_pad, c.pad));
@@ -199,6 +206,10 @@ fn put(key: &str) {
         }
         "sound.mute_behind" => {
             crate::audio::MUTE_BEHIND.store(s.on(key), Relaxed);
+            Ok(())
+        }
+        "game.prompts" => {
+            crate::pads::show_always(&s.get(key));
             Ok(())
         }
         "game.hold_behind" => {

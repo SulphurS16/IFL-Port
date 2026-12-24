@@ -130,6 +130,7 @@ enum Step {
     Menus,
     Menu(String),
     Page(String),
+    Shapes(String),
     Sounds(bool),
     Point(f32, f32),
     Click,
@@ -262,6 +263,7 @@ fn step(line: &str) -> Result<Step, String> {
         "menus" => Step::Menus,
         "menu" => Step::Menu(word(1)?.into()),
         "page" => Step::Page(word(1)?.into()),
+        "shapes" => Step::Shapes(word(1)?.into()),
         "sounds" => Step::Sounds(word(1)? == "on"),
         "point" => Step::Point(number(1, None)? as f32, number(2, None)? as f32),
         "click" => Step::Click,
@@ -529,6 +531,7 @@ fn play(line: &str, s: Step) {
             }
         }
         Step::Point(x, y) => crate::pages::point(Some([x, y])),
+        Step::Shapes(name) => crate::menus::tell(&name),
         Step::Sounds(on) => crate::sounds::TELL.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Click => {
             crate::pages::click(true);

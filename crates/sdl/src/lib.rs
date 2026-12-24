@@ -44,6 +44,7 @@ functions! {
     cursor_shows = "SDL_ShowCursor", fn() -> bool;
     cursor_hides = "SDL_HideCursor", fn() -> bool;
     relative_mouse = "SDL_SetWindowRelativeMouseMode", fn(Thing, bool) -> bool;
+    put_mouse = "SDL_WarpMouseInWindow", fn(Thing, f32, f32);
     pad_open = "SDL_OpenGamepad", fn(u32) -> Thing;
     pad_close = "SDL_CloseGamepad", fn(Thing);
     pad_name = "SDL_GetGamepadName", fn(Thing) -> *const c_char;
@@ -176,6 +177,11 @@ impl Window {
     /// The mouse kept to the window, its pointer hidden, and its moves told as they come from the device (for looking round).
     pub fn relative_mouse(self, on: bool) {
         unsafe { (sdl().relative_mouse)(self.0, on) };
+    }
+    /// Puts the mouse's pointer into the middle of the window.
+    pub fn mouse_to_the_middle(self) {
+        let (w, h) = self.size();
+        unsafe { (sdl().put_mouse)(self.0, w as f32 * 0.5, h as f32 * 0.5) };
     }
     /// What Windows calls it; 0 elsewhere.
     pub fn handle(self) -> usize {
