@@ -145,27 +145,33 @@ pub fn each(mut f: impl FnMut(usize)) {
 pub fn measure_again() {
     each_text(|_, t| put(t + 0x249, 1u8));
 }
-/// What a text says: by its number, in the player's language, or in words of its own.
+/// The words of a text by its number, in the player's language.
+fn by_number(number: u64) -> Option<String> {
+    let e = if number == u64::MAX { 0 } else { theirs::look_up()(host::at(0x81f7430), number, 0) };
+    // SAFETY: the engine's own texts, with their ends. (Of an entry, at 8 its name and, behind that one's end, the words.)
+    (e != 0).then(|| unsafe {
+        let text = |p: usize| std::ffi::CStr::from_ptr(p as *const std::ffi::c_char);
+        let name: usize = get(e + 8);
+        text(name + text(name).to_bytes().len() + 1).to_string_lossy().into_owned()
+    })
+}
+/// The words of one of the game's texts by its name.
+pub fn named(name: &str) -> Option<String> {
+    by_number(crate::probe::number(name)).filter(|t| !t.is_empty())
+}
+/// What a text says: by its number, or in words of its own.
 pub fn words(text: usize) -> String {
     let (number, own): (u64, usize) = (get(text + 0x1a0), get(text + 0x1a8));
-    // (Of an entry, at 8 its name and, behind that one's end, the words.)
-    let e = if number == u64::MAX { 0 } else { theirs::look_up()(host::at(0x81f7430), number, 0) };
-    // SAFETY: the engine's own texts, with their ends.
-    unsafe {
-        let text = |p: usize| std::ffi::CStr::from_ptr(p as *const std::ffi::c_char);
-        if e != 0 {
-            let name: usize = get(e + 8);
-            text(name + text(name).to_bytes().len() + 1).to_string_lossy().into_owned()
-        } else if own != 0 {
-            text(own + 2).to_string_lossy().into_owned()
-        } else {
-            String::new()
-        }
-    }
+    // SAFETY: as above.
+    by_number(number).unwrap_or_else(|| if own != 0 { unsafe { std::ffi::CStr::from_ptr((own + 2) as *const std::ffi::c_char) }.to_string_lossy().into_owned() } else { String::new() })
 }
 /// How strong a thing is drawn, with all that hangs on it (its own share, 0 to 1).
 pub fn strength(o: usize) -> f32 {
     get(o + 0x50c)
+}
+/// The same with all it hangs on: how much of it is seen.
+pub fn seen(o: usize) -> f32 {
+    theirs::strong()(o, 0)
 }
 pub fn set_strength(o: usize, to: f32) {
     if strength(o) != to {
@@ -312,6 +318,10 @@ fn takes(entry: usize) -> Rect {
 /// The prompt of the HUD that says what a button does here ("Drain Neon"): a picture of the button, moving, over a label. What it was worked out for stands in
 /// it as a control of the engine's (+0x5c8).
 const PROMPT: u64 = 0x9c32_3e2f_0e40_22c4;
+/// The one at the places where missions, races, drones and graffiti start: the directional buttons with the upper one lit, over what starts there.
+const STARTS: u64 = 0x7270_bfe9_5bda_495f;
+/// The picture of the console's controller being turned about, beside the words that say how graffiti is aimed.
+const TURNED: u64 = 0xaea9_5333_da4c_3ae1;
 /// The prompt that was drawn in this frame: where its text begins, how strong the picture is drawn, and which sign belongs there.
 static PROMPTED: Mutex<Option<([f32; 2], f32, u32)>> = Mutex::new(None);
 /// With another thing in hand than the console's controller: the button's picture isn't drawn (its shapes are made as small as a point), and `prompt` puts the
@@ -321,7 +331,16 @@ fn other_prompt([_, view, _, range]: [usize; 4]) {
     for i in range as u32 as i32..(range >> 32) as i32 {
         let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
         let owner: usize = get(get::<usize>(entry + 0x10) + 0x88);
-        if owner == 0 || !is_theirs(owner) || name_of(owner) != PROMPT || get::<u8>(owner + at::IN_WORLD) != 0 {
+        if owner == 0 || !is_theirs(owner) || get::<u8>(owner + at::IN_WORLD) != 0 {
+            continue;
+        }
+        // (An Xbox controller has the directional buttons as well.)
+        let name = name_of(owner);
+        if name == TURNED {
+            (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
+        }
+        let starts = name == STARTS && crate::pads::shown() == crate::pads::Hand::Keys;
+        if name != PROMPT && !starts {
             continue;
         }
         // (Its label is the wide one.)
@@ -339,7 +358,7 @@ fn other_prompt([_, view, _, range]: [usize; 4]) {
         };
         let strong = theirs::strong()(owner, get(get::<usize>(entry + 0x10) + 0xec));
         // (Nothing stands for the touchpad among the signs the engine gives buttons: a blank key does.)
-        let sign = match theirs::sign_of()(theirs::button_of()(get(owner + 0x5c8))) as u32 & 0xffff {
+        let sign = match if starts { 0xf092 } else { theirs::sign_of()(theirs::button_of()(get(owner + 0x5c8))) as u32 & 0xffff } {
             0 => 0xf098,
             s => s,
         };

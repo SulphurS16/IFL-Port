@@ -4,8 +4,8 @@
 //! player's folder, a line each: `trophy <number> <seconds since 1970>` (as other ports of the author's write them, so that their shared launcher can read it). The first
 //! one is the platinum, which the console gave by itself once all others were there; so does the port. A note in the picture says that one was earned.
 //!
-//! What they are called stands in the player's copy (`sce_sys/trophy/trophy00.trp`), sealed for the console. Where the player's own tools have opened it (the texts lie
-//! there as `.SFM` instead of `.ESFM` then) the names are shown, else only how many there are. The port opens nothing.
+//! What they are called stands among the game's own texts, in the player's language. (The console took the names from `sce_sys/trophy/trophy00.trp`, where they are
+//! sealed; its pictures aren't, and by them the numbers here were put to the names.)
 
 use crate::{places, say};
 use config::texts;
@@ -42,45 +42,54 @@ fn written(l: &BTreeMap<u32, u64>) -> String {
     format!("# Trophies earned: number, and when (seconds since 1970).\n{lines}")
 }
 
-/// What the player's copy says of them: how many there are, and their names in a language, if they can be read.
-#[derive(Default)]
-struct Set {
-    count: u32,
-    names: BTreeMap<u32, String>,
+/// The game's texts with their names and with what they ask for, in the order of their numbers.
+const NAMES: [(&str, &str); 25] = [
+    ("u_trophy_fl_platinum_name", "u_trophy_fl_platinum_desc"),
+    ("u_trophy_fl_ddt_complete_name", "u_trophy_fl_ddt_complete_desc"),
+    ("u_trophy_fl_ow1_complete_name", "u_trophy_fl_ow1_complete_desc"),
+    ("u_trophy_fl_ow2_complete_name", "u_trophy_fl_ow2_complete_desc"),
+    ("u_trophy_fl_story_complete_name", "u_trophy_fl_story_complete_desc"),
+    ("u_trophy_fl_all_lumens_name", "u_trophy_fl_all_lumens_desc"),
+    ("u_trophy_fl_all_drones_name", "u_trophy_fl_all_drones_desc"),
+    ("u_trophy_fl_all_races_name", "u_trophy_fl_all_races_desc"),
+    ("u_trophy_fl_all_graffiti_name", "u_trophy_fl_all_graffiti_desc"),
+    ("u_trophy_fl_all_upgrades_name", "u_trophy_fl_all_upgrades_desc"),
+    ("u_trophy_fl_25_challenges_name", "u_trophy_fl_25_challenges_desc"),
+    ("u_trophy_fl_50_challenges_name", "u_trophy_fl_50_challenges_desc"),
+    ("u_trophy_fl_75_challenges_name", "u_trophy_fl_75_challenges_desc"),
+    ("u_trophy_fl_all_challenges_name", "u_trophy_fl_all_challenges_desc"),
+    ("u_ctr1_challenge_score_lv5_title", "u_trophy_ctr_challenge_score_generic_desc"),
+    ("u_ctr1b_challenge_score_lv5_title", "u_trophy_ctr_challenge_score_generic_desc"),
+    ("u_ctr2b_challenge_score_lv5_title", "u_trophy_ctr_challenge_score_generic_desc"),
+    ("u_ctr2_challenge_score_lv5_title", "u_trophy_ctr_challenge_score_generic_desc"),
+    ("u_ctr3_challenge_score_lv5_title", "u_trophy_ctr_challenge_score_generic_desc"),
+    ("u_ctr_challenge_hack_turret_trainer3_title", "u_trophy_ctr_challenge_hack_turret_desc"),
+    ("u_ctr_challenge_hostage3_title", "u_trophy_ctr_challenge_hostage_saves_desc"),
+    ("u_challenge_highscore2_title", "u_trophy_ctr_challenge_total_score_desc"),
+    ("u_challenge_ionic_kills1_title", "u_trophy_challenge_ionic_kills_desc"),
+    ("u_ctr3a_challenge_consec_rocket_kills2_title", "u_trophy_challenge_consec_rocket_kills_desc"),
+    ("u_ctr1b_challenge_tkblast_weakkills2_title", "u_trophy_challenge_tkblast_weakkills_desc"),
+];
+/// Those that tell of the story: hidden until they are earned, as on the console.
+const HIDDEN: std::ops::RangeInclusive<usize> = 1..=4;
+
+/// One of them as a page shows it: its name, what it asks for, and when it was earned.
+pub struct Shown {
+    pub name: String,
+    pub asks: String,
+    pub earned: Option<SystemTime>,
 }
-/// A `.trp`: 0xDCA24D00, a version, the size, how many files, how long an entry; then the entries (a name of 32 bytes, where, how long).
-fn set(b: &[u8], languages: &[u32]) -> Option<Set> {
-    let word = |o: usize| Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?) as usize);
-    if word(0)? != 0xDCA2_4D00 {
-        return None;
-    }
-    let (version, n, each) = (word(4)?, word(16)?.min(4096), word(20)?);
-    let from = if version >= 2 { 0x60 } else { 0x40 };
-    let files: Vec<(String, &[u8])> = (0..n)
-        .filter_map(|i| {
-            let e = b.get(from + i * each..)?.get(..48)?;
-            let name = String::from_utf8_lossy(&e[..32]).trim_end_matches('\0').to_uppercase();
-            let place = |o: usize| u64::from_be_bytes(e[o..o + 8].try_into().unwrap()) as usize;
-            Some((name, b.get(place(32)..place(32).checked_add(place(40))?)?))
-        })
-        .collect();
-    let count = files.iter().filter(|f| f.0.starts_with("TROP") && f.0.ends_with(".PNG")).count() as u32;
-    let texts = languages.iter().map(|l| format!("TROP_{l:02}.SFM")).chain(["TROP.SFM".into()]).find_map(|w| files.iter().find(|f| f.0 == w)).map(|f| String::from_utf8_lossy(f.1));
-    let between = |t: &str, a: &str, z: &str| t.split_once(a).and_then(|x| x.1.split_once(z)).map(|x| x.0.trim().to_string());
-    let plain = |t: String| t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&");
-    let names = texts.map_or(BTreeMap::new(), |t| t.split("<trophy ").skip(1).filter_map(|t| Some((between(t, "id=\"", "\"")?.parse().ok()?, plain(between(t, "<name>", "</name>")?)))).collect());
-    Some(Set { count, names })
-}
-fn of_the_copy() -> Set {
-    // (The console's numbers for the four languages the game has.)
-    let language = crate::system::LANGUAGE.load(std::sync::atomic::Ordering::Relaxed);
-    let languages: &[u32] = match language { 2 | 22 => &[2, 22, 1], 3 | 20 => &[20, 3, 1], 7 | 17 => &[17, 7, 1], _ => &[1] };
-    let l = places::get().game.iter().filter_map(|g| std::fs::read(g.join("sce_sys").join("trophy").join("trophy00.trp")).ok());
-    let mut s = l.filter_map(|b| set(&b, languages)).next().unwrap_or_default();
-    if s.count == 0 {
-        s.count = 25;
-    }
-    s
+pub fn all() -> Vec<Shown> {
+    let l = EARNED.lock().unwrap();
+    let shown = |n: usize| {
+        let earned = l.get(&(n as u32)).map(|t| UNIX_EPOCH + std::time::Duration::from_secs(*t));
+        if HIDDEN.contains(&n) && earned.is_none() {
+            return Shown { name: texts::say("Hidden trophy").into(), asks: texts::say("It tells of the story, and shows once you have earned it.").into(), earned };
+        }
+        let text = |t: &str| crate::menus::named(t).unwrap_or_else(|| format!("{n}"));
+        Shown { name: text(NAMES[n].0), asks: text(NAMES[n].1), earned }
+    };
+    (0..NAMES.len()).map(shown).collect()
 }
 
 /// One is earned. (Again: nothing happens.)
@@ -90,13 +99,13 @@ fn earn(n: u32, now: u64) {
         return;
     }
     l.insert(n, now);
-    let s = of_the_copy();
     let note = |n: u32, l: &BTreeMap<u32, u64>| {
-        say!("trophy {n} is earned, {} of {}", l.len(), s.count);
-        NOTES.lock().unwrap().0.push_back(s.names.get(&n).cloned().unwrap_or_else(|| texts::fill("{} of {}", &[&l.len().to_string(), &s.count.to_string()])));
+        let name = NAMES.get(n as usize).and_then(|t| crate::menus::named(t.0));
+        say!("trophy {n} ({}) is earned, {} of {}", name.as_deref().unwrap_or("without a name"), l.len(), NAMES.len());
+        NOTES.lock().unwrap().0.push_back(name.unwrap_or_else(|| texts::fill("{} of {}", &[&l.len().to_string(), &NAMES.len().to_string()])));
     };
     note(n, &l);
-    if !l.contains_key(&0) && (1..s.count).all(|k| l.contains_key(&k)) {
+    if !l.contains_key(&0) && (1..NAMES.len() as u32).all(|k| l.contains_key(&k)) {
         l.insert(0, now);
         note(0, &l);
     }
@@ -182,25 +191,5 @@ mod tests {
         let l = BTreeMap::from([(3, 1_798_055_101), (0, 5)]);
         assert_eq!(read(&written(&l)), l);
         assert_eq!(read("trophy 99 1\ntrophy x\n# trophy 1 1\ntrophy 2 7 more\n"), BTreeMap::from([(2, 7)]));
-    }
-    #[test]
-    fn names_only_where_they_lie_open() {
-        // Two files: a picture, and texts that are open or sealed.
-        let make = |texts: &str| {
-            let xml = "<trophyconf><trophy id=\"000\" ttype=\"P\"><name>A &amp; B</name></trophy><trophy id=\"001\" ttype=\"B\"><name>C</name></trophy></trophyconf>";
-            let mut b = vec![0u8; 0x60 + 3 * 64];
-            [0xDCA2_4D00u32, 3, 0, 0, 3, 64].iter().enumerate().for_each(|(i, w)| b[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes()));
-            for (i, (name, data)) in [("TROP000.PNG", "x"), ("TROP001.PNG", "y"), (texts, xml)].into_iter().enumerate() {
-                let (at, e) = (b.len() as u64, 0x60 + i * 64);
-                b[e..e + name.len()].copy_from_slice(name.as_bytes());
-                b[e + 32..e + 40].copy_from_slice(&at.to_be_bytes());
-                b[e + 40..e + 48].copy_from_slice(&(data.len() as u64).to_be_bytes());
-                b.extend(data.bytes());
-            }
-            b
-        };
-        let s = set(&make("TROP_01.SFM"), &[17, 1]).unwrap();
-        assert_eq!((s.count, s.names.get(&0).map(String::as_str), s.names.get(&1).map(String::as_str)), (2, Some("A & B"), Some("C")));
-        assert!(set(&make("TROP_01.ESFM"), &[1]).unwrap().names.is_empty() && set(b"nothing", &[1]).is_none());
     }
 }

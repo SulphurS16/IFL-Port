@@ -43,6 +43,8 @@
 //!   mark <name> <x> <y>            (the open map: the place in the world under that point of a 1920x1080 picture gets a name)
 //!   land <name> [<cm up>]          (the hero put over it, 6000 cm above the world's zero if not said, to come down by herself)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
+//!   moving [<metres>] [<frames>]  (what moves near the hero, seen twice so many frames apart, the farthest first: `object<n>` in a place)
+//!   stand <table> [<metres>]  (the hero put where the nearest thing of a class is, by its table as `near` tells it: +e6fc10 the signs where races and the like start)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
 //!   watch on|off                  (the watch over the pictures shown, on in test runs: `watching.rs`)
 //!   lost                          (as if the card stopped answering now: the port has to end in order, with code 1)
@@ -150,6 +152,8 @@ enum Step {
     Letters(bool),
     Objects(String),
     Near(f32),
+    Stand(String, f32),
+    Moving(f32, u32),
     Goto(String, f32, f32),
     Film(String, u32, u32, u32),
     Watch(bool),
@@ -294,6 +298,8 @@ fn step(line: &str) -> Result<Step, String> {
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "mark" => Step::Mark(word(1)?.into(), number(2, None)? as f32, number(3, None)? as f32),
         "land" => Step::Land(word(1)?.into(), number(2, Some(6000.0))? as f32),
+        "moving" => Step::Moving(number(1, Some(60.0))? as f32, number(2, Some(15.0))? as u32),
+        "stand" => Step::Stand(word(1)?.into(), number(2, Some(60.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
         "lost" => Step::Lost,
@@ -316,6 +322,10 @@ fn alone() -> bool {
 /// Others came since the last `alone`; and which of the looks at it is the last.
 static OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ROUND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Whether every step of a list can be read.
+pub fn check(file: &Path) -> Result<(), String> {
+    read(file, 0).map(|_| ())
+}
 /// Reads the list and begins playing it.
 pub fn start(file: &Path) -> Result<(), String> {
     let steps = read(file, 0)?.1;
@@ -629,6 +639,16 @@ fn play(line: &str, s: Step) {
         Step::Land(name, up) => {
             if let Err(e) = crate::probe::land(&name, up) {
                 say!("land: {e}");
+            }
+        }
+        Step::Moving(metres, frames) => {
+            if let Err(e) = crate::steps::moving(metres, frames) {
+                say!("moving: {e}");
+            }
+        }
+        Step::Stand(table, metres) => {
+            if let Err(e) = crate::steps::stand(&table, metres) {
+                say!("stand: {e}");
             }
         }
         Step::Goto(at, ahead, up) => {

@@ -67,7 +67,8 @@ Keyboard and mouse (all of it can be changed):
   Right button    aim                     T               melee finisher
   R, middle one   heavy attack            E               drain neon, interact
   Q               stasis                  X               Neon Singularity
-  Tab             ping                    Esc             pause
+  Tab             ping                    G               start a mission, race
+                                          Esc             pause
 In menus: point and click, wheel to scroll, right button to go back.
 Alt+Enter or F11 changes between a window and the whole screen.
 

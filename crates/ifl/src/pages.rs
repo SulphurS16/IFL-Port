@@ -352,7 +352,7 @@ pub fn wheel(by: f32) {
     }
 }
 
-const NAMES: [&str; 13] = ["pc", "display", "mouse", "keys", "controller", "sound", "game", "saves", "backups", "bring", "import", "told", "quit"];
+const NAMES: [&str; 14] = ["pc", "display", "mouse", "keys", "controller", "sound", "game", "saves", "backups", "bring", "import", "told", "trophies", "quit"];
 /// A page as it is now, in the player's language.
 fn page(name: &'static str) -> Page {
     let heading = |t: &str| Row::heading(&say(t).to_uppercase());
@@ -401,6 +401,16 @@ fn page(name: &'static str) -> Page {
             ("Bring back a backup", vec![heading("Bring back these saves?"), press("back", "No", ""), press("restore", "Yes", &help)])
         }
         "told" => ("Saves", vec![heading("Saves"), Row::new("back", say("OK"), &crate::keeping::said(), What::Press(String::new()))]),
+        "trophies" => {
+            let l = crate::trophies::all();
+            let earned = l.iter().filter(|t| t.earned.is_some()).count();
+            let mut rows = vec![Row::heading(&format!("{}  {earned}/{}", say("Trophies").to_uppercase(), l.len()))];
+            rows.extend(l.into_iter().enumerate().map(|(i, t)| {
+                let when = t.earned.map_or(String::new(), crate::keeping::when);
+                Row::new(&format!("trophy {i}"), &t.name, &t.asks, What::Press(when))
+            }));
+            ("Trophies", rows)
+        }
         "quit" => (
             "Quit Game",
             vec![
@@ -426,6 +436,7 @@ fn page(name: &'static str) -> Page {
                 to("saves", "Saves", "Where they lie, backups made by themselves, and saves from elsewhere."),
                 to("game", "Interface", "Button prompts, and what happens while another program is in front."),
                 heading("Game"),
+                to("trophies", "Trophies", "Those you have earned, and what the others ask for."),
                 to("quit", "Quit Game", "Ends the game and goes back to the desktop."),
             ],
         ),

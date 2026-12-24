@@ -830,6 +830,16 @@ pub fn goto(at: &str, ahead: f32, up: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// Puts the hero at a place: written into the object, then what the game's own setter of it calls. For the main thread, between two frames.
+pub fn put(hero: usize, to: [f32; 3]) -> Result<(), String> {
+    let set = word(word(hero)? as usize + 0x118)? as usize;
+    // SAFETY: as in `goto`.
+    unsafe {
+        ((hero + 0x120) as *mut [f32; 3]).write_unaligned(to);
+        std::mem::transmute::<usize, game_fn!(fn(u64, u32))>(set)(hero as u64, 1);
+    }
+    Ok(())
+}
 /// Places in the world by names of a list's own (`mark`), read off the open map.
 static MARKS: Mutex<Vec<(String, [f32; 2])>> = Mutex::new(Vec::new());
 /// Remembers the place in the world that lies under a point of the open map (`mark <name> <x> <y>`, in points of a 1920x1080 picture).
@@ -850,13 +860,7 @@ pub fn land(name: &str, up: f32) -> Result<(), String> {
             return Err("the hero isn't in the world".into());
         }
         let to = [p[0], p[1], up];
-        let b: Vec<u8> = to.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let set = word(word(hero)? as usize + 0x118)? as usize;
-        // SAFETY: as in `goto`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(b.as_ptr(), (hero + 0x120) as *mut u8, b.len());
-            std::mem::transmute::<usize, game_fn!(fn(u64, u32))>(set)(hero as u64, 1);
-        }
+        put(hero, to)?;
         Ok(format!("the hero put over {:.0} {:.0}, {:.0} up", to[0], to[1], to[2]))
     })??;
     say!("{told}");
@@ -864,7 +868,7 @@ pub fn land(name: &str, up: f32) -> Result<(), String> {
 }
 
 /// The number the game has for a name (each character, in lower case, added onto the sum times 101).
-fn number(name: &str) -> u64 {
+pub fn number(name: &str) -> u64 {
     name.bytes().fold(0, |h: u64, c| h.wrapping_mul(101).wrapping_add(c.to_ascii_lowercase() as u64))
 }
 /// What a function leaves, whichever kind it has: the first whole number and the first float.

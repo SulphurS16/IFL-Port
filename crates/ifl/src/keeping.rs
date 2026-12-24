@@ -101,7 +101,7 @@ struct Lists {
     said: String,
 }
 static LISTS: Mutex<Lists> = Mutex::new(Lists { backups: Vec::new(), others: Vec::new(), chosen: None, said: String::new() });
-fn when(t: SystemTime) -> String {
+pub fn when(t: SystemTime) -> String {
     sys::time::on_the_wall(t).map_or(String::new(), |[y, m, d, h, min]| format!("{y}-{m:02}-{d:02}  {h:02}:{min:02}"))
 }
 /// What there is, looked at anew: as one of the pages opens.

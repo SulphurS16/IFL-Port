@@ -280,21 +280,26 @@ impl Letters for Theirs {
         Font::of(style.font, false).map_or(style.size, |f| get::<f32>(f.0 + at::SCALE) * get::<u16>(f.0 + at::LINE) as f32 * style.size)
     }
 }
-/// A text's letters: the font, the letter, and how far on the next one stands.
-fn run(style: Style, text: &str) -> impl Iterator<Item = (Font, Letter, f32)> + '_ {
+/// A sign from here on (a code of its own, this added to the engine's) stands for the key that counts while playing, whatever is open just now.
+pub const PLAYING: u32 = 0x10_0000;
+/// A text's letters: the font, the letter, how far on the next one stands, and the cap that stands in a sign's place.
+fn run(style: Style, text: &str) -> impl Iterator<Item = (Font, Letter, f32, Option<crate::signs::Cap>)> + '_ {
     let mut l = text.chars().peekable();
+    let code = |c: char| if c as u32 >= PLAYING { c as u32 - PLAYING } else { c as u32 };
     // (A sign another one stands for is as wide as that one: `signs`.)
     std::iter::from_fn(move || {
         loop {
-            let c = l.next()? as u32;
+            let given = l.next()?;
+            let c = code(given);
             let signs = SIGNS.contains(&c);
             let Some((f, x)) = Font::of(style.font, signs).and_then(|f| f.letter(c).map(|x| (f, x))) else { continue };
-            if signs && let Some(on) = crate::signs::cap(x.code as u32).and_then(|c| Font::of(style.font, false).map(|m| cap_wide(m, &c, style.size))) {
-                return Some((f, x, on));
+            let menu = given as u32 == c && crate::menus::open();
+            if signs && let (Some(cap), Some(m)) = (crate::signs::cap_in(c, menu), Font::of(style.font, false)) {
+                return Some((f, x, cap_wide(m, &cap, style.size), Some(cap)));
             }
-            let next = l.peek().map_or(0, |c| *c as u32);
+            let next = l.peek().map_or(0, |c| code(*c));
             let on = f.on(&x, if SIGNS.contains(&next) == signs { next } else { 0 });
-            return Some((f, x, on * style.size * if signs { 1.0 } else { LETTER }));
+            return Some((f, x, on * style.size * if signs { 1.0 } else { LETTER }, None));
         }
     })
 }
@@ -339,9 +344,9 @@ fn corners(list: &[Draw]) -> Vec<(Option<u32>, [Corner; 4])> {
             Draw::Text { x, y, style, colour, text, clip } => {
                 let line = Theirs.line(*style);
                 let (mut x, top, colour) = (*x, y + line * 0.5, packed(*colour));
-                for (f, l, on) in run(*style, text) {
+                for (f, l, on, cap) in run(*style, text) {
                     let signs = SIGNS.contains(&(l.code as u32));
-                    match (crate::signs::cap(l.code as u32).filter(|_| signs), Font::of(style.font, false)) {
+                    match (cap, Font::of(style.font, false)) {
                         (Some(cap), Some(m)) => out.extend(cap_corners(m, f, &cap, x, top, style.size, colour).into_iter().filter_map(|c| cut(c, clip)).map(|c| (Some(style.font), c))),
                         _ => out.extend(cut(f.corners(&l, signs, x, top, style.size, colour), clip).map(|c| (Some(style.font), c))),
                     }
@@ -355,7 +360,7 @@ fn corners(list: &[Draw]) -> Vec<(Option<u32>, [Corner; 4])> {
 
 /// Whoever has something to write in this frame.
 type Writer = fn() -> Vec<Draw>;
-static WRITERS: [Writer; 5] = [crate::menus::prompt, crate::pages::draw, crate::trophies::draw, crate::meter::draw, trial];
+static WRITERS: [Writer; 6] = [crate::menus::prompt, crate::inhand::draw, crate::pages::draw, crate::trophies::draw, crate::meter::draw, trial];
 /// A trial for tests: a few lines in each of the fonts (`letters on`).
 pub static TRIAL: AtomicU32 = AtomicU32::new(0);
 fn trial() -> Vec<Draw> {

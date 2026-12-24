@@ -365,6 +365,7 @@ const WORDS: &[[&str; 4]] = &[
     ["The strongest power, once it is charged. On a controller: down on the directional buttons.", "Le pouvoir le plus fort, une fois chargé. Sur une manette : touche directionnelle bas.", "El poder más fuerte, una vez cargado. En un control: abajo en los botones de dirección.", "O poder mais forte, depois de carregado. No controle: direcional para baixo."],
     ["Shows what is near and where to go. On a controller: the left stick pressed.", "Montre ce qui est proche et où aller. Sur une manette : joystick gauche enfoncé.", "Muestra lo que está cerca y a dónde ir. En un control: joystick izquierdo presionado.", "Mostra o que está perto e aonde ir. No controle: direcional esquerdo pressionado."],
     ["The map, the upgrades, the challenges and the options.", "La carte, les améliorations, les défis et les options.", "El mapa, las mejoras, los desafíos y las opciones.", "O mapa, as melhorias, os desafios e as opções."],
+    ["Starts missions, races and graffiti where they stand.", "Lance missions, courses et graffitis là où ils se trouvent.", "Inicia misiones, carreras y grafitis donde están.", "Inicia missões, corridas e grafites onde eles estão."],
     ["Where the game asks for it.", "Là où le jeu le demande.", "Donde el juego lo pida.", "Onde o jogo pedir."],
     // The pages.
     ["PC Settings", "Réglages PC", "Ajustes de PC", "Ajustes de PC"],
@@ -456,6 +457,10 @@ const WORDS: &[[&str; 4]] = &[
     ["There is not enough room on the disk for the save.", "Il n'y a pas assez de place sur le disque pour la sauvegarde.", "No hay suficiente espacio en el disco para la partida.", "Não há espaço suficiente no disco para o jogo salvo."],
     ["This save is broken and can't be read.", "Cette sauvegarde est endommagée et ne peut pas être lue.", "Esta partida está dañada y no se puede leer.", "Este jogo salvo está danificado e não pode ser lido."],
     ["Something went wrong with the saves.", "Un problème est survenu avec les sauvegardes.", "Hubo un problema con las partidas guardadas.", "Houve um problema com os jogos salvos."],
+    ["Trophies", "Trophées", "Trofeos", "Troféus"],
+    ["Those you have earned, and what the others ask for.", "Ceux que vous avez obtenus, et ce que demandent les autres.", "Los que obtuviste y lo que piden los demás.", "Os que você conquistou e o que os outros pedem."],
+    ["Hidden trophy", "Trophée caché", "Trofeo oculto", "Troféu oculto"],
+    ["It tells of the story, and shows once you have earned it.", "Il parle de l'histoire et s'affiche une fois obtenu.", "Habla de la historia y se muestra cuando lo obtienes.", "Ele fala da história e aparece quando você o conquista."],
     ["Trophy earned", "Trophée obtenu", "Trofeo obtenido", "Troféu obtido"],
     ["{} of {}", "{} sur {}", "{} de {}", "{} de {}"],
     // How the game's program ended, and the player's copy of it.

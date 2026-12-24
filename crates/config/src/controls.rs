@@ -38,7 +38,7 @@ pub static CONTROLS: [Control; 20] = [
     control("singularity", "Neon Singularity", "The strongest power, once it is charged. On a controller: down on the directional buttons.", Does::Button(0x40), "X, Down", "Down"),
     control("ping", "Ping", "Shows what is near and where to go. On a controller: the left stick pressed.", Does::Button(0x2), "Tab", "LS"),
     control("pause", "Pause menu", "The map, the upgrades, the challenges and the options.", Does::Button(0x8), "Escape", "Start"),
-    control("up", "Directional button up", "Where the game asks for it.", Does::Button(0x10), "Up", "Up"),
+    control("up", "Directional button up", "Starts missions, races and graffiti where they stand.", Does::Button(0x10), "G, Up", "Up"),
     control("left", "Directional button left", "Where the game asks for it.", Does::Button(0x80), "Left", "Left"),
     control("right", "Directional button right", "Where the game asks for it.", Does::Button(0x20), "Right", "Right"),
     control("right_stick", "Right stick pressed", "Where the game asks for it.", Does::Button(0x4), "C", "RS"),

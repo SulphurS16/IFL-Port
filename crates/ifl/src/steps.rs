@@ -618,6 +618,91 @@ pub fn objects(how: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What stands within so many metres of a place: its class's table (from the program's start on), the object, how far off, and where. (`near` says how.)
+fn around(me: [f32; 3], metres: f32) -> Vec<(u64, u64, f32, [f32; 3])> {
+    let (base, r) = (host::base() as u64, metres * 100.0);
+    let (lo, hi) = (base + 0xdb_c000, base + 0xe9_8268);
+    let l = spans();
+    spread(l.len(), |i| {
+        let (at, n) = l[i];
+        let Some(w) = words(at, n) else { return vec![] };
+        let mut got = Vec::new();
+        for (k, &t) in w.iter().enumerate() {
+            // (A table's address is a multiple of 8; the object's place 0x120 further on, in the same piece read.)
+            if t < lo || t >= hi || t & 7 != 0 || k + 0x25 >= w.len() {
+                continue;
+            }
+            let f = |j: usize, half: u32| f32::from_bits((w[k + j] >> half) as u32);
+            let p = [f(0x24, 0), f(0x24, 32), f(0x25, 0)];
+            if p.iter().all(|x| x.is_finite()) {
+                let d = p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+                if d <= r {
+                    got.push((t - base, at + k as u64 * 8, d, p));
+                }
+            }
+        }
+        got
+    })
+}
+/// What moves near the hero (`moving <metres> [<frames>]`): everything `near` would find, looked at twice, 15 frames apart if not said otherwise, that isn't where it
+/// was. The one that went farthest first; `object<n>` then names them, for `log`.
+pub fn moving(metres: f32, frames: u32) -> Result<(), String> {
+    let first: Arc<Mutex<Vec<(u64, u64, f32, [f32; 3])>>> = Arc::default();
+    let keep = first.clone();
+    at_frames(Box::new(move || {
+        let h = hero() as usize;
+        if h != 0 && let Ok(me) = crate::probe::in_world(h) {
+            *keep.lock().unwrap() = around(me, metres);
+        }
+        true
+    }))?;
+    frames_pass(frames)?;
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let out = told.clone();
+    at_frames(Box::new(move || {
+        let mut l: Vec<(f32, u64, u64, [f32; 3], [f32; 3])> = Vec::new();
+        for &(table, o, _, was) in first.lock().unwrap().iter() {
+            let Some(w) = words(o, 0x130) else { continue };
+            let f = |j: usize, half: u32| f32::from_bits((w[j] >> half) as u32);
+            let p = [f(0x24, 0), f(0x24, 32), f(0x25, 0)];
+            let d = p.iter().zip(was).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+            if w[0] == host::base() as u64 + table && (2.0..5000.0).contains(&d) {
+                l.push((d, table, o, was, p));
+            }
+        }
+        l.sort_by(|a, b| b.0.total_cmp(&a.0));
+        *FOUND.lock().unwrap() = l.iter().map(|x| x.2).collect();
+        *out.lock().unwrap() = l.iter().map(|(d, t, o, a, b)| format!("+{t:x} {o:x}: {d:.0} cm, from {:.0} {:.0} {:.0} to {:.0} {:.0} {:.0}", a[0], a[1], a[2], b[0], b[1], b[2])).collect();
+        true
+    }))?;
+    let lines = told.lock().unwrap();
+    say!("moving: {} things within {metres} m went on in {frames} frames", lines.len());
+    lines.iter().take(60).for_each(|l| say!("  {l}"));
+    Ok(())
+}
+/// Puts the hero where the nearest thing of a class stands (`stand <table> [<metres>]`), by the class's table as `near` tells it: at a race's sign, for one.
+pub fn stand(table: &str, metres: f32) -> Result<(), String> {
+    let table = u64::from_str_radix(table.trim_start_matches('+'), 16).map_err(|_| format!("{table} isn't a table"))?;
+    let told = Arc::new(Mutex::new(String::new()));
+    let out = told.clone();
+    at_frames(Box::new(move || {
+        let h = hero() as usize;
+        let me = if h != 0 { crate::probe::in_world(h).ok() } else { None };
+        *out.lock().unwrap() = match me {
+            None => "the hero isn't in the world".into(),
+            Some(me) => match around(me, metres).into_iter().filter(|x| x.0 == table).min_by(|a, b| a.2.total_cmp(&b.2)) {
+                None => format!("nothing of +{table:x} within {metres} m"),
+                Some((_, o, d, p)) => match crate::probe::put(h, [p[0], p[1], p[2] + 60.0]) {
+                    Ok(()) => format!("at {o:x}, {:.1} m from before: {:.0} {:.0} {:.0}", d / 100.0, p[0], p[1], p[2]),
+                    Err(e) => e,
+                },
+            },
+        };
+        true
+    }))?;
+    say!("stand: {}", told.lock().unwrap());
+    Ok(())
+}
 /// The classes of what stands near the hero (`near <metres>`): every place in the game's memory whose eight bytes are a class's table of
 /// functions (the program's tables lie from 0xdbc000 to 0xe98268) and whose object's place (+0x120) is within so many metres of the
 /// hero's, counted by table, the most first, with the nearest of each; into the log and `<own folder>/near.txt`. To find the tables of
@@ -631,31 +716,9 @@ pub fn near(metres: f32) -> Result<(), String> {
             *out.lock().unwrap() = vec!["the hero isn't in the world".into()];
             return true;
         };
-        let (base, r) = (host::base() as u64, metres * 100.0);
-        let (lo, hi) = (base + 0xdb_c000, base + 0xe9_8268);
-        let l = spans();
-        let found: Vec<(u64, u64, f32)> = spread(l.len(), |i| {
-            let (at, n) = l[i];
-            let Some(w) = words(at, n) else { return vec![] };
-            let mut got = Vec::new();
-            for (k, &t) in w.iter().enumerate() {
-                // (A table's address is a multiple of 8; the object's place 0x120 further on, in the same piece read.)
-                if t < lo || t >= hi || t & 7 != 0 || k + 0x25 >= w.len() {
-                    continue;
-                }
-                let f = |j: usize, half: u32| f32::from_bits((w[k + j] >> half) as u32);
-                let p = [f(0x24, 0), f(0x24, 32), f(0x25, 0)];
-                if p.iter().all(|x| x.is_finite()) {
-                    let d = p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
-                    if d <= r {
-                        got.push((t - base, at + k as u64 * 8, d));
-                    }
-                }
-            }
-            got
-        });
+        let found = around(me, metres);
         let mut by: HashMap<u64, (usize, u64, f32)> = HashMap::new();
-        for (t, o, d) in found {
+        for (t, o, d, _) in found {
             let e = by.entry(t).or_insert((0, o, f32::INFINITY));
             e.0 += 1;
             if d < e.2 {

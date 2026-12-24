@@ -41,6 +41,7 @@ mod files;
 mod first;
 mod graphics;
 mod hud;
+mod inhand;
 mod keeping;
 mod lens;
 mod log;
@@ -269,6 +270,13 @@ fn asked() -> Option<u8> {
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     match a[..] {
         ["--version"] => println!("{}", config::VERSION),
+        // (For tests: whether a list of steps can be read, before a run is begun with it.)
+        ["--check-steps", file] => {
+            if let Err(e) = script::check(Path::new(file)) {
+                println!("{e}");
+                return Some(exit::ARGUMENTS);
+            }
+        }
         ["--check-game", folder] | ["--check-game", folder, "--whole"] => {
             let l = game::check(Path::new(folder), (a.len() == 3).then_some(&|_, _| true)).unwrap_or_default();
             println!("{}", game::line(&l));
