@@ -74,7 +74,7 @@ const MAP: u64 = 0xd398_e167_ac26_a293;
 const POWERS: u64 = 0xdbd7_d69b_8dd6_39e9;
 const CHALLENGES: u64 = 0x3ba8_2530_f95f_9a65;
 /// The page of options: the rows that are cut out where the mark is; a row to press, one with values, one with a bar.
-const MARKED: u64 = 0x7b45_253d_e5e0_1045;
+pub const MARKED: u64 = 0x7b45_253d_e5e0_1045;
 const ROWS: [(u64, Kind); 3] = [(0x8283_4ad6_9c0b_64b8, Kind::Press), (0x7dcc_9708_afae_190b, Kind::Values), (word("ui_options_slider"), Kind::Bar)];
 /// The mark that is a thing; the fields of the upgrades; the places among the challenges.
 const MARK: u64 = 0x11bd_7097_35e9_3de7;
@@ -118,8 +118,10 @@ pub fn click(down: bool) {
     p.held = down;
 }
 
+/// Where a thing is, in the units of the menu it hangs on: as if that had the game's own size.
 fn place_of(o: usize) -> [f32; 2] {
-    get(o + 0x190)
+    let size = menus::size_of(o);
+    get::<[f32; 2]>(o + 0x190).map(|v| v / size)
 }
 /// The things on `on` (at any depth) with one of these names.
 fn on(top: usize, name: u64) -> Vec<usize> {
@@ -136,9 +138,10 @@ struct Seen {
     sign: Option<u32>,
     alone: bool,
 }
-/// All of them, on the menu `top` and what hangs on it.
+/// All of them, on the menu `top` and what hangs on it, in its units.
 fn seen(top: usize) -> Vec<Seen> {
     let mut out = Vec::new();
+    let whole = menus::size_of(top);
     menus::each_text(|o, text| {
         let lines: i32 = get(text + 0x170);
         if lines < 1 || !std::iter::successors(Some(o), |o| Some(get::<usize>(o + 0x38)).filter(|p| *p != 0)).take(12).any(|o| o == top) {
@@ -161,7 +164,7 @@ fn seen(top: usize) -> Vec<Seen> {
         let words = menus::words(text);
         let signs: Vec<u32> = words.chars().map(|c| c as u32).filter(|c| (0xf080..0xf0f0).contains(c)).collect();
         let at = |p: [f32; 2]| [p[0] * m[0][0] + p[1] * m[1][0] + m[3][0], p[0] * m[0][1] + p[1] * m[1][1] + m[3][1]];
-        let (a, b) = (at([x, y - tall * 0.5]), at([x + wide, y + tall * 0.5]));
+        let [a, b] = [at([x, y - tall * 0.5]), at([x + wide, y + tall * 0.5])].map(|p| p.map(|v| v / whole));
         out.push(Seen {
             at: Rect::new(a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])),
             colour: get(text + 0x1dc),
@@ -239,7 +242,7 @@ const LIST: u64 = 0xffbd_6b92_06f5_3740;
 struct Scroll {
     /// How far the list has gone up for the pointer. None: as the script has it.
     mine: Option<f32>,
-    /// What the script wants, and what was put there last: of the list, and of the mark at the side. (The cut-out over the chosen row the script brings to where
+    /// What the script wants, and what was put there last, on the screen: of the list, and of the mark at the side. (The cut-out over the chosen row the script brings to where
     /// that row is, so it comes right by itself.)
     list: [f32; 2],
     side: [f32; 2],
@@ -265,15 +268,16 @@ pub fn placed(o: usize) {
     let mut s = SCROLL.lock().unwrap();
     let name = menus::name_of(o);
     let joint = |n: usize| get::<usize>(o + 0x288) + n * 64 + 52;
+    let size = menus::size_of(o);
     if name == LIST {
         let wants = wanted(get(joint(1)), &mut s.list);
-        let to = s.mine.unwrap_or(wants);
+        let to = s.mine.map_or(wants, |m| m * size);
         s.list[1] = to;
         put(joint(1), to);
     } else if name == menus::OPTIONS && get::<i32>(o + 0x290) > 2 {
         SEEN.store(place_of(o)[0].abs() < 4.0, Relaxed);
         let wants = wanted(get(joint(2)), &mut s.side);
-        let to = s.mine.map_or(wants, |m| SIDE[0] + m * SIDE[1]);
+        let to = s.mine.map_or(wants, |m| (SIDE[0] + m * SIDE[1]) * size);
         s.side[1] = to;
         put(joint(2), to);
     }
@@ -339,12 +343,12 @@ impl Map {
         [self.middle[0] + d[0], self.middle[1] + d[1]]
     }
 }
-/// The place in the world under a point of the open map (in the menus' units).
+/// The place in the world under a point of the open map (in the units of the screen's height).
 pub fn on_the_map(at: [f32; 2]) -> Option<[f32; 2]> {
-    Map::now().map(|m| m.place(at))
+    Map::now().map(|m| m.place(at.map(|v| v / menus::size())))
 }
-fn map_goes(p: &mut Pointer, click: bool) {
-    let (Some(m), Some(at)) = (Map::now(), p.at) else { return };
+fn map_goes(p: &mut Pointer, at: [f32; 2], click: bool) {
+    let Some(m) = Map::now() else { return };
     if click && MAP_AT.has(at) {
         p.grabs = Some((m.place(at), at, false));
         p.goes = None;
@@ -391,7 +395,9 @@ ours! {
 /// Before the engine works its menu.
 pub fn look(menu: usize) {
     let mut p = POINTER.lock().unwrap();
-    let Some(at) = p.at else { return };
+    // (Everything here goes by the units of the menu that is open: as if it had the game's own size.)
+    let size = menus::size_of(menu);
+    let Some(at) = p.at.map(|p| p.map(|v| v / size)) else { return };
     let click = std::mem::take(&mut p.click);
     if !(p.moved || click || p.held || p.goes.is_some() || p.grabs.is_some()) || get::<i32>(menu + 0x670) > 0 {
         return;
@@ -402,9 +408,13 @@ pub fn look(menu: usize) {
         return;
     }
     let here = |name: u64| menus::thing(name).filter(|o| place_of(*o)[0].abs() < 4.0);
+    // (Another page came before the map had got there.)
+    if (p.grabs.is_some() || p.goes.is_some()) && here(MAP).is_none() {
+        (p.grabs, p.goes) = (None, None);
+    }
     // (The map first, once it was taken hold of or is on its way.)
     if (p.grabs.is_some() || p.goes.is_some()) && menus::top_name() == menus::PAUSE && here(MAP).is_some() {
-        map_goes(&mut p, false);
+        map_goes(&mut p, at, false);
         if !click {
             p.moved = false;
             return;
@@ -442,14 +452,14 @@ pub fn look(menu: usize) {
                 {
                     let mut s = SCROLL.lock().unwrap();
                     if p.moved && s.mine.is_none() {
-                        s.mine = Some(s.list[1]);
+                        s.mine = Some(s.list[1] / size);
                     }
-                    let lowest = rows.iter().map(|r| r[1]).fold(0.0f32, f32::min) - s.list[1];
+                    let lowest = rows.iter().map(|r| r[1]).fold(0.0f32, f32::min) - s.list[1] / size;
                     s.most = (-lowest - 340.0).max(0.0);
                 }
                 // (The cut-out, in parts of the screen's height from its middle.)
                 let [_, low, _, high]: [f32; 4] = get(*m + 0x510);
-                mark = Some([rows.first().map_or(0.0, |r| r[0]), (low + high) * 270.0]);
+                mark = Some([rows.first().map_or(0.0, |r| r[0]), (low + high) * 270.0 / size]);
                 half = [430.0, 23.0];
             }
         } else if let Some(page) = here(POWERS) {
@@ -463,7 +473,7 @@ pub fn look(menu: usize) {
             mark = on(page, MARK).first().map(|o| place_of(*o)).map(|m| [rows.first().map_or(m[0], |r| r[0]), m[1]]);
             half = [130.0, 22.0];
         } else if here(MAP).is_some() {
-            map_goes(&mut p, click);
+            map_goes(&mut p, at, click);
             p.moved = false;
             return;
         }

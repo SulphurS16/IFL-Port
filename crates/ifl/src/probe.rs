@@ -871,6 +871,19 @@ pub fn land(name: &str, up: f32) -> Result<(), String> {
 pub fn number(name: &str) -> u64 {
     name.bytes().fold(0, |h: u64, c| h.wrapping_mul(101).wrapping_add(c.to_ascii_lowercase() as u64))
 }
+/// A thing gets a speed, in centimetres a second, by the engine's own function of its class (0x6950f0 for what the physics has: it wakes the body too).
+pub fn throw(what: &str, v: [f32; 3]) -> Result<(), String> {
+    let name = what.to_string();
+    there(move || -> Result<(), String> {
+        let o = place(&name)?;
+        let f = word(word(o)? as usize + 0x130)? as usize;
+        // SAFETY: the engine's own, on its main thread; the speed comes in four floats at once.
+        unsafe { std::mem::transmute::<usize, game_fn!(fn(usize, crate::moves::Four))>(f)(o, std::mem::transmute::<[f32; 4], crate::moves::Four>([v[0], v[1], v[2], 0.0])) };
+        Ok(())
+    })??;
+    say!("{what} is thrown at {} {} {} cm/s", v[0], v[1], v[2]);
+    Ok(())
+}
 /// What a function leaves, whichever kind it has: the first whole number and the first float.
 #[repr(C)]
 #[derive(Clone, Copy)]

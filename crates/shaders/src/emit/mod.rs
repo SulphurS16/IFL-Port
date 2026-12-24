@@ -10,6 +10,7 @@
 mod alu;
 mod appended;
 mod cfg;
+mod corners;
 pub(crate) mod handed;
 mod images;
 mod lanes;
@@ -25,6 +26,7 @@ pub use shapes::{Class, ImageUse, Shape};
 use crate::program::{Parameter, Program, Stage};
 use crate::slots::{Kind, Map};
 use crate::{Options, Shader, Variant};
+pub use corners::WORDS as CORNER_WORDS;
 use gcn::analysis::Plan;
 use gcn::{Enc, Inst};
 use rspirv::binary::Assemble;
@@ -167,6 +169,8 @@ pub(crate) struct T<'a> {
     pub whole: BTreeSet<u32>,
     /// `Variant::cut`: which of its clip distances is the plane's.
     pub cut: Option<u32>,
+    /// The address its corner goes to, and whether the third number of its position goes there and not the fourth (`corners`).
+    pub corner: Option<(Word, Word)>,
     /// BaryCoordNoPerspKHR / BaryCoordKHR input variables.
     pub bary: [Option<Word>; 2],
     pub lds: Option<Word>,
@@ -1409,6 +1413,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         pervertex: pervertex_attrs(code, spec, &program.pixel_inputs),
         whole: whole_numbers(code, spec, &program.pixel_inputs),
         cut: None,
+        corner: None,
         bary: [None, None],
         lds: None,
         lds_len: 0,
@@ -1545,7 +1550,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     if tr.wave {
         tr.wave_init()?;
     }
-    if spec.stage == Stage::Vertex {
+    if spec.stage == Stage::Vertex && !variant.corners {
         let exported = code.iter().filter(|i| i.enc == Enc::Exp).fold(0u64, |m, i| m | 1 << i.exp_target().min(63));
         let own = tr.dist.vec_target.iter().flatten().any(|&t| exported & (1 << t) != 0);
         // (The plane's distance behind the program's own.)
@@ -1578,6 +1583,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     ok(tr.b.end_function())?;
 
     let model = match spec.stage {
+        Stage::Vertex if variant.corners => ExecutionModel::GLCompute,
         Stage::Vertex => ExecutionModel::Vertex,
         Stage::Pixel => ExecutionModel::Fragment,
         Stage::Compute => ExecutionModel::GLCompute,
@@ -1600,6 +1606,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
             let l = if tr.wave_pad { [64, 1, 1] } else { spec.cs_local_size };
             tr.b.execution_mode(func, ExecutionMode::LocalSize, l);
         }
+        Stage::Vertex if variant.corners => tr.b.execution_mode(func, ExecutionMode::LocalSize, [64, 1, 1]),
         Stage::Vertex => {}
     }
     if spec.denorm_flush32 {

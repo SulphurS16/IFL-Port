@@ -43,6 +43,9 @@ pub struct Program {
     /// (Of programs that draw only: their pipelines are made of it again and again. A compute program has one, and is done with it.)
     module: OnceLock<Option<Module>>,
     compute: OnceLock<Option<Pipeline>>,
+    /// A vertex program run for its corners (`rays`), and whether somebody wanted that.
+    corners: OnceLock<Option<Pipeline>>,
+    corners_asked: AtomicBool,
     /// The same program for other kinds of images, or cut.
     others: RwLock<Vec<&'static Program>>,
     /// Somebody asked for it to be made ahead; something was drawn or run with it.
@@ -185,6 +188,8 @@ enum Task {
     /// The pipeline for the draw's formats.
     Better(&'static Planned),
     Program(&'static Program),
+    /// The program as one that leaves its corners.
+    Corners(&'static Program),
 }
 
 pub struct Programs {
@@ -204,6 +209,8 @@ pub struct Programs {
     tasks: Mutex<[VecDeque<Task>; 3]>,
     /// For those who do the first kind only, and for those who do both.
     more: [Condvar; 2],
+    /// Vertex programs are made for their corners too (`rays`).
+    corners_on: AtomicBool,
     /// Told when a helper has made something.
     made_one: (Mutex<()>, Condvar),
     /// Parts of pipelines by program, kind and formats, by topology, by targets and blending.
@@ -262,6 +269,7 @@ const FRONT_PART: u8 = 1;
 const LINES_PART: u8 = 2;
 const COMPUTE: u8 = 3;
 const WHOLE: u8 = 4;
+const CORNERS: u8 = 5;
 
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
@@ -331,6 +339,7 @@ impl Programs {
             variants: Mutex::default(),
             tasks: Mutex::default(),
             more: Default::default(),
+            corners_on: AtomicBool::new(false),
             made_one: Default::default(),
             parts: RwLock::default(),
             formats: RwLock::new((vec![Arc::from([])], QuickMap::default())),
@@ -401,6 +410,9 @@ impl Programs {
                     self.ready(p);
                     self.tell();
                     self.ready_as_seen(p);
+                }
+                Task::Corners(p) => {
+                    p.corners.get_or_init(|| self.make_corners(p));
                 }
             }
             drop(going);
@@ -517,7 +529,7 @@ impl Programs {
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name, source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name, source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), corners: OnceLock::new(), corners_asked: AtomicBool::new(false), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
         l.insert(h, p);
         p
     }
@@ -657,7 +669,7 @@ impl Programs {
                 }
                 self.translated_now.fetch_add(1, Relaxed);
                 let v = Variant { images: p.images.clone(), cut: p.cut, ..Default::default() };
-                let mut s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(2, &format!("program {} can't be translated: {e}", p.name))).ok()?;
+                let mut s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(1, &format!("program {} can't be translated: {e} (three of the game's can't, and nothing draws with those)", p.name))).ok()?;
                 *p.words.lock() = std::mem::take(&mut s.spirv);
                 if let Some(x) = &self.store {
                     x.keep_said(&name, &s.said());
@@ -699,13 +711,60 @@ impl Programs {
             })
             .as_ref()
     }
+    /// A draw's pipeline with another pixel program than its own, one of the port's (its words).
+    pub fn with_pixel(&self, x: &Planned, pixel: &[u32]) -> Result<Pipeline, String> {
+        let k = &x.key;
+        let v = x.programs().0;
+        let mut d = PipelineDesc { depth: k.depth, colors: k.colors, topology: k.topology, samples: 1, clamp_depth: true, ..Default::default() };
+        for i in 0..8 {
+            d.blend[i] = blend(k.blend[i], (k.mask >> (4 * i) & 15) as u8);
+        }
+        let what: Vec<u32> = [k.mask, k.topology as u32, k.depth.0 as u32].into_iter().chain(k.blend).chain(k.colors.map(|c| c.0 as u32)).chain(self.name(&Use::plain(v), WHOLE, &[]).map(|b| b as u32)).collect();
+        let name = [self.mark, fnv(1, &what), fnv(2, pixel), CORNERS as u64].map(u64::to_le_bytes).concat();
+        let nothing = self.g.no_module();
+        let known = PipelineDesc { vertex: Some(&nothing), pixel: Some(&nothing), ..d };
+        let mut failed = String::new();
+        let make = || {
+            let make = || self.g.graphics(&PipelineDesc { vertex: Some(self.module(v).ok_or("no vertex program")?), pixel: Some(&self.g.module(pixel)?), ..d });
+            make().map_err(|e: String| failed = e).ok()
+        };
+        self.known_or(&name, |k| self.g.graphics_known(&known, k), |x| x.key(), make).ok_or(failed)
+    }
+    /// Whether the vertex programs are wanted for their corners too: those that are there are made so now, those that come as their packages are loaded.
+    pub fn want_corners(&self, on: bool) {
+        if !self.corners_on.swap(on, Relaxed) && on {
+            let l: Vec<&'static Program> = self.by_hash.lock().values().copied().collect();
+            l.into_iter().for_each(|p| self.corners_ahead(p));
+        }
+    }
+    fn corners_ahead(&self, p: &'static Program) {
+        if p.source.stage == Stage::Vertex && !p.cut && self.corners_on.load(Relaxed) && !p.corners_asked.swap(true, Relaxed) {
+            self.ask(Task::Corners(p), 1);
+        }
+    }
+    /// A vertex program as one that leaves its corners (`shaders::Variant::corners`), if it is made by now; else a helper begins with it.
+    pub fn corners(&self, p: &'static Program) -> Option<&'static Pipeline> {
+        if p.corners.get().is_none() && !p.corners_asked.swap(true, Relaxed) {
+            self.ask(Task::Corners(p), 0);
+        }
+        p.corners.get()?.as_ref()
+    }
+    fn make_corners(&self, p: &'static Program) -> Option<Pipeline> {
+        let make = || {
+            let v = Variant { images: p.images.clone(), corners: true, ..Default::default() };
+            self.made.fetch_add(1, Relaxed);
+            let r = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).and_then(|m| self.g.compute(&m, 0));
+            r.map_err(|e| gpu::say(1, &format!("program {} for its corners: {e}", p.name))).ok()
+        };
+        self.known_or(&self.name(&Use::plain(p), CORNERS, &[]), |k| self.g.compute_known(k, 0), |x| x.key(), make)
+    }
     /// The words of a program for a special use, given to the driver.
     fn variant(&self, u: Use) -> Option<&'static Module> {
         if let Some(m) = self.variants.lock().get(&u) {
             return m.as_ref();
         }
         let p = u.program();
-        let v = Variant { missing_inputs: u.missing, flip_targets: u.flip, dual: u.dual, images: p.images.clone(), cut: false };
+        let v = Variant { missing_inputs: u.missing, flip_targets: u.flip, dual: u.dual, images: p.images.clone(), cut: false, corners: false };
         self.translated_now.fetch_add(1, Relaxed);
         let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok();
         self.variants.lock().entry(u).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
@@ -777,6 +836,7 @@ impl Programs {
             let used = self.seen.lock().used.contains(&p.name);
             self.ask(Task::Program(p), if used { 1 } else { 2 });
         }
+        self.corners_ahead(p);
     }
 
     /// A program's part of pipelines (with the values of its specialization constants, numbered by `formats_of`), made now if it isn't yet.

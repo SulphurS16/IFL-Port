@@ -43,7 +43,7 @@ pub fn help(key: &str) -> Option<&'static str> {
     HELP.iter().find(|h| h.0 == key).map(|h| h.1[language()])
 }
 
-const HELP: [(&str, [&str; 4]); 43] = [
+const HELP: [(&str, [&str; 4]); 46] = [
     ("game.folder", ["The folder your copy of the game lies in.", "Le dossier où se trouve votre copie du jeu.", "La carpeta donde está tu copia del juego.", "A pasta onde está a sua cópia do jogo."]),
     ("display.window", [
         "Borderless: over the whole screen, and quick to leave.\n\nWindowed: in a frame.\n\nExclusive: the screen is the game's alone, with the resolution and refresh rate chosen here.\n\nAlt+Enter and F11 change between a window and the whole screen.",
@@ -136,6 +136,18 @@ const HELP: [(&str, [&str; 4]); 43] = [
         "La finesse des ombres : deux fois moins fines que sur PS4, comme sur PS4, deux fois plus fines, ou quatre fois pour celles du soleil.",
         "Qué tan finas son las sombras: la mitad que en la PS4, como en ella, el doble de finas, o cuatro veces en las del sol.",
         "Quão finas são as sombras: metade do PS4, como nele, duas vezes mais finas, ou quatro vezes nas do sol.",
+    ]),
+    ("graphics.ray_traced_shadows", [
+        "What the sun sees, worked out with rays: shadows are exact near and far, sharp close to what throws them and softer farther off. Much more work for the graphics card.",
+        "Ce que voit le soleil, calculé par lancer de rayons : des ombres exactes de près comme de loin, nettes près de l'objet et plus douces en s'éloignant. Bien plus lourd pour la carte graphique.",
+        "Lo que ve el sol, calculado con rayos: sombras exactas de cerca y de lejos, nítidas junto al objeto y más suaves al alejarse. Mucho más trabajo para la tarjeta gráfica.",
+        "O que o sol vê, calculado com raios: sombras exatas de perto e de longe, nítidas junto ao objeto e mais suaves ao se afastar. Muito mais trabalho para a placa de vídeo.",
+    ]),
+    ("graphics.ray_traced_occlusion", [
+        "How much light reaches corners, cracks and the ground under things, worked out with rays: more exact than the game's own way, and much more work for the graphics card.",
+        "La lumière qui atteint les coins, les fissures et le sol sous les objets, calculée par lancer de rayons : plus exact que la méthode du jeu, mais bien plus lourd pour la carte graphique.",
+        "Cuánta luz llega a las esquinas, las grietas y el suelo bajo los objetos, calculada con rayos: más exacto que el método del juego y mucho más trabajo para la tarjeta gráfica.",
+        "Quanta luz chega aos cantos, às fendas e ao chão sob os objetos, calculada com raios: mais exato que o método do jogo e muito mais trabalho para a placa de vídeo.",
     ]),
     ("graphics.shadow_distance", [
         "How far off the sun's shadows are drawn. 100 is as on the PS4.",
@@ -247,6 +259,12 @@ const HELP: [(&str, [&str; 4]); 43] = [
         "Los botones que muestra el juego.\n\nAuto: los de lo que tienes en la mano, con tus propias teclas, y cambian contigo.",
         "Os botões que o jogo mostra.\n\nAuto: os do que você tem em mãos, com as suas próprias teclas, mudando junto com você.",
     ]),
+    ("game.menu_size", [
+        "How large the pause menu and these pages are.\n\n100: over the whole screen, as on the PS4.",
+        "La taille du menu de pause et de ces pages.\n\n100 : sur tout l'écran, comme sur la PS4.",
+        "El tamaño del menú de pausa y de estas páginas.\n\n100: en toda la pantalla, como en la PS4.",
+        "O tamanho do menu de pausa e destas páginas.\n\n100: na tela toda, como no PS4.",
+    ]),
     ("game.hud_size", [
         "How large the HUD is: health, map, tasks. The reticle and the menus keep their size.",
         "La taille de l'interface de jeu : santé, carte, objectifs. Le réticule et les menus gardent la leur.",
@@ -299,6 +317,8 @@ const WORDS: &[[&str; 4]] = &[
     ["Texture filtering", "Filtrage des textures", "Filtrado de texturas", "Filtragem de texturas"],
     ["Texture detail", "Détail des textures", "Detalle de texturas", "Detalhe das texturas"],
     ["Reduced", "Réduit", "Reducido", "Reduzido"],
+    ["Ray-traced sun shadows", "Ombres du soleil par lancer de rayons", "Sombras del sol con trazado de rayos", "Sombras do sol com ray tracing"],
+    ["Ray-traced ambient occlusion", "Occlusion ambiante par lancer de rayons", "Oclusión ambiental con trazado de rayos", "Oclusão de ambiente com ray tracing"],
     ["Shadow detail", "Détail des ombres", "Detalle de sombras", "Detalhe das sombras"],
     ["Shadow distance", "Distance des ombres", "Distancia de las sombras", "Distância das sombras"],
     ["Quality", "Qualité", "Calidad", "Qualidade"],
@@ -325,6 +345,7 @@ const WORDS: &[[&str; 4]] = &[
     ["Mute in the background", "Muet en arrière-plan", "Silenciar en segundo plano", "Silenciar em segundo plano"],
     ["Language", "Langue", "Idioma", "Idioma"],
     ["Button prompts", "Touches affichées", "Botones en pantalla", "Botões na tela"],
+    ["Menu size", "Taille des menus", "Tamaño de los menús", "Tamanho dos menus"],
     ["HUD size", "Taille de l'interface", "Tamaño de la interfaz", "Tamanho da interface"],
     ["HUD distance from the edges", "Distance des bords", "Distancia a los bordes", "Distância das bordas"],
     ["HUD width on wide screens", "Largeur sur écrans larges", "Ancho en pantallas anchas", "Largura em telas largas"],
@@ -418,6 +439,9 @@ const WORDS: &[[&str; 4]] = &[
     ["Select", "Choisir", "Elegir", "Escolher"],
     ["Change", "Modifier", "Cambiar", "Mudar"],
     ["Default", "Par défaut", "Predeterminado", "Padrão"],
+    ["All as at first", "Tout comme au début", "Todo como al principio", "Tudo como no início"],
+    ["Every key and mouse button as it was at first.", "Chaque touche et bouton de la souris comme au début.", "Cada tecla y botón del ratón como al principio.", "Cada tecla e botão do mouse como no início."],
+    ["Every button as it was at first: as on the PS4.", "Chaque bouton comme au début : comme sur PS4.", "Cada botón como al principio: como en la PS4.", "Cada botão como no início: como no PS4."],
     ["Back", "Retour", "Volver", "Voltar"],
     ["Press a key", "Appuyez sur une touche", "Presiona una tecla", "Pressione uma tecla"],
     ["Press a button", "Appuyez sur un bouton", "Presiona un botón", "Pressione um botão"],

@@ -929,6 +929,10 @@ pub fn looking_wider(view: usize, planes: impl FnOnce()) {
         part.write_unaligned(was);
     }
 }
+/// Where the scene's camera stands now, and the way it looks. For the game's main thread.
+pub fn looks() -> Option<([f64; 3], [f64; 3])> {
+    View::read(&scene_view()).map(|v| v.looks())
+}
 fn scene_view() -> Vec<u8> {
     // SAFETY: the engine's own pointer to the scene's view, an object larger than what is read of it.
     unsafe {

@@ -327,6 +327,9 @@ impl Gpu {
         if self.caps.depth_bounds {
             dynamic.extend([D::DEPTH_BOUNDS_TEST_ENABLE, D::DEPTH_BOUNDS]);
         }
+        if self.caps.loops_told {
+            dynamic.push(D::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT);
+        }
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         let depth = vk_format(d.depth);
         let stencil = if d.depth.class() == FormatClass::DepthStencil { depth } else { vk::Format::UNDEFINED };
@@ -344,10 +347,11 @@ impl Gpu {
             .dynamic_state(&dy)
             .layout(self.layout)
             .push_next(&mut ri);
-        info = info.flags(self.capture());
+        let flags = self.capture() | self.looped();
+        info = info.flags(flags);
         if part.is_some() {
             // (Joined without link-time optimization only: nothing more is kept for it.)
-            info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR | self.capture()).push_next(&mut lib);
+            info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR | flags).push_next(&mut lib);
         }
         let make = |extra: *mut c_void, cached: bool| {
             let mut i = info;
@@ -361,6 +365,15 @@ impl Gpu {
         };
         // (Parts without a program take no time, and there is nothing in them worth keeping.)
         if stages.is_empty() { make(std::ptr::null_mut(), true).map(|p| (p, None)) } else { self.kept_or_known(&raw const info as *const c_void, info.flags, known, &make) }
+    }
+
+    /// That a pipeline's draws may read what they draw to, where they can't be told one by one.
+    pub(crate) fn looped(&self) -> vk::PipelineCreateFlags {
+        if self.caps.loops && !self.caps.loops_told {
+            vk::PipelineCreateFlags::COLOR_ATTACHMENT_FEEDBACK_LOOP_EXT | vk::PipelineCreateFlags::DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_EXT
+        } else {
+            vk::PipelineCreateFlags::empty()
+        }
     }
 }
 

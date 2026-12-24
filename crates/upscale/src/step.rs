@@ -135,7 +135,14 @@ impl Step {
             far: a.far,
             fov_y: a.fov_y,
         };
-        p.with.evaluate(c.raw(), &frame)?;
+        // (The makers' libraries take them in the general layout.)
+        let apart: Vec<&Image> = [a.color, a.motion].into_iter().filter(|i| i.apart()).collect();
+        apart.iter().for_each(|i| c.image(i, Access::All, Access::Storage));
+        c.barriers();
+        let done = p.with.evaluate(c.raw(), &frame);
+        apart.iter().for_each(|i| c.image(i, Access::Storage, Access::All));
+        c.barriers();
+        done?;
         c.buffers(Access::All, Access::All);
         c.barriers();
         let r = Region { size: [self.key.output.0, self.key.output.1, 1], layers: 1, ..Default::default() };

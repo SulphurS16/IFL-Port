@@ -12,7 +12,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    Buffer, Commands, Extras, Gpu, Image, Lane, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, View, Wide,
+    Buffer, Commands, Extras, Gpu, Image, Lane, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, Surface, Swapchain, Tree, TreeSize, Triangles, View, Wide, place,
 };
 
 /// Uniform buffers a draw or run brings along (`Commands::uniforms`).
@@ -62,10 +62,19 @@ pub struct Caps {
     pub import: u64,
     /// Images may stay in one layout for every use at no cost.
     pub one_layout: bool,
+    /// Draws may read what their own pass draws to, by Vulkan's rules too, from images made for it (`usage::OWN`). Without it they do so all the same, and what
+    /// a card then gives is its maker's own affair. (Where images can't stay in one layout for that, these stay in the one made for it: `Image::apart`.)
+    pub loops: bool,
+    /// Each draw is told whether it does (`Commands::reads_own`); else every pipeline is made as if.
+    pub loops_told: bool,
     /// Buffers may have memory behind some of their pages only, and reads of the others give zeros (`Gpu::wide`).
     pub sparse: bool,
     /// It can be told when a picture handed to the window is on the screen (`Swapchain::on_screen`).
     pub present_wait: bool,
+    /// Triangles can be sorted for rays and rays sent from programs (`Gpu::tree`, `Commands::build`), and what the memory a build works in must be a
+    /// multiple of.
+    pub rays: bool,
+    pub scratch_align: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -80,6 +89,8 @@ pub mod usage {
     pub const STORAGE: u32 = 2;
     pub const COLOR: u32 = 4;
     pub const DEPTH: u32 = 8;
+    /// Read by draws that draw to it (only with `Caps::loops`; some cards keep such an image unpacked).
+    pub const OWN: u32 = 16;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -145,6 +156,10 @@ pub enum Access {
     Compute,
     /// Read by the processor.
     Host,
+    /// Triangles are sorted for rays: read, and the trees written.
+    Build,
+    /// Rays are sent, by programs of any stage.
+    Trace,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }

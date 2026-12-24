@@ -78,6 +78,20 @@ pub struct Target {
     pub layers: u32,
 }
 
+/// A depth map of the port's own (`Images::map_like`), and its entry in the card's table.
+pub struct OwnMap {
+    pub target: &'static Target,
+    pub entry: u32,
+    _view: View,
+    _slots: Slots,
+}
+impl Drop for OwnMap {
+    fn drop(&mut self) {
+        // SAFETY: made by `Box::leak`; whoever drops it names it no more. (The card's own part goes once the card is done with it.)
+        drop(unsafe { Box::from_raw(self.target.held as *const Held as *mut Held) });
+    }
+}
+
 pub struct Look {
     words: [u32; 7],
     /// Its entry in the card's table.
@@ -125,6 +139,9 @@ pub struct Images {
     g: &'static Gpu,
     /// Addresses of targets, where there is nothing to read: what lies there is only ever drawn.
     targets: (usize, usize),
+    /// Formats of targets that are read by their own passes (`Layout::looped`), and those found to be so without standing there, each told once.
+    looped: &'static [gpu::Format],
+    found: Mutex<Vec<gpu::Format>>,
     all: RwLock<All>,
     looks: Box<[AtomicPtr<Look>]>,
     by_words: RwLock<crate::quick::QuickMap<[u32; 7], u32>>,
@@ -152,13 +169,28 @@ fn words7(w: &[u32; 8]) -> [u32; 7] {
 }
 
 impl Images {
-    pub fn new(g: &'static Gpu, targets: (usize, usize)) -> Images {
+    pub fn new(g: &'static Gpu, targets: (usize, usize), looped: &'static [gpu::Format]) -> Images {
         g.empty_slots(0, g.table_size());
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, targets, all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0),
+        Images { g, targets, looped, found: Mutex::default(), all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0),
             reduced: AtomicBool::new(false), changes: AtomicU64::new(0) }
+    }
+
+    /// What an image that is drawn to is used for besides: read by its own passes too, if it is one of those (`usage::OWN`).
+    fn own(&self, format: gpu::Format) -> u32 {
+        if self.g.caps.loops && self.looped.contains(&format) { usage::OWN } else { 0 }
+    }
+    /// A draw reads what it draws to, and the image wasn't made for that: told once for each format, so that it gets into `Layout::looped`.
+    #[cold]
+    pub fn found_looped(&self, h: &Held, by: &str) {
+        let f = h.image.desc.format;
+        let mut l = self.found.lock();
+        if !l.contains(&f) {
+            l.push(f);
+            gpu::say(1, &format!("targets of the format {f:?} are read by their own passes ({}x{}, by {by})", h.image.desc.width, h.image.desc.height));
+        }
     }
 
     /// The number of a T#, for its last word. Nothing is made of it yet.
@@ -478,7 +510,7 @@ impl Images {
         }
         let made = if format.srgb_pair().is_none() && format.family() == format { format } else { format.family() };
         let bytes = layout::rows(w, h, f.bits()).slice as usize * (last + 1) as usize;
-        let d = ImageDesc { kind: ImageKind::D2, format: made, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::COLOR | usage::STORAGE, cube: (last + 1) % 6 == 0 && w == h };
+        let d = ImageDesc { kind: ImageKind::D2, format: made, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::COLOR | usage::STORAGE | self.own(made), cube: (last + 1) % 6 == 0 && w == h };
         let x = self.add(d, at, at + bytes, 0, Some(order), 0, 0, &mut all, k)?;
         self.target(x, 0, first, last + 1 - first, format)
     }
@@ -503,7 +535,7 @@ impl Images {
             None => {
                 let format = if stencil != 0 { gpu::Format(20) } else { gpu::Format::D32F };
                 let bytes = layout::rows(w, h, 32).slice as usize * (last + 1) as usize;
-                let d = ImageDesc { kind: ImageKind::D2, format, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::DEPTH, cube: (last + 1) % 6 == 0 && w == h };
+                let d = ImageDesc { kind: ImageKind::D2, format, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::DEPTH | self.own(format), cube: (last + 1) % 6 == 0 && w == h };
                 self.add(d, at, at + bytes, stencil, Some(PLAIN), 0, 0, &mut all, k)?
             }
         };
@@ -517,10 +549,24 @@ impl Images {
             return Ok(t.1);
         }
         let d = x.image.desc;
-        let v = ViewDesc { kind: if layers > 1 { ViewKind::D2Array } else { ViewKind::D2 }, format, mip, mips: 1, layer, layers, stencil: false, swizzle: IDENTITY, usage: if x.is_depth() { usage::DEPTH } else { usage::COLOR } };
+        let v = ViewDesc { kind: if layers > 1 { ViewKind::D2Array } else { ViewKind::D2 }, format, mip, mips: 1, layer, layers, stencil: false, swizzle: IDENTITY, usage: if x.is_depth() { usage::DEPTH } else { usage::COLOR } | if d.usage & usage::OWN != 0 { usage::OWN | usage::SAMPLED } else { 0 } };
         let t: &'static Target = Box::leak(Box::new(Target { held: x, view: self.g.view(x.image, &v)?, format, width: (d.width >> mip).max(1), height: (d.height >> mip).max(1), layers }));
         l.push((key, t));
         Ok(t)
+    }
+
+    /// A depth map as large as one of the game's, that lies nowhere in its memory. (New: whoever uses it first makes it ready, from `Access::Nothing`.)
+    pub fn map_like(&self, t: &Target) -> Result<OwnMap, String> {
+        let d = ImageDesc { kind: ImageKind::D2, format: gpu::Format::D32F, width: t.width, height: t.height, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::DEPTH, cube: false };
+        let image: &'static Image = Box::leak(Box::new(self.g.image(&d)?));
+        let held: &'static Held = Box::leak(Box::new(Held {
+            image, from: 0, to: 0, stencil: 0, drawn: true, order: PLAIN, biased: 0, less: 0, sent: AtomicBool::new(true), number: 0, read: Default::default(), written: Default::default(), targets: Mutex::default(),
+        }));
+        let target = self.target(held, 0, 0, 1, d.format)?;
+        let slots = self.g.slots(1)?;
+        let view = self.g.view(image, &ViewDesc { kind: ViewKind::D2, format: d.format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: IDENTITY, usage: usage::SAMPLED })?;
+        self.g.put(&[(slots.first, &view, false)]);
+        Ok(OwnMap { target, entry: slots.first, _view: view, _slots: slots })
     }
 
     /// All that is drawn: where it lies, its number, what it is.

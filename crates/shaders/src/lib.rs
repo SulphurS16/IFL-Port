@@ -16,7 +16,7 @@ mod emit;
 pub mod program;
 mod said;
 pub mod slots;
-pub use emit::{Class, Shape};
+pub use emit::{CORNER_WORDS, Class, Shape};
 pub use program::{Parameter, Program, Stage};
 pub use said::TRANSLATOR;
 pub use slots::{Constants, Entry, Kind};
@@ -93,6 +93,8 @@ pub struct Variant {
     pub images: Vec<(u32, Shape, Class)>,
     /// Vertex programs: what they draw is cut by a plane in the picture's space (PA_CL_UCP_0), which is in the record (`Kind::Plane`).
     pub cut: bool,
+    /// Vertex programs: made a compute program that leaves only where the corners of a draw's triangles come to lie, three floats each (`emit::corners`).
+    pub corners: bool,
 }
 
 pub use emit::ImageUse;

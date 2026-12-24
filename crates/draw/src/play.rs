@@ -37,6 +37,8 @@ struct Told {
     topology: Option<Topology>,
     blend_color: Option<[f32; 4]>,
     clamp: Option<bool>,
+    /// Whether draws read colours, or depth, of their own pass.
+    own: Option<(bool, bool)>,
     index: Option<(usize, u64, bool)>,
     compute: usize,
 }
@@ -157,6 +159,10 @@ pub struct Player {
     /// Where a step of the port's own comes in the place of some of the frame's (`instead`), and the recording up to there once it was met.
     known: Option<std::sync::Arc<Known>>,
     cut: Option<usize>,
+    /// Where rays come in the place of a step of the frame's (`rays`).
+    casts: Option<std::sync::Arc<crate::rays::Casts>>,
+    /// Another depth map that draws go into (`into_map`).
+    map: Option<&'static Target>,
     /// Which of the frame's steps the pictures after it do without; the recordings that are done, and when the one under way is submitted.
     alone: Option<std::sync::Arc<crate::again::Once>>,
     done: Vec<(Submission, When)>,
@@ -213,7 +219,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
     }
     /// The frame is to be run again: what of it isn't.
     pub(crate) fn again(&mut self, alone: Option<&std::sync::Arc<crate::again::Once>>) {
@@ -252,6 +258,51 @@ impl Player {
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
         &mut self.c
+    }
+    /// Draws a step over the whole picture as it is, but for its pixel program: `pipeline` has another one, which gets these words besides.
+    pub(crate) fn step_with(&mut self, m: &Made, made: u32, pipeline: &gpu::Pipeline, words: &[u32]) {
+        let d = &m.draws[made as usize];
+        let s = &m.stands[d.stand as usize];
+        self.told = Told::default();
+        self.begin(s.colors, s.depth);
+        for t in [d.vertex, d.pixel] {
+            let t = &m.sets[t as usize];
+            m.images[t.images.0 as usize..t.images.1 as usize].iter().for_each(|i| i.held.read[self.slot].store(self.now, Relaxed));
+        }
+        let c = &mut self.c;
+        c.pipeline(pipeline);
+        c.raster(&s.raster, None);
+        c.viewports(&[s.view.0], &[s.view.1]);
+        if c.gpu().caps.dynamic_clamp {
+            c.clamp_depth(s.clamp);
+        }
+        c.blend_constants(s.blend_color);
+        c.topology(s.topology);
+        self.uniforms(m, &m.sets[d.vertex as usize], false, shaders::first_binding(shaders::Stage::Vertex));
+        self.uniforms(m, &m.sets[d.pixel as usize], false, shaders::first_binding(shaders::Stage::Pixel));
+        self.c.words(0, words);
+        if let Corners::Count(n) = d.corners {
+            self.c.draw(n, d.instances, 0, 0);
+        }
+        self.counts.draws += 1;
+        self.told = Told::default();
+    }
+    /// Draws once more into another depth map than the one they are for, which is empty at first.
+    pub(crate) fn into_map(&mut self, l: &[(&Made, u32)], to: &'static Target) {
+        self.begin([None; 8], Some(to));
+        to.held.written[self.slot].store(self.now, Relaxed);
+        let all = Rect { x: 0, y: 0, width: to.width, height: to.height };
+        self.c.clear_targets(&[], Some(0.0), None, all, 1);
+        self.map = Some(to);
+        for (m, made) in l {
+            self.draw(m, m.ops.len(), *made);
+        }
+        self.map = None;
+        self.outside();
+    }
+    /// Rays were sent: for the trail.
+    pub(crate) fn sent(&mut self, what: impl FnOnce() -> String) {
+        self.step_done(|_| what());
     }
     fn send_changed(&mut self) {
         if !self.changed.is_empty() {
@@ -416,6 +467,7 @@ impl Player {
             }
             match *op {
                 Op::Draw { made: NONE } | Op::Run { made: NONE } => self.counts.lost += 1,
+                Op::Draw { made } if let Some((c, which)) = self.casts.as_ref().and_then(|c| Some((c.clone(), c.is_at(list, made)?))) => self.send(m, made, &c, which),
                 Op::Draw { made } => match self.known.as_ref().map_or(What::Drawn, |k| k.what(m, m.draws[made as usize].pixel)) {
                     What::Drawn => self.draw(m, i, made),
                     What::LeftOut => {}
@@ -611,6 +663,9 @@ impl Player {
                 self.touched_images.push(i.held.image as *const gpu::Image as usize);
             }
         }
+        // (What stays in a layout of its own goes out of it to be written.)
+        let apart: Vec<&'static Held> = images.iter().filter(|i| i.writes && i.held.image.apart()).map(|i| i.held).collect();
+        apart.iter().for_each(|h| self.c.image(h.image, Access::All, Access::Storage));
         self.c.barriers();
         let p = r.pipeline as *const _ as usize;
         if self.told.compute != p {
@@ -626,6 +681,7 @@ impl Player {
             Groups::Count([x, y, z]) => self.c.dispatch(x, y, z),
             Groups::Indirect(p, at) => self.c.dispatch_indirect(&p.buffer, at),
         }
+        apart.iter().for_each(|h| self.c.image(h.image, Access::Storage, Access::All));
         if label {
             self.c.label_end();
         }
@@ -727,7 +783,11 @@ impl Player {
         let sets = [Some(&m.sets[d.vertex as usize]), m.sets.get(d.pixel as usize)];
         // (The frame goes on in a larger target: `instead`.)
         let moved = self.known.as_ref().filter(|_| self.after).and_then(|k| k.moved);
-        let larger = moved.and_then(|x| x.stand(s));
+        let larger = moved.and_then(|x| x.stand(s)).or_else(|| {
+            let mut n = s.clone();
+            n.depth = Some(self.map?);
+            Some(n)
+        });
         let s = larger.as_ref().unwrap_or(s);
         if let Some(x) = moved {
             for t in sets.iter().flatten() {
@@ -769,9 +829,19 @@ impl Player {
                 self.labelled = true;
             }
         }
+        let mut own = (false, false);
         for i in sets.iter().flatten().flat_map(|s| images(s)) {
             (if i.writes { &i.held.written } else { &i.held.read })[self.slot].store(self.now, Relaxed);
             self.wrote |= i.writes;
+            if i.held.drawn && !i.writes {
+                let mine = |t: &Target| std::ptr::eq(t.held, i.held);
+                let which = (s.colors.iter().flatten().any(|t| mine(t)), s.depth.is_some_and(|t| mine(t)));
+                if (which.0 || which.1) && i.held.image.desc.usage & gpu::usage::OWN == 0 {
+                    self.k.images.found_looped(i.held, &d.pipeline.names());
+                } else {
+                    own = (own.0 | which.0, own.1 | which.1);
+                }
+            }
         }
         self.wrote |= sets.iter().flatten().any(|s| m.buffers[s.buffers.0 as usize..s.buffers.1 as usize].iter().any(|b| b.writes));
         if let Some(t) = s.depth.filter(|_| writes_depth) {
@@ -824,6 +894,10 @@ impl Player {
                 c.clamp_depth(s.clamp);
             }
             told.clamp = Some(s.clamp);
+        }
+        if told.own != Some(own) {
+            c.reads_own(own.0, own.1);
+            told.own = Some(own);
         }
         if told.blend_color != Some(s.blend_color) {
             c.blend_constants(s.blend_color);

@@ -119,13 +119,11 @@ fn question(s: &mut State, input: &Input) -> Option<Vec<Draw>> {
     }
     crate::sounds::play(sound);
     // (The game's own page isn't to be seen through this one.)
-    if s.hid.is_none()
-        && let Some(Place::Pause { page, strength }) = here()
-    {
-        s.hid = Some((page, strength));
+    if s.hid.is_none() {
+        s.hid = here().and_then(|p| p.under());
     }
     // (It may go while the question stands, with the whole menu: then it is nobody's memory any more.)
-    s.hid = s.hid.filter(|h| menus::thing(menus::OPTIONS) == Some(h.0));
+    s.hid = s.hid.filter(|h| still_there(h.0));
     if let Some((page, _)) = s.hid {
         menus::set_strength(page, 0.0);
     }
@@ -150,19 +148,31 @@ fn panels(strength: f32, shade: bool) -> Vec<Draw> {
     let dark = |a: f32| [0.03, 0.028, 0.028, a * strength];
     let mut out = Vec::new();
     if shade {
-        out.push(Draw::Box { at: WHOLE, colour: [0.0, 0.0, 0.0, 0.55 * strength], clip: WHOLE });
+        // (All of the picture, however small the pages are.)
+        let all = WHOLE.sized(1.0 / menus::size());
+        out.push(Draw::Box { at: all, colour: [0.0, 0.0, 0.0, 0.55 * strength], clip: all });
         out.push(Draw::Box { at: Rect::new(-4000.0, -508.0, 4000.0, -452.0), colour: dark(0.7), clip: WHOLE });
     }
     out.push(Draw::Box { at: Rect::new(-914.0, -402.0, -4.0, 416.0), colour: dark(if shade { 0.93 } else { 0.84 }), clip: WHOLE });
     out.push(Draw::Box { at: Rect::new(10.0, -402.0, 914.0, 416.0), colour: dark(if shade { 0.93 } else { 0.84 }), clip: WHOLE });
     out
 }
-/// Where the pages lie: over the game's own page of options in the pause menu (that thing, and how strong it was), over the title, or anywhere (tests).
+/// Where the pages lie: over the game's own page of options in the pause menu or over the title's menu (that thing, and how strong it was), or anywhere (tests).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Place {
     Pause { page: usize, strength: f32 },
-    Title,
+    Title { menu: usize, strength: f32 },
     Anywhere,
+}
+impl Place {
+    /// What isn't drawn while the pages lie over it.
+    fn under(&self) -> Option<(usize, f32)> {
+        match *self {
+            Place::Pause { page, strength } => Some((page, strength)),
+            Place::Title { menu, strength } => Some((menu, strength)),
+            Place::Anywhere => None,
+        }
+    }
 }
 /// What is open: the pages from the first one on, with where the player is on each.
 struct State {
@@ -254,7 +264,7 @@ impl State {
             ok: pressed(button::CROSS),
             back: pressed(button::CIRCLE),
             reset: pressed(button::TRIANGLE),
-            pointer: self.pointer,
+            pointer: self.pointer.map(|p| p.map(|v| v / menus::size())),
             moved: std::mem::take(&mut self.moved),
             click: std::mem::take(&mut self.click),
             held: self.held,
@@ -263,7 +273,7 @@ impl State {
     }
     /// The game's own page is drawn again, if it is still there.
     fn shown_again(&mut self) {
-        if let Some((page, strength)) = self.hid.take().filter(|p| menus::thing(menus::OPTIONS) == Some(p.0)) {
+        if let Some((page, strength)) = self.hid.take().filter(|h| still_there(h.0)) {
             menus::set_strength(page, strength);
         }
     }
@@ -271,8 +281,8 @@ impl State {
         self.open.clear();
         self.asked = None;
         crate::pads::catch(None);
-        if let Place::Pause { page, strength } = self.place {
-            self.hid = Some((page, strength));
+        if let Some(under) = self.place.under() {
+            self.hid = Some(under);
             self.shown_again();
         }
         LET_GO.store(self.now.buttons, Relaxed);
@@ -370,14 +380,16 @@ fn page(name: &'static str) -> Page {
                 of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening"]),
                 vec![config::shown::quality_row(settings::get())],
                 of(&["graphics.texture_filtering", "graphics.texture_detail", "graphics.shadows", "graphics.shadow_distance", "graphics.detail_distance"]),
+                // (Only where the card can.)
+                if crate::rays::can() { of(&["graphics.ray_traced_shadows", "graphics.ray_traced_occlusion"]) } else { Vec::new() },
                 vec![heading("Effects")],
                 of(&["graphics.motion_blur", "graphics.depth_of_field", "graphics.bloom", "graphics.lens_flares", "graphics.vignette", "graphics.film_grain"]),
             ]
             .concat(),
         ),
         "mouse" => ("Mouse", [vec![heading("Mouse")], section("controls")].concat()),
-        "keys" => ("Keyboard and Mouse Buttons", [vec![heading("Keyboard and Mouse Buttons")], section("keys")].concat()),
-        "controller" => ("Controller", [vec![heading("Controller")], section("controller")].concat()),
+        "keys" => ("Keyboard and Mouse Buttons", [vec![heading("Keyboard and Mouse Buttons")], section("keys"), vec![all_default("keys", "Every key and mouse button as it was at first.")]].concat()),
+        "controller" => ("Controller", [vec![heading("Controller")], section("controller"), vec![all_default("controller", "Every button as it was at first: as on the PS4.")]].concat()),
         "sound" => ("Sound", [vec![heading("Sound")], section("sound")].concat()),
         "game" => ("Interface", [vec![heading("Interface")], section("game")].concat()),
         "saves" => (
@@ -444,6 +456,10 @@ fn page(name: &'static str) -> Page {
     Page { name: name.into(), title: say(title).into(), rows }
 }
 
+/// A row that sets a whole page back (its settings: a part of their names).
+fn all_default(part: &str, help: &str) -> Row {
+    Row::new(&format!("default {part}"), say("All as at first"), say(help), What::Press(String::new()))
+}
 /// The graphics' quality at one stroke, so many steps further, or as on the PS4.
 fn turn_quality(by: Option<i32>) {
     for (key, value) in config::shown::quality_turned(settings::get(), by) {
@@ -527,19 +543,32 @@ fn here() -> Option<Place> {
             let x = crate::probe::in_world(page).ok()?[0];
             (x.abs() < 4.0).then(|| Place::Pause { page, strength: menus::strength(page) })
         }
-        menus::TITLE => Some(Place::Title),
+        menus::TITLE => {
+            let menu = menus::top();
+            Some(Place::Title { menu, strength: menus::strength(menu) })
+        }
         _ => None,
     }
 }
-/// Everything for this frame: what the player did since the last one, then the page as it is.
+/// Whether what the pages lie over is still the game's: its page of options, or the title's menu.
+fn still_there(o: usize) -> bool {
+    menus::thing(menus::OPTIONS) == Some(o) || menus::top_name() == menus::TITLE && menus::top() == o
+}
+/// Everything for this frame, as large as the player has the menus.
 pub fn draw() -> Vec<Draw> {
+    let size = menus::size();
+    let (l, on_title) = drawn();
+    if on_title || size == 1.0 { l } else { l.into_iter().map(|d| d.sized(size)).collect() }
+}
+/// What the player did since the last frame, then the page as it is, and whether that is only the sign on the title (which goes with the title's own).
+fn drawn() -> (Vec<Draw>, bool) {
     let mut s = STATE.lock().unwrap();
     let time = s.last.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.1));
     let mut out = Vec::new();
     if QUESTION.lock().unwrap().is_some() {
         let input = s.input(time);
         if let Some(l) = question(&mut s, &input) {
-            return l;
+            return (l, false);
         }
     }
     let place = here();
@@ -548,14 +577,16 @@ pub fn draw() -> Vec<Draw> {
         s.sign = None;
         let Some(p) = place else {
             WANTED.store(false, Relaxed);
-            return out;
+            return (out, false);
         };
         if !WANTED.swap(false, Relaxed) {
-            s.sign = Some(match p {
-                Place::Pause { .. } => prompts(&[(button::TRIANGLE, "PC Settings")], 640.0, -476.0, 1.0, &mut out),
-                _ => prompts(&[(button::TRIANGLE, "Settings")], 140.0, -476.0, 1.0, &mut out),
+            let on_title = !matches!(p, Place::Pause { .. });
+            s.sign = Some(if on_title {
+                prompts(&[(button::TRIANGLE, "Settings")], 140.0, -476.0, 1.0, &mut out)
+            } else {
+                prompts(&[(button::TRIANGLE, "PC Settings")], 640.0, -476.0, 1.0, &mut out).sized(menus::size())
             });
-            return out;
+            return (out, on_title);
         }
         crate::sounds::play(crate::sounds::PAGE);
         s.go("pc", p);
@@ -564,9 +595,10 @@ pub fn draw() -> Vec<Draw> {
     // (The menu they were opened from is gone: so are they.)
     match (s.place, place) {
         (Place::Pause { page, .. }, Some(Place::Pause { page: now, .. })) if page == now => menus::set_strength(page, 0.0),
-        (Place::Pause { .. }, _) | (Place::Title, None | Some(Place::Pause { .. })) => {
+        (Place::Title { menu, .. }, Some(Place::Title { menu: now, .. })) if menu == now => menus::set_strength(menu, 0.0),
+        (Place::Pause { .. } | Place::Title { .. }, _) => {
             s.close();
-            return out;
+            return (out, false);
         }
         _ => {}
     }
@@ -624,6 +656,10 @@ pub fn draw() -> Vec<Draw> {
                     set(id, x.default.into());
                 }
             }
+            Done::Press(id) if id.starts_with("default ") => {
+                let l: Vec<_> = settings::get().list().iter().filter(|x| x.key.split('.').next() == id.strip_prefix("default ")).map(|x| (x.key, x.default)).collect();
+                l.into_iter().for_each(|(key, first)| set(key, first.into()));
+            }
             Done::Press(id) if id == "quit" => crate::window::quit(),
             Done::Press(id) if id == "back" => drop(s.open.pop()),
             Done::Press(id) if id == "restore" => {
@@ -664,7 +700,7 @@ pub fn draw() -> Vec<Draw> {
         if s.open.is_empty() {
             crate::sounds::play(sound);
             s.close();
-            return out;
+            return (out, false);
         }
     }
     // (A bar that is pulled ticks at most so often.)
@@ -692,7 +728,7 @@ pub fn draw() -> Vec<Draw> {
         760.0
     };
     prompts(&l, right, -476.0, strength, &mut out);
-    out
+    (out, false)
 }
 /// A key or a button is this control's now, and no other's: what else had it loses it.
 fn only_there(id: &str, name: &str) {

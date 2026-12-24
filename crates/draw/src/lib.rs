@@ -13,6 +13,7 @@ pub mod list;
 pub mod picture;
 pub mod play;
 pub mod programs;
+pub mod rays;
 pub mod quick;
 pub mod space;
 pub mod store;
@@ -171,6 +172,10 @@ pub struct Card {
     pub instead_on: AtomicBool,
     instead: Mutex<Option<(instead::Places, Box<dyn instead::Instead>)>>,
     instead_next: Mutex<Option<instead::Next>>,
+    /// Rays in the place of one of the frame's steps, and what the frame under way has for them (`rays`).
+    rays_on: AtomicBool,
+    rays: Mutex<Option<rays::Rays>>,
+    casts: Mutex<Option<Arc<rays::Casts>>>,
     /// Held by the card's thread while it makes commands and hands them over; taken for good when the program ends.
     going: Mutex<()>,
     ending: AtomicBool,
@@ -322,6 +327,8 @@ pub struct Layout {
     pub own: (usize, usize),
     /// Addresses of targets, without memory: nothing is read there.
     pub targets: (usize, usize),
+    /// The formats of targets that draws read while they draw to them (as `Images::targets` makes them).
+    pub looped: &'static [gpu::Format],
     /// Bytes of memory that both write all the time: the card's own where the processor can write it (`Card::both`).
     pub both: usize,
     /// What the game took memory in: whole pages of `space::PAGE`.
@@ -390,7 +397,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     c.copy_buffer(&from, 0, quads, 0, quads.size);
     c.buffers(gpu::Access::CopyTo, gpu::Access::All);
     let opening = g.submit(vec![c.finish()], &[], None)?;
-    let images = Images::new(g, l.targets);
+    let images = Images::new(g, l.targets, l.looped);
     let both: &'static Piece = {
         let b = g.upload_buffer(l.both as u64)?;
         let at = b.ptr() as usize;
@@ -486,6 +493,9 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         follow: Mutex::default(),
         histories: Mutex::default(),
         written: picture::Writer::default(),
+        rays_on: AtomicBool::new(false),
+        rays: Mutex::new(None),
+        casts: Mutex::new(None),
         instead_on: AtomicBool::new(false),
         instead: Mutex::default(),
         instead_next: Mutex::default(),
@@ -801,6 +811,7 @@ impl Card {
             let times = j.frame.as_ref().and_then(|_| self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time)));
             // (What a step of the port's own finds in the frame, and where it comes.)
             let found = j.frame.as_ref().and_then(|_| self.instead_in(&j.lists)).map(|(f, k)| (f, Arc::new(k)));
+            self.cast(j.frame.as_ref().map(|_| &j.lists[..]));
             let known = found.as_ref().map(|f| &f.1);
             let whole = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
             if whole

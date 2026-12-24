@@ -46,6 +46,7 @@ pub fn hero() -> u64 {
 
 /// The end of a frame, on the game's main thread.
 pub fn frame() {
+    crate::fighter::frame();
     let every = FOLLOW.load(Relaxed);
     if every != 0 && crate::display::frames().is_multiple_of(every as u64) {
         let h = hero();
@@ -644,9 +645,9 @@ fn around(me: [f32; 3], metres: f32) -> Vec<(u64, u64, f32, [f32; 3])> {
         got
     })
 }
-/// What moves near the hero (`moving <metres> [<frames>]`): everything `near` would find, looked at twice, 15 frames apart if not said otherwise, that isn't where it
+/// What moves near the hero (`moving <metres> [<frames> [<table>]]`, of one class alone if its table is named): everything `near` would find, looked at twice, 15 frames apart if not said otherwise, that isn't where it
 /// was. The one that went farthest first; `object<n>` then names them, for `log`.
-pub fn moving(metres: f32, frames: u32) -> Result<(), String> {
+pub fn moving(metres: f32, frames: u32, only: Option<u64>) -> Result<(), String> {
     let first: Arc<Mutex<Vec<(u64, u64, f32, [f32; 3])>>> = Arc::default();
     let keep = first.clone();
     at_frames(Box::new(move || {
@@ -666,7 +667,7 @@ pub fn moving(metres: f32, frames: u32) -> Result<(), String> {
             let f = |j: usize, half: u32| f32::from_bits((w[j] >> half) as u32);
             let p = [f(0x24, 0), f(0x24, 32), f(0x25, 0)];
             let d = p.iter().zip(was).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
-            if w[0] == host::base() as u64 + table && (2.0..5000.0).contains(&d) {
+            if w[0] == host::base() as u64 + table && (2.0..5000.0).contains(&d) && only.is_none_or(|t| t == table) {
                 l.push((d, table, o, was, p));
             }
         }
@@ -678,6 +679,41 @@ pub fn moving(metres: f32, frames: u32) -> Result<(), String> {
     let lines = told.lock().unwrap();
     say!("moving: {} things within {metres} m went on in {frames} frames", lines.len());
     lines.iter().take(60).for_each(|l| say!("  {l}"));
+    Ok(())
+}
+/// What the physics can throw about near the hero (`bodies [<metres>]`), by the engine's own lists of things by class: those in the world whose place is the
+/// physics' to say (+0x270 is 2) and that have a body in it. The nearest first; `object<n>` then names them, for `throw` and `log`.
+pub fn bodies(metres: f32) -> Result<(), String> {
+    let told = Arc::new(Mutex::new(Vec::<String>::new()));
+    let out = told.clone();
+    at_frames(Box::new(move || {
+        let Ok(me) = crate::probe::in_world(hero() as usize) else { return true };
+        let mut l: Vec<(f32, u64, u32, [f32; 3])> = Vec::new();
+        for class in 5..42u32 {
+            let mut o = words(host::at(0x8187ec0) as u64 + 0x18178 + class as u64 * 16, 8).map_or(0, |w| w[0]);
+            for _ in 0..20_000 {
+                let Some(w) = (o != 0).then(|| words(o, 0x2a0)).flatten() else { break };
+                let four = |at: usize| (w[at / 8] >> (at % 8 * 8)) as u32;
+                let there = four(0xe4) >> 8 & 0xff != 0;
+                if there && four(0x270) == 2 && four(0x294) != 0x7fff_ffff && o != hero()
+                    && let Ok(p) = crate::probe::in_world(o as usize)
+                {
+                    let d = p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+                    if d < metres * 100.0 {
+                        l.push((d, o, class, p));
+                    }
+                }
+                o = w[0x88 / 8];
+            }
+        }
+        l.sort_by(|a, b| a.0.total_cmp(&b.0));
+        *FOUND.lock().unwrap() = l.iter().map(|x| x.1).collect();
+        *out.lock().unwrap() = l.iter().map(|(d, o, c, p)| format!("{o:x}, class {c}: {:.1} m away at {:.1} {:.1} {:.1}", d / 100.0, p[0], p[1], p[2])).collect();
+        true
+    }))?;
+    let lines = told.lock().unwrap();
+    say!("bodies: {} within {metres} m", lines.len());
+    lines.iter().take(40).for_each(|l| say!("  {l}"));
     Ok(())
 }
 /// Puts the hero where the nearest thing of a class stands (`stand <table> [<metres>]`), by the class's table as `near` tells it: at a race's sign, for one.

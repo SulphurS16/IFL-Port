@@ -37,6 +37,7 @@ mod compute;
 mod display;
 mod film;
 mod effects;
+mod fighter;
 mod files;
 mod first;
 mod graphics;
@@ -58,10 +59,12 @@ mod pages;
 mod paper;
 mod pointer;
 mod pools;
+mod physics;
 mod places;
 mod prepare;
 mod probe;
 mod psarc;
+mod rays;
 mod report;
 mod saves;
 mod scenes;
@@ -319,6 +322,8 @@ fn main() {
     }
     config::texts::read_in(language);
     let test = std::env::args().any(|a| a == "--test");
+    // (First of all: whatever else is wrong with a test's options, it tells nobody in a box on the desktop.)
+    window::TEST.store(test || std::env::var_os("IFL_TEST").is_some(), std::sync::atomic::Ordering::Relaxed);
     let w = wishes().unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));
     let paths = match &w.own {
         Some(own) => Paths::in_one(own),
@@ -405,7 +410,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());

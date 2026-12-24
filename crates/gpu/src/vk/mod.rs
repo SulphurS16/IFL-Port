@@ -6,6 +6,7 @@ mod memory;
 mod pieces;
 mod pipeline;
 mod query;
+mod rays;
 mod resources;
 mod rest;
 mod swapchain;
@@ -16,6 +17,7 @@ pub use memory::{MappedRange, Memory};
 pub use pipeline::{Module, Part, Pipeline};
 pub use pieces::Keeper;
 pub use query::Query;
+pub use rays::{Tree, TreeSize, Triangles, place};
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, Image, Slots, View};
@@ -41,6 +43,9 @@ pub struct Gpu {
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
+    loops: ash::ext::attachment_feedback_loop_dynamic_state::Device,
+    /// Only to be called with `Caps::rays`.
+    pub(crate) trees: khr::acceleration_structure::Device,
     pub(crate) surface: khr::surface::Instance,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     pub(crate) debug_dev: Option<ash::ext::debug_utils::Device>,
@@ -147,6 +152,7 @@ pub(crate) enum Garbage {
     /// With its address, and what it counted as on its way.
     Buffer(vk::Buffer, Memory, u64, u64),
     Pipeline(vk::Pipeline, Vec<std::sync::Arc<Part>>),
+    Tree(vk::AccelerationStructureKHR),
 }
 
 /// A structure with one switch (or a second one, left off), for extensions newer than the bindings.
@@ -201,6 +207,19 @@ unsafe extern "system" fn on_message(sev: vk::DebugUtilsMessageSeverityFlagsEXT,
     vk::FALSE
 }
 
+/// A driver loaded itself, without Vulkan's loader in between, for tests (`GPU_DRIVER=<its library>`): AMD's, told to pretend one of its cards
+/// (`AMDVLK_NULL_GPU=NAVI21:gfx1030`), makes programs that way on a PC without such a card.
+///
+/// # Safety
+/// The library of a Vulkan driver.
+unsafe fn without_loader(file: &std::ffi::OsStr) -> Result<ash::Entry, String> {
+    // SAFETY: the caller's promise; it stays loaded.
+    unsafe {
+        let l: &'static libloading::Library = Box::leak(Box::new(libloading::Library::new(file).map_err(|e| format!("{file:?}: {e}"))?));
+        let get: libloading::Symbol<vk::PFN_vkGetInstanceProcAddr> = l.get(b"vk_icdGetInstanceProcAddr\0").map_err(|e| format!("{file:?}: {e}"))?;
+        Ok(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: *get }))
+    }
+}
 /// Extras this run does without (`GPU_WITHOUT=geometry,robust,...`), to try the fallbacks on a device that has them.
 fn without(what: &str) -> bool {
     std::env::var("GPU_WITHOUT").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
@@ -209,9 +228,14 @@ fn without(what: &str) -> bool {
 impl Gpu {
     /// Opens the best device. `cache`: the pipeline cache kept from earlier runs.
     pub fn new(cache: &[u8], validate: bool, extras: Option<&dyn Extras>) -> Result<&'static Gpu, String> {
+        // (The vendors' libraries go by Vulkan's loader.)
+        let extras = extras.filter(|_| std::env::var_os("GPU_DRIVER").is_none());
         // SAFETY: Vulkan's own rules, followed throughout this function.
         unsafe {
-            let entry = ash::Entry::load().map_err(|e| format!("no Vulkan: {e}"))?;
+            let entry = match std::env::var_os("GPU_DRIVER") {
+                None => ash::Entry::load().map_err(|e| format!("no Vulkan: {e}"))?,
+                Some(f) => without_loader(&f)?,
+            };
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3).application_name(c"native").engine_name(c"native");
             let have: Vec<vk::ExtensionProperties> = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
             let has = |n: &CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
@@ -262,16 +286,22 @@ impl Gpu {
             }
             // The device: one that does Vulkan 1.3 with what the base path needs, a discrete one before an integrated one.
             let mut best: Option<(u32, vk::PhysicalDevice, u32)> = None;
+            // (A pretended card has none: taken for one that does everything, where such a card is asked for.)
+            let families_of = |p: vk::PhysicalDevice| {
+                let all = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+                let l = instance.get_physical_device_queue_family_properties(p);
+                if l.is_empty() && std::env::var_os("GPU_DEVICE").is_some() { vec![vk::QueueFamilyProperties { queue_flags: all, queue_count: 1, ..Default::default() }] } else { l }
+            };
             for p in err("devices", instance.enumerate_physical_devices())? {
                 let props = instance.get_physical_device_properties(p);
                 let name = props.device_name_as_c_str().unwrap_or(c"?").to_string_lossy().into_owned();
+                let wanted = std::env::var("GPU_DEVICE").is_ok_and(|v| name.to_lowercase().contains(&v.to_lowercase()));
                 if props.api_version < vk::API_VERSION_1_3 {
                     gpu_log!(0, "{name}: Vulkan {}.{} only", vk::api_version_major(props.api_version), vk::api_version_minor(props.api_version));
                     continue;
                 }
-                let fam = instance.get_physical_device_queue_family_properties(p).iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
+                let fam = families_of(p).iter().position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
                 let Some(fam) = fam else { continue };
-                let wanted = std::env::var("GPU_DEVICE").is_ok_and(|v| name.to_lowercase().contains(&v.to_lowercase()));
                 let score = match props.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => 3,
                     vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
@@ -284,6 +314,8 @@ impl Gpu {
             }
             let (_, pdev, family) = best.ok_or("no graphics device with Vulkan 1.3")?;
             let dev_exts: Vec<vk::ExtensionProperties> = instance.enumerate_device_extension_properties(pdev).unwrap_or_default();
+            // (A card its driver only pretends, for its compiler to be tried without one: it tells everything of itself, but has nothing to send work to.)
+            let pretended = instance.get_physical_device_queue_family_properties(pdev).is_empty();
             let dhas = |n: &CStr| dev_exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
             let mut f_border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
             let mut f_robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
@@ -321,6 +353,12 @@ impl Gpu {
             if slopes {
                 f2 = f2.push_next(&mut f_slopes);
             }
+            const RAYS: [&CStr; 3] = [khr::acceleration_structure::NAME, khr::ray_query::NAME, khr::deferred_host_operations::NAME];
+            let (mut f_trees, mut f_rays) = (vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default(), vk::PhysicalDeviceRayQueryFeaturesKHR::default());
+            let rays = RAYS.iter().all(|n| dhas(n)) && !without("rays");
+            if rays {
+                f2 = f2.push_next(&mut f_trees).push_next(&mut f_rays);
+            }
             let corners = dhas(khr::fragment_shader_barycentric::NAME) && !without("corners");
             if corners {
                 f2 = f2.push_next(&mut f_corners);
@@ -328,6 +366,17 @@ impl Gpu {
             let present_wait = dhas(khr::present_id::NAME) && dhas(khr::present_wait::NAME) && !without("present_wait");
             if present_wait {
                 f2 = f2.push_next(&mut f_numbers).push_next(&mut f_waits);
+            }
+            const LOOPS: &CStr = ash::ext::attachment_feedback_loop_layout::NAME;
+            const LOOPS_TOLD: &CStr = ash::ext::attachment_feedback_loop_dynamic_state::NAME;
+            let (mut f_loops, mut f_told) = (vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default(), vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default());
+            let loops = dhas(LOOPS) && !without("loops");
+            let loops_told = loops && dhas(LOOPS_TOLD) && !without("loops_told");
+            if loops {
+                f2 = f2.push_next(&mut f_loops);
+            }
+            if loops_told {
+                f2 = f2.push_next(&mut f_told);
             }
             const MEET: &CStr = c"VK_KHR_shader_maximal_reconvergence";
             const LAYOUT: &CStr = c"VK_KHR_unified_image_layouts";
@@ -367,6 +416,10 @@ impl Gpu {
             }
             if parts {
                 p2 = p2.push_next(&mut p_parts);
+            }
+            let mut p_trees = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            if rays {
+                p2 = p2.push_next(&mut p_trees);
             }
             let mut p_pieces = PieceFacts { ty: 1000483004, next: p2.p_next, own_cache: 0, controlled: 0, better: 0, ready_made: 0, packed: 0 };
             if pieces {
@@ -440,13 +493,20 @@ impl Gpu {
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
                 one_layout: f_layout.on != 0,
+                loops: loops && f_loops.attachment_feedback_loop_layout != 0,
+                loops_told: loops_told && f_loops.attachment_feedback_loop_layout != 0 && f_told.attachment_feedback_loop_dynamic_state != 0,
                 sparse: f.sparse_binding != 0
                     && f.sparse_residency_buffer != 0
                     && empty_reads
-                    && instance.get_physical_device_queue_family_properties(pdev)[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
+                    && families_of(pdev)[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                     && !without("sparse"),
                 present_wait: f_numbers.present_id != 0 && f_waits.present_wait != 0,
+                rays: rays && f_trees.acceleration_structure != 0 && f_rays.ray_query != 0,
+                scratch_align: (p_trees.min_acceleration_structure_scratch_offset_alignment as u64).max(16),
             };
+            if std::env::var_os("GPU_DEVICE").is_some() {
+                gpu_log!(0, "{caps:?}");
+            }
             let mut want = vk::PhysicalDeviceFeatures {
                 sparse_binding: caps.sparse as u32,
                 sparse_residency_buffer: caps.sparse as u32,
@@ -520,7 +580,7 @@ impl Gpu {
             }
             // (A second queue, so that work apart from the frames doesn't wait behind them: of a family for compute alone where
             // there is one, which on some cards is the only kind that runs beside drawing; else of the same family.)
-            let families = instance.get_physical_device_queue_family_properties(pdev);
+            let families = families_of(pdev);
             let alone = families.iter().position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) && q.queue_count > 0).map(|i| i as u32);
             let apart_family = if without("apart") { None } else { alone.filter(|_| !without("compute_family")).or((families[family as usize].queue_count >= 2).then_some(family)) };
             let two = apart_family == Some(family);
@@ -558,6 +618,22 @@ impl Gpu {
             if caps.barycentric {
                 names.push(khr::fragment_shader_barycentric::NAME.as_ptr());
                 info = info.push_next(&mut w_corners);
+            }
+            let mut w_trees = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+            let mut w_rays = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+            if caps.rays {
+                names.extend(RAYS.map(|n| n.as_ptr()));
+                info = info.push_next(&mut w_trees).push_next(&mut w_rays);
+            }
+            let mut w_loops = vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT::default().attachment_feedback_loop_layout(true);
+            let mut w_told = vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT::default().attachment_feedback_loop_dynamic_state(true);
+            if caps.loops {
+                names.push(LOOPS.as_ptr());
+                info = info.push_next(&mut w_loops);
+            }
+            if caps.loops_told {
+                names.push(LOOPS_TOLD.as_ptr());
+                info = info.push_next(&mut w_told);
             }
             if host {
                 names.push(ash::ext::external_memory_host::NAME.as_ptr());
@@ -629,11 +705,14 @@ impl Gpu {
             if names.iter().any(|&p| CStr::from_ptr(p) == ash::ext::mutable_descriptor_type::NAME) {
                 info = info.push_next(&mut w_mutable);
             }
-            let info = info.enabled_extension_names(&names);
+            let mut info = info.enabled_extension_names(&names);
+            if pretended {
+                info = info.queue_create_infos(&[]);
+            }
             let dev = instance.create_device(pdev, &info, None).map_err(|e| format!("device: {e}"))?;
-            let queue = dev.get_device_queue(family, 0);
-            let shows = shows.map(|i| Mutex::new(dev.get_device_queue(family, i)));
-            let apart = match apart_family {
+            let queue = if pretended { vk::Queue::null() } else { dev.get_device_queue(family, 0) };
+            let shows = shows.filter(|_| !pretended).map(|i| Mutex::new(dev.get_device_queue(family, i)));
+            let apart = match apart_family.filter(|_| !pretended) {
                 Some(f) => {
                     let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
                     let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
@@ -673,6 +752,8 @@ impl Gpu {
                 on_screen: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
+                loops: ash::ext::attachment_feedback_loop_dynamic_state::Device::new(&instance, &dev),
+                trees: khr::acceleration_structure::Device::new(&instance, &dev),
                 surface: khr::surface::Instance::new(&entry, &instance),
                 debug_dev: (debug.is_some() || labels).then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
@@ -877,6 +958,7 @@ impl Gpu {
                         self.dev.destroy_pipeline(p, None);
                         drop(parts);
                     }
+                    Garbage::Tree(t) => self.trees.destroy_acceleration_structure(t, None),
                 }
             }
         }

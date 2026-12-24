@@ -35,7 +35,8 @@ pub fn draw() -> Vec<Draw> {
     }
     let Some(page) = menus::thing(menus::OPTIONS) else { return Vec::new() };
     let Ok([x, ..]) = crate::probe::in_world(page) else { return Vec::new() };
-    let strength = menus::seen(page);
+    let (size, strength) = (menus::size(), menus::seen(page));
+    let x = x / size;
     // (The pages come in from the side, and wait there.)
     if x.abs() > 1900.0 || strength < 0.01 {
         return Vec::new();
@@ -55,7 +56,7 @@ pub fn draw() -> Vec<Draw> {
         l.push(Draw::Text { x: x + 46.0, y, style: body, colour: white, text: bare(&menus::named(name).unwrap_or_default()).into(), clip });
         l.push(Draw::Text { x: x + 872.0 - Theirs.width(keys, &sign), y, style: keys, colour: white, text: sign, clip });
     }
-    l
+    l.into_iter().map(|d| d.sized(size)).collect()
 }
 
 #[cfg(test)]

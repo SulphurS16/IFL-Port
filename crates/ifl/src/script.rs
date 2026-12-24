@@ -26,11 +26,15 @@
 //!   frames <n>                     limit <frames a second> (0: none)      follow <n> (the hero's place into the log every n frames; 0: not)
 //!   steps <name> [<low> <high>]    (what goes on by the frame instead of by time, at two pretended rates: <own folder>/<name>.txt)
 //!   find start|fell|rose|same|changed|near [%<within>] <number>...   (a number found by how it changes: into the log)
-//!   writes <place> [<frames>]      (who writes four bytes there: into the log; a place in the program as +<offset>, else in hex)
+//!   writes <place> [<frames>]      (who writes four bytes there: into the log; a place in the program as +<offset>, an address in hex, or `object0+120`)
 //!   track <place> <frames>         (how far the float there goes a frame and a second of the game's: into the log)
 //!   clock                          (the clock's factors that aren't 1 and its pulse of slow motion: into the log)
 //!   upgrade <name>|0x<number> [<flags>]   (gives the hero an upgrade through the game's own setter: its flags and 7, or those given)
 //!   peek <place> [x|q|d|f|b|s] [<how many>]     poke <place> <kind> <values>...     call <function> <arguments>...
+//!   fight <seconds> [alive]     words on|off     (a test player that aims and fires at who is after the hero, by the game's clock; `alive`: hit points and
+//!                                  neon are kept full. The texts of menus and HUD into the log as they change)
+//!   bodies [<metres>]     throw <thing> <x> <y> <z>     (what the physics can throw about near the hero, `object0` the nearest; a thing gets a speed, in
+//!                                  centimetres a second, by the engine's own function)
 //!   log <every n frames> <place> [<kind>] [<how many>]   (into the log with the frame and the game's clock; `log 0`: no more)
 //!                                  (places and arguments as `probe.rs` says: `player+1a308 f` is the hero's neon)
 //!   sources                        (the power sources in the world, nearest first: `source<n>` in a place)
@@ -43,7 +47,7 @@
 //!   mark <name> <x> <y>            (the open map: the place in the world under that point of a 1920x1080 picture gets a name)
 //!   land <name> [<cm up>]          (the hero put over it, 6000 cm above the world's zero if not said, to come down by herself)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
-//!   moving [<metres>] [<frames>]  (what moves near the hero, seen twice so many frames apart, the farthest first: `object<n>` in a place)
+//!   moving [<metres>] [<frames>] [<table>]  (what moves near the hero, seen twice so many frames apart, the farthest first: `object<n>` in a place)
 //!   stand <table> [<metres>]  (the hero put where the nearest thing of a class is, by its table as `near` tells it: +e6fc10 the signs where races and the like start)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
 //!   watch on|off                  (the watch over the pictures shown, on in test runs: `watching.rs`)
@@ -130,12 +134,19 @@ enum Step {
     Follow(u32),
     Steps(String, u32, u32),
     Find(String),
-    Writes(u64, u32),
-    Track(u64, u32),
+    Writes(String, u32),
+    Track(String, u32),
     Upgrade(String, Option<u32>),
     Clock,
     Peek(String, String, u32),
     Poke(String, String, Vec<String>),
+    /// The test player fights for so many seconds of the game's; the texts on the screen into the log as they change (`fighter`).
+    Fight(f32, bool),
+    Words(bool),
+    /// What the physics can throw about within so many metres.
+    Bodies(f32),
+    /// A thing gets a speed, in centimetres a second.
+    Throw(String, [f32; 3]),
     Call(String, Vec<String>),
     Log(u32, String, String, u32),
     Sources,
@@ -153,7 +164,7 @@ enum Step {
     Objects(String),
     Near(f32),
     Stand(String, f32),
-    Moving(f32, u32),
+    Moving(f32, u32, Option<u64>),
     Goto(String, f32, f32),
     Film(String, u32, u32, u32),
     Watch(bool),
@@ -265,18 +276,21 @@ fn step(line: &str) -> Result<Step, String> {
         "steps" => Step::Steps(w.get(1).unwrap_or(&"steps").to_string(), number(2, Some(30.0))? as u32, number(3, Some(120.0))? as u32),
         "find" => Step::Find(rest()),
         "writes" | "track" => {
-            let t = word(1)?;
-            let at = match t.strip_prefix('+') {
-                Some(o) => u64::from_str_radix(o, 16).map(|o| host::base() as u64 + o),
-                None => u64::from_str_radix(t.trim_start_matches("0x"), 16),
-            };
-            let at = at.map_err(|_| format!("{t} isn't a place"))?;
-            if w[0] == "writes" { Step::Writes(at, number(2, Some(60.0))? as u32) } else { Step::Track(at, number(2, Some(120.0))? as u32) }
+            let t = word(1)?.to_string();
+            if w[0] == "writes" { Step::Writes(t, number(2, Some(60.0))? as u32) } else { Step::Track(t, number(2, Some(120.0))? as u32) }
         }
         "upgrade" => Step::Upgrade(word(1)?.into(), w.get(2).map(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("{t} isn't a number in hex"))).transpose()?),
         "clock" => Step::Clock,
         "peek" => Step::Peek(word(1)?.into(), w.get(2).unwrap_or(&"x").to_string(), number(3, Some(1.0))? as u32),
         "poke" => Step::Poke(word(1)?.into(), word(2)?.into(), w[3..].iter().map(|x| x.to_string()).collect()),
+        "fight" => Step::Fight(number(1, None)? as f32, match w.get(2) {
+            None => false,
+            Some(&"alive") => true,
+            Some(w) => return Err(format!("fight <seconds> [alive], not {w}")),
+        }),
+        "words" => Step::Words(word(1)? == "on"),
+        "bodies" => Step::Bodies(number(1, Some(40.0))? as f32),
+        "throw" => Step::Throw(word(1)?.into(), [number(2, None)? as f32, number(3, None)? as f32, number(4, None)? as f32]),
         "call" => Step::Call(word(1)?.into(), w[2..].iter().map(|x| x.to_string()).collect()),
         "log" => match number(1, None)? as u32 {
             0 => Step::Log(0, String::new(), String::new(), 0),
@@ -298,7 +312,11 @@ fn step(line: &str) -> Result<Step, String> {
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "mark" => Step::Mark(word(1)?.into(), number(2, None)? as f32, number(3, None)? as f32),
         "land" => Step::Land(word(1)?.into(), number(2, Some(6000.0))? as f32),
-        "moving" => Step::Moving(number(1, Some(60.0))? as f32, number(2, Some(15.0))? as u32),
+        "moving" => Step::Moving(
+            number(1, Some(60.0))? as f32,
+            number(2, Some(15.0))? as u32,
+            w.get(3).map(|t| u64::from_str_radix(t.trim_start_matches('+'), 16).map_err(|_| format!("{t} isn't a table"))).transpose()?,
+        ),
         "stand" => Step::Stand(word(1)?.into(), number(2, Some(60.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
@@ -315,6 +333,16 @@ fn step(line: &str) -> Result<Step, String> {
     })
 }
 
+/// A place for `writes` and `track`: `+<offset>` in the program, an address, or by a thing's name as in the other steps (`object0+120`).
+fn address(text: &str) -> Result<u64, String> {
+    match text.strip_prefix('+') {
+        Some(o) => u64::from_str_radix(o, 16).map(|o| host::base() as u64 + o).map_err(|_| format!("{text} isn't a place")),
+        None => match u64::from_str_radix(text.trim_start_matches("0x"), 16) {
+            Ok(a) => Ok(a),
+            Err(_) => crate::probe::place(text).map(|a| a as u64),
+        },
+    }
+}
 /// Whether nobody else is at work here now, as `tools/alone.ps1` sees it.
 fn alone() -> bool {
     crate::places::own().join("alone").is_file()
@@ -375,6 +403,14 @@ fn frames_until(until: u64) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+/// Waits until the game has begun two frames since the one `from`: on a busy PC a frame may take longer than a button is held, and the game would never see it.
+/// (Not where it draws none: while it loads, or stands still.)
+fn seen_since(from: u64) {
+    let since = Instant::now();
+    while from != 0 && crate::display::frames() < from + 2 && since.elapsed().as_millis() < 700 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
 /// Buttons go in or come out; the triggers go all the way with their bits, as a controller's do (the game reads how far they are in).
 fn press(b: u32, down: bool) {
     let mut n = NOW.lock().unwrap();
@@ -398,8 +434,13 @@ fn play(line: &str, s: Step) {
     match s {
         Step::Wait(n) => sleep(n),
         Step::Press(b, n) => {
+            static LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            seen_since(LET_GO.load(std::sync::atomic::Ordering::Relaxed));
+            let from = crate::display::frames();
             press(b, true);
             sleep(n);
+            seen_since(from);
+            LET_GO.store(crate::display::frames(), std::sync::atomic::Ordering::Relaxed);
             press(b, false);
         }
         Step::Hold(b) => press(b, true),
@@ -558,12 +599,12 @@ fn play(line: &str, s: Step) {
             }
         }
         Step::Writes(at, frames) => {
-            if let Err(e) = crate::steps::writes(at, frames) {
+            if let Err(e) = address(&at).and_then(|a| crate::steps::writes(a, frames)) {
                 say!("writes: {e}");
             }
         }
         Step::Track(at, frames) => {
-            if let Err(e) = crate::steps::track(at, frames) {
+            if let Err(e) = address(&at).and_then(|a| crate::steps::track(a, frames)) {
                 say!("track: {e}");
             }
         }
@@ -577,6 +618,18 @@ fn play(line: &str, s: Step) {
         Step::Poke(at, kind, values) => {
             if let Err(e) = crate::probe::poke(&at, &kind, &values.iter().map(String::as_str).collect::<Vec<_>>()) {
                 say!("poke: {e}");
+            }
+        }
+        Step::Fight(n, alive) => crate::fighter::fight(n, alive),
+        Step::Words(on) => crate::fighter::tell_words(on),
+        Step::Bodies(metres) => {
+            if let Err(e) = crate::steps::bodies(metres) {
+                say!("bodies: {e}");
+            }
+        }
+        Step::Throw(what, v) => {
+            if let Err(e) = crate::probe::throw(&what, v) {
+                say!("throw {what}: {e}");
             }
         }
         Step::Call(f, args) => {
@@ -641,8 +694,8 @@ fn play(line: &str, s: Step) {
                 say!("land: {e}");
             }
         }
-        Step::Moving(metres, frames) => {
-            if let Err(e) = crate::steps::moving(metres, frames) {
+        Step::Moving(metres, frames, only) => {
+            if let Err(e) = crate::steps::moving(metres, frames, only) {
                 say!("moving: {e}");
             }
         }

@@ -38,6 +38,8 @@ pub struct Commands {
     memory: vk::MemoryBarrier2<'static>,
     /// For a queue that can't draw.
     compute_only: bool,
+    /// Images with a layout of their own that are out of it just now (`Image::apart`).
+    out: Vec<vk::Image>,
 }
 
 // SAFETY: a recording moves between threads only as a whole.
@@ -134,12 +136,14 @@ fn of(a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout)
             L::GENERAL,
         ),
         Access::Host => (S::HOST, A::HOST_READ, L::GENERAL),
+        Access::Build => (S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR | A::SHADER_READ, L::GENERAL),
+        Access::Trace => (shaders, A::ACCELERATION_STRUCTURE_READ_KHR, L::GENERAL),
         Access::All => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, L::GENERAL),
     }
 }
 
 const WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
-    vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw() | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw() | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw(),
+    vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw() | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw() | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw() | vk::AccessFlags2::MEMORY_WRITE.as_raw() | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
 );
 
 fn layers(i: &Image, r: &Region, aspect: vk::ImageAspectFlags) -> vk::ImageSubresourceLayers {
@@ -161,7 +165,7 @@ impl Gpu {
                 g.iter().position(|x| x.0 == Lane::Apart && x.1 <= done).map(|i| g.swap_remove(i).2)
             };
             let r = self.begin_in(free, a.family)?;
-            return Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true });
+            return Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true, out: Vec::new() });
         }
         // (Those begun ahead before it was asked for recordings to submit more than once are of no use then.)
         let ready = self.ready_commands.lock().pop().and_then(|r| {
@@ -183,7 +187,7 @@ impl Gpu {
                 self.begin(free)?
             }
         };
-        Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false })
+        Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false, out: Vec::new() })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
@@ -380,6 +384,15 @@ impl Commands {
             self.barriers();
         }
         let ((s0, a0, l0), (s1, a1, l1)) = (of(from), of(to));
+        // (One with a layout of its own is in that but for writes by programs and copies.)
+        let layout = |a: Access, l: vk::ImageLayout| if l == vk::ImageLayout::GENERAL && !matches!(a, Access::Storage | Access::CopyFrom | Access::CopyTo) { i.home } else { l };
+        let (l0, l1) = (layout(from, l0), layout(to, l1));
+        if i.apart() {
+            self.out.retain(|x| *x != i.raw);
+            if l1 != i.home {
+                self.out.push(i.raw);
+            }
+        }
         self.images.push(
             vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(s0)
@@ -391,6 +404,21 @@ impl Commands {
                 .image(i.raw)
                 .subresource_range(vk::ImageSubresourceRange { aspect_mask: i.aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS }),
         );
+    }
+
+    /// An image goes out of the layout of its own for a copy, if it has one and isn't out already: whether it did, and so has to go back (`home`).
+    fn leaves(&mut self, i: &Image, to: Access) -> bool {
+        let goes = i.apart() && !self.out.contains(&i.raw);
+        if goes {
+            self.image(i, Access::All, to);
+            self.barriers();
+        }
+        goes
+    }
+    fn home(&mut self, i: &Image, left: bool, from: Access) {
+        if left {
+            self.image(i, from, Access::All);
+        }
     }
 
     /// The same for one mip level of an image.
@@ -441,22 +469,28 @@ impl Commands {
             Load::Discard => vk::AttachmentLoadOp::DONT_CARE,
             Load::Clear(_) => vk::AttachmentLoadOp::CLEAR,
         };
+        // (What draws of this pass may read while they draw to it.)
+        let mut own = super::Switch::new(1000527001); // VkAttachmentFeedbackLoopInfoEXT
+        own.on = 1;
+        let own = &raw const own as *const std::ffi::c_void;
+        let one_layout = self.gpu.caps.one_layout;
+        let looped = |v: &View| if one_layout && v.desc.usage & crate::usage::OWN != 0 { own } else { std::ptr::null() };
         let n = p.colors.iter().rposition(|c| c.is_some()).map_or(0, |i| i + 1);
         let colors: Vec<_> = p.colors[..n]
             .iter()
             .map(|c| match c {
                 None => vk::RenderingAttachmentInfo::default(),
                 Some((v, l)) => {
-                    let a = vk::RenderingAttachmentInfo::default().image_view(v.raw).image_layout(vk::ImageLayout::GENERAL).load_op(load(*l)).store_op(vk::AttachmentStoreOp::STORE);
+                    let a = vk::RenderingAttachmentInfo { p_next: looped(v), ..Default::default() }.image_view(v.raw).image_layout(v.home).load_op(load(*l)).store_op(vk::AttachmentStoreOp::STORE);
                     if let Load::Clear(c) = l { a.clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: *c } }) } else { a }
                 }
             })
             .collect();
         let mut info = vk::RenderingInfo::default().render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: p.width, height: p.height } }).layer_count(p.layers.max(1)).color_attachments(&colors);
         let ds = |v: &View, l: Load, ro: bool| {
-            let a = vk::RenderingAttachmentInfo::default()
+            let a = vk::RenderingAttachmentInfo { p_next: looped(v), ..Default::default() }
                 .image_view(v.raw)
-                .image_layout(vk::ImageLayout::GENERAL)
+                .image_layout(v.home)
                 .load_op(load(l))
                 .store_op(if ro { vk::AttachmentStoreOp::NONE } else { vk::AttachmentStoreOp::STORE });
             if let Load::Clear(c) = l { a.clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: c[0], stencil: c[1] as u32 } }) } else { a }
@@ -607,6 +641,17 @@ impl Commands {
         if self.gpu.caps.dynamic_clamp {
             self.clamp_depth(false);
         }
+        self.reads_own(false, false);
+    }
+
+    /// Whether the draws from here on read colours, or depth and stencil, of the pass they are in (`Caps::loops`).
+    pub fn reads_own(&mut self, colors: bool, depth: bool) {
+        if self.gpu.caps.loops_told {
+            let aspects = [(colors, vk::ImageAspectFlags::COLOR), (depth, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)];
+            let mask = aspects.into_iter().filter(|a| a.0).fold(vk::ImageAspectFlags::empty(), |m, a| m | a.1);
+            // SAFETY: recording.
+            unsafe { (self.gpu.loops.fp().cmd_set_attachment_feedback_loop_enable_ext)(self.cmd, mask) };
+        }
     }
 
     /// Depth beyond the viewport's range clamped instead of cut off (`Caps::dynamic_clamp`).
@@ -704,13 +749,17 @@ impl Commands {
     /// From a buffer whose rows are `row` texels (0: tight) to an image.
     pub fn copy_to_image(&mut self, from: &Buffer, at: u64, row: u32, rows: u32, to: &Image, r: &Region, stencil: bool) {
         let c = [self.buffer_image(at, row, rows, to, r, stencil)];
+        let to_left = self.leaves(to, Access::CopyTo);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_copy_buffer_to_image(self.cmd, from.raw, to.raw, vk::ImageLayout::GENERAL, &c) };
+        self.home(to, to_left, Access::CopyTo);
     }
     pub fn copy_from_image(&mut self, from: &Image, r: &Region, to: &Buffer, at: u64, stencil: bool) {
         let c = [self.buffer_image(at, 0, 0, from, r, stencil)];
+        let from_left = self.leaves(from, Access::CopyFrom);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_copy_image_to_buffer(self.cmd, from.raw, vk::ImageLayout::GENERAL, to.raw, &c) };
+        self.home(from, from_left, Access::CopyFrom);
     }
     fn buffer_image(&self, at: u64, row: u32, rows: u32, i: &Image, r: &Region, stencil: bool) -> vk::BufferImageCopy {
         let aspect = if stencil { vk::ImageAspectFlags::STENCIL } else { vk::ImageAspectFlags::COLOR | vk::ImageAspectFlags::DEPTH };
@@ -733,8 +782,12 @@ impl Commands {
             dst_offset: vk::Offset3D { x: b.offset[0], y: b.offset[1], z: b.offset[2] },
             extent: vk::Extent3D { width: a.size[0], height: a.size[1], depth: a.size[2] },
         }];
+        let from_left = self.leaves(from, Access::CopyFrom);
+        let to_left = self.leaves(to, Access::CopyTo);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_copy_image(self.cmd, from.raw, vk::ImageLayout::GENERAL, to.raw, vk::ImageLayout::GENERAL, &c) };
+        self.home(from, from_left, Access::CopyFrom);
+        self.home(to, to_left, Access::CopyTo);
     }
 
     pub fn resolve(&mut self, from: &Image, a: &Region, to: &Image, b: &Region) {
@@ -745,23 +798,33 @@ impl Commands {
             dst_offset: vk::Offset3D::default(),
             extent: vk::Extent3D { width: a.size[0], height: a.size[1], depth: 1 },
         }];
+        let from_left = self.leaves(from, Access::CopyFrom);
+        let to_left = self.leaves(to, Access::CopyTo);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_resolve_image(self.cmd, from.raw, vk::ImageLayout::GENERAL, to.raw, vk::ImageLayout::GENERAL, &c) };
+        self.home(from, from_left, Access::CopyFrom);
+        self.home(to, to_left, Access::CopyTo);
     }
 
     /// Scales part of an image into part of another.
     pub fn blit(&mut self, from: &Image, a: &Region, to: &Image, b: &Region, linear: bool) {
         let o = |r: &Region| [vk::Offset3D { x: r.offset[0], y: r.offset[1], z: r.offset[2] }, vk::Offset3D { x: r.offset[0] + r.size[0] as i32, y: r.offset[1] + r.size[1] as i32, z: r.offset[2] + r.size[2] as i32 }];
         let c = [vk::ImageBlit { src_subresource: layers(from, a, from.aspect), src_offsets: o(a), dst_subresource: layers(to, b, to.aspect), dst_offsets: o(b) }];
+        let from_left = self.leaves(from, Access::CopyFrom);
+        let to_left = self.leaves(to, Access::CopyTo);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_blit_image(self.cmd, from.raw, vk::ImageLayout::GENERAL, to.raw, vk::ImageLayout::GENERAL, &c, if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST }) };
+        self.home(from, from_left, Access::CopyFrom);
+        self.home(to, to_left, Access::CopyTo);
     }
 
     /// Clears mip `mip` of `layers` layers of a colour image in CopyTo.
     pub fn clear_color(&mut self, i: &Image, mip: u32, layers: u32, c: [f32; 4]) {
         let r = [vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: mip, level_count: 1, base_array_layer: 0, layer_count: layers }];
+        let i_left = self.leaves(i, Access::CopyTo);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_clear_color_image(self.cmd, i.raw, vk::ImageLayout::GENERAL, &vk::ClearColorValue { float32: c }, &r) };
+        self.home(i, i_left, Access::CopyTo);
     }
 
     pub fn fill_buffer(&mut self, b: &Buffer, offset: u64, size: u64, word: u32) {
@@ -779,8 +842,10 @@ impl Commands {
     pub fn clear_image(&mut self, i: &Image, mip: u32, layer: u32, layers: u32, c: [f32; 4], whole: bool) {
         let r = [vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: layers }];
         let v = if whole { vk::ClearColorValue { uint32: c.map(|x| x as u32) } } else { vk::ClearColorValue { float32: c } };
+        let i_left = self.leaves(i, Access::CopyTo);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_clear_color_image(self.cmd, i.raw, vk::ImageLayout::GENERAL, &v, &r) };
+        self.home(i, i_left, Access::CopyTo);
     }
 
     /// The same for depth, stencil or both.
@@ -794,8 +859,10 @@ impl Commands {
         }
         let r = [vk::ImageSubresourceRange { aspect_mask: aspect & i.aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: layers }];
         let v = vk::ClearDepthStencilValue { depth: depth.unwrap_or(0.0), stencil: stencil.unwrap_or(0) as u32 };
+        let i_left = self.leaves(i, Access::CopyTo);
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_clear_depth_stencil_image(self.cmd, i.raw, vk::ImageLayout::GENERAL, &v, &r) };
+        self.home(i, i_left, Access::CopyTo);
     }
 
     /// Whether `label` puts anything in the commands (with the checks or GPU_LABELS=1).

@@ -143,6 +143,8 @@ fn put(key: &str) {
             draw::card().into_iter().for_each(|k| k.images.reduced.store(s.get(key) == "reduced", Relaxed));
             Ok(())
         }
+        "graphics.ray_traced_occlusion" => crate::rays::occlusion(s.on(key)),
+        "graphics.ray_traced_shadows" => crate::rays::shadows(s.on(key)),
         "graphics.shadow_distance" => {
             crate::effects::reach(number(key) as u32);
             Ok(())
@@ -194,7 +196,7 @@ fn put(key: &str) {
             crate::pads::show_always(&s.get(key));
             Ok(())
         }
-        k if k.starts_with("game.hud_") && crate::hud::set(k, number(k) as u32) => Ok(()),
+        k if (k.starts_with("game.hud_") || k == "game.menu_size") && crate::hud::set(k, number(k) as u32) => Ok(()),
         "saves.folder" => {
             crate::keeping::lie_in(&s.get(key));
             Ok(())

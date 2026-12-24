@@ -13,11 +13,12 @@ use host::{for_game, ours, theirs};
 use pages::Rect;
 use std::collections::HashMap;
 use crate::say;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 
-/// Half the PS4's width in the menus' units.
+/// Half the PS4's width in the menus' units, and half its height.
 const PS4: f32 = 960.0;
+const HIGH: f32 = 540.0;
 
 mod at {
     /// The screen's width and height in the menus' units (display.rs).
@@ -56,14 +57,42 @@ pub fn is_theirs(o: usize) -> bool {
     get::<usize>(get::<usize>(o) + 0x100) == host::at(0x63a3f0)
 }
 
-/// How much farther out something has to be that lies `x` from the middle: what waits beside the PS4's screen keeps its distance from the
-/// screen's edge. What is seen on the PS4 stays where it is, and what slides in comes the longer way in the same time.
-fn farther(x: f32, half: f32) -> f32 {
-    ((x.abs() - PS4) / PS4).clamp(0.0, 1.0) * (half - PS4).max(0.0) * x.signum()
+/// How large the player has the menus, in hundredths of the game's own size. They are made smaller about the screen's middle, where the engine itself does it for
+/// a screen that is too narrow for them (0x63a3f0, `hud.rs`), and all that hangs on them goes with them.
+static SIZE: AtomicU32 = AtomicU32::new(100);
+pub fn set_size(hundredths: u32) {
+    if SIZE.swap(hundredths, Relaxed) != hundredths {
+        crate::hud::again();
+    }
 }
-/// By how much something that reaches from `left` to `right` is made wider: what covers the PS4's screen from edge to edge covers this one.
-fn wider(left: f32, right: f32, half: f32) -> f32 {
-    if left <= 1.0 - PS4 && right >= PS4 - 1.0 { (half / right.min(-left)).max(1.0) } else { 1.0 }
+pub fn size() -> f32 {
+    SIZE.load(Relaxed) as f32 / 100.0
+}
+/// Whether a thing is one of the menus this counts for: the pause menu, the question it asks, the plain one in scenes.
+pub fn sized(o: usize) -> bool {
+    [PAUSE, 0x64a7_a2fd_2199_a967, 0xab44_89d4_c5bb_1324].contains(&name_of(o))
+}
+/// How large the menu is that a thing hangs on. (The HUD, and the title's menu, keep the game's.)
+pub fn size_of(o: usize) -> f32 {
+    let size = size();
+    if size == 1.0 {
+        return size;
+    }
+    let up = |o: &usize| Some(get::<usize>(o + at::ON)).filter(|p| *p != 0 && is_theirs(*p));
+    if std::iter::successors(Some(o), up).take(12).last().is_some_and(sized) { size } else { 1.0 }
+}
+
+/// How much farther out something has to be that lies `x` from the middle, in a menu of such a size: what waits beside the PS4's screen keeps its distance from
+/// the screen's edge. What is seen on the PS4 stays where it is, and what slides in comes the longer way in the same time.
+fn farther(x: f32, half: f32, size: f32) -> f32 {
+    ((x.abs() / size - PS4) / PS4).clamp(0.0, 1.0) * (half - PS4 * size).max(0.0) * x.signum()
+}
+/// By how much something that reaches from `low` to `high`, in a menu of such a size, is made larger: what covers the PS4's screen from edge to edge (`ps4` from
+/// the middle) covers this one (`half`), as it does with the menu at the game's own size. (What seems to reach many times as far doesn't: the picture of the
+/// console's controller has a box of 260,000 units.)
+fn wider(low: f32, high: f32, ps4: f32, half: f32, size: f32) -> f32 {
+    let least = high.min(-low) / size;
+    if (ps4 - 1.0..ps4 * 4.0).contains(&least) { (half / least).max(1.0) / size } else { 1.0 }
 }
 /// The size of the map's picture (both a multiple of 8, at most the screen's) for a map of so many units, shown as such a share of the width.
 fn map_picture([w, h]: [i32; 2], share: f32, width: f32) -> [i32; 2] {
@@ -89,9 +118,12 @@ pub fn name_of(o: usize) -> u64 {
     let about: usize = if o == 0 { 0 } else { get(o + 0x28) };
     if about == 0 { 0 } else { get(about + 0x18) }
 }
-/// The menu on top of their stack: its name (nought: none is open).
+/// The menu on top of their stack (nought: none is open), and its name.
+pub fn top() -> usize {
+    get(host::at(at::TOP))
+}
 pub fn top_name() -> u64 {
-    name_of(get(host::at(at::TOP)))
+    name_of(top())
 }
 /// The things of the menus' plainest class (0x2a) with a name. For the game's main thread.
 pub fn things(name: u64) -> Vec<usize> {
@@ -165,6 +197,26 @@ pub fn words(text: usize) -> String {
     // SAFETY: as above.
     by_number(number).unwrap_or_else(|| if own != 0 { unsafe { std::ffi::CStr::from_ptr((own + 2) as *const std::ffi::c_char) }.to_string_lossy().into_owned() } else { String::new() })
 }
+/// The same with the numbers and names that are put into it (0x605b80, from what the text has at +0x228). For the game's main thread.
+pub fn whole_words(text: usize) -> String {
+    let number: u64 = get(text + 0x1a0);
+    if number == u64::MAX {
+        return words(text);
+    }
+    let mut s = 0usize;
+    theirs::with_values()(&mut s, host::at(0x81f7430), number, 0, get(text + 0x228), get(text + 0x234));
+    // SAFETY: the engine's kind of text: how many hold it (nought: nobody counts), two bytes, then the text itself. One hold of it is ours.
+    let t = unsafe { std::ffi::CStr::from_ptr((s + 2) as *const std::ffi::c_char) }.to_string_lossy().into_owned();
+    match get::<u16>(s) {
+        0 => {}
+        1 => {
+            put(s, 0u16);
+            theirs::let_text_go()(s);
+        }
+        n => put(s, n - 1),
+    }
+    t
+}
 /// How strong a thing is drawn, with all that hangs on it (its own share, 0 to 1).
 pub fn strength(o: usize) -> f32 {
     get(o + 0x50c)
@@ -172,6 +224,10 @@ pub fn strength(o: usize) -> f32 {
 /// The same with all it hangs on: how much of it is seen.
 pub fn seen(o: usize) -> f32 {
     theirs::strong()(o, 0)
+}
+/// The same for a text on it.
+pub fn text_seen(o: usize, text: usize) -> f32 {
+    theirs::strong()(o, get(text + 0xec))
 }
 pub fn set_strength(o: usize, to: f32) {
     if strength(o) != to {
@@ -209,7 +265,7 @@ for_game! {
             crate::pointer::placed(o);
         }
         let half = width() * 0.5;
-        if half <= PS4 || !is_theirs(o) || get::<u8>(o + at::IN_WORLD) != 0 || get::<u32>(o + at::PEGS) & 0x3f != 0 {
+        if (half <= PS4 && size() == 1.0) || !is_theirs(o) || get::<u8>(o + at::IN_WORLD) != 0 || get::<u32>(o + at::PEGS) & 0x3f != 0 {
             return;
         }
         // (What hangs on another of them has gone with that one.)
@@ -217,6 +273,7 @@ for_game! {
         if on != 0 && is_theirs(on) {
             return;
         }
+        let size = size_of(o);
         let (first, count) = (get::<usize>(o + at::JOINTS), get::<i32>(o + at::COUNT).max(1) as usize);
         let mut left = LEFT.lock().unwrap();
         let left = left.entry(first).or_default();
@@ -225,7 +282,7 @@ for_game! {
             // (One that still is where it was left hasn't been worked out anew.)
             let x: f32 = get(first + i * 64 + 48);
             if x.to_bits() != left[i] {
-                let to = x + farther(x, half);
+                let to = x + farther(x, half, size);
                 put(first + i * 64 + 48, to);
                 left[i] = to.to_bits();
             }
@@ -238,10 +295,17 @@ for_game! {
         }
         own::work()(menu);
     }
+    /// A script says in which part of the screen a thing may be seen: left, bottom, right, top (0x63a070). They reckon it from where things are, so it is right in a
+    /// menu of any size; but the cut-out over the page of options' chosen row is always 44 units high.
+    fn seen_in(o: usize, left: f32, bottom: f32, right: f32, top: f32) {
+        let by = if name_of(o) == crate::pointer::MARKED { size_of(o) } else { 1.0 };
+        let (middle, half) = ((bottom + top) * 0.5, (top - bottom) * 0.5);
+        own::seen_in()(o, left, middle - half * by, right, middle + half * by);
+    }
     /// Shapes of the menus are drawn (0x636e70): a part of the view's list, 0x80 bytes for each, with the shape and where it goes.
     fn shapes(material: usize, part: *const [usize; 4]) {
         let half = width() * 0.5;
-        if half > PS4 {
+        if half > PS4 || size() != 1.0 {
             // SAFETY: the engine's own: the context, the view, and from where to where in the view's list.
             let [_, view, _, range] = unsafe { *part };
             let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
@@ -374,27 +438,34 @@ pub fn prompt() -> Vec<pages::Draw> {
     let all = Rect::new(-4000.0, -540.0, 4000.0, 540.0);
     vec![pages::Draw::Text { x: x - 4.0, y: y + 62.0, style: pages::Style { font: 1, size: 76.0 }, colour: [1.0, 1.0, 1.0, strong], text: sign.to_string(), clip: all }]
 }
-/// Makes a shape as wide as the screen that was made for the PS4's whole width: its box (+0x20 and +0x2c, about +0x38, times +0x44) through
-/// its matrix (+0x40 of its place in the list). Doing it again changes nothing.
+/// Makes a shape as wide as the screen that was made for the PS4's whole width, and one that covers all of it as high: its box (+0x20 and +0x2c, about +0x38,
+/// times +0x44) through its matrix (+0x40 of its place in the list). Doing it again changes nothing.
 fn stretch(entry: usize, half: f32) {
     let owner: usize = get(get::<usize>(entry + 0x10) + 0x88);
     if owner == 0 || !is_theirs(owner) || get::<u8>(owner + at::IN_WORLD) != 0 {
         return;
     }
-    let shape: usize = get(get::<usize>(entry + 0x18));
-    let ([low, high], middle, scale): ([[f32; 3]; 2], [f32; 3], f32) = (get(shape + 0x20), get(shape + 0x38), get(shape + 0x44));
-    let m: [f32; 16] = get(entry + 0x40);
-    let (mut left, mut right) = (m[12], m[12]);
-    for k in 0..3 {
-        let (a, b) = ((middle[k] + low[k] * scale) * m[k * 4], (middle[k] + high[k] * scale) * m[k * 4]);
-        left += a.min(b);
-        right += a.max(b);
+    let r = takes(entry);
+    let size = size_of(owner);
+    let by = wider(r.left, r.right, PS4, half, size);
+    if by <= 1.0 {
+        return;
     }
-    let by = wider(left, right, half);
-    if by > 1.0 {
-        (0..4).for_each(|k| put(entry + 0x40 + k * 16, m[k * 4] * by));
+    let up = wider(r.bottom, r.top, HIGH, HIGH, size);
+    let mut m: [f32; 16] = get(entry + 0x40);
+    let mut left = STRETCHED.lock().unwrap();
+    // (One that still is as it was left hasn't been worked out anew.)
+    if left.get(&entry).is_some_and(|l| l.map(f32::to_bits) == m.map(f32::to_bits)) {
+        return;
     }
+    for row in m.chunks_exact_mut(4) {
+        (row[0], row[1]) = (row[0] * by, row[1] * up);
+    }
+    put(entry + 0x40, m);
+    left.insert(entry, m);
 }
+/// The matrices `stretch` has left, by where they stand.
+static STRETCHED: LazyLock<Mutex<HashMap<usize, [f32; 16]>>> = LazyLock::new(Default::default);
 // (`button_of`: the button of one of the engine's controls; `sign_of`: a button's letter.)
 theirs! {
     stands: 0x68d7f0, fn(*mut [[f32; 4]; 4], usize) -> usize;
@@ -402,12 +473,15 @@ theirs! {
     button_of: 0x182f40, fn(i32) -> u32;
     sign_of: 0x20b3a0, fn(u32) -> u32;
     look_up: 0x6057d0, fn(usize, u64, usize) -> usize;
+    with_values: 0x605b80, fn(*mut usize, usize, u64, usize, usize, u32) -> usize;
+    let_text_go: 0x69dce0, fn(usize);
     free_targets: 0x381710, fn(usize);
     make_targets: 0x3817d0, fn(usize, i32, i32, i32, *const u32, u32, *const usize, usize, u32, u32);
 }
 ours! {
     joints (also): 0x526cf0, fn(usize), joints;
     work (also): 0x2e89d0, fn(usize), work;
+    seen_in (also): 0x63a070, fn(usize, f32, f32, f32, f32), seen_in;
     shapes (also): 0x636e70, fn(usize, *const [usize; 4]), shapes;
     map_begins: 0x6877e0, fn(usize), map_begins;
 }
@@ -419,13 +493,19 @@ mod tests {
     fn pages_wait_outside() {
         // On the PS4's shape, or a narrower one, nothing moves.
         for x in [0.0, 500.0, 1200.0, -2420.0] {
-            assert_eq!(farther(x, 960.0), 0.0);
-            assert_eq!(farther(x, 864.0), 0.0);
+            assert_eq!(farther(x, 960.0, 1.0), 0.0);
+            assert_eq!(farther(x, 864.0, 1.0), 0.0);
         }
         // At 32:9 a page that waits at 2420 (as wide as the PS4's screen at most) is out of sight, to both sides.
         for s in [1.0, -1.0] {
-            assert!((2420.0 * s + farther(2420.0 * s, 1920.0)).abs() - PS4 >= 1920.0);
-            assert_eq!(farther(900.0 * s, 1920.0), 0.0);
+            assert!((2420.0 * s + farther(2420.0 * s, 1920.0, 1.0)).abs() - PS4 >= 1920.0);
+            assert_eq!(farther(900.0 * s, 1920.0, 1.0), 0.0);
+            // In a menu of seven tenths of its size too, on every shape: as far beyond the edge as it was, seven tenths of that.
+            for half in [864.0f32, 960.0, 1920.0] {
+                let x = 2420.0 * 0.7 * s;
+                let beyond = (x + farther(x, half, 0.7)).abs() - PS4 * 0.7 - half;
+                assert!((beyond - 500.0 * 0.7).abs() < 0.1, "{beyond}");
+            }
         }
     }
     #[test]
@@ -437,11 +517,18 @@ mod tests {
     }
     #[test]
     fn whole_widths_only() {
-        assert_eq!(wider(-1200.0, 1200.0, 1920.0), 1.6);
-        assert_eq!(wider(-960.0, 960.0, 1290.0), 1290.0 / 960.0);
-        assert_eq!(wider(-1200.0, 1200.0, 960.0), 1.0);
-        assert_eq!(wider(-900.0, 1200.0, 1920.0), 1.0);
-        assert_eq!(wider(-1920.0, 1920.0, 1920.0), 1.0);
+        let whole = |low, high, half| wider(low, high, PS4, half, 1.0);
+        assert_eq!(whole(-1200.0, 1200.0, 1920.0), 1.6);
+        assert_eq!(whole(-960.0, 960.0, 1290.0), 1290.0 / 960.0);
+        assert_eq!(whole(-1200.0, 1200.0, 960.0), 1.0);
+        assert_eq!(whole(-900.0, 1200.0, 1920.0), 1.0);
+        assert_eq!(whole(-1920.0, 1920.0, 1920.0), 1.0);
+        // In a smaller menu: as far as in one of the game's own size, to the sides and in height; what never covered the screen stays small.
+        assert_eq!(1200.0 * 0.8 * wider(-1200.0 * 0.8, 1200.0 * 0.8, PS4, 960.0, 0.8), 1200.0);
+        assert_eq!(1200.0 * 0.8 * wider(-1200.0 * 0.8, 1200.0 * 0.8, PS4, 1920.0, 0.8), 1920.0);
+        assert!((675.0 * 0.7 * wider(-675.0 * 0.7, 675.0 * 0.7, HIGH, HIGH, 0.7) - 675.0).abs() < 0.01);
+        assert_eq!(wider(-914.0 * 0.8, 914.0 * 0.8, PS4, 960.0, 0.8), 1.0);
+        assert_eq!(wider(-264_260.0, 260_054.0, PS4, 960.0, 0.8), 1.0);
     }
     #[test]
     fn the_map_is_as_large_as_it_is_shown() {

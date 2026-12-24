@@ -42,6 +42,8 @@ pub struct Image {
     /// The format it was made with.
     pub(crate) format: vk::Format,
     pub(crate) aspect: vk::ImageAspectFlags,
+    /// The layout it stays in but for writes by programs and copies (`apart`).
+    pub(crate) home: vk::ImageLayout,
 }
 
 /// A view of an image.
@@ -49,6 +51,7 @@ pub struct View {
     gpu: &'static Gpu,
     pub(crate) raw: vk::ImageView,
     pub desc: ViewDesc,
+    pub(crate) home: vk::ImageLayout,
 }
 
 /// Entries of the table of images in a row, one for each level of a texture. Each entry names an image to be read and one to
@@ -100,10 +103,15 @@ impl Drop for Slots {
 impl Image {
     /// An image owned by something else (a swapchain).
     pub(crate) fn borrowed(gpu: &'static Gpu, raw: vk::Image, desc: ImageDesc, format: vk::Format) -> Image {
-        Image { gpu, raw, memory: Memory::NONE, desc, format, aspect: vk::ImageAspectFlags::COLOR }
+        Image { gpu, raw, memory: Memory::NONE, desc, format, aspect: vk::ImageAspectFlags::COLOR, home: vk::ImageLayout::GENERAL }
     }
     pub fn bytes(&self) -> u64 {
         self.memory.size
+    }
+    /// Whether it stays in a layout of its own, in which draws may read what they draw to, on a card whose images can't do everything in one: a program that writes
+    /// to it needs it changed to `Access::Storage` before, and back to `Access::All` behind. (Copies and clears do that themselves.)
+    pub fn apart(&self) -> bool {
+        self.home != vk::ImageLayout::GENERAL
     }
     pub fn gpu(&self) -> &'static Gpu {
         self.gpu
@@ -230,7 +238,7 @@ impl Gpu {
             return Err(format!("no format for {:?}", d.format));
         }
         let mut u = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
+        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::OWN, vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
             if d.usage & bit != 0 {
                 u |= flag;
             }
@@ -291,7 +299,8 @@ impl Gpu {
             };
             err("bind image", self.dev.bind_image_memory(raw, memory.raw, memory.offset))?;
             super::fault::name(vk::Handle::as_raw(raw), || format!("{}x{}x{}, {} levels, {} layers, {:?}", d.width, d.height, d.depth, d.mips, d.layers, d.format));
-            Ok(Image { gpu: self, raw, memory, desc: *d, format, aspect })
+            let home = if d.usage & usage::OWN != 0 && !self.caps.one_layout { vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT } else { vk::ImageLayout::GENERAL };
+            Ok(Image { gpu: self, raw, memory, desc: *d, format, aspect, home })
         }
     }
 
@@ -318,7 +327,7 @@ impl Gpu {
         };
         let plain = target || d.usage & usage::STORAGE != 0;
         let mut u = vk::ImageUsageFlags::empty();
-        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
+        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::OWN, vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
             if d.usage & bit != 0 {
                 u |= flag;
             }
@@ -340,7 +349,7 @@ impl Gpu {
         // SAFETY: plain object creation; the table's free place belongs to this view until it is freed.
         unsafe {
             let raw = self.dev.create_image_view(&info, None).map_err(|e| format!("view {d:?} of {:?}: {e}", i.desc))?;
-            Ok(View { gpu: self, raw, desc: *d })
+            Ok(View { gpu: self, raw, desc: *d, home: i.home })
         }
     }
 
@@ -348,7 +357,7 @@ impl Gpu {
     /// another view.
     pub fn put(&self, l: &[(u32, &View, bool)]) {
         for l in l.chunks(64) {
-            let infos: Vec<_> = l.iter().map(|x| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: x.1.raw, image_layout: vk::ImageLayout::GENERAL }]).collect();
+            let infos: Vec<_> = l.iter().map(|x| [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: x.1.raw, image_layout: if x.2 { vk::ImageLayout::GENERAL } else { x.1.home } }]).collect();
             let w: Vec<_> = l
                 .iter()
                 .zip(&infos)
@@ -375,6 +384,16 @@ impl Gpu {
         if kind != Kind::Readback {
             usage |= U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
         }
+        if self.caps.rays && kind == Kind::Device {
+            usage |= U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
+        self.buffer_for(size, kind, usage)
+    }
+    /// What a tree lies in.
+    pub(crate) fn tree_buffer(&'static self, size: u64) -> Result<Buffer, String> {
+        self.buffer_for(size, Kind::Device, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
+    }
+    fn buffer_for(&'static self, size: u64, kind: Kind, usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let size = size.max(16).next_multiple_of(16);
         let staging = kind == Kind::Staging;
         if staging && self.staging.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size > MOST_STAGING {
