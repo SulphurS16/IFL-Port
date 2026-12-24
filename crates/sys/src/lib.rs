@@ -65,6 +65,10 @@ pub mod memory {
     pub fn heap() -> Option<(usize, usize)> {
         own::heap()
     }
+    /// How much of the PC's memory this program has now.
+    pub fn used() -> Option<u64> {
+        own::used()
+    }
     /// How much memory the PC has (0: not known).
     pub fn installed() -> u64 {
         own::installed()

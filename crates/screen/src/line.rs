@@ -6,7 +6,9 @@
 //! on the screen: they lie on the way to its camera, so it has to begin before the first of them.
 //!
 //! Where that is too tight (a slower PC; a window that the desktop puts together with others, which takes a step more) pictures would come late:
-//! then a frame begins one picture earlier, until there is room again.
+//! then a frame begins one picture earlier, until there is room again. And where they still come late, the game is slower than the display: no picture stands in line, and a frame that waited
+//! would only come later. So none waits, until pictures come at each step again. (Beside three other programs frames of 16 ms on a display of 165 a second became 20 ms, and with pictures
+//! between them 25 became 41, while the second step was the last: 2026-12-24.)
 //!
 //! (After another port of the author's, `native/latency.rs`, `Shown`.)
 
@@ -34,13 +36,14 @@ struct Pace {
     /// Of the last ones, so many, and those that came more than a step and a half after the one before.
     of: u32,
     late: u32,
-    /// A frame begins one picture earlier, since then; for how many seconds at least the next time.
-    early: Option<Instant>,
+    /// How loosely frames wait: 0 as they should, 1 begun one picture earlier, 2 not at all; since when; for how many seconds at least they begin earlier the next time.
+    loose: u8,
+    since: Option<Instant>,
     hold: u32,
 }
 impl Default for Pace {
     fn default() -> Pace {
-        Pace { of: 0, late: 0, early: None, hold: 5 }
+        Pace { of: 0, late: 0, loose: 0, since: None, hold: 5 }
     }
 }
 impl Pace {
@@ -58,16 +61,18 @@ impl Pace {
         }
         let late = self.late;
         (self.of, self.late) = (0, 0);
-        match self.early {
-            // One in ten late: earlier. Tried again without after a while, a longer one each time that it doesn't do.
-            None if late >= 6 => {
-                self.early = Some(now);
-                self.hold = (self.hold * 2).min(120);
+        let held = self.since.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(self.hold as u64));
+        match self.loose {
+            // One in ten late: looser. Tried again as it should be after a while, a longer one each time that it doesn't do.
+            l if late >= 6 => {
+                if l == 0 {
+                    self.hold = (self.hold * 2).min(120);
+                }
+                (self.loose, self.since) = ((l + 1).min(2), Some(now));
             }
-            None if late <= 1 => self.hold = (self.hold / 2).max(5),
-            // (They don't come at each step either way: there is nothing to win by waiting.)
-            Some(_) if late >= 6 => self.early = Some(now),
-            Some(t) if now.saturating_duration_since(t) >= Duration::from_secs(self.hold as u64) => self.early = None,
+            0 if late <= 1 => self.hold = (self.hold / 2).max(5),
+            2 if late <= 1 => (self.loose, self.since) = (1, Some(now)),
+            1 if !held => (self.loose, self.since) = (0, None),
             _ => {}
         }
     }
@@ -94,13 +99,14 @@ impl Line {
         self.on_the_way.clear();
         (self.quiet, self.at) = (true, None);
     }
-    /// The picture that has to be on the screen before `frame` begins; `pictures`: shown from one frame to the next.
+    /// The picture that has to be on the screen before `frame` begins; `pictures`: shown from one frame to the next. (The very first: none.)
     pub fn before(&self, frame: u64, pictures: u32) -> Place {
-        match (pictures > 1, self.pace.early.is_some()) {
-            (false, false) => (frame.saturating_sub(2), 0),
-            (false, true) => (frame.saturating_sub(3), 0),
-            (true, false) => (frame.saturating_sub(1), 0),
-            (true, true) => (frame.saturating_sub(2), pictures - 1),
+        match (self.pace.loose, pictures > 1) {
+            (0, false) => (frame.saturating_sub(2), 0),
+            (0, true) => (frame.saturating_sub(1), 0),
+            (1, false) => (frame.saturating_sub(3), 0),
+            (1, true) => (frame.saturating_sub(2), pictures - 1),
+            _ => (0, 0),
         }
     }
 }
@@ -125,10 +131,14 @@ mod tests {
         // One at each step: the frame two before. (Looked at after every sixty.)
         run(&mut l, 181, &|_| 1);
         assert_eq!((l.before(10, 1), l.before(10, 2), l.seen), ((8, 0), (9, 0), (181, 0)));
-        // At every second step: one picture earlier, for as long as that goes on.
-        run(&mut l, 6000, &|_| 2);
+        // At every second step: one picture earlier, then no waiting at all for as long as that goes on.
+        run(&mut l, 60, &|_| 2);
         assert_eq!((l.before(10, 1), l.before(10, 2), l.before(10, 3)), ((7, 0), (8, 1), (8, 2)));
-        // At each step again: ten seconds later the frame two before.
+        run(&mut l, 6000, &|_| 2);
+        assert_eq!((l.before(10, 1), l.before(10, 3)), ((0, 0), (0, 0)));
+        // At each step again: one picture earlier, and ten seconds later the frame two before.
+        run(&mut l, 60, &|_| 1);
+        assert_eq!(l.before(10, 1), (7, 0));
         run(&mut l, 540, &|_| 1);
         assert_eq!(l.before(10, 1), (7, 0));
         run(&mut l, 60, &|_| 1);

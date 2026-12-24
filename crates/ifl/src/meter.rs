@@ -2,7 +2,7 @@
 //!
 //! Counted are the pictures that are shown, the game's own and those between, by the moments they go to the window at. The slowest hundredth is told as a rate
 //! too: that is what a hitch feels like. The card's share is the time it worked, by its own clock; the processor's what the game's main thread did between
-//! two frames without waiting for the card.
+//! two frames without waiting for the card. Then the memory of both.
 
 use pages::draw::Colour;
 use pages::{Draw, Rect, Style};
@@ -75,6 +75,14 @@ fn lines(m: &mut Meter, all: bool, now: Instant) -> Vec<String> {
             l.push(format!("GPU  {:.0} %  {:.1} ms", 100.0 * (card / span).min(1.0), 1e3 * card / frames));
             l.push(format!("CPU  {:.0} %  {:.1} ms", 100.0 * (game / span).min(1.0), 1e3 * game / frames));
         }
+        // (Of the card's memory what the system leaves the port, which is less while other programs want some.)
+        let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
+        if let Some((most, used)) = draw::card().and_then(|k| k.g.memory_budget()) {
+            l.push(format!("VRAM  {:.1} / {:.1} GB", gb(used), gb(most)));
+        }
+        if let Some(used) = sys::memory::used() {
+            l.push(format!("RAM  {:.1} GB", gb(used)));
+        }
     }
     l
 }
@@ -100,7 +108,7 @@ pub fn draw() -> Vec<Draw> {
     let mut l = Vec::new();
     if !m.text.is_empty() {
         let high = m.text.len() as f32 * step;
-        let wide = if what == 2 { 190.0 } else { 100.0 };
+        let wide = if what == 2 { 226.0 } else { 100.0 };
         l.push(Draw::Box { at: Rect::new(left - 8.0, top - high - 4.0, left + wide, top + 4.0), colour: [0.0, 0.0, 0.0, 0.55], clip: all });
         l.extend(m.text.iter().enumerate().map(|(i, t)| Draw::Text { x: left, y: top - (i as f32 + 0.5) * step, style: STYLE, colour: WHITE, text: t.clone(), clip: all }));
     }

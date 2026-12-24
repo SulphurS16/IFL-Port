@@ -54,6 +54,15 @@ pub fn heap() -> Option<(usize, usize)> {
         (HeapSummary(GetProcessHeap(), 0, &mut s) != 0).then_some((s.cbAllocated, s.cbCommitted))
     }
 }
+pub fn used() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    // SAFETY: this program's own numbers, into a structure of the function's.
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        (K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) != 0).then_some(c.WorkingSetSize as u64)
+    }
+}
 pub fn installed() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: filled by the system, which goes by the length in it.

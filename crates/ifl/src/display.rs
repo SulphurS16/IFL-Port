@@ -723,7 +723,7 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
     let foreseen = match crate::between::foreseen() {
         f if f.steps == 0 => String::new(),
         f => format!(
-            "; {} steps of things foreseen to {:.3} cm ({:.3} if they were as long as the last), {} of them known ahead, to {:.3} cm ({} read too late); {:.1} parts and {:.1} lamps a frame go with their objects (of {:.0} in all, {:.0} on objects, {:.0} with glares), {:.3} ms of the game's to note them; {:.0} draws on {:.0} joints, looked up in {:.2} ms, laid out in {:.2} {:.2?}",
+            "; {} steps of things foreseen to {:.3} cm ({:.3} if they were as long as the last), {} of them known ahead, to {:.3} cm ({} read too late); {:.1} parts and {:.1} lamps a frame go with their objects (of {:.0} in all, {:.0} on objects, {:.0} with glares), {:.3} ms of the game's to note them; {:.1} people by both their lots of bones, {:.1} by one, {:.1} of them known ahead; {:.0} draws on {:.0} joints, looked up in {:.2} ms, laid out in {:.2} {:.2?}",
             f.steps,
             f.by_clock / f.steps as f64,
             f.as_last / f.steps as f64,
@@ -736,6 +736,9 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
             f.lit[1] as f64 / made.max(1) as f64,
             f.lit[2] as f64 / made.max(1) as f64,
             f.noting as f64 / 1e6 / of.max(1) as f64,
+            f.people[0] as f64 / made.max(1) as f64,
+            f.people[1] as f64 / made.max(1) as f64,
+            f.people[2] as f64 / made.max(1) as f64,
             f.draws as f64 / made.max(1) as f64,
             f.joints as f64 / made.max(1) as f64,
             f.looking as f64 / 1e3 / made.max(1) as f64,

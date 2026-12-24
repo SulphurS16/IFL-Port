@@ -294,7 +294,12 @@ impl Settings {
                 self.take(t)
             }
             Ok(None) => Default::default(),
-            Err(e) => (Vec::new(), vec![format!("{} can't be read: {e}", self.file.display())]),
+            Err(e) => {
+                // (Looked at again the next time, and told once.)
+                self.state.lock().unwrap().stamp = None;
+                let told = self.unread.swap(true, Relaxed);
+                (Vec::new(), if told { Vec::new() } else { vec![format!("{} can't be read: {e}", self.file.display())] })
+            }
         }
     }
     /// Takes a file's text over.
@@ -469,6 +474,28 @@ mod tests {
         assert_eq!((s.get("sound.speakers").as_str(), wrong.len()), ("stereo", 0));
         assert_eq!(s.set("sound.speakers", "stereo"), Ok(false));
         assert!(s.set("sound.speakers", "loud").is_err() && s.set("sound.louder", "on").is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_is_never_written_over() {
+        let d = folder("unread");
+        let file = d.join("settings.ini");
+        // (No text: as good as a file another program holds.)
+        let there = b"[display]\nlimit = 90\n\xFF\xFE";
+        std::fs::write(&file, there).unwrap();
+        let (s, wrong) = Settings::open(&LIST, "Settings.", &[], &file);
+        assert_eq!((s.first(), wrong.len()), (false, 1));
+        assert!(s.set("display.limit", "60").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), there);
+        assert_eq!(s.look(), (vec![], vec![]));
+        // It can be read again: the player's own count, and are kept with what is changed.
+        std::fs::write(&file, "[display]\nlimit = 90\n").unwrap();
+        s.look();
+        assert_eq!(s.number("display.limit"), Some(90));
+        assert_eq!(s.set("sound.speakers", "stereo"), Ok(true));
+        let t = std::fs::read_to_string(&file).unwrap();
+        assert!(t.contains("limit = 90") && t.contains("speakers = stereo"), "{t}");
         std::fs::remove_dir_all(d).unwrap();
     }
 

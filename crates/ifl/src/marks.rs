@@ -114,6 +114,17 @@ impl Sign {
         if (0..3).all(|c| (p[c] - self.now[c]).abs() < 200.0) { p } else { self.now }
     }
 }
+/// For test runs: each kind of sign the first time it hangs on something, so that it can be found again and looked at.
+fn seen(o: usize, on: usize, kind: i32) {
+    static SEEN: Mutex<Vec<(u64, i32)>> = Mutex::new(Vec::new());
+    let what = (crate::menus::name_of(o), kind);
+    let mut l = SEEN.lock().unwrap();
+    if l.len() < 60 && !l.contains(&what) {
+        l.push(what);
+        let class = get::<usize>(on).wrapping_sub(host::at(0));
+        crate::say!("a sign {:016x} (of {:016x}) hangs on something of class {class:x}, kind {kind}, in frame {}", what.0, crate::menus::name_of(get(o + at::PARENT)), crate::display::frames());
+    }
+}
 for_game! {
     /// A sign is brought to where it stands on the screen.
     fn sign(o: usize) -> u64 {
@@ -127,6 +138,9 @@ for_game! {
                 // (Others work out their matrix when they are asked: none that a sign hangs on was seen.)
                 if (4..0x78).contains(&kind) {
                     let point: [f32; 3] = get(o + if on == first { at::POINT } else { at::OTHERS_POINT });
+                    if crate::window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
+                        seen(o, on, kind);
+                    }
                     let mut d = DRAWN.lock().unwrap();
                     if d.signs.len() > 200 {
                         *d = Drawn::default();

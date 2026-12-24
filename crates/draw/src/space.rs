@@ -63,6 +63,8 @@ pub struct Space {
     pieces: Mutex<BTreeMap<usize, &'static Piece>>,
     /// Pages the card wrote at some time, by its programs: what lies there is never carried along with draws (`List`).
     written: Box<[AtomicBool]>,
+    /// The card's programs wrote bones (never seen).
+    pub writes_bones: AtomicBool,
     /// The stretches themselves, the first few hundred (to find a copy made of bytes a program writes).
     written_exactly: Mutex<Vec<(usize, usize)>>,
     own: Mutex<Own>,
@@ -104,7 +106,7 @@ impl Space {
         let piece: &'static Piece = Box::leak(Box::new(Piece { from: own.0, to: own.1, buffer, twin: true }));
         let n = (own.1 - own.0).div_ceil(PAGE);
         let backed = vec![wide.is_none(); n];
-        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, side, twins: AtomicU64::new(0), readied: Default::default() })
+        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), writes_bones: AtomicBool::new(false), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, side, twins: AtomicU64::new(0), readied: Default::default() })
     }
 
     fn region(&self, address: usize) -> Option<&Region> {
@@ -155,11 +157,16 @@ impl Space {
         // (Longer than anything the game draws with: a description of all there is. What lies there is found by who uses it.)
         const WHOLE: usize = 64 << 20;
         let last = address + bytes.max(1) - 1;
-        if p.twin && address / PAGE != last / PAGE && bytes < WHOLE {
-            let mut at = (address / PAGE + 1) * PAGE;
-            while at <= last {
-                self.find(at, w);
-                at += PAGE;
+        if p.twin
+            && bytes < WHOLE
+            && let Some(r) = self.region(address)
+        {
+            // (Every buffer of every draw comes by here: the region once, then a look at each page.)
+            let page = |at: usize| (at - r.from) / PAGE;
+            for i in page(address) + 1..=page(last.min(r.to - 1)) {
+                if self.pages[r.page + i].load(Acquire).is_null() {
+                    self.find(r.from + i * PAGE, w);
+                }
             }
         }
         Some(p)

@@ -180,6 +180,8 @@ impl Targets {
         Ok(t)
     }
 }
+/// A bone for the card: three rows of four numbers.
+const BONE: u32 = 48;
 /// What is carried along with draws at most, of one stretch.
 const CARRIED_MOST: usize = 64 << 10;
 
@@ -193,9 +195,12 @@ fn record_memory(c: &mut Context, along: &mut Along, k: &'static Card, size: usi
 /// game's memory when the list is handed over (so as the game left it for the card, as the console's card would have read it).
 /// `constants`: for a uniform buffer (at a round place; else the copy lies as the original does within 256 bytes). None: nothing is
 /// carried, the card reads them where they are.
-fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: usize, constants: bool) -> Option<usize> {
+///
+/// What lies on a page the card's programs wrote to at some time isn't: the copy would be made of what the game wrote there. That holds for good and for the whole page, as the counters they
+/// write lie elsewhere in each frame. `sure`: this is of a kind they never write.
+fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: usize, constants: bool, sure: bool) -> Option<usize> {
     use std::sync::atomic::Ordering::Relaxed;
-    if x.twin || n > CARRIED_MOST || std::ptr::eq(x, k.records) || x.from == k.both || !k.carry_on.load(Relaxed) || !k.records_on.load(Relaxed) || k.space.card_wrote(a, a + n) {
+    if x.twin || n > CARRIED_MOST || std::ptr::eq(x, k.records) || x.from == k.both || !k.carry_on.load(Relaxed) || !k.records_on.load(Relaxed) || !sure && k.space.card_wrote(a, a + n) {
         return None;
     }
     let frame = crate::RECORDS.frame();
@@ -222,7 +227,7 @@ fn carry_at(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n:
     {
         return Some(to);
     }
-    let to = carry(k, along, x, a, n, true)?;
+    let to = carry(k, along, x, a, n, true, false)?;
     if let Some(s) = along.at_slots[at.0].get_mut(at.1) {
         *s = (a, n, to);
     }
@@ -406,7 +411,14 @@ impl List {
             if writes && across(x) && k.space.card_writes(a, a + n as usize) {
                 gpu::say(1, &format!("a program writes memory the card reads where it lies ({a:#x}, {n} bytes): it is never carried along"));
             }
-            let carried = if writes { None } else { carry(k, along, x, a, n as usize, false).and_then(|to| k.space.find(to, &k.work).map(|y| y.card(to))) };
+            // (People's bones: pictures between two frames change them, and find them by their copies. Once a few counters lay beside them, on 2026-12-24, everybody stood still in such pictures
+            // for the length of a scene.)
+            let bones = d.stride() == BONE;
+            if writes && bones && across(x) && !k.space.writes_bones.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                gpu::say(1, &format!("a program writes bones where the game has its own ({a:#x}, {n} bytes): they are carried along only from pages nothing was written to"));
+            }
+            let sure = bones && !k.space.writes_bones.load(std::sync::atomic::Ordering::Relaxed);
+            let carried = if writes { None } else { carry(k, along, x, a, n as usize, false, sure).and_then(|to| k.space.find(to, &k.work).map(|y| y.card(to))) };
             if carried.is_none() && across(x) {
                 m.across[what] += n;
             }

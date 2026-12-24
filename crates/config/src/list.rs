@@ -52,8 +52,8 @@ static ALL: [Setting; 48] = [
         "display.low_latency",
         "Low latency",
         Kind::Switch,
-        // (Off until it was measured in the game that it costs no frames: `docs/STATUS.md`, Next.)
-        "off",
+        // (It costs no frames where the game is what is slow: measured on 2026-12-24, `docs/HISTORY.md`. What it gains on a real screen is to be seen with the tests there.)
+        "on",
         "A frame begins as late as it can without being late, so that what you do is seen sooner: with V-Sync, and where the graphics card is what holds the game up.",
     ),
     now(

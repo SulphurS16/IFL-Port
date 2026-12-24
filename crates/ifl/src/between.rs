@@ -254,6 +254,8 @@ enum How {
     To,
     /// The same, of the shape by which the card counts how much of a lamp is seen: it goes along with its lamp (`Lamp`).
     Lamp,
+    /// A number that makes a frame's movement one of a sixtieth of a second, by how long the frame was: here by how long it is since the picture before this one in its place (`spans`).
+    Blur,
 }
 /// By program (none: every one), slot and size: from which byte, how.
 struct Rule {
@@ -298,6 +300,10 @@ const RULES: &[Rule] = &[
     // The fog against its last picture, the motion of all that stands still.
     of("da16a211298f5122", 12, 96, 0, How::Before { shifted: true }),
     of("23f973f6b4ea90b1", 12, 112, 0, How::Before { shifted: false }),
+    // The motion blur: what everything moved, brought to a sixtieth of a second (0x1dd090, by two programs), and how much of it counts at last (0x1dd7a0).
+    of("3911ffce3ef7a74b", 12, 112, 48, How::Blur),
+    of("f95a2cf98cd965cf", 12, 112, 48, How::Blur),
+    of("a5b889aa0f8d2812", 12, 16, 0, How::Blur),
     // The occlusion's normals; the sky.
     of("7b8aa6e8a2f18761", 12, 928, 864, How::Axes),
     of("64cab9f0518dea2b", 12, 240, 0, How::BackTo(false)),
@@ -613,8 +619,8 @@ struct Next {
     handed: u64,
     of: u64,
     view: Vec<u8>,
-    /// The last frames, and by how much the game's clock went on to each of them (seconds; slow motion is in it).
-    steps: [(u64, f32); 4],
+    /// The last frames, and by how much the game's clock went on to each of them (seconds; slow motion is in it), and its second one, which the motion blur goes by.
+    steps: [(u64, f32, f32); 4],
     /// The last frames, and what moved in the step to each of them.
     known: [Notes; 4],
 }
@@ -630,7 +636,7 @@ struct Notes {
     /// The HUD's signs that hang on something, and what of them is drawn.
     hud: crate::marks::Drawn,
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
 static CAME: Condvar = Condvar::new();
 /// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
 const PATIENCE: Duration = Duration::from_millis(200);
@@ -653,10 +659,10 @@ host::for_game! {
             let mut n = NEXT.lock().unwrap();
             *WIDER.lock().unwrap() = if looks_wider() { wider(&n.view, &view) } else { [0.0; 2] };
             (n.of, n.view) = (n.handed + 1, view);
-            // SAFETY: a number of the program's own data: clock 0's step (`docs/ENGINE.md`, Time).
-            let step = unsafe { *((host::at(0xf297a0) + 8) as *const f32) };
+            // SAFETY: numbers of the program's own data: the steps of clocks 0 and 1 (`docs/ENGINE.md`, Time).
+            let step = |clock: usize| unsafe { *((host::at(0xf297a0) + 0x10 * clock + 8) as *const f32) };
             let of = n.of;
-            n.steps[of as usize % 4] = (of, step);
+            n.steps[of as usize % 4] = (of, step(0), step(1));
             drop(n);
             CAME.notify_all();
         }
@@ -980,6 +986,20 @@ fn longer(frame: u64) -> f64 {
         _ => 1.0,
     }
 }
+/// The least a frame counts for, for the motion blur (0x3c87fcb9).
+const SHUTTER: f64 = 0.0166;
+/// How much of the frame's own motion blur a picture `part` of the way from `frame` to the next one gets, whose picture before was `past` of the way from the frame before to this one. The
+/// engine makes a frame's movement one of a sixtieth of a second by the frame's length; such a picture moved for as long as lies between those two, which is longer or shorter where frames
+/// don't come evenly. (Seen on 2026-12-24 with a frame of 65 ms behind one of 24: between them nearly twice the blur of either.)
+fn spans(frame: u64, past: f64, part: f64) -> f64 {
+    let n = NEXT.lock().unwrap();
+    let step = |f: u64| Some(n.steps[f as usize % 4]).filter(|s| s.0 == f).map(|s| s.2 as f64).filter(|s| (0.0..1.0).contains(s));
+    let Some(last) = step(frame) else { return 1.0 };
+    blurs(last, step(frame + 1).unwrap_or(last), past, part)
+}
+fn blurs(last: f64, next: f64, past: f64, part: f64) -> f64 {
+    last.max(SHUTTER) / ((1.0 - past).max(0.0) * last + part * next).max(SHUTTER)
+}
 /// The share of its last step that a thing goes on in a picture `part` of the way to the next frame. (Not so far that a limb which turns would come out
 /// longer than it is.)
 fn share_of_step(part: f64, longer: f64) -> f64 {
@@ -1001,6 +1021,8 @@ pub struct Foreseen {
     /// Lamps that went along with something; what noting all this takes of the game's own time (nanoseconds).
     pub lamps: u64,
     pub noting: u64,
+    /// People whose bones are found twice, now and as they were; those found once; those of whom the next frame's were known.
+    pub people: [u64; 3],
     /// Draws noted, and joints they hang on; microseconds to look those up, and to lay everything on its way after that.
     pub draws: u64,
     pub joints: u64,
@@ -1012,7 +1034,7 @@ pub struct Foreseen {
     pub parts_of_it: [u64; 6],
 }
 static FORESEEN: Mutex<Foreseen> =
-    Mutex::new(Foreseen { steps: 0, as_last: 0.0, by_clock: 0.0, known: 0, off: 0.0, parts: 0, late: 0, lamps: 0, noting: 0, draws: 0, joints: 0, looking: 0, laying: 0, lit: [0; 3], parts_of_it: [0; 6] });
+    Mutex::new(Foreseen { steps: 0, as_last: 0.0, by_clock: 0.0, known: 0, off: 0.0, parts: 0, late: 0, lamps: 0, noting: 0, people: [0; 3], draws: 0, joints: 0, looking: 0, laying: 0, lit: [0; 3], parts_of_it: [0; 6] });
 pub fn foreseen() -> Foreseen {
     std::mem::take(&mut *FORESEEN.lock().unwrap())
 }
@@ -1186,6 +1208,7 @@ fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
 }
 
 /// `between ...` in a list of steps.
+static TELL_PEOPLE: AtomicU8 = AtomicU8::new(0);
 pub fn step(words: &[&str]) -> Result<(), String> {
     let k = draw::card().ok_or("there is no card")?;
     let on = |on: bool| {
@@ -1228,6 +1251,8 @@ pub fn step(words: &[&str]) -> Result<(), String> {
             on(true);
         }
         ["signs", on] => crate::marks::ON.store(*on != "off", Relaxed),
+        // (Whose bones the next frames' draws read, and who of them is known: into the log.)
+        ["people"] => TELL_PEOPLE.store(2, Relaxed),
         _ => return Err("between auto | off | signs on|off | 0 to 3 | same <name> | keep <name> | with <name> | look <name>".into()),
     }
     if t.same.is_some() || t.keep.is_some() || t.with.is_some() {
@@ -1387,7 +1412,7 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
                 let rows = match r.how {
                     How::View => 15,
                     How::Rays | How::Axes | How::Before { .. } | How::Back3 => 3,
-                    How::Ahead => 1,
+                    How::Ahead | How::Blur => 1,
                     // (As many as there are: noughts follow.)
                     How::Directions(n) => (0..n).find(|d| words[r.at / 4 + 4 * d..][..3] == [0.0; 3]).unwrap_or(n),
                     _ => 4,
@@ -2070,6 +2095,27 @@ impl Between {
         took(2);
     }
 
+    /// For development: every lot of bones the frame's draws read, and all things with bones that were noted.
+    fn tell_people(&self, pairs: &[(usize, usize, usize)], lots: &std::collections::HashSet<usize>) {
+        let class = |o: usize| look_word(o).map_or(0, |t| t.wrapping_sub(host::at(0)));
+        let mut l: Vec<usize> = lots.iter().copied().collect();
+        l.sort();
+        say!("people of frame {}: {} lots of bones are read, {} pairs of them, {} people noted by the step that has both", self.frame, l.len(), pairs.len(), self.notes.people.len());
+        for a in &l {
+            let whose: Vec<String> = self.joints.iter().filter(|j| j.bones == *a).take(1).map(|j| format!("object {:x} of class {:x}, {} bones", j.object, class(j.object), j.count)).collect();
+            let pair = pairs.iter().find(|p| p.0 == *a || p.1 == *a).map_or(String::new(), |p| format!(", with {:x} ({} bones)", if p.0 == *a { p.1 } else { p.0 }, p.2 / 48));
+            say!("  bones at {a:x}{pair}: {}", if whose.is_empty() { "nobody's".into() } else { whose.join("; ") });
+        }
+        let mut seen = Vec::new();
+        for j in self.joints.iter().filter(|j| j.count > 1) {
+            if !seen.contains(&(j.object, j.bones)) {
+                seen.push((j.object, j.bones));
+                // SAFETY: an object that a draw of this frame was made of; for development.
+                let more: Vec<String> = [0x0usize, 0x8, 0x10, 0x18, 0x20, 0x28, 0x38, 0x40].iter().map(|o| look_word(j.object + o).map_or("-".into(), |v| format!("{v:x}"))).collect();
+                say!("  object {:x} of class {:x}: {} bones at {:x}{}; its words {}", j.object, class(j.object), j.count, j.bones, if lots.contains(&j.bones) { ", read" } else { ", not read by any draw" }, more.join(" "));
+            }
+        }
+    }
     /// Characters: of two lots of bones a draw has, those now are the ones the rest of the frame is drawn with. (Before the next camera is there.)
     fn collect_bones(&mut self, k: &'static Card, lists: &[Made]) {
         self.bones.clear();
@@ -2083,6 +2129,10 @@ impl Between {
         }
         // The others: the step that has both lots is left out in some scenes, after cuts and while the card is slow (0x51c840), and has not everybody. They are
         // known by what they are drawn with; how they were the frame before nobody says, so they go on only where the next frame has them.
+        if TELL_PEOPLE.load(Relaxed) > 0 {
+            TELL_PEOPLE.fetch_sub(1, Relaxed);
+            self.tell_people(&pairs, &lots);
+        }
         self.others.clear();
         for j in self.joints.iter().filter(|j| j.count > 1 && lots.contains(&j.bones)) {
             if !pairs.iter().any(|p| p.0 == j.bones || p.1 == j.bones) && !self.others.iter().any(|p| p.bones.0 == j.bones) {
@@ -2120,6 +2170,13 @@ impl Between {
     /// Where they go. Who stood and goes on standing needs nothing.
     fn follow_bones(&mut self) {
         let ahead = &self.ahead;
+        {
+            let mut f = FORESEEN.lock().unwrap();
+            let once = self.bones.iter().filter(|b| b.at.1 == 0).count();
+            f.people[0] += (self.bones.len() - once) as u64;
+            f.people[1] += once as u64;
+            f.people[2] += self.bones.iter().filter(|b| ahead.bones.iter().any(|x| x.0 == b.at)).count() as u64;
+        }
         self.bones.retain_mut(|b| {
             if let Some((_, l)) = ahead.bones.iter().find(|x| x.0 == b.at).filter(|x| x.1.len() >= b.now.len()) {
                 b.next = l[..b.now.len()].to_vec();
@@ -2264,6 +2321,7 @@ impl Follow for Between {
             Some(x) if own && x.frame + 1 == self.frame => (x.view.from(view.origin), x.part),
             _ => (view, 1.0),
         };
+        let blur = if p.test { 1.0 } else { spans(self.frame, past, f) };
         let (now, new) = (view.shifted(), to.shifted());
         let (Some(back), Some(new_back)) = (inverse(&now), inverse(&new)) else { return false };
         // To the picture: behind what a thing's way was. From the picture: before what led somewhere, behind what came from somewhere.
@@ -2357,6 +2415,7 @@ impl Follow for Between {
                         (0..3).for_each(|c| w[4 * r + c] = (0..3).map(|k| t[k][r] * b.was[4 * k + c] as f64).sum::<f64>() as f32);
                     }
                 }
+                How::Blur => w[0] = (b.was[0] as f64 * blur) as f32,
                 How::Ahead => {
                     let v: V3 = std::array::from_fn(|c| b.was[c] as f64);
                     (0..3).for_each(|c| w[c] = (0..3).map(|k| v[k] * turn[k][c]).sum::<f64>() as f32);
@@ -2506,7 +2565,7 @@ mod tests {
     fn things_go_on_as_long_as_the_next_step() {
         {
             let mut n = NEXT.lock().unwrap();
-            n.steps = [(8, 0.010), (9, 0.020), (6, 0.030), (7, 0.0)];
+            n.steps = [(8, 0.010, 0.010), (9, 0.020, 0.020), (6, 0.030, 0.030), (7, 0.0, 0.0)];
         }
         // Twice as long a step: twice as far. The step after a pause says nothing; into a pause nothing goes on.
         assert!((longer(8) - 2.0).abs() < 1e-6 && longer(7) == 1.0 && longer(6) == 0.0 && longer(9) == 1.0);
@@ -2657,6 +2716,19 @@ mod tests {
         assert!(!elsewhere([200.0, 0.0, 0.0], [190.0, 10.0, 0.0]));
         assert!(elsewhere([-300.0, 0.0, 0.0], [300.0, 0.0, 0.0]));
         assert!(elsewhere([f64::NAN, 0.0, 0.0], [0.0; 3]));
+    }
+    #[test]
+    fn as_much_blur_as_a_frame_of_that_length_has() {
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} {b}");
+        // Even frames, long ones and short ones: the frame's own.
+        close(blurs(0.033, 0.033, 0.5, 0.5), 1.0);
+        close(blurs(0.004, 0.004, 0.5, 0.5), 1.0);
+        // A long frame behind a short one, and the other way round.
+        close(blurs(0.024, 0.066, 0.5, 0.5), 24.0 / 45.0);
+        close(blurs(0.066, 0.024, 0.5, 0.5), 66.0 / 45.0);
+        // The first picture behind a cut follows the frame itself: half the way, and never less than a sixtieth.
+        close(blurs(0.05, 0.05, 1.0, 0.5), 2.0);
+        close(blurs(0.02, 0.02, 1.0, 0.5), 0.02 / 0.0166);
     }
     #[test]
     fn a_moving_thing_goes_on() {

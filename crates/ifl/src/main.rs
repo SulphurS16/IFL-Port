@@ -479,7 +479,10 @@ fn main() {
         end(Ok(0))
     });
     let t = Instant::now();
-    window::run(|| w.seconds.is_some_and(|n| t.elapsed() >= Duration::from_secs(n)));
-    say!("the end: {}", if w.seconds.is_some() { "the time is up" } else { "the player's wish" });
+    // (A test run has no window to close: a file `stop` in its folder ends it, `tools/close.py`.)
+    let stop = places::own().join("stop");
+    let stopped = || window::TEST.load(std::sync::atomic::Ordering::Relaxed) && stop.is_file();
+    window::run(|| w.seconds.is_some_and(|n| t.elapsed() >= Duration::from_secs(n)) || stopped());
+    say!("the end: {}", if stopped() { "a test's wish" } else if w.seconds.is_some() { "the time is up" } else { "the player's wish" });
     leave(exit::FINE)
 }

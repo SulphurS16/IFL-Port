@@ -47,6 +47,12 @@ pub fn empty(at: usize, size: usize) -> bool {
 pub fn heap() -> Option<(usize, usize)> {
     None
 }
+pub fn used() -> Option<u64> {
+    // (Linux tells it in pages: all of it, then what is there.)
+    let there: u64 = std::fs::read_to_string("/proc/self/statm").ok()?.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: asks alone.
+    Some(there * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64)
+}
 pub fn installed() -> u64 {
     // SAFETY: plain questions.
     let [pages, size] = unsafe { [libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)] };
