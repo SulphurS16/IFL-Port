@@ -489,7 +489,7 @@ impl Player {
         for (i, op) in m.ops.iter().enumerate() {
             // (Marks and the like in between go with either.)
             if let Some(o) = &self.alone
-                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Collect { .. } | Op::Seen { .. })
+                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Collect { .. } | Op::Layers { .. } | Op::Seen { .. })
             {
                 let when = if o.contains(&(list, i)) { When::Once } else { When::Always };
                 self.turn(when);
@@ -527,6 +527,7 @@ impl Player {
                 Op::Fill { to, value, size } => self.fill(to, value, size),
                 Op::Gather { table, parts, to, places, words } => self.gather(table, parts, to, places, words),
                 Op::Collect { table, n, to, which } => self.collect(table, n, to, which),
+                Op::Layers { table, n } => self.layers(table, n),
                 Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
                 Op::Seen { end: true, .. } => {
                     self.count(false);
@@ -619,16 +620,29 @@ impl Player {
     }
     fn copy(&mut self, to: Place, from: Place, size: u32) {
         let k = self.k;
-        // What lies in textures' memory isn't looked at there: it is copied where the game has it, and sent anew.
+        // What lies in textures' memory isn't looked at there: it is copied where the game has it, and sent anew. Also where nobody has made a picture of it yet: one made later takes its pixels
+        // from there. (Until 2026-12-24 that was copied on the card alone, and the pictures of some kinds of particles, brought together once after loading, were whatever lay there before: smoke
+        // in shards. First written, then looked who has it: a picture made in between has the new ones or is found.)
         if let (Place::Memory(t), Place::Memory(f)) = (to, from)
             && k.space.own(t)
+            && k.space.known(f)
         {
-            let l = k.images.over(t, t + size as usize);
+            let n = size as usize;
+            (k.side.needed)(t, t + n);
+            let mut whole = 0;
+            (k.side.there)(f, f + n, &mut |a, b| whole += b - a);
+            if k.space.own(f) && whole < n {
+                static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                    gpu::say(2, &format!("FAULT: {n} bytes at {f:#x} are to be copied to {t:#x}, and only {whole} of them are there"));
+                }
+            } else {
+                // SAFETY: the game's own memory, which it names for a copy, and all of it is there.
+                unsafe { std::ptr::copy(f as *const u8, t as *mut u8, n) };
+            }
+            k.work.check.sent(t, t + n);
+            let l = k.images.over(t, t + n);
             if !l.is_empty() {
-                (k.side.needed)(t, t + size as usize);
-                // SAFETY: the game's own memory.
-                unsafe { std::ptr::copy(f as *const u8, t as *mut u8, size as usize) };
-                k.work.check.sent(t, t + size as usize);
                 for x in l {
                     let part = (t, t + size as usize);
                     match self.changed.iter_mut().find(|c| std::ptr::eq(c.0, x)) {
@@ -652,6 +666,42 @@ impl Player {
             self.wait(Access::CopyTo, self.work());
         }
         self.step_done(|_| format!("copy {n}"));
+    }
+    /// Pieces of textures become layers of others (`gnm::record::Piecework`), from picture to picture.
+    fn layers(&mut self, table: usize, n: u32) {
+        let k = self.k;
+        self.once = true;
+        // SAFETY: what `Context::layers` wrote, there until the card has done the frame.
+        let l = unsafe { std::slice::from_raw_parts(table as *const gnm::record::Piecework, n as usize) };
+        let of = |w: &[u32; 8]| k.images.look(w, &k.work).held;
+        let pairs: Vec<_> = l.iter().filter_map(|p| Some((p, of(&p.from)?, of(&p.to)?))).filter(|(_, a, b)| a.image.desc.format.is_block() == b.image.desc.format.is_block() && a.image.desc.format.bytes() == b.image.desc.format.bytes()).collect();
+        self.counts.lost += (l.len() - pairs.len()) as u32;
+        self.outside();
+        if self.lane != gpu::Lane::Main {
+            return k.strange(0, "a list apart from the frames that puts textures together");
+        }
+        // (What is on its way into any of these pictures comes first.)
+        let mut images: Vec<usize> = pairs.iter().flat_map(|x| [x.1, x.2]).map(|h| h.image as *const gpu::Image as usize).collect();
+        images.sort_unstable();
+        images.dedup();
+        let w = k.work.take_images(&images, self.job);
+        k.work.record(&mut self.c, w);
+        self.wait(Access::All, Access::All);
+        self.c.barriers();
+        for (p, a, b) in pairs {
+            // (Where textures lack their largest level, both do: `Images::reduced`.)
+            for level in a.less().max(b.less())..p.levels {
+                let size = (p.side >> level).max(1);
+                let from = gpu::Region { mip: level - a.less(), layer: 0, layers: 1, offset: [(p.at[0] >> level) as i32, (p.at[1] >> level) as i32, 0], size: [size, size, 1] };
+                let to = gpu::Region { mip: level - b.less(), layer: p.layer, offset: [0; 3], ..from };
+                if from.mip < a.image.desc.mips && to.mip < b.image.desc.mips && to.layer < b.image.desc.layers {
+                    self.c.copy_image(a.image, &from, b.image, &to);
+                }
+            }
+        }
+        self.wait(Access::All, Access::All);
+        self.c.barriers();
+        self.step_done(|_| format!("layers {n}"));
     }
     /// Two numbers of each of many records, for the processor (`own/collect.comp`): after all that was handed over before.
     fn collect(&mut self, table: usize, n: u32, to: usize, which: [u32; 2]) {

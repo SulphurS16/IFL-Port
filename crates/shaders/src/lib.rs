@@ -68,6 +68,8 @@ pub struct Options {
     pub subgroup_size: u32,
     /// VK_KHR_shader_maximal_reconvergence.
     pub max_reconverge: bool,
+    /// Pixel programs can ask the other three pixels of their block of 2x2 (the quad operations of Vulkan 1.1, in that stage).
+    pub quads: bool,
     /// Tiny floats can be taken as zero, as the console does.
     pub denorm_flush32: bool,
     /// Programs say that numbers may be infinite or none (else a driver may take it that they never are; NVIDIA's for the RTX 20 to 40 keeps to it all the same, others don't: the
@@ -81,7 +83,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, keep_nan: true, group_memory: 48 << 10, moves: None }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, quads: true, denorm_flush32: true, keep_nan: true, group_memory: 48 << 10, moves: None }
     }
 }
 

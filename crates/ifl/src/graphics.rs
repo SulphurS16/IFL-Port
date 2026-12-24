@@ -224,6 +224,13 @@ for_game! {
                 size.write(n);
             }
         }
+        PUZZLE.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                // SAFETY: as above.
+                let t = unsafe { &*t };
+                p.asks(t, level, slice, t.place() + a as usize, n as usize);
+            }
+        });
         0
     }
     /// What a level of a texture takes. The wish: mode, -, width, height, depth, samples, the first level's pitch, level, slice, flags
@@ -376,6 +383,91 @@ for_game! {
             }
         }
     }
+    /// The table of what the kinds of particles look like (52 bytes each, in the materials' order: how their picture is cut out and fades to the rim, over what depth, whether they are pieces
+    /// of a ribbon, where the picture lies) is whole. The engine takes a new place for it whenever materials come or go (0x47ce70, in the main loop); one job writes the numbers (0x47d0e0), this
+    /// one, behind it, where the pictures lie. A draw may have named the table before that: what the card got then was half of it, and stayed. (Until 2026-12-24: smoke in shards with
+    /// straight edges, cut out as another kind is. Seen for what it is after another port of the author's, which never sent the table at all.)
+    ///
+    /// It also puts the pictures of those kinds together that aren't drawn into theirs: squares of 512, 256 or 128 pixels out of the packages' textures, each a layer of one of three
+    /// large textures, whose bytes the console's card copied, tile by tile. Here no pixels stay in the game's memory once the card has them: the squares go from picture to picture.
+    /// (Until 2026-12-24 the bytes were copied: into memory nobody made a picture from any more, or out of memory whose pixels had left.)
+    fn looks_of_particles(o: usize, c: usize) {
+        // SAFETY: the engine's object of particles, here and below. Where its large textures lie, all in one piece of 32 MB.
+        let room = unsafe { *((o + 0x220) as *const usize) };
+        if let Some(k) = draw::card().filter(|_| room != 0) {
+            // (What was there is another set.)
+            k.forget(room, room + (32 << 20));
+        }
+        let (at, l) = Puzzle::of(|| own::looks_of_particles()(o, c));
+        if let Some(k) = draw::card() {
+            let mut places: Vec<usize> = l.iter().map(|x| Texture(x.to).place()).collect();
+            places.sort_unstable();
+            places.dedup();
+            k.images.put_together(&places);
+        }
+        if at != 0 {
+            of(at).layers(&l);
+        }
+        let (table, kinds) = unsafe { (*((o + 0x190) as *const usize), *((o + 0x188) as *const i32)) };
+        if table != 0 {
+            wrote(table, kinds.max(0) as usize * 0x34);
+        }
+    }
+    /// Three large textures of 32 layers each (two of 256 pixels, one of 512) that the engine fills from packages' textures, a whole one a layer, as they come and go; a layer with none of its
+    /// own is copied from a piece of memory.
+    fn layers_fill(o: usize, c: usize) {
+        let (at, l) = Puzzle::of(|| own::layers_fill()(o, c));
+        if at != 0 {
+            of(at).layers(&l);
+        }
+    }
+}
+/// Textures the engine is about to put together out of others: it asks where a level of the one lies, then where that level of the other, and copies between the two.
+#[derive(Default)]
+struct Puzzle {
+    /// The last two places asked for: of which texture, level and slice, where that is and how long.
+    asked: [([u32; 8], u32, u32, usize, usize); 2],
+    /// Nothing was copied since.
+    fresh: bool,
+    l: Vec<gnm::record::Piecework>,
+    /// The command buffer it copies with.
+    at: usize,
+}
+thread_local! {
+    static PUZZLE: std::cell::RefCell<Option<Puzzle>> = const { std::cell::RefCell::new(None) };
+}
+impl Puzzle {
+    /// What `f` puts together, and the command buffer it does that with (0: nothing).
+    fn of(f: impl FnOnce()) -> (usize, Vec<gnm::record::Piecework>) {
+        PUZZLE.with(|p| *p.borrow_mut() = Some(Puzzle::default()));
+        f();
+        let p = PUZZLE.with(|p| p.borrow_mut().take()).unwrap_or_default();
+        (if p.l.is_empty() { 0 } else { p.at }, p.l)
+    }
+    fn asks(&mut self, t: &Texture, level: u32, slice: u32, place: usize, bytes: usize) {
+        self.asked = [self.asked[1], (t.0, level, slice, place, bytes)];
+        self.fresh = true;
+    }
+    /// The first of the copies between those two says which square of the texture it is (its bytes lie in tiles of 8x8 blocks, 1 KB each, one after the other); the others are more of it.
+    /// False: it isn't a copy between them.
+    fn copies(&mut self, commands: usize, onto: usize, from: usize) -> bool {
+        let [(source, level, _, place, bytes), (to, _, layer, there, room)] = self.asked;
+        if !(place..place + bytes).contains(&from) || !(there..there + room).contains(&onto) {
+            return false;
+        }
+        self.at = commands;
+        if !std::mem::take(&mut self.fresh) {
+            return true;
+        }
+        if level == 0 {
+            let (tile, across) = ((from - place) as u32 / 1024, (Texture(source).width() / 32).max(1));
+            let side = Texture(to).width();
+            self.l.push(gnm::record::Piecework { from: source, to, at: [tile % across * 32, tile / across * 32], side, layer, levels: 1 });
+        } else if let Some(x) = self.l.last_mut().filter(|x| x.from == source && x.to == to && x.layer == layer) {
+            x.levels = level + 1;
+        }
+        true
+    }
 }
 /// Bytes of a lamp in each of the two lists.
 const LAMP: [usize; 2] = [0xb0, 0x50];
@@ -461,7 +553,12 @@ for_game! {
     }
     fn caches_and_wait(c: usize, _caches: u32, _more: u32, _stall: i32) { of(c).ops.push(gnm::record::Op::Flush { at: 0, size: usize::MAX, targets: u32::MAX }) }
 
-    fn copy(c: usize, to: usize, from: usize, size: u32) { of(c).copy(Place::Memory(to), Place::Memory(from), size) }
+    fn copy(c: usize, to: usize, from: usize, size: u32) {
+        let puzzled = PUZZLE.with(|p| p.borrow_mut().as_mut().is_some_and(|p| p.copies(c, to, from)));
+        if !puzzled {
+            of(c).copy(Place::Memory(to), Place::Memory(from), size)
+        }
+    }
     fn fill_counters(c: usize, base: u32, first: u32, n: u32, value: u32) { of(c).fill(Place::Counters(base + first * 4), value, n * 4) }
     fn read_counters(c: usize, to: usize, base: u32, first: u32, n: u32) { of(c).copy(Place::Memory(to), Place::Counters(base + first * 4), n * 4) }
 }
@@ -470,6 +567,8 @@ ours! {
     lamps_add: 0x192550, fn(usize, i32, *const u8, *const u8) -> i32, lamps_add;
     lamps_end (also): 0x1927c0, fn(usize), lamps_end;
     probes_fill (also): 0x5024b0, fn(), probes_fill;
+    looks_of_particles (also): 0x47d250, fn(usize, usize), looks_of_particles;
+    layers_fill (also): 0x4afb90, fn(usize, usize), layers_fill;
 
     // Words of state.
     depth_word: 0x7177d0, fn(*mut u32), zero;

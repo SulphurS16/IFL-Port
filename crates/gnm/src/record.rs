@@ -145,6 +145,8 @@ pub enum Op {
     /// Two numbers out of each of `n` records of the card's, where the processor reads them quickly: a table of the records' addresses for the card, where the pairs go,
     /// which words of a record.
     Collect { table: usize, n: u32, to: usize, which: [u32; 2] },
+    /// Pieces of textures become layers of others (`Piecework`): a table of `n` of them. (The console's card copied their bytes; here pixels don't stay in the game's memory.)
+    Layers { table: usize, n: u32 },
     /// How many samples passed the depth test so far, at the beginning and at the end of what is counted.
     Seen { at: usize, end: bool },
     /// Compute work: what comes after needs what came before (the engine says so where it does).
@@ -153,6 +155,19 @@ pub enum Op {
     /// memory must be finished, for what reads it after (the engine says so where it reads what it drew). `targets` all ones: all of
     /// it, for everything.
     Flush { at: usize, size: usize, targets: u32 },
+}
+
+/// One of `Op::Layers`: a square piece of a texture, `side` pixels wide from `at` on in its first level, and its smaller levels: to be a layer of another texture of the same format, whose
+/// first level is as large as the piece.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piecework {
+    pub from: [u32; 8],
+    pub to: [u32; 8],
+    pub at: [u32; 2],
+    pub side: u32,
+    pub layer: u32,
+    pub levels: u32,
 }
 
 /// One lot of things to be gathered: two arrays of records that go together, a longer and a shorter one, and where the card counted them, all by its own
@@ -299,6 +314,16 @@ impl Context {
         // SAFETY: memory just taken, of that size.
         unsafe { std::ptr::copy_nonoverlapping(records.as_ptr(), table as *mut u64, records.len()) };
         self.ops.push(Op::Collect { table: table as usize, n: records.len() as u32, to, which });
+    }
+    /// Pieces of textures as layers of others.
+    pub fn layers(&mut self, l: &[Piecework]) {
+        let table = self.memory(size_of_val(l), 16);
+        if l.is_empty() || table.is_null() {
+            return;
+        }
+        // SAFETY: memory just taken, of that size.
+        unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), table as *mut Piecework, l.len()) };
+        self.ops.push(Op::Layers { table: table as usize, n: l.len() as u32 });
     }
     pub fn fill(&mut self, to: Place, value: u32, size: u32) {
         if size > 0 {

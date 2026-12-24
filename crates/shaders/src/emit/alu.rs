@@ -222,6 +222,18 @@ fn sop1(tr: &mut T, ins: &Inst) -> R<()> {
             tr.set_scc(nz)?;
             set_s64(tr, d, rl, rh)?;
         }
+        // (All pixels of a block of 2x2 are on as long as one is. At a program's start, where nearly all have this, they are.)
+        9 | 10 if tr.spec.stage == super::Stage::Pixel && tr.spec.quads && !(s == gcn::OP_EXEC_LO && !tr.exec_set && tr.cf_depth == 0) => {
+            let lo = tr.operand(ins, s)?;
+            let one = tr.u(1);
+            let mine = e(tr.b.bitwise_and(u, None, lo, one))?;
+            let mine = nonzero(tr, mine)?;
+            let any = super::lanes::any_of_quad(tr, mine)?;
+            let (all, none) = (tr.u(0xF), tr.u(0));
+            let r = e(tr.b.select(u, None, any, all, none))?;
+            tr.set_scc(any)?;
+            if ins.op == 10 { set_s64(tr, d, r, none)? } else { tr.set_sreg(d as u32, r)? }
+        }
         9 | 10 => {
             let (lo, hi) = s64(tr, ins, s)?;
             let rl = wqm32(tr, lo)?;

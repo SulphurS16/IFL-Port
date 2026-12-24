@@ -131,9 +131,11 @@ pub struct Check {
 }
 impl Check {
     const PAGE: usize = 4096;
-    fn look(at: usize) -> u64 {
-        // SAFETY: a page of the game's memory.
-        unsafe { std::slice::from_raw_parts(at as *const u64, Self::PAGE / 8) }.iter().fold(0x9E37_79B9_7F4A_7C15u64, |h, w| (h ^ w).wrapping_mul(0x100_0000_01B3).rotate_left(29))
+    /// None: the page isn't there any more. (Places packages lay in let go of theirs.)
+    fn look(at: usize) -> Option<u64> {
+        let mut page = [0u8; Self::PAGE];
+        let there = sys::memory::peek(at, &mut page);
+        there.then(|| page.as_chunks::<8>().0.iter().fold(0x9E37_79B9_7F4A_7C15u64, |h, w| (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x100_0000_01B3).rotate_left(29)))
     }
     /// All of these bytes were sent.
     pub fn sent(&self, from: usize, to: usize) {
@@ -142,7 +144,10 @@ impl Check {
             for p in (from & !(Self::PAGE - 1)..to).step_by(Self::PAGE) {
                 // (Of a page only sent in part, the rest must have been sent before.)
                 if p >= from && p + Self::PAGE <= to || l.contains_key(&p) {
-                    l.insert(p, Self::look(p));
+                    match Self::look(p) {
+                        Some(h) => l.insert(p, h),
+                        None => l.remove(&p),
+                    };
                 }
             }
         }
@@ -159,8 +164,9 @@ impl Check {
     /// Stretches that aren't what they were, as of now they are.
     pub fn changed(&self) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = Vec::new();
-        for (p, h) in self.pages.lock().iter_mut() {
-            let now = Self::look(*p);
+        let mut l = self.pages.lock();
+        l.retain(|p, h| {
+            let Some(now) = Self::look(*p) else { return false };
             if now != *h {
                 *h = now;
                 match out.last_mut() {
@@ -168,7 +174,8 @@ impl Check {
                     _ => out.push((*p, p + Self::PAGE)),
                 }
             }
-        }
+            true
+        });
         out
     }
 }

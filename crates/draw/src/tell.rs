@@ -16,6 +16,9 @@ use std::path::Path;
 /// Bytes of a buffer that are written down at most.
 const MOST: u64 = 1 << 20;
 
+/// Programs whose draws are written down with all they read: shapes and tables of the game's too, which the card has copies of (as the game has them now), up to 16 MB each.
+pub static WHOLE: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
 struct Teller<'a> {
     k: &'static Card,
     pieces: Vec<&'static Piece>,
@@ -32,8 +35,16 @@ impl Teller<'_> {
             self.bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, size) });
         }
     }
+    /// The same where it may be gone meanwhile.
+    fn copy(&mut self, at: usize, size: usize) {
+        let mut b = vec![0u8; size];
+        if !self.blobs.contains_key(&(at, size)) && sys::memory::peek(at, &mut b) {
+            self.blobs.insert((at, size), self.bytes.len() as u64);
+            self.bytes.append(&mut b);
+        }
+    }
     /// What a stage was given.
-    fn set(&mut self, p: &'static Program, s: &Set) -> String {
+    fn set(&mut self, p: &'static Program, s: &Set, whole: bool) -> String {
         let mut l = format!("{{\"program\":\"{}\"", p.name);
         let Some(shader) = self.k.programs.translated(p) else { return l + "}" };
         let u = &self.m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize];
@@ -65,6 +76,8 @@ impl Teller<'_> {
                     let _ = write!(l, ",{at},{size},{}", x.twin);
                     if !x.twin && size <= MOST && size > 0 && at + size as usize <= x.to {
                         self.blob(at, size as usize);
+                    } else if whole && x.twin && size <= 16 * MOST && size > 0 && at + size as usize <= x.to {
+                        self.copy(at, size as usize);
                     }
                 }
             }
@@ -82,6 +95,8 @@ impl Teller<'_> {
 pub(crate) fn frame(k: &'static Card, lists: &[Made], to: &Path) -> std::io::Result<()> {
     let mut out = std::io::BufWriter::new(std::fs::File::create(to.with_extension("jsonl"))?);
     let none = Made::default();
+    let named = std::mem::take(&mut *WHOLE.lock());
+    let whole = |p: &Program| named.iter().any(|n| *n == p.name);
     let mut t = Teller { k, pieces: k.space.all(), blobs: BTreeMap::new(), bytes: Vec::new(), m: &none };
     // (Images by their numbers: where they lie, how large they are.)
     for (at, number, what) in k.images.drawn() {
@@ -96,11 +111,17 @@ pub(crate) fn frame(k: &'static Card, lists: &[Made], to: &Path) -> std::io::Res
                     let d = &m.draws[made as usize];
                     let s = &m.stands[d.stand as usize];
                     let (v, p) = d.pipeline.programs();
-                    let vertex = t.set(v, &m.sets[d.vertex as usize]);
-                    let pixel = p.zip(m.sets.get(d.pixel as usize)).map_or("null".into(), |(p, s)| t.set(p, s));
+                    let all = whole(v) || p.is_some_and(whole);
+                    let vertex = t.set(v, &m.sets[d.vertex as usize], all);
+                    let pixel = p.zip(m.sets.get(d.pixel as usize)).map_or("null".into(), |(p, s)| t.set(p, s, all));
+                    if let Corners::Indices { count, piece, at, wide } = d.corners
+                        && all
+                    {
+                        t.copy(piece.from + at as usize, count as usize * if wide { 4 } else { 2 });
+                    }
                     let corners = match d.corners {
                         Corners::Count(n) => format!("{n}"),
-                        Corners::Indices { count, piece, at, .. } => format!("[{count},{}]", piece.from + at as usize),
+                        Corners::Indices { count, piece, at, wide } => format!("[{count},{},{}]", piece.from + at as usize, if wide { 4 } else { 2 }),
                         Corners::Indirect { piece, at, .. } => format!("\"indirect {:#x}\"", piece.from + at as usize),
                     };
                     let targets: Vec<u32> = s.colors.iter().flatten().map(|t| t.held.number).collect();
@@ -110,7 +131,7 @@ pub(crate) fn frame(k: &'static Card, lists: &[Made], to: &Path) -> std::io::Res
                 }
                 Op::Run { made } if made != NONE => {
                     let r = &m.runs[made as usize];
-                    let set = t.set(r.program, &m.sets[r.set as usize]);
+                    let set = t.set(r.program, &m.sets[r.set as usize], whole(r.program));
                     let groups = match r.groups {
                         Groups::Count(n) => format!("{n:?}"),
                         Groups::Indirect(p, at) => format!("\"indirect {:#x}\"", p.from + at as usize),

@@ -59,6 +59,10 @@ impl Drop for Held {
     }
 }
 impl Held {
+    /// So many of its largest levels aren't there.
+    pub fn less(&self) -> u32 {
+        self.less
+    }
     pub fn is_depth(&self) -> bool {
         self.image.desc.usage & usage::DEPTH != 0
     }
@@ -168,6 +172,8 @@ pub struct Images {
     /// Large textures come without their largest level, for cards with little memory: what is loaded from then on. (Block-compressed ones with levels down to small
     /// ones, seen on surfaces: what the interface is made of has no such levels, and what reflections are taken from is read by the levels' numbers.)
     pub reduced: AtomicBool,
+    /// Where textures begin that are put together on the card (`put_together`).
+    together: Mutex<Vec<usize>>,
     /// Counts each image added to the table or taken out of it: a target found before stands while this is the same (`List`).
     pub changes: AtomicU64,
 }
@@ -183,7 +189,7 @@ impl Images {
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
         Images { g, targets, looped, side, found: Mutex::default(), all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0),
-            reduced: AtomicBool::new(false), changes: AtomicU64::new(0) }
+            reduced: AtomicBool::new(false), together: Mutex::default(), changes: AtomicU64::new(0) }
     }
 
     /// What an image that is drawn to is used for besides: read by its own passes too, if it is one of those (`usage::OWN`).
@@ -201,6 +207,10 @@ impl Images {
         }
     }
 
+    /// The textures that begin there are put together on the card (`gnm::record::Piecework`): the game's memory has nothing for them.
+    pub fn put_together(&self, places: &[usize]) {
+        *self.together.lock() = places.to_vec();
+    }
     /// The number of a T#, for its last word. Nothing is made of it yet.
     pub fn number(&self, w: &[u32; 8]) -> u32 {
         let k = words7(w);
@@ -381,7 +391,8 @@ impl Images {
         let made = if format.srgb_pair().is_none() && (block || format.family() == format || biased != 0) { format } else { format.family() };
         // (Its sides whole pairs of blocks, so that the smaller level is exactly half.)
         let flat = matches!(t.kind(), kind::D2 | kind::D2_ARRAY);
-        let less = (self.reduced.load(Relaxed) && block && flat && mips >= 5 && w.max(h) >= 1024 && w % 8 == 0 && h % 8 == 0 && t.first_level() == 0) as u32;
+        let together = self.together.lock().contains(&at);
+        let less = (self.reduced.load(Relaxed) && block && flat && mips >= 5 && (w.max(h) >= 1024 || together) && w % 8 == 0 && h % 8 == 0 && t.first_level() == 0) as u32;
         let d = ImageDesc {
             kind: if deep { ImageKind::D3 } else { ImageKind::D2 },
             format: made,
@@ -403,7 +414,7 @@ impl Images {
         // (Unpacking takes its time: others find their images meanwhile.)
         drop(all);
         // SAFETY: the game's memory, as long as it names the texture.
-        let r = unsafe { self.send(x, t, at, k, None) };
+        let r = if together { self.black(x, k) } else { unsafe { self.send(x, t, at, k, None) } };
         let m = self.making.lock();
         x.sent.store(true, Release);
         drop(m);

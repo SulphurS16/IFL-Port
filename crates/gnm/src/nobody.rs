@@ -51,7 +51,7 @@ impl Nobody {
                     }
                 }
                 // (Without a card nobody counted anything.)
-                Op::Gather { .. } => {}
+                Op::Gather { .. } | Op::Layers { .. } => {}
                 Op::Collect { n, to, .. } => unsafe { std::ptr::write_bytes(to as *mut u64, 0, n as usize) },
                 Op::Fill { to, value, size } => {
                     let n = size as usize / 4;

@@ -15,5 +15,8 @@ parking_lot = "0.12"
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 miniz_oxide = "0.8"
 
+[dev-dependencies]
+sys = { path = "../sys" }
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory", "Win32_Foundation"] }

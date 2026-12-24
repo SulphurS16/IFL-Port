@@ -141,6 +141,10 @@ impl Space {
     pub fn card_wrote(&self, from: usize, to: usize) -> bool {
         self.region(from).is_some_and(|r| r.pages(from, to.min(r.to)).any(|i| self.written[i].load(Relaxed)))
     }
+    /// Whether the card reads there at all (not where targets lie, which have no memory).
+    pub fn known(&self, address: usize) -> bool {
+        self.region(address).is_some()
+    }
     /// Whether memory there was the console's card's own.
     pub fn own(&self, address: usize) -> bool {
         self.region(address).is_some_and(|r| r.own)

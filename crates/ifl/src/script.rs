@@ -130,7 +130,8 @@ enum Step {
     NamesAll(bool),
     Apart(u8),
     Trace(bool),
-    Constants(String, u32),
+    Constants(String, u32, Vec<String>),
+    Layer(String, u32, String),
     Shows(gpu::Present),
     Asleep(bool),
     Upscale(String),
@@ -252,7 +253,8 @@ fn step(line: &str) -> Result<Step, String> {
         "programs" => Step::Programs(match word(1)? { "all" => 0, "used" => 1, "asked" => 2, w => return Err(format!("programs all, used or asked, not {w}")) }),
         "settles" => Step::Settles(match word(1)? { "later" => (true, false), "check" => (true, true), "own" => (false, false), w => return Err(format!("settles later, own or check, not {w}")) }),
         "marks" => Step::CardMarks(match word(1)? { "card" => true, "thread" => false, w => return Err(format!("marks card or thread, not {w}")) }),
-        "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32),
+        "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32, w.get(3).map_or(Vec::new(), |l| l.split(',').map(str::to_string).collect())),
+        "layer" => Step::Layer(word(1)?.into(), number(2, None)? as u32, word(3)?.into()),
         "asleep" => Step::Asleep(word(1)? == "on"),
         "shows" => {
             Step::Shows(match w[1..] {
@@ -575,7 +577,13 @@ fn play(line: &str, s: Step) {
         Step::Carry(on) => drop(draw::card().map(|k| k.carry_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::OneMaker(on) => drop(draw::card().map(|k| k.one_maker.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Trace(on) => drop(draw::card().map(|k| if on { k.tracing.store(true, std::sync::atomic::Ordering::Relaxed) } else { k.trace_off() })),
-        Step::Constants(name, n) => {
+        Step::Layer(at, n, file) => {
+            if let Err(e) = crate::probe::layer(&at, n, &file) {
+                say!("layer: {e}");
+            }
+        }
+        Step::Constants(name, n, whole) => {
+            *draw::tell::WHOLE.lock() = whole;
             *display::TELL.lock().unwrap() = Some((name, 0, n));
             while display::TELL.lock().unwrap().is_some() {
                 std::thread::sleep(Duration::from_millis(1));

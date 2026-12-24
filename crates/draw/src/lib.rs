@@ -19,7 +19,7 @@ pub mod quick;
 pub mod space;
 pub mod speed;
 pub mod store;
-mod tell;
+pub mod tell;
 pub mod work;
 
 use crate::images::Images;
@@ -859,6 +859,46 @@ impl Card {
         // (The pictures after a frame are the same job's, which holds this until it is at its end.)
         drop(self.going.lock());
         true
+    }
+    /// For development: what the card has where the game has these bytes, read back from the copy it works with (None: it has no copy there, or it can't be read).
+    pub fn copy_there(&self, at: usize, bytes: usize) -> Option<Vec<u8>> {
+        let p = self.space.all().into_iter().find(|p| p.twin && p.from <= at && at + bytes <= p.to)?;
+        let b = self.g.readback_buffer(bytes as u64).ok()?;
+        let mut c = self.g.commands().ok()?;
+        c.buffers(gpu::Access::All, gpu::Access::CopyFrom);
+        c.barriers();
+        c.copy_buffer(&p.buffer, (at - p.from) as u64, &b, 0, bytes as u64);
+        let n = self.g.submit(vec![c.finish()], &[], None).ok()?;
+        // SAFETY: mapped, as large, and the card is done with it.
+        self.g.wait(n).then(|| unsafe { std::slice::from_raw_parts(b.ptr(), bytes) }.to_vec())
+    }
+    /// For development: the first level of a layer of each picture made of the texture that begins there, as the card has it: its size, its format, its rows (or blocks).
+    pub fn layer(&self, at: usize, layer: u32) -> Vec<([u32; 2], gpu::Format, Vec<u8>)> {
+        let mut out = Vec::new();
+        for h in self.images.over(at, at + 1) {
+            let d = h.image.desc;
+            if h.from != at || layer >= d.layers {
+                continue;
+            }
+            let blocks = if d.format.is_block() { (d.width.div_ceil(4), d.height.div_ceil(4)) } else { (d.width, d.height) };
+            let bytes = blocks.0 as usize * blocks.1 as usize * d.format.bytes() as usize;
+            let one = || -> Result<Vec<u8>, String> {
+                let b = self.g.readback_buffer(bytes as u64)?;
+                let mut c = self.g.commands()?;
+                c.buffers(gpu::Access::All, gpu::Access::CopyFrom);
+                c.barriers();
+                c.copy_from_image(h.image, &gpu::Region { mip: 0, layer, layers: 1, offset: [0; 3], size: [d.width, d.height, 1] }, &b, 0, false);
+                let n = self.g.submit(vec![c.finish()], &[], None)?;
+                self.g.wait(n);
+                // SAFETY: mapped, as large, and the card is done with it.
+                Ok(unsafe { std::slice::from_raw_parts(b.ptr(), bytes) }.to_vec())
+            };
+            match one() {
+                Ok(b) => out.push(([d.width, d.height], d.format, b)),
+                Err(e) => gpu::say(1, &e),
+            }
+        }
+        out
     }
     /// The bytes there are others now: nothing found there before holds.
     pub fn forget(&self, from: usize, to: usize) {

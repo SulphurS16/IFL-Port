@@ -56,6 +56,8 @@ pub struct Caps {
     /// The fewest and most lanes a compute program's subgroup can be asked to have, and how many it has unasked.
     pub lanes: (u32, u32),
     pub usual_lanes: u32,
+    /// Pixel programs can ask the other pixels of their block of 2x2.
+    pub quads: bool,
     /// Lanes that went apart meet again where the program's structure says so.
     pub reconverge: bool,
     /// Bytes of group memory of a compute program.

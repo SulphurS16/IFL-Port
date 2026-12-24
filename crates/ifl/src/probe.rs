@@ -709,10 +709,31 @@ pub fn particles(with_records: bool) -> Result<(), String> {
     let _ = std::fs::write(crate::places::own().join(format!("particles{n}.txt")), l.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join("\n"));
     if with_records {
         let _ = std::fs::write(crate::places::own().join(format!("particles{n}.bin")), records);
+        // The table of what the kinds of particles look like, as the game has it and as the card has it.
+        let (at, bytes) = (word(host::at(PARTICLES) + 0x190)? as usize, (word(host::at(PARTICLES) + 0x188)? as u32 as usize).min(0x10000) * 0x34);
+        let mut here = vec![0u8; bytes];
+        if at != 0 && sys::memory::peek(at, &mut here) {
+            let there = draw::card().and_then(|k| k.copy_there(at, bytes)).unwrap_or_default();
+            let others = here.chunks(0x34).zip(there.chunks(0x34)).filter(|(a, b)| a != b).count();
+            say!("particles: {} kinds at {at:#x}; the card has {} of them, {others} otherwise than the game", bytes / 0x34, there.len() / 0x34);
+            let _ = std::fs::write(crate::places::own().join(format!("particles{n}-kinds.bin")), here);
+            let _ = std::fs::write(crate::places::own().join(format!("particles{n}-kinds-card.bin")), there);
+        }
     }
     Ok(())
 }
 
+/// A layer of the texture whose description stands at a place, as the card has it: <own folder>/<file>-<width>x<height>-<the format's number>.bin, blocks or pixels one after the other.
+pub fn layer(at: &str, layer: u32, file: &str) -> Result<(), String> {
+    let a = place(at)?;
+    let from = ((word(a)? & 0xff_ffff_ffff) << 8) as usize;
+    let l = draw::card().map(|k| k.layer(from, layer)).unwrap_or_default();
+    say!("the texture at {from:#x} ({at}), layer {layer}: {} pictures of it", l.len());
+    for (d, f, b) in l {
+        std::fs::write(crate::places::own().join(format!("{file}-{}x{}-{}.bin", d[0], d[1], f.0)), b).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 /// Frames that `particles watch` still looks at, and from how many centimetres on a drawn piece is told.
 static WATCHED: Mutex<(u32, f32, u32)> = Mutex::new((0, 0.0, 0));
 /// Of the frames looked at since it was last told: how many, how many had their order wrong, places out of order and records named twice in

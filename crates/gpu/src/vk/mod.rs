@@ -500,6 +500,7 @@ impl Gpu {
                 barycentric: f_corners.fragment_shader_barycentric != 0,
                 lanes: if f13.subgroup_size_control != 0 && p_sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) { (p_sizes.min_subgroup_size, p_sizes.max_subgroup_size) } else { (p_lanes.subgroup_size, p_lanes.subgroup_size) },
                 usual_lanes: p_lanes.subgroup_size,
+                quads: p_lanes.supported_stages.contains(vk::ShaderStageFlags::FRAGMENT) && p_lanes.supported_operations.contains(vk::SubgroupFeatureFlags::QUAD) && !without("quads"),
                 reconverge: f_meet.on != 0,
                 group_memory: limits.max_compute_shared_memory_size,
                 import: if host { p_host.min_imported_host_pointer_alignment } else { 0 },
