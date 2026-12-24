@@ -6,6 +6,8 @@ use ash::vk;
 use parking_lot::Mutex;
 
 const BLOCK: u64 = 128 << 20;
+/// The same in the PC's memory, where little is kept for long: what is on its way to the card, and what comes back from there.
+const SMALL: u64 = 32 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -66,6 +68,15 @@ pub(crate) struct Allocator {
     addresses: bool,
     used: std::sync::atomic::AtomicU64,
     direct_used: std::sync::atomic::AtomicU64,
+    /// Where to ask how much of each heap the system leaves this program and how much it uses (`VK_EXT_memory_budget`). (This and what follows from it: another port of the author's.)
+    budget: Option<(ash::Instance, vk::PhysicalDevice)>,
+    /// The last answer: when, each heap's budget and use, and what has been taken since.
+    #[allow(clippy::type_complexity)]
+    seen: Mutex<Option<(std::time::Instant, [u64; vk::MAX_MEMORY_HEAPS], [u64; vk::MAX_MEMORY_HEAPS], u64)>>,
+    /// For tests: the system said to leave so much of the card and no more, as to a smaller one (`GPU_BUDGET_MB`); 0: what it says.
+    pretended: u64,
+    /// Blocks of the card's memory not asked for because of that.
+    spilled: std::sync::atomic::AtomicU64,
 }
 
 unsafe impl Send for Allocator {}
@@ -78,8 +89,54 @@ impl Allocator {
         let Some(Some(b)) = blocks.get(m.block as usize) else { return false };
         self.props.memory_types[b.ty as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
     }
-    pub fn new(props: vk::PhysicalDeviceMemoryProperties, addresses: bool, direct: u64) -> Allocator {
-        Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, used: Default::default(), direct_used: Default::default() }
+    pub fn new(props: vk::PhysicalDeviceMemoryProperties, addresses: bool, direct: u64, budget: Option<(ash::Instance, vk::PhysicalDevice)>) -> Allocator {
+        let pretended = std::env::var("GPU_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |mb| mb << 20);
+        if pretended != 0 {
+            gpu_log!(0, "what the system leaves of the card taken as {} MiB at most (GPU_BUDGET_MB){}", pretended >> 20, if budget.is_some() { "" } else { ", but the driver tells no budget" });
+        }
+        Allocator { props, blocks: Mutex::new(Vec::new()), direct, addresses, used: Default::default(), direct_used: Default::default(), budget, seen: Mutex::new(None), pretended, spilled: Default::default() }
+    }
+    /// How much of a heap the system leaves this program and how much it uses (asked at most four times a second, with what has been taken since): none without the extension, or where the
+    /// answer makes no sense.
+    fn heap_budget(&self, heap: u32) -> Option<(u64, u64)> {
+        let (instance, pdev) = self.budget.as_ref()?;
+        let mut seen = self.seen.lock();
+        if seen.as_ref().is_none_or(|s| s.0.elapsed().as_millis() >= 250) {
+            let mut b = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut b);
+            // SAFETY: a plain question about the device the extension was asked for on.
+            unsafe { instance.get_physical_device_memory_properties2(*pdev, &mut p) };
+            *seen = Some((std::time::Instant::now(), b.heap_budget, b.heap_usage, 0));
+        }
+        let s = seen.as_ref()?;
+        let (mut budget, use_) = (s.1[heap as usize], s.2[heap as usize] + s.3);
+        if self.pretended != 0 && self.props.memory_heaps[heap as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            budget = budget.min(self.pretended);
+        }
+        (budget >= 256 << 20 && budget <= self.props.memory_heaps[heap as usize].size).then_some((budget, use_))
+    }
+    /// The card's largest heap: what the system leaves this program of it and how much it uses.
+    pub fn card_budget(&self) -> Option<(u64, u64)> {
+        let heaps = &self.props.memory_heaps[..self.props.memory_heap_count as usize];
+        let i = (0..heaps.len()).filter(|&i| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| heaps[i].size)?;
+        self.heap_budget(i as u32)
+    }
+    fn on_card(&self, ty: u32) -> bool {
+        let t = self.props.memory_types[ty as usize];
+        self.props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+    }
+    /// What the blocks hold, for the log: by type, how many, how large, how much of them is given out.
+    pub fn told(&self) -> String {
+        let mut l: std::collections::BTreeMap<u32, (u32, u64, u64)> = Default::default();
+        for b in self.blocks.lock().iter().flatten() {
+            let free: u64 = b.holes.iter().map(|h| h.1).sum();
+            let x = l.entry(b.ty).or_default();
+            *x = (x.0 + 1, x.1 + b.size, x.2 + b.size - free);
+        }
+        let l: Vec<String> = l.iter().map(|(ty, (n, size, used))| format!("type {ty} ({}) {n} blocks of {} MB, {} given out", if self.on_card(*ty) { "the card's" } else { "the PC's" }, size >> 20, used >> 20)).collect();
+        let budget = self.card_budget().map_or(String::new(), |(b, u)| format!("; the system leaves {} MB of the card, {} in use", b >> 20, u >> 20));
+        let spilled = self.spilled.load(std::sync::atomic::Ordering::Relaxed);
+        format!("{}{budget}{}", l.join("; "), if spilled > 0 { format!("; {spilled} blocks went to the PC's memory instead") } else { String::new() })
     }
 
     pub fn used(&self) -> (u64, u64) {
@@ -123,10 +180,12 @@ impl Allocator {
         (0..l.len() as u32).filter(|i| bits >> i & 1 != 0 && l[*i as usize].property_flags.contains(F::HOST_VISIBLE | F::HOST_COHERENT)).max_by_key(|&i| l[i as usize].property_flags.contains(F::HOST_CACHED))
     }
 
-    pub fn alloc(&self, dev: &ash::Device, req: vk::MemoryRequirements, kind: Kind, linear: bool) -> Result<Memory, String> {
+    /// `spill`: it may lie in the PC's memory once what the system leaves of the card is used up (textures, which are only read). What is drawn into stays on the card all the same: at 4K
+    /// targets in the PC's memory brought another port of the author's down to a few frames a second.
+    pub fn alloc(&self, dev: &ash::Device, req: vk::MemoryRequirements, kind: Kind, linear: bool, spill: bool) -> Result<Memory, String> {
         let types = self.types(kind, req.memory_type_bits);
         for &ty in &types {
-            if let Some(m) = self.alloc_from(dev, req, ty, linear)? {
+            if let Some(m) = self.alloc_from(dev, req, ty, linear, spill)? {
                 self.used.fetch_add(m.size, std::sync::atomic::Ordering::Relaxed);
                 return Ok(m);
             }
@@ -134,11 +193,12 @@ impl Allocator {
         Err(format!("out of memory for {} bytes ({kind:?})", req.size))
     }
 
-    fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, linear: bool) -> Result<Option<Memory>, String> {
+    fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, linear: bool, spill: bool) -> Result<Option<Memory>, String> {
         let align = req.alignment.max(1);
         let size = req.size.next_multiple_of(align.min(4096));
         let mut blocks = self.blocks.lock();
-        let big = size > BLOCK / 4;
+        let block = if self.on_card(ty) { BLOCK } else { SMALL };
+        let big = size > block / 4;
         if !big {
             // The smallest hole that fits.
             let mut best: Option<(u64, usize, usize, u64)> = None;
@@ -172,7 +232,14 @@ impl Allocator {
         let mappable = t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
         let direct = mappable && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let heap = self.props.memory_heaps[t.heap_index as usize].size;
-        let bytes = if big { size } else { BLOCK.min(heap / 16).max(size) };
+        let bytes = if big { size } else { block.min(heap / 16).max(size) };
+        // (Beyond what the system leaves this program it would move pieces to and fro while drawing, a stall each time: rather the next type of memory that fits, as if the card were full.)
+        if spill && self.on_card(ty) && let Some((budget, use_)) = self.heap_budget(t.heap_index) && use_ + bytes > budget / 100 * 97 {
+            if self.spilled.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                gpu_log!(0, "{} MiB of textures go to the PC's memory: {} of the {} MiB the system leaves of the card are in use", bytes >> 20, use_ >> 20, budget >> 20);
+            }
+            return Ok(None);
+        }
         let t0 = std::time::Instant::now();
         // SAFETY: a plain allocation, mapped for its whole life where it can be.
         unsafe {
@@ -194,6 +261,9 @@ impl Allocator {
             }
             if direct {
                 self.direct_used.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self.on_card(ty) && let Some(s) = self.seen.lock().as_mut() {
+                s.3 += bytes;
             }
             let holes = if bytes > size { vec![(size, bytes - size)] } else { vec![] };
             let block = Block { raw, size: bytes, ptr, ty, linear, holes, whole: big };

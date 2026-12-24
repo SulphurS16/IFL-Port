@@ -175,6 +175,7 @@ pub fn range(render: (u32, u32), output: (u32, u32)) -> Result<Option<((u32, u32
     }
     let a = api()?;
     let c = ctx();
+    let _alone = alone();
     let mut x: Context = std::ptr::null_mut();
     let r = unsafe { (a.create)(c.instance.handle(), c.pdev, c.device.handle(), &mut x) };
     if r != 0 || x.is_null() {
@@ -199,13 +200,21 @@ pub struct Xess {
     ctx: Context,
 }
 
-// (Used by one thread at a time: `upscale::STATE`'s lock.)
+// (Used by one thread at a time: `alone`.)
 unsafe impl Send for Xess {}
+
+/// Held while the library is at work on something of ours: it isn't made for several threads at once, and an upscaler is made on a thread of its own while the one before it still draws.
+/// (As in two other ports of the author's.)
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl Xess {
     pub fn new(k: Key) -> Result<Xess, String> {
         let a = api()?;
         let c = ctx();
+        let _alone = alone();
         let mut x: Context = std::ptr::null_mut();
         let r = unsafe { (a.create)(c.instance.handle(), c.pdev, c.device.handle(), &mut x) };
         if r != 0 || x.is_null() {
@@ -292,6 +301,7 @@ fn transition(cb: vk::CommandBuffer, images: &[vk::Image], to_read: bool) {
 impl Backend for Xess {
     fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String> {
         let a = api()?;
+        let _alone = alone();
         unsafe { (a.set_velocity_scale)(self.ctx, f.mv_scale.0, f.mv_scale.1) };
         let p = ExecParams {
             color: info(f.color),
@@ -329,6 +339,7 @@ impl Backend for Xess {
 impl Drop for Xess {
     fn drop(&mut self) {
         if let Ok(a) = api() {
+            let _alone = alone();
             unsafe { (a.destroy)(self.ctx) };
         }
     }

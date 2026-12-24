@@ -53,6 +53,8 @@ pub struct Counts {
     pub runs: u32,
     pub passes: u32,
     pub waits: u32,
+    /// Of them, those that name the numbers draws and runs read from memory.
+    pub numbers: u32,
     pub lost: u32,
     /// Microseconds spent making commands.
     pub making: u32,
@@ -92,6 +94,7 @@ impl Counts {
     /// What was made for one more stretch of a frame.
     pub fn add(&mut self, o: &Counts) {
         (self.draws, self.runs, self.passes, self.waits, self.lost) = (self.draws + o.draws, self.runs + o.runs, self.passes + o.passes, self.waits + o.waits, self.lost + o.lost);
+        self.numbers += o.numbers;
         self.across.iter_mut().zip(o.across).for_each(|(a, b)| *a += b);
     }
 }
@@ -124,6 +127,9 @@ pub struct Player {
     written: Vec<Stretch>,
     /// Draws of the pass wrote memory or images.
     wrote: bool,
+    /// Something has written memory since the last wait that named the numbers draws and runs read from there; whether draws of the pass that begins read some.
+    numbers: bool,
+    reads_numbers: bool,
     /// The pass's targets the engine said must be finished (`Op::Flush`) after this pass drew into them: what reads them after has to
     /// wait. Whether the depth target was read before the pass began.
     flushed: Vec<*const Held>,
@@ -137,7 +143,7 @@ pub struct Player {
     /// `Card::skip` as it was when the list began (mostly none).
     skip: Vec<String>,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
-    changed: Vec<&'static Held>,
+    changed: Vec<(&'static Held, Vec<(usize, usize)>)>,
     /// It sent something from memory that is given back afterwards: these commands can't be run again.
     once: bool,
     /// Samples being counted.
@@ -219,7 +225,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
     }
     /// The frame is to be run again: what of it isn't.
     pub(crate) fn again(&mut self, alone: Option<&std::sync::Arc<crate::again::Once>>) {
@@ -252,11 +258,13 @@ impl Player {
         // (The new one knows nothing of what was bound.)
         (self.told, self.colors, self.depth, self.area) = (Told::default(), [None; 8], None, (0, 0, 0));
         (self.wrote, self.depth_seen_before) = (false, false);
+        self.numbers = true;
         self.flushed.clear();
         self.now += 1;
     }
     pub fn commands(&mut self) -> &mut Commands {
         self.outside();
+        self.numbers = true;
         &mut self.c
     }
     /// Draws a step over the whole picture as it is, but for its pixel program: `pipeline` has another one, which gets these words besides.
@@ -308,13 +316,13 @@ impl Player {
         if !self.changed.is_empty() {
             self.once = true;
             let changed = std::mem::take(&mut self.changed);
-            for x in &changed {
-                self.k.images.renew(x, &self.k.work);
+            for (x, parts) in &changed {
+                self.k.images.renew(x, &self.k.work, Some(parts));
             }
             self.outside();
             if self.lane == gpu::Lane::Main {
                 // (Only what these images need: the rest that waits belongs to lists handed over after this one.)
-                let images: Vec<usize> = changed.iter().map(|x| x.image as *const gpu::Image as usize).collect();
+                let images: Vec<usize> = changed.iter().map(|x| x.0.image as *const gpu::Image as usize).collect();
                 let w = self.k.work.take_images(&images, self.job);
                 self.k.work.record(&mut self.c, w);
             } else {
@@ -378,6 +386,24 @@ impl Player {
         }
     }
 
+    /// All of a queue's work but for its reading of numbers from memory.
+    fn work(&self) -> Access {
+        match self.lane {
+            _ if self.k.names_all.load(Relaxed) => Access::All,
+            gpu::Lane::Main => Access::Work,
+            gpu::Lane::Apart => Access::Compute,
+        }
+    }
+    fn wait_all(&mut self) {
+        self.wait(self.work(), self.work());
+    }
+    /// A draw or a run comes that reads its numbers from memory, where something may have written them since the last wait that said so.
+    fn wait_for_numbers(&mut self) {
+        if std::mem::take(&mut self.numbers) {
+            self.c.buffers(self.work(), Access::Arguments);
+            self.counts.numbers += 1;
+        }
+    }
     fn wait(&mut self, from: Access, to: Access) {
         // (In the trail the card's time before the wait: so what came since the last one is timed as a whole.)
         self.step_done(|_| format!("wait {from:?} {to:?}\n"));
@@ -399,14 +425,15 @@ impl Player {
             self.c.end();
             self.phase = Phase::Open;
             if std::mem::take(&mut self.wrote) {
-                self.wait(Access::All, Access::All);
+                self.numbers = true;
+                self.wait_all();
             }
         }
     }
     /// No pass and no compute work under way; all that came before is waited for.
     fn outside(&mut self) {
         self.end_pass();
-        self.wait(Access::All, Access::All);
+        self.wait_all();
         self.phase = Phase::Open;
         self.put_counts();
     }
@@ -430,7 +457,7 @@ impl Player {
             }
             self.asked.extend(asked);
         }
-        self.wait(Access::CopyTo, Access::All);
+        self.wait(Access::CopyTo, self.work());
     }
     /// The card begins to count, or stops (with the pass, or because all was drawn that counts).
     fn count(&mut self, on: bool) {
@@ -564,6 +591,7 @@ impl Player {
         if infer && l.iter().any(|a| self.met(Stretch { from: a.from, to: a.to, loose: a.loose }, a.writes)) {
             self.wait(Access::Compute, Access::Compute);
         }
+        self.numbers |= l.iter().any(|a| a.writes);
         for a in l {
             if a.writes { &mut self.written } else { &mut self.read }.push(Stretch { from: a.from, to: a.to, loose: a.loose });
         }
@@ -595,12 +623,15 @@ impl Player {
         {
             let l = k.images.over(t, t + size as usize);
             if !l.is_empty() {
+                (k.side.needed)(t, t + size as usize);
                 // SAFETY: the game's own memory.
                 unsafe { std::ptr::copy(f as *const u8, t as *mut u8, size as usize) };
                 k.work.check.sent(t, t + size as usize);
                 for x in l {
-                    if !self.changed.iter().any(|c| std::ptr::eq(*c, x)) {
-                        self.changed.push(x);
+                    let part = (t, t + size as usize);
+                    match self.changed.iter_mut().find(|c| std::ptr::eq(c.0, x)) {
+                        Some(c) => c.1.push(part),
+                        None => self.changed.push((x, vec![part])),
                     }
                 }
                 return;
@@ -616,7 +647,7 @@ impl Player {
         self.c.barriers();
         self.c.copy_buffer(a, f, b, at, n);
         if self.lane == gpu::Lane::Apart {
-            self.wait(Access::CopyTo, Access::All);
+            self.wait(Access::CopyTo, self.work());
         }
         self.step_done(|_| format!("copy {n}"));
     }
@@ -654,7 +685,7 @@ impl Player {
         let two = |x: u64| [x as u32, (x >> 32) as u32];
         self.c.words(0, &[two(l), two(t), two(a), two(b), words, [parts, places]].concat());
         self.c.dispatch(1, 1, 1);
-        self.wait(Access::Compute, Access::All);
+        self.wait(Access::Compute, self.work());
         self.step_done(|_| format!("gather {parts} into {places}"));
     }
     fn fill(&mut self, to: Place, value: u32, size: u32) {
@@ -666,7 +697,7 @@ impl Player {
         self.c.barriers();
         self.c.fill_buffer(b, at, size as u64, value);
         if self.lane == gpu::Lane::Apart {
-            self.wait(Access::CopyTo, Access::All);
+            self.wait(Access::CopyTo, self.work());
         }
     }
 
@@ -701,6 +732,9 @@ impl Player {
             if self.lane == gpu::Lane::Apart {
                 self.touched_images.push(i.held.image as *const gpu::Image as usize);
             }
+        }
+        if matches!(r.groups, Groups::Indirect(..)) {
+            self.wait_for_numbers();
         }
         // (What stays in a layout of its own goes out of it to be written.)
         let apart: Vec<&'static Held> = images.iter().filter(|i| i.writes && i.held.image.apart()).map(|i| i.held).collect();
@@ -758,7 +792,7 @@ impl Player {
             self.outside();
         }
         if colors.iter().flatten().any(|t| self.fresh(t.held) || self.seen(t.held)) || depth.is_some_and(|t| self.fresh(t.held)) {
-            self.wait(Access::All, Access::All);
+            self.wait_all();
         }
         self.depth_seen_before = depth.is_some_and(|t| self.seen(t.held));
         self.flushed.clear();
@@ -770,6 +804,9 @@ impl Player {
         (self.colors, self.depth) = (colors, depth);
         colors.iter().flatten().for_each(|t| t.held.written[self.slot].store(self.now, Relaxed));
         let p = Pass { colors: colors.map(|t| t.map(|t| (&t.view, Load::Keep))), depth: depth.map(|t| (&t.view, Load::Keep, Load::Keep, false)), width: self.area.0, height: self.area.1, layers: self.area.2 };
+        if self.reads_numbers {
+            self.wait_for_numbers();
+        }
         self.c.begin(&p);
         self.phase = Phase::Pass;
         self.counts.passes += 1;
@@ -778,6 +815,7 @@ impl Player {
     /// Counted draws with corners in fours need other numbers: worked out for all the pass that begins will draw.
     fn count_ahead(&mut self, m: &Made, from: usize) {
         self.ahead.clear();
+        self.reads_numbers = false;
         let mut first: Option<&Stand> = None;
         let k = self.k;
         for op in &m.ops[from..] {
@@ -792,13 +830,14 @@ impl Player {
             if !same(f.depth, s.depth) || (0..8).any(|i| !same(f.colors[i], s.colors[i])) {
                 break;
             }
+            self.reads_numbers |= matches!(d.corners, Corners::Indirect { .. });
             if let (Corners::Indirect { piece, at, indices: None }, true) = (d.corners, s.quads) {
                 if self.ahead.is_empty() {
                     self.end_pass();
                     if self.phase == Phase::Compute {
                         self.outside();
                     } else {
-                        self.wait(Access::All, Access::All);
+                        self.wait_all();
                     }
                     self.c.barriers();
                     self.c.pipeline(&k.own.quads);
@@ -808,11 +847,12 @@ impl Player {
                 let (a, b) = (piece.buffer.address + at, k.counted.address + to);
                 self.c.words(0, &[a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32, crate::QUADS]);
                 self.c.dispatch(1, 1, 1);
+                self.numbers = true;
                 self.ahead.push((made, to));
             }
         }
         if !self.ahead.is_empty() {
-            self.wait(Access::Compute, Access::All);
+            self.wait(Access::Compute, self.work());
         }
     }
 
@@ -842,7 +882,9 @@ impl Player {
         // (A counted draw with corners in fours whose numbers aren't there yet, as in a pass that goes on from the list before: they are worked
         // out between two passes.)
         let uncounted = s.quads && matches!(d.corners, Corners::Indirect { indices: None, .. }) && !self.ahead.iter().any(|a| a.0 == made);
-        let mut changes = uncounted || self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
+        // (Numbers written since the pass began, or before one that goes on from another list: a wait has to name them, and none can be within a pass.)
+        let unread = self.numbers && matches!(d.corners, Corners::Indirect { .. });
+        let mut changes = uncounted || unread || self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
         // What it looks at must be finished; but what it reads of its own targets is what the console's card would read: what the
         // pass drew so far may or may not be there, all before the engine's last word that it must be finished is (`flush`). (Were
         // they drawn before the pass began, it begins after a wait.) In the same way it may write the depth target the pass read.
@@ -852,7 +894,7 @@ impl Player {
         if clash {
             self.end_pass();
             if self.phase != Phase::Compute {
-                self.wait(Access::All, Access::All);
+                self.wait_all();
             }
             changes = true;
         }

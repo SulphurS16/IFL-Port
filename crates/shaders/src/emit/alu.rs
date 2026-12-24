@@ -799,8 +799,11 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: u16) -> R<Word> {
         4 => e(tr.b.f_ord_greater_than(bt, None, a, b))?,
         5 => e(tr.b.f_ord_not_equal(bt, None, a, b))?,
         6 => e(tr.b.f_ord_greater_than_equal(bt, None, a, b))?,
-        7 => e(tr.b.ordered(bt, None, a, b))?,
-        8 => e(tr.b.unordered(bt, None, a, b))?,
+        7 | 8 => {
+            let (x, y) = (not_a_number(tr, a)?, not_a_number(tr, b)?);
+            let any = e(tr.b.logical_or(bt, None, x, y))?;
+            if c & 15 == 8 { any } else { e(tr.b.logical_not(bt, None, any))? }
+        }
         9 => e(tr.b.f_unord_less_than(bt, None, a, b))?,
         10 => e(tr.b.f_unord_equal(bt, None, a, b))?,
         11 => e(tr.b.f_unord_less_than_equal(bt, None, a, b))?,
@@ -811,53 +814,41 @@ fn fcmp(tr: &mut T, a: Word, b: Word, c: u16) -> R<Word> {
     })
 }
 
-/// v_cmp_class_f32: tests floating-point class bits.
-fn fclass(tr: &mut T, x: Word, mask: Word) -> R<Word> {
-    let bt = tr.t.bool_;
-    let u = tr.t.u32;
+/// A number's bits without its sign.
+fn size_bits(tr: &mut T, x: Word) -> R<Word> {
     let bits = tr.to_u(x)?;
-    let abs = tr.glsl1(tr.t.f32, GLOp::FAbs, x)?;
-    let inf = tr.f(f32::INFINITY);
-    let minn = tr.f(f32::MIN_POSITIVE);
-    let zero = tr.f(0.0);
-    let s31 = tr.u(31);
-    let sign_b = e(tr.b.shift_right_logical(u, None, bits, s31))?;
-    let one = tr.u(1);
-    let neg = e(tr.b.i_equal(bt, None, sign_b, one))?;
+    let low = tr.u(0x7FFF_FFFF);
+    e(tr.b.bitwise_and(tr.t.u32, None, bits, low))
+}
+/// Whether it is no number, by its bits. A driver may take it that none ever comes along where a program doesn't say otherwise, and then every question about floats is answered
+/// with no: a question about bits isn't. (another port of the author's had a black tunnel on RTX 50 cards from that.)
+fn not_a_number(tr: &mut T, x: Word) -> R<Word> {
+    let (size, inf) = (size_bits(tr, x)?, tr.u(0x7F80_0000));
+    e(tr.b.u_greater_than(tr.t.bool_, None, size, inf))
+}
+/// v_cmp_class_f32: which kinds of number (`mask`: signalling and quiet NaN, below zero infinite, normal, tiny, zero, above it zero, tiny, normal, infinite) `x` is one of.
+fn fclass(tr: &mut T, x: Word, mask: Word) -> R<Word> {
+    let (bt, u) = (tr.t.bool_, tr.t.u32);
+    let bits = tr.to_u(x)?;
+    let size = size_bits(tr, x)?;
+    let (s31, zero, one, least, inf, quiet) = (tr.u(31), tr.u(0), tr.u(1), tr.u(0x0080_0000), tr.u(0x7F80_0000), tr.u(0x7FC0_0000));
+    let sign = e(tr.b.shift_right_logical(u, None, bits, s31))?;
+    let neg = e(tr.b.i_equal(bt, None, sign, one))?;
     let pos = e(tr.b.logical_not(bt, None, neg))?;
-    let nan = e(tr.b.is_nan(bt, None, x))?;
-    let qbit = tr.u(1 << 22);
-    let qm = e(tr.b.bitwise_and(u, None, bits, qbit))?;
-    let quiet = nonzero(tr, qm)?;
-    let snan = {
-        let nq = e(tr.b.logical_not(bt, None, quiet))?;
-        e(tr.b.logical_and(bt, None, nan, nq))?
-    };
-    let qnan = e(tr.b.logical_and(bt, None, nan, quiet))?;
-    let isinf = e(tr.b.f_ord_equal(bt, None, abs, inf))?;
-    let iszero = e(tr.b.f_ord_equal(bt, None, abs, zero))?;
-    let normal = {
-        let ge = e(tr.b.f_ord_greater_than_equal(bt, None, abs, minn))?;
-        let ni = e(tr.b.logical_not(bt, None, isinf))?;
-        e(tr.b.logical_and(bt, None, ge, ni))?
-    };
-    let denorm = {
-        let lt = e(tr.b.f_ord_less_than(bt, None, abs, minn))?;
-        let nz = e(tr.b.logical_not(bt, None, iszero))?;
-        e(tr.b.logical_and(bt, None, lt, nz))?
-    };
-    let classes = [
-        snan,
-        qnan,
-        e(tr.b.logical_and(bt, None, neg, isinf))?,
-        e(tr.b.logical_and(bt, None, neg, normal))?,
-        e(tr.b.logical_and(bt, None, neg, denorm))?,
-        e(tr.b.logical_and(bt, None, neg, iszero))?,
-        e(tr.b.logical_and(bt, None, pos, iszero))?,
-        e(tr.b.logical_and(bt, None, pos, denorm))?,
-        e(tr.b.logical_and(bt, None, pos, normal))?,
-        e(tr.b.logical_and(bt, None, pos, isinf))?,
-    ];
+    let is_zero = e(tr.b.i_equal(bt, None, size, zero))?;
+    let is_inf = e(tr.b.i_equal(bt, None, size, inf))?;
+    let some = e(tr.b.i_not_equal(bt, None, size, zero))?;
+    let below = e(tr.b.u_less_than(bt, None, size, least))?;
+    let tiny = e(tr.b.logical_and(bt, None, some, below))?;
+    let from = e(tr.b.u_greater_than_equal(bt, None, size, least))?;
+    let to = e(tr.b.u_less_than(bt, None, size, inf))?;
+    let normal = e(tr.b.logical_and(bt, None, from, to))?;
+    let nan = e(tr.b.u_greater_than(bt, None, size, inf))?;
+    let still = e(tr.b.u_less_than(bt, None, size, quiet))?;
+    let mut classes = vec![e(tr.b.logical_and(bt, None, nan, still))?, e(tr.b.u_greater_than_equal(bt, None, size, quiet))?];
+    for (s, c) in [(neg, is_inf), (neg, normal), (neg, tiny), (neg, is_zero), (pos, is_zero), (pos, tiny), (pos, normal), (pos, is_inf)] {
+        classes.push(e(tr.b.logical_and(bt, None, s, c))?);
+    }
     let mut acc = tr.bool_c(false);
     for (i, c) in classes.iter().enumerate() {
         let bit = tr.u(1 << i);
@@ -1234,8 +1225,14 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
             fout(tr, &v, r)?;
         }
         0x12D | 0x12E | 0x12F => {
-            let a = fsrc(tr, ins, &v, 0)?;
-            let b = fsrc(tr, ins, &v, 1)?;
+            let (mut a, mut b) = (fsrc(tr, ins, &v, 0)?, fsrc(tr, ins, &v, 1)?);
+            // (No number is nought in whole numbers, as on the console: what becomes of one there Vulkan leaves open.)
+            if v.op != 0x12F {
+                for x in [&mut a, &mut b] {
+                    let (none, zero) = (not_a_number(tr, *x)?, tr.f(0.0));
+                    *x = e(tr.b.select(tr.t.f32, None, none, zero, *x))?;
+                }
+            }
             let vv = e(tr.b.composite_construct(tr.t.v2f, None, [a, b]))?;
             let op = match v.op {
                 0x12D => GLOp::PackSnorm2x16,
@@ -1370,7 +1367,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                         let mx = tr.glsl2(f, GLOp::NMax, a, b)?;
                         let m2 = tr.glsl2(f, GLOp::NMin, mx, c)?;
                         let med = tr.glsl2(f, GLOp::NMax, mn, m2)?;
-                        let (na, nb, nc) = (e(tr.b.is_nan(bt, None, a))?, e(tr.b.is_nan(bt, None, b))?, e(tr.b.is_nan(bt, None, c))?);
+                        let (na, nb, nc) = (not_a_number(tr, a)?, not_a_number(tr, b)?, not_a_number(tr, c)?);
                         let nab = e(tr.b.logical_or(bt, None, na, nb))?;
                         let any = e(tr.b.logical_or(bt, None, nab, nc))?;
                         let lo = min3(tr)?;
@@ -1581,7 +1578,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let hi = tr.f(2147483520.0);
                     let c = tr.glsl3(f, GLOp::NClamp, a, lo, hi)?;
                     let x = e(tr.b.convert_f_to_s(i, None, c))?;
-                    let nan = e(tr.b.is_nan(bt, None, a))?;
+                    let nan = not_a_number(tr, a)?;
                     let z = tr.u(0);
                     let x = tr.to_u(x)?;
                     e(tr.b.select(u, None, nan, z, x))?
@@ -1601,7 +1598,7 @@ pub fn vector(tr: &mut T, ins: &Inst) -> R<()> {
                     let hi = tr.f(2147483520.0);
                     let c = tr.glsl3(f, GLOp::NClamp, fl, lo, hi)?;
                     let x = e(tr.b.convert_f_to_s(i, None, c))?;
-                    let nan = e(tr.b.is_nan(bt, None, a))?;
+                    let nan = not_a_number(tr, a)?;
                     let z = tr.u(0);
                     let x = tr.to_u(x)?;
                     e(tr.b.select(u, None, nan, z, x))?
@@ -1908,7 +1905,8 @@ fn modified(tr: &mut T, v: &V, k: usize, x: Word) -> R<Word> {
 fn clamp_inf(tr: &mut T, x: Word) -> R<Word> {
     let f = tr.t.f32;
     let bt = tr.t.bool_;
-    let inf = e(tr.b.is_inf(bt, None, x))?;
+    let (size, inf) = (size_bits(tr, x)?, tr.u(0x7F80_0000));
+    let inf = e(tr.b.i_equal(bt, None, size, inf))?;
     let sign = tr.glsl1(f, GLOp::FSign, x)?;
     let max = tr.f(f32::MAX);
     let big = e(tr.b.f_mul(f, None, sign, max))?;

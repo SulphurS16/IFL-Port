@@ -66,8 +66,9 @@ pub struct Space {
     /// The stretches themselves, the first few hundred (to find a copy made of bytes a program writes).
     written_exactly: Mutex<Vec<(usize, usize)>>,
     own: Mutex<Own>,
-    /// What the game took its memory in: from, to, in whole pages.
+    /// What is made ready together around an address: from, to, in whole pages. And what of the memory stands on the processor's side.
     taken: fn(usize) -> Option<(usize, usize)>,
+    side: crate::Side,
     /// Bytes of video memory behind the map.
     pub twins: AtomicU64,
     /// Microseconds spent making memory ready for the card: while packages were loaded, and when something first drew with it.
@@ -76,7 +77,7 @@ pub struct Space {
 
 impl Space {
     /// `shared`, `own`: stretches of addresses. Nothing need be there yet.
-    pub fn new(g: &'static Gpu, shared: &[(usize, usize)], own: (usize, usize), taken: fn(usize) -> Option<(usize, usize)>) -> Result<Space, String> {
+    pub fn new(g: &'static Gpu, shared: &[(usize, usize)], own: (usize, usize), taken: fn(usize) -> Option<(usize, usize)>, side: crate::Side) -> Result<Space, String> {
         let mut page = 0;
         let regions: Vec<_> = shared
             .iter()
@@ -103,7 +104,7 @@ impl Space {
         let piece: &'static Piece = Box::leak(Box::new(Piece { from: own.0, to: own.1, buffer, twin: true }));
         let n = (own.1 - own.0).div_ceil(PAGE);
         let backed = vec![wide.is_none(); n];
-        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, twins: AtomicU64::new(0), readied: Default::default() })
+        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed }), taken, side, twins: AtomicU64::new(0), readied: Default::default() })
     }
 
     fn region(&self, address: usize) -> Option<&Region> {
@@ -145,6 +146,23 @@ impl Space {
             return Some(p);
         }
         if r.own { self.ready(address, r, w) } else { None }
+    }
+
+    /// The same for so many bytes from there on: they may go on into what is made ready apart.
+    #[inline]
+    pub fn find_all(&self, address: usize, bytes: usize, w: &Work) -> Option<&'static Piece> {
+        let p = self.find(address, w)?;
+        // (Longer than anything the game draws with: a description of all there is. What lies there is found by who uses it.)
+        const WHOLE: usize = 64 << 20;
+        let last = address + bytes.max(1) - 1;
+        if p.twin && address / PAGE != last / PAGE && bytes < WHOLE {
+            let mut at = (address / PAGE + 1) * PAGE;
+            while at <= last {
+                self.find(at, w);
+                at += PAGE;
+            }
+        }
+        Some(p)
     }
 
     fn put(&self, r: &Region, p: &'static Piece) {
@@ -225,7 +243,18 @@ impl Space {
         let all = r.pages(from, to);
         o.backed[all.start - r.page..all.end - r.page].fill(true);
         for (a, b) in self.runs(r, from, to, gone) {
-            w.send(self.g, o.piece, a, b.min(to));
+            // (Where nothing stands on the processor's side, zeroes: the card itself writes there.)
+            let (mut at, b) = (a, b.min(to));
+            (self.side.there)(a, b, &mut |x, y| {
+                if x > at {
+                    w.zero(o.piece, at, x);
+                }
+                w.send(self.g, o.piece, x, y);
+                at = y;
+            });
+            if b > at {
+                w.zero(o.piece, at, b);
+            }
         }
         self.pages[all].iter().for_each(|x| x.store(o.piece as *const Piece as *mut Piece, Release));
         Some(o.piece)

@@ -85,7 +85,7 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
     let (names, list) = places();
     let files: Vec<Option<Package>> = names.iter().map(|n| open(&folders, n)).collect();
     // (Two thirds of the processor, and behind everything else: the PC stays its owner's. More than a dozen at once does drivers no good.)
-    let threads = threads.unwrap_or(std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).clamp(1, 12);
+    let threads = threads.unwrap_or(sys::cores::count() * 2 / 3).clamp(1, 12);
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let told = Mutex::new(Instant::now());
     std::thread::scope(|s| {

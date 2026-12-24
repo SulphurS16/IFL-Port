@@ -38,9 +38,21 @@ pub fn set_access(at: usize, size: usize, access: Access) -> bool {
     // SAFETY: as above.
     unsafe { VirtualProtect(at as *const c_void, size, protection(access), &mut old) != 0 }
 }
+pub fn forget(at: usize, size: usize) {
+    // SAFETY: the caller's own memory, whose contents don't matter any more.
+    unsafe { DiscardVirtualMemory(at as *mut c_void, size) };
+}
 pub fn empty(at: usize, size: usize) -> bool {
     // SAFETY: as above.
     unsafe { VirtualFree(at as *mut c_void, size, MEM_DECOMMIT) != 0 }
+}
+pub fn heap() -> Option<(usize, usize)> {
+    // SAFETY: asks alone; the structure is the function's own, its length in it.
+    unsafe {
+        let mut s: HEAP_SUMMARY = std::mem::zeroed();
+        s.cb = size_of::<HEAP_SUMMARY>() as u32;
+        (HeapSummary(GetProcessHeap(), 0, &mut s) != 0).then_some((s.cbAllocated, s.cbCommitted))
+    }
 }
 pub fn installed() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

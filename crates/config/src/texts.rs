@@ -531,6 +531,8 @@ const WORDS: &[[&str; 4]] = &[
     ["The log says why.", "Le journal dit pourquoi.", "El registro dice por qué.", "O registro diz por quê."],
     ["The game was ended from outside.", "Le jeu a été arrêté de l'extérieur.", "El juego se terminó desde afuera.", "O jogo foi encerrado de fora."],
     ["If it had stopped answering, try safe mode; the log says more.", "S'il ne répondait plus, essayez le mode sans échec ; le journal en dit plus.", "Si había dejado de responder, prueba el modo seguro; el registro dice más.", "Se ele tinha parado de responder, tente o modo de segurança; o registro diz mais."],
+    ["The PC has no memory left for the game.", "Le PC n'a plus de mémoire pour le jeu.", "Al PC no le queda memoria para el juego.", "O PC não tem mais memória para o jogo."],
+    ["Close other programs and start it again. If Windows' page file is turned off or small, let Windows manage its size.", "Fermez d'autres programmes et relancez-le. Si le fichier d'échange de Windows est désactivé ou petit, laissez Windows gérer sa taille.", "Cierra otros programas y vuelve a iniciarlo. Si el archivo de paginación de Windows está desactivado o es pequeño, deja que Windows administre su tamaño.", "Feche outros programas e inicie-o de novo. Se o arquivo de paginação do Windows estiver desativado ou for pequeno, deixe o Windows gerenciar o tamanho dele."],
     ["The game ended unexpectedly.", "Le jeu s'est arrêté de façon inattendue.", "El juego terminó de forma inesperada.", "O jogo terminou de forma inesperada."],
     ["right", "bon", "bien", "certo"],
     ["bytes", "octets", "bytes", "bytes"],

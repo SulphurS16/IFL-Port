@@ -7,7 +7,7 @@ use crate::line::{Line, Place};
 use crate::{Hdr, Look, Screen, place};
 use gpu::{Access, Gpu, Image, Present, Refusal, Surface, Swapchain, View};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,20 @@ pub struct Window {
     stale: bool,
     /// The display took no picture for so long that nobody waits for it any more.
     rests: bool,
+    trouble: Trouble,
+    /// Makes another surface for the window.
+    surface: Box<dyn Fn() -> Result<Surface, String> + Send>,
 }
+/// The driver refuses the window's pictures, one after the other: how many so far, how often the images were made again for it, when the next try may be.
+/// (In another port of the author's a player's driver said so for 24 seconds while the card worked on, and the game went on behind a picture that stood still.)
+#[derive(Default)]
+struct Trouble {
+    row: u32,
+    tries: u32,
+    next: Option<Instant>,
+}
+/// So many refused in a row are no chance any more.
+const ROW: u32 = 3;
 /// So long a frame waits for one of the window's images: longer than any display takes for a picture.
 const PATIENCE: Duration = Duration::from_millis(150);
 
@@ -43,6 +56,8 @@ struct Shared {
     drawn: Mutex<VecDeque<(u64, usize, Instant, Place)>>,
     more: Condvar,
     stale: AtomicBool,
+    /// Pictures refused as they were handed over, since one was taken.
+    refused: AtomicU32,
     /// Pictures shown (the frames, those between), those between that came late (their moment had passed by a millisecond when they were
     /// drawn, or the next frame was there already), and microseconds between one picture and the next: the sum of how far each step was from
     /// the one before it.
@@ -141,7 +156,11 @@ impl Shared {
                     continue;
                 }
                 number += 1;
-                match images.present(i, number) {
+                let r = images.present(i, number);
+                if r.is_ok() {
+                    self.refused.store(0, Relaxed);
+                }
+                match r {
                     Ok(()) if images.mode == Present::Wait => {
                         self.took.store(self.began.elapsed().as_micros() as u64, Relaxed);
                         if images.tells() {
@@ -151,7 +170,11 @@ impl Shared {
                     }
                     Ok(()) => self.took.store(0, Relaxed),
                     Err(Refusal::Changed) => self.stale.store(true, Relaxed),
-                    Err(Refusal::Other(e)) => gpu::say(1, &format!("the window: {e}")),
+                    Err(Refusal::Other(e)) => {
+                        if self.refused.fetch_add(1, Relaxed) < ROW {
+                            gpu::say(1, &format!("the window: {e}"));
+                        }
+                    }
                 }
             }
             self.counts[between as usize].fetch_add(1, Relaxed);
@@ -206,8 +229,10 @@ impl Shows {
 }
 
 impl Window {
-    pub fn new(g: &'static Gpu, s: Surface, size: fn() -> (u32, u32), mode: Present, hdr: bool) -> Result<Window, String> {
-        let shared = Arc::new(Shared { images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
+    /// `surface` makes one for the window, now and again whenever the driver has lost it.
+    pub fn new(g: &'static Gpu, surface: Box<dyn Fn() -> Result<Surface, String> + Send>, size: fn() -> (u32, u32), mode: Present, hdr: bool) -> Result<Window, String> {
+        let s = surface()?;
+        let shared = Arc::new(Shared { images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), refused: AtomicU32::new(0), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
         let to = shared.clone();
         std::thread::Builder::new().name("shows".into()).spawn(move || to.run()).map_err(|e| e.to_string())?;
         if g.caps.present_wait {
@@ -215,7 +240,7 @@ impl Window {
             std::thread::Builder::new().name("on the screen".into()).spawn(move || of.ask()).map_err(|e| e.to_string())?;
         }
         let offers_hdr = shared.images.lock().unwrap().offers_hdr();
-        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, offers_hdr, asked_hdr: Instant::now(), more: 0, stale: false, rests: false })
+        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, offers_hdr, asked_hdr: Instant::now(), more: 0, stale: false, rests: false, trouble: Trouble::default(), surface })
     }
     /// Whether the last picture went to a display that is set to HDR.
     pub fn takes_hdr(&self) -> bool {
@@ -240,9 +265,41 @@ impl Window {
         let [a, b, c, d] = std::array::from_fn(|i| self.shared.counts[i].swap(0, Relaxed));
         (a, b, c, d / (a + b).max(1))
     }
+    /// Pictures are refused, `row` in a row by now: the images are made again, later for a new surface, at longer and longer intervals.
+    fn refused(&mut self, row: u32) {
+        let t = &mut self.trouble;
+        t.row = row;
+        if row < ROW || t.next.is_some_and(|n| Instant::now() < n) {
+            return;
+        }
+        t.tries += 1;
+        t.next = Some(Instant::now() + Duration::from_secs(1 << t.tries.min(5)).min(Duration::from_secs(30)));
+        gpu::say(1, &format!("the window takes no pictures, {row} in a row were refused: made again (try {})", t.tries));
+        if t.tries > 1 {
+            match (self.surface)() {
+                Ok(s) => self.shared.images.lock().unwrap().resurface(s),
+                Err(e) => gpu::say(1, &format!("no new surface for the window: {e}")),
+            }
+        }
+        self.stale = true;
+    }
+    /// Shows a picture (`show_now`), and sees to it that a window whose pictures are refused gets others.
+    pub fn show(&mut self, p: &Shown, look: &Look, when: Instant, of: Place) -> Result<bool, String> {
+        let r = self.show_now(p, look, when, of);
+        let handed = self.shared.refused.load(Relaxed);
+        let row = if r.is_err() { self.trouble.row.max(handed) + 1 } else { handed };
+        if row > 0 {
+            self.refused(row);
+        } else if r == Ok(true) && self.trouble.row > 0 {
+            gpu::say(0, &format!("the window takes pictures again, after {} refused", self.trouble.row));
+            self.trouble = Trouble::default();
+        }
+        // (Told in the log as it is dealt with.)
+        if r.is_err() && row >= ROW { Ok(false) } else { r }
+    }
     /// Shows a picture that was drawn by what the device already has to do, at a moment. `of`: its place among all pictures (one between two
     /// frames is left out where no image is free). False: there is nothing to show it on (minimized, or the display takes nothing).
-    pub fn show(&mut self, p: &Shown, look: &Look, when: Instant, of: Place) -> Result<bool, String> {
+    fn show_now(&mut self, p: &Shown, look: &Look, when: Instant, of: Place) -> Result<bool, String> {
         let between = of.1 != 0;
         let size = (self.size)();
         if size.0 == 0 || size.1 == 0 {

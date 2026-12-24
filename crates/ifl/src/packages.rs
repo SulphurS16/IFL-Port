@@ -4,7 +4,7 @@
 use crate::say;
 use host::{for_game, ours, theirs};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 theirs! {
@@ -70,6 +70,9 @@ thread_local! {
 /// Programs and textures seen, microseconds spent on finding them, buffers.
 pub static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// A load holds the game: its picture is covered, and nothing is played.
+pub static HOLDS: AtomicBool = AtomicBool::new(false);
+
 /// Memory of loads given up in step 10 that was given back (`closing`): segments.
 pub static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 
@@ -114,6 +117,7 @@ for_game! {
         let put = |at: usize, v: usize| unsafe { (at as *mut usize).write(v) };
         let waits = (under_way + at::WAITS) as *mut u8;
         let held = theirs::held()(host::at(at::WORLD as u32)) != 0;
+        HOLDS.store(held, Relaxed);
         let now = Instant::now();
         let gone = LAST.replace(Some(now)).map_or(Duration::ZERO, |t| now - t);
         let slice = match SLICE.load(Relaxed) {
@@ -205,11 +209,18 @@ for_game! {
         }
         let at = |i: usize| unsafe { *l.add(i) };
         let kinds = at(0).max(0) as usize;
-        let (mut list, mut n, mut textures, mut buffers) = (unsafe { l.add(1 + 2 * kinds) } as *const u8, 0, 0, 0);
+        let (mut n, mut textures, mut buffers) = (0, 0, 0);
+        // (Textures and programs first: where their pixels lie says what of the package is data for the card, `side::unit`.)
+        let mut lists = Vec::with_capacity(kinds);
+        let mut from = unsafe { l.add(1 + 2 * kinds) } as *const u8;
         for i in 0..kinds {
-            let end = unsafe { list.add(at(2 + 2 * i) as usize * 2) };
+            let end = unsafe { from.add(at(2 + 2 * i) as usize * 2) };
             // (The others: pointers.)
-            let kind = at(1 + 2 * i);
+            lists.push((at(1 + 2 * i), from, end));
+            from = end;
+        }
+        lists.sort_by_key(|l| l.0 == 2);
+        for (kind, list, end) in lists {
             if kind == 2 && !no_buffers_ahead() {
                 // Buffers: what the memory they lie in holds goes to the card now, with the next list handed over.
                 draw::space::LOADING.with(|l| l.set(true));
@@ -251,6 +262,9 @@ for_game! {
                         w[7] = k.images.number(&w);
                         // SAFETY: the package's own memory, as above.
                         unsafe { ((address + 28) as *mut u32).write_unaligned(w[7]) };
+                        if let Some((from, to)) = draw::ahead::pixels(&w) {
+                            crate::side::pixels(from, to);
+                        }
                         k.ahead.texture(w);
                         textures += 1;
                     } else if let Some(p) = unsafe { k.programs.of(address - 8) } {
@@ -260,7 +274,6 @@ for_game! {
                     }
                 }
             }
-            list = end;
         }
         SEEN[0].fetch_add(n, Relaxed);
         SEEN[1].fetch_add(textures, Relaxed);

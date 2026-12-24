@@ -85,6 +85,13 @@ const BUTTONS: [(&str, u32); 17] = [
     ("none", 0),
 ];
 
+/// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 4] = [
+    ("even_steps", &crate::evenly::ON),
+    ("even_shown", &crate::window::EVENLY),
+    ("loads_wait", &display::WAITS_FOR_LOADS),
+    ("signs_go", &crate::marks::ON),
+];
 enum Step {
     Wait(f64),
     Press(u32, f64),
@@ -114,9 +121,12 @@ enum Step {
     /// Whether what the card found out about the particles is taken in once the frame is handed over, or where the game has it; whether their lights are checked (`compute`).
     Settles((bool, bool)),
     /// Whether programs of packages stay on the disk until they are asked for, where play isn't known to use them.
-    Programs(bool),
+    Programs(u8),
     /// How many draws one of the engine's jobs writes down at most (0: as the game has it).
     Split(u32, bool),
+    /// One of the port's own ways of doing something, on or off, to compare (`SWITCHES`).
+    Switch(&'static std::sync::atomic::AtomicBool, bool),
+    NamesAll(bool),
     Apart(u8),
     Trace(bool),
     Constants(String, u32),
@@ -229,8 +239,16 @@ fn step(line: &str) -> Result<Step, String> {
         "carry" => Step::Carry(word(1)? == "on"),
         "trace" => Step::Trace(word(1)? == "on"),
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, w => return Err(format!("apart all, one, batch or hold, not {w}")) }),
+        "switch" => {
+            let on = matches!(word(2)?, "on");
+            match (word(1)?, SWITCHES.iter().find(|s| s.0 == w[1])) {
+                ("waits_name_all", _) => Step::NamesAll(on),
+                (_, Some((_, s))) => Step::Switch(s, on),
+                (n, _) => return Err(format!("no switch {n}: waits_name_all, {}", SWITCHES.map(|s| s.0).join(", "))),
+            }
+        }
         "split" => Step::Split(number(1, None)? as u32, w.get(2) == Some(&"each")),
-        "programs" => Step::Programs(match word(1)? { "all" => false, "asked" => true, w => return Err(format!("programs all or asked, not {w}")) }),
+        "programs" => Step::Programs(match word(1)? { "all" => 0, "used" => 1, "asked" => 2, w => return Err(format!("programs all, used or asked, not {w}")) }),
         "settles" => Step::Settles(match word(1)? { "later" => (true, false), "check" => (true, true), "own" => (false, false), w => return Err(format!("settles later, own or check, not {w}")) }),
         "marks" => Step::CardMarks(match word(1)? { "card" => true, "thread" => false, w => return Err(format!("marks card or thread, not {w}")) }),
         "constants" => Step::Constants(word(1)?.into(), number(2, Some(1.0))? as u32),
@@ -581,7 +599,9 @@ fn play(line: &str, s: Step) {
         }
         Step::Cores(p) => say!("{}", sys::cores::settle(p)),
         Step::Apart(m) => drop(draw::card().map(|k| k.apart_mode.store(m, std::sync::atomic::Ordering::Relaxed))),
-        Step::Programs(asked) => draw::programs::LEAVE.store(asked, std::sync::atomic::Ordering::Relaxed),
+        Step::Programs(which) => draw::programs::LEAVE.store(which, std::sync::atomic::Ordering::Relaxed),
+        Step::Switch(s, on) => s.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::NamesAll(on) => drop(draw::card().map(|k| k.names_all.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Split(n, each) => {
             display::SPLIT.store(n, std::sync::atomic::Ordering::Relaxed);
             display::SPLIT_EACH.store(each, std::sync::atomic::Ordering::Relaxed);

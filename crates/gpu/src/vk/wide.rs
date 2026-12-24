@@ -42,7 +42,7 @@ impl Gpu {
         if !at.is_multiple_of(w.page) || !size.is_multiple_of(w.page) {
             return Err(format!("pages are {} KiB", w.page >> 10));
         }
-        let m = self.memory.alloc(&self.dev, vk::MemoryRequirements { size, alignment: w.page, memory_type_bits: w.bits }, Kind::Device, true)?;
+        let m = self.memory.alloc(&self.dev, vk::MemoryRequirements { size, alignment: w.page, memory_type_bits: w.bits }, Kind::Device, true, false)?;
         let binds = [vk::SparseMemoryBind::default().resource_offset(at).size(size).memory(m.raw).memory_offset(m.offset)];
         let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(b.raw).binds(&binds)];
         self.with_queue(|q| {

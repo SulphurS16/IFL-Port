@@ -98,7 +98,9 @@ fn image_at(tr: &mut T, s: u32, shape: Shape, class: Class, storage: bool, sampl
     Ok((entry(tr, var, ty, i, same)?, ty))
 }
 
-fn sampler_at(tr: &mut T, s: u32) -> R<Word> {
+/// The sampler of the S# in the registers from `s` on. `picks`: the card picks the level; else the program does, or there is only one, and what keeps surfaces sharp in a scene drawn smaller
+/// than it is shown mustn't move that: Vulkan adds a sampler's bias to a level that is given too (mist and smoke by their level, reflections by how rough something is).
+fn sampler_at(tr: &mut T, s: u32, picks: bool) -> R<Word> {
     let var = match tr.img.samplers {
         Some(v) => v,
         None => {
@@ -107,8 +109,8 @@ fn sampler_at(tr: &mut T, s: u32) -> R<Word> {
             v
         }
     };
-    let (w, m) = (tr.sreg(s + 3)?, tr.u(!crate::DEGAMMA));
-    let i = e(tr.b.bitwise_and(tr.t.u32, None, w, m))?;
+    let (w, from, n) = (tr.sreg(s + 3)?, tr.u(if picks { crate::SAMPLER_BITS } else { 0 }), tr.u(crate::SAMPLER_BITS));
+    let i = e(tr.b.bit_field_u_extract(tr.t.u32, None, w, from, n))?;
     let same = !tr.lane_registers(s, 4);
     entry(tr, var, tr.sampler_ty, i, same)
 }
@@ -268,7 +270,7 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
         }
         96 => {
             // image_get_lod: the level the sampler would take (clamped) and the raw one.
-            let s = sampler_at(tr, ins.mimg_ssamp() as u32)?;
+            let s = sampler_at(tr, ins.mimg_ssamp() as u32, true)?;
             let st = tr.b.type_sampled_image(img_ty);
             let si = e(tr.b.sampled_image(st, None, image, s))?;
             let (x, y) = (tr.vreg(vaddr)?, tr.vreg(vaddr + 1)?);
@@ -297,7 +299,8 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, shape: Shape, res_t
     let (has_c, k) = (b >= 8, b & 7);
     // 0 plain, 1 cl, 2 d, 3 d_cl, 4 l, 5 b, 6 b_cl, 7 lz
     let (has_d, has_l, has_b, has_cl, has_lz) = (matches!(k, 2 | 3), k == 4, matches!(k, 5 | 6), matches!(k, 1 | 3 | 6), k == 7);
-    let sampler = sampler_at(tr, ins.mimg_ssamp() as u32)?;
+    let picks = !gather && (has_d || !(has_l || has_lz || tr.spec.stage != Stage::Pixel));
+    let sampler = sampler_at(tr, ins.mimg_ssamp() as u32, picks)?;
     let st = tr.b.type_sampled_image(img_ty);
     let simg = e(tr.b.sampled_image(st, None, image, sampler))?;
     if tr.lane_registers(ins.mem_srsrc() as u32, 8) || tr.lane_registers(ins.mimg_ssamp() as u32, 4) {
@@ -426,20 +429,9 @@ fn sample(tr: &mut T, ins: &Inst, image: Word, img_ty: Word, shape: Shape, res_t
         operands.push(Operand::IdRef(lod));
     } else {
         explicit = false;
-        // The level the card picks: the program's own bias, and the one that keeps textures sharp under an upscaler.
-        let mut bf = match bias {
-            Some(v) => Some(tr.to_f(v)?),
-            None => None,
-        };
-        if zcmp.is_none() {
-            let x = super::memory::level_bias(tr)?;
-            let x = e(tr.b.bitcast(f, None, x))?;
-            bf = Some(match bf {
-                Some(v) => e(tr.b.f_add(f, None, v, x))?,
-                None => x,
-            });
-        }
-        if let Some(v) = bf {
+        // The level the card picks: the program's own bias on top of the sampler's.
+        if let Some(v) = bias {
+            let v = tr.to_f(v)?;
             mask |= ImageOperands::BIAS;
             operands.push(Operand::IdRef(v));
         }

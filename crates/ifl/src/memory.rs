@@ -2,10 +2,11 @@
 //! frames bring along, and its heap, which is the port's own allocator.
 //!
 //! The card reads the first block and the frames' memory where they lie. The second was the PS4's card's own: there the card here has
-//! its own copies of what it needs, so the port keeps the list of what the game took in it.
+//! its own copies of what it needs, so the port keeps the list of what the game took in it, and it has memory only where something lies (`side`).
 
+use crate::side;
 use clib::heap;
-use host::{for_game, ours};
+use host::{for_game, ours, theirs};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -17,6 +18,10 @@ const ALL: u64 = 5056 << 20;
 /// system's lies.
 const NEAR: usize = 512 << 20;
 const FRAMES: usize = 1 << 30;
+/// The first block has memory from its beginning on, as far as the game has filled it (it takes some 65 MB of the 512): so much at first, and more by this. What the card reads where it lies can
+/// never be put out of the PC's memory, used or not.
+const NEAR_FIRST: usize = 80 << 20;
+const NEAR_STEP: usize = 16 << 20;
 /// (The engine takes 3,391 MB.)
 const CARD: usize = 3456 << 20;
 /// Addresses for the targets of the engine's own sizes, each with room for the largest picture (`display::MOST`), so that the sizes can change while the game
@@ -65,7 +70,7 @@ const LOOPED: [gpu::Format; 4] = [gpu::Format(9), gpu::Format(27), gpu::Format(2
 /// What the card needs to know of it.
 pub fn layout() -> draw::Layout {
     let [near, frames, card, targets] = room();
-    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), targets: (targets, targets + TARGETS), both: BOTH, taken, frames: for_frames, time: crate::display::card_time, lost: || crate::stop(config::exit::CARD_LOST, Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf(), programs: crate::places::made().join("programs"), moves: Some(MOVES), numbers: &crate::tiles::NUMBERS, looped: &LOOPED, known: crate::prepare::known() }
+    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), targets: (targets, targets + TARGETS), both: BOTH, taken, side: draw::Side { there: side::there, needed: side::needed, sent: side::sent, missed: |_, _| _ = side::MISSED.fetch_add(1, Relaxed) }, frames: for_frames, time: crate::display::card_time, lost: || crate::stop(config::exit::CARD_LOST, Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf(), programs: crate::places::made().join("programs"), moves: Some(MOVES), numbers: &crate::tiles::NUMBERS, looped: &LOOPED, known: crate::prepare::known() }
 }
 fn share(at: usize, size: usize) {
     if let Some(k) = draw::card() {
@@ -120,6 +125,8 @@ struct Pieces {
     free: BTreeMap<usize, usize>,
     /// With the engine's number for what it is for.
     taken: BTreeMap<usize, (usize, u32)>,
+    /// Holes on both sides of these never become one: the card knows what lies there as two.
+    walls: Vec<usize>,
 }
 impl Pieces {
     /// The smallest hole it fits in.
@@ -142,11 +149,11 @@ impl Pieces {
     fn give(&mut self, at: usize) -> Option<usize> {
         let (size, _) = self.taken.remove(&at)?;
         let (mut from, mut to) = (at, at + size);
-        if let Some((a, n)) = self.free.range(..at).next_back().map(|(a, n)| (*a, *n)).filter(|(a, n)| a + n == from) {
+        if let Some((a, n)) = self.free.range(..at).next_back().map(|(a, n)| (*a, *n)).filter(|(a, n)| a + n == from && !self.walls.contains(&from)) {
             self.free.remove(&a);
             (from, _) = (a, n);
         }
-        if let Some(n) = self.free.remove(&to) {
+        if let Some(n) = Some(to).filter(|t| !self.walls.contains(t)).and_then(|t| self.free.remove(&t)) {
             to += n;
         }
         self.free.insert(from, to - from);
@@ -154,14 +161,43 @@ impl Pieces {
     }
 }
 /// The near block's, the card's.
-static PIECES: [Mutex<Pieces>; 2] = [const { Mutex::new(Pieces { free: BTreeMap::new(), taken: BTreeMap::new() }) }; 2];
+static PIECES: [Mutex<Pieces>; 2] = [const { Mutex::new(Pieces { free: BTreeMap::new(), taken: BTreeMap::new(), walls: Vec::new() }) }; 2];
 
-/// What something in the card's block was taken in.
+/// What is made ready together for the card around an address of its block: the piece it was taken in, or of a slot what `side` says.
 fn taken(address: usize) -> Option<(usize, usize)> {
     let p = PIECES[1].lock().unwrap();
-    p.taken.range(..=address).next_back().map(|(at, (n, _))| (*at, at + n)).filter(|r| address < r.1)
+    let (at, tag) = p.taken.range(..=address).next_back().map(|(at, (n, tag))| ((*at, at + n), *tag)).filter(|(r, _)| address < r.1)?;
+    drop(p);
+    Some(if tag == SLOTS { side::unit(address, at) } else { at })
+}
+/// The engine's numbers for the slots of packages, and for the cubes of the surroundings (and four small things).
+const SLOTS: u32 = 0xc6;
+const CUBES: u32 = 0x70;
+/// Whether a piece of the card's block is only a place: memory comes with what lies there.
+fn only_a_place(size: usize, tag: u32) -> bool {
+    tag == SLOTS || tag == CUBES && size > 64 << 20
+}
+/// How far the first block is filled.
+static NEAR_FILLED: AtomicUsize = AtomicUsize::new(0);
+/// More of the first block, at least so much. (With its lock held.)
+fn more_near(p: &mut Pieces, least: usize) -> bool {
+    let have = NEAR_FILLED.load(Relaxed);
+    let more = memory::pages(least).max(if have == 0 { NEAR_FIRST } else { NEAR_STEP }).next_multiple_of(1 << 20).min(NEAR - have);
+    let at = room()[0] + have;
+    if more < least || !memory::fill(at, more, Access::Write) {
+        return false;
+    }
+    share(at, more);
+    NEAR_FILLED.store(have + more, Relaxed);
+    p.walls.push(at);
+    p.free.insert(at, more);
+    true
 }
 
+// (How many bytes a part of a package takes.)
+theirs! {
+    part_size: 0x6d13f0, fn(usize) -> i32;
+}
 /// One of the engine's blocks: size, a number of the PS4's, where it lies.
 #[repr(C)]
 struct Block {
@@ -186,16 +222,17 @@ for_game! {
         if n > [NEAR, CARD][i] {
             return false;
         }
-        // (Filled with zeroes where it is first touched: what the game never uses costs nothing.)
+        // (Filled with zeroes where it is first touched.)
         let at = room()[i * 2];
-        if !memory::fill(at, n, Access::Write) {
-            crate::say!("there isn't enough memory for a block of {} MB", n >> 20);
-            return false;
-        }
         if i == 0 {
-            share(at, n);
+            if !more_near(&mut PIECES[0].lock().unwrap(), 0) {
+                crate::say!("there isn't enough memory for a block of {} MB", n >> 20);
+                return false;
+            }
+        } else {
+            side::start(at, n);
+            PIECES[i].lock().unwrap().free.insert(at, n);
         }
-        PIECES[i].lock().unwrap().free.insert(at, n);
         crate::say!("a block of {} MB at {at:#x}", n >> 20);
         *b = Block { size: n as u64, number: 0, at: at as u64 };
         true
@@ -213,7 +250,20 @@ for_game! {
             0 => (size.max(1).next_multiple_of(16), align.max(16)),
             _ => (size.max(1).next_multiple_of(PAGE), align.max(PAGE)),
         };
-        let at = PIECES[i].lock().unwrap().take(size, align.next_power_of_two(), tag);
+        let at = {
+            let mut p = PIECES[i].lock().unwrap();
+            let align = align.next_power_of_two();
+            p.take(size, align, tag).or_else(|| (i == 0 && more_near(&mut p, size + align)).then(|| p.take(size, align, tag))?)
+        };
+        match at {
+            Some(at) if i == 1 && only_a_place(size, tag) => {
+                if tag == CUBES {
+                    side::gathers(at, at + size);
+                }
+            }
+            Some(at) if i == 1 => side::lies(at, at + size),
+            _ => {}
+        }
         if at.is_none() {
             crate::say!("no {} KB left of the {} memory (for {tag:#x})", size >> 10, ["near", "card's"][i]);
         }
@@ -224,10 +274,57 @@ for_game! {
             return;
         }
         // (A target's place of the largest size stays with it.)
-        let size = PIECES[which(divider)].lock().unwrap().give(at);
+        let i = which(divider);
+        let (size, tag) = {
+            let mut p = PIECES[i].lock().unwrap();
+            let tag = p.taken.get(&at).map_or(0, |t| t.1);
+            (p.give(at), tag)
+        };
         if let (Some(n), Some(k)) = (size, draw::card()) {
             k.forget(at, at + n);
         }
+        if let Some(n) = size.filter(|n| i == 1 && !only_a_place(*n, tag)) {
+            side::left(at, at + n);
+        }
+    }
+    /// A part of a package gets its place: in a slot, in a heap of the packages' own, among the hero's clothes. (1: it has one.)
+    fn part_place(o: usize, package: usize, part: usize) -> u64 {
+        let r = own::part_place()(o, package, part);
+        if r as u32 == 1 {
+            // SAFETY: the engine's own part, which has its place now.
+            let (at, kind) = unsafe { (*((part + 0x10) as *const usize), *((part + 1) as *const i8)) };
+            let size = theirs::part_size()(part).max(0) as usize;
+            side::part(at, size);
+            if in_main(kind) {
+                IN_MAIN[0].fetch_add(1, Relaxed);
+            }
+        }
+        r
+    }
+    /// Places go back, once the card is through with what lay there.
+    fn slot_back(o: usize, what: usize) {
+        // SAFETY: the engine's own note of a place to give back.
+        let (at, kind) = unsafe { (*((what + 0x10) as *const usize), *((what + 0xc) as *const i8)) };
+        side::part_gone(at);
+        // (One in the PC's own memory stays there, for another part some time: until then it needs none. The engine gives it back only when no frame looks there any more.)
+        if in_main(kind) && at != 0 {
+            let size: i32 = unsafe { *((host::at(0xbd8340) + (kind & 15) as usize * 4) as *const i32) };
+            let (from, to) = (at.next_multiple_of(memory::PAGE), (at + size as usize) & !(memory::PAGE - 1));
+            if to > from {
+                memory::forget(from, to - from);
+            }
+            IN_MAIN[1].fetch_add(1, Relaxed);
+        }
+        own::slot_back()(o, what)
+    }
+    fn heap_back(heap: usize, at: usize) -> u64 {
+        side::part_gone(at);
+        own::heap_back()(heap, at)
+    }
+    fn clothes_back(o: usize, what: usize) {
+        // SAFETY: as above.
+        side::part_gone(unsafe { *((what + 0x10) as *const usize) });
+        own::clothes_back()(o, what)
     }
     fn the_heap() -> usize {
         host::at(0x1f6e250)
@@ -245,6 +342,16 @@ for_game! {
         ALL
     }
 }
+/// Whether a place for a part of a package, by the engine's number for its kind, is one of the slots in the PC's own memory: 0x38a530 takes 451 of a megabyte at the start.
+fn in_main(kind: i8) -> bool {
+    kind >> 4 == 0 && kind & 15 < 3
+}
+/// Such slots given out, and back.
+static IN_MAIN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// Room in the first block, as the engine takes it there itself.
+pub fn near(size: usize, align: usize, tag: u32) -> usize {
+    card_take(host::at(0xf10f00), size, align, tag)
+}
 /// Says what the processor wrote into memory the card has copies of, without the port knowing (for development).
 pub fn check() {
     let Some(k) = draw::card().filter(|k| k.work.check.on.load(Relaxed)) else { return };
@@ -258,6 +365,12 @@ pub fn check() {
 }
 /// What is taken of each block, by the engine's numbers for it: pieces and bytes (for development).
 pub fn tell() {
+    crate::say!("{}; {} slots for packages in the PC's own memory in use; the first block has {} MB", side::told(), IN_MAIN[0].load(Relaxed) - IN_MAIN[1].load(Relaxed), NEAR_FILLED.load(Relaxed) >> 20);
+    if let Some(k) = draw::card() {
+        crate::say!("memory of the device: {}", k.g.memory_told());
+    }
+    #[cfg(feature = "counted")]
+    crate::say!("{}", crate::counted::told());
     for (p, name) in PIECES.iter().zip(["near", "the card's"]) {
         let p = p.lock().unwrap();
         let mut by: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
@@ -274,6 +387,10 @@ ours! {
     give_block_back: 0x380e60, fn(*mut Block), give_block_back;
     card_take: 0x61ee0, fn(usize, usize, usize, u32) -> usize, card_take;
     card_give: 0x62770, fn(usize, usize), card_give;
+    part_place (also): 0x38ade0, fn(usize, usize, usize) -> u64, part_place;
+    slot_back (also): 0x38b6c0, fn(usize, usize), slot_back;
+    heap_back (also): 0x3863c0, fn(usize, usize) -> u64, heap_back;
+    clothes_back (also): 0x468310, fn(usize, usize), clothes_back;
     the_heap: 0x381000, fn() -> usize, the_heap;
     heap_take: 0x380fb0, fn(usize, usize, usize) -> *mut u8, heap_take;
     heap_resize: 0x380fd0, fn(usize, *mut u8, usize, usize) -> *mut u8, heap_resize;

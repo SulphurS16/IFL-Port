@@ -125,12 +125,9 @@ fn zeros(tr: &mut T) -> R<Word> {
     let (lo, hi) = (record(tr, 0)?, record(tr, 1)?);
     two(tr, lo, hi)
 }
-/// The last entry of the image tables, and what to add to the level of detail (a float's bits).
+/// The last entry of the image tables.
 pub fn last_image(tr: &mut T) -> R<Word> {
     record(tr, 2)
-}
-pub fn level_bias(tr: &mut T) -> R<Word> {
-    record(tr, 3)
 }
 const _: () = assert!(HEAD == 4);
 
@@ -747,16 +744,9 @@ fn largest(tr: &mut T, w: Word) -> R<(Word, Word)> {
 /// and channel order.
 fn fetch(tr: &mut T) -> R<Word> {
     let (u, f, i, bt, u64t, v4u) = (tr.t.u32, tr.t.f32, tr.t.i32, tr.t.bool_, tr.t.u64, tr.t.v4u);
-    let rows: Vec<Word> = CHANNELS
-        .iter()
-        .map(|r| {
-            let c: Vec<Word> = r.iter().map(|&(o, w)| tr.u(o | w << 8)).collect();
-            tr.b.constant_composite(v4u, c)
-        })
-        .collect();
-    let places = table(tr, v4u, rows);
     let ft = tr.b.type_function(v4u, [u64t, u]);
-    let id = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::NONE, ft))?;
+    // (Taken into its callers: there the format is a constant for most, and all of this falls together to a shift and a mask.)
+    let id = e(tr.b.begin_function(v4u, None, spirv::FunctionControl::INLINE, ft))?;
     let at = e(tr.b.function_parameter(u64t))?;
     let w3 = e(tr.b.function_parameter(u))?;
     e(tr.b.begin_block(None))?;
@@ -799,26 +789,42 @@ fn fetch(tr: &mut T) -> R<Word> {
     let by = e(tr.b.select(u64t, None, is12, w4, w0))?;
     let p2 = e(tr.b.i_add(u64t, None, word, by))?;
     let second = load(tr, p2, 0, 1, true)?[0];
-    let pt = tr.b.type_pointer(None, StorageClass::Private, v4u);
-    let p = e(tr.b.access_chain(pt, None, places, [dfmt]))?;
-    let row = e(tr.b.load(v4u, None, p, None, []))?;
+    // Where each channel lies, two channels in a word, chosen by the format. (No table: where the format is only known while running, NVIDIA's driver had every lane write the whole table
+    // into memory first. In another port of the author's the skinning of characters took 190 microseconds with two such tables and 70 without, 2026-12-24.)
+    let pair = |r: &[(u32, u32); 4], k: usize| r[k].0 | r[k].1 << 8 | r[k + 1].0 << 16 | r[k + 1].1 << 24;
+    let mut row = [tr.u(0), tr.u(0)];
+    for (d, r) in CHANNELS.iter().enumerate().filter(|(_, r)| r[0].1 != 0) {
+        let c = is(tr, dfmt, d as u32)?;
+        for (k, x) in row.iter_mut().enumerate() {
+            let v = tr.u(pair(r, 2 * k));
+            *x = pick(tr, c, v, *x)?;
+        }
+    }
     let (unorm, snorm, uscaled, sscaled, snorm_gl) = (is(tr, nfmt, 0)?, is(tr, nfmt, 1)?, is(tr, nfmt, 2)?, is(tr, nfmt, 3)?, is(tr, nfmt, 6)?);
     let snorm = or(tr, snorm, snorm_gl)?;
     let mut packed = Vec::new();
     for c in 0..4u32 {
-        let d = e(tr.b.composite_extract(u, None, row, [c]))?;
-        let (off, wid) = (bits(tr, d, 0, 8)?, bits(tr, d, 8, 8)?);
+        let (d, half) = (row[c as usize / 2], c % 2 * 16);
+        let (off, wid) = (bits(tr, d, half, 8)?, bits(tr, d, half + 8, 8)?);
         let w = if c >= 2 { pick(tr, is12, second, first)? } else { first };
         let raw = e(tr.b.bit_field_u_extract(u, None, w, off, wid))?;
         let ext = e(tr.b.bit_field_s_extract(u, None, w, off, wid))?;
         let ext_i = e(tr.b.bitcast(i, None, ext))?;
         let rf = e(tr.b.convert_u_to_f(f, None, raw))?;
         let sf = e(tr.b.convert_s_to_f(f, None, ext_i))?;
-        // unorm: raw / (2^w - 1); snorm: raw / (2^(w-1) - 1), not below -1.
-        let (full, half) = largest(tr, wid)?;
-        let (full, half) = (e(tr.b.convert_u_to_f(f, None, full))?, e(tr.b.convert_u_to_f(f, None, half))?);
-        let un = e(tr.b.f_div(f, None, rf, full))?;
-        let sn = e(tr.b.f_div(f, None, sf, half))?;
+        // unorm: raw / (2^w - 1); snorm: raw / (2^(w-1) - 1), not below -1. (Times a share, chosen by the width: a driver divides by a number it knows beforehand in another way than by one
+        // it doesn't, and a corner has to come out the same to the last bit whether its format is a constant of the pipeline's or read while running, as later passes draw where the
+        // depth is equal. The largest comes out as 1 for every width.)
+        let share = |w: u32| (1.0 / ((1u32 << w) - 1) as f64) as f32;
+        let (mut full, mut half) = (tr.f(share(16)), tr.f(share(15)));
+        for w in [2u32, 8, 10, 11] {
+            let c = is(tr, wid, w)?;
+            let (a, b) = (tr.f(share(w)), tr.f(share(w - 1)));
+            full = e(tr.b.select(f, None, c, a, full))?;
+            half = e(tr.b.select(f, None, c, b, half))?;
+        }
+        let un = e(tr.b.f_mul(f, None, rf, full))?;
+        let sn = e(tr.b.f_mul(f, None, sf, half))?;
         let m1 = tr.f(-1.0);
         let sn = tr.glsl2(f, GLOp::NMax, sn, m1)?;
         // float: 16 bits, or 11 and 10 without a sign (the same exponent: shifted up to a half's place).

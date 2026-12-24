@@ -12,7 +12,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Options, Shader, Shape, Stage, Variant};
 use std::cell::UnsafeCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
 /// A number in the code of one of the game's programs that is another one here: where the port hands the program something in another shape than the game did.
@@ -139,8 +139,10 @@ impl Planned {
     }
 }
 
-/// Whether programs may stay on the disk until they are asked for (`programs all` in a list of steps: none, to compare).
-pub static LEAVE: AtomicBool = AtomicBool::new(true);
+/// Which of the programs that a package names stay on the disk until they are asked for, if they are there: 0 none, 1 those play was never seen to use, 2 all. (What the driver has it keeps,
+/// some 350 KB of the PC's memory each and 85 of the card's: 1 GB in the city, where a third of it is drawn with. From the disk one is there in half a millisecond. So all stay where
+/// memory is short. `programs all|used|asked` in a list of steps, to compare.)
+pub static LEAVE: AtomicU8 = AtomicU8::new(1);
 /// A wait for something of the programs this long (in microseconds) goes into the log with what it was.
 const LONG_WAIT: u64 = 20_000;
 
@@ -309,6 +311,7 @@ impl Programs {
             subgroup_size: if (c.lanes.0..=c.lanes.1).contains(&32) { 32 } else { c.usual_lanes },
             max_reconverge: c.reconverge,
             denorm_flush32: c.flush_denormals,
+            keep_nan: c.keeps_nan,
             group_memory: c.group_memory,
             moves,
         };
@@ -873,7 +876,7 @@ impl Programs {
             Stage::Pixel => PIXEL_PART,
             _ => FRONT_PART,
         };
-        LEAVE.load(Relaxed) && self.store.as_ref().is_some_and(|s| s.has_key(&self.name(&Use::plain(p), kind, &[])))
+        LEAVE.load(Relaxed) > 0 && self.store.as_ref().is_some_and(|s| s.has_key(&self.name(&Use::plain(p), kind, &[])))
     }
     /// A program the game will use soon.
     pub fn soon(&self, p: &'static Program) {
@@ -881,7 +884,7 @@ impl Programs {
             let used = self.seen.lock().used.contains(&p.name);
             // (One nobody was ever seen to use, finished on the disk already, stays there until somebody asks: it is there in less than a millisecond then, and
             // the driver keeps a quarter of a megabyte for each it has. A place in the city names some 4,000 such.)
-            if used || !self.on_disk(p) {
+            if used && LEAVE.load(Relaxed) < 2 || !self.on_disk(p) {
                 self.ask(Task::Program(p), if used { 1 } else { 2 });
             } else {
                 self.left_there.fetch_add(1, Relaxed);

@@ -1,6 +1,7 @@
 //! A finished picture on its way to the window: where it goes, how it is scaled, sharpened and bent by a gamma table, what lies
 //! over it, and an HDR display's terms. One draw (`shaders/screen.frag`), into whatever image the window offers next (`Window`).
 
+pub mod even;
 pub mod line;
 pub mod window;
 

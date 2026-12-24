@@ -321,6 +321,8 @@ for_game! {
             // SAFETY: as above.
             other_prompt(unsafe { *part });
         }
+        // SAFETY: as above.
+        crate::marks::shapes(material, unsafe { *part });
         own::shapes()(material, part)
     }
     /// The map's picture is made ready for this frame (0x6877e0).
@@ -388,6 +390,11 @@ const STARTS: u64 = 0x7270_bfe9_5bda_495f;
 const TURNED: u64 = 0xaea9_5333_da4c_3ae1;
 /// The prompt that was drawn in this frame: where its text begins, how strong the picture is drawn, and which sign belongs there.
 static PROMPTED: Mutex<Option<([f32; 2], f32, u32)>> = Mutex::new(None);
+/// The thing it is.
+static PROMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn prompts_thing() -> usize {
+    PROMPTS.load(Relaxed)
+}
 /// With another thing in hand than the console's controller: the button's picture isn't drawn (its shapes are made as small as a point), and `prompt` puts the
 /// player's own key there.
 fn other_prompt([_, view, _, range]: [usize; 4]) {
@@ -426,6 +433,7 @@ fn other_prompt([_, view, _, range]: [usize; 4]) {
             0 => 0xf098,
             s => s,
         };
+        PROMPTS.store(owner, Relaxed);
         let mut p = PROMPTED.lock().unwrap();
         *p = Some(([m[3][0] + left * m[0][0], m[3][1]], p.map_or(0.0, |x| x.1).max(strong), sign));
         (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));

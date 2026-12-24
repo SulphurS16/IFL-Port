@@ -193,7 +193,7 @@ pub struct Fsr {
     ctx: Context,
 }
 
-// (The context is used by one thread at a time: `upscale::STATE`'s lock.)
+// (Each context is used by one thread at a time.)
 unsafe impl Send for Fsr {}
 
 impl Fsr {

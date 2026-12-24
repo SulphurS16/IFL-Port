@@ -3,7 +3,7 @@
 //! - **Installed**, as a download comes: settings, saves and their backups in the system's place for what belongs to the player (`%APPDATA%\IFL`,
 //!   `~/.local/share/ifl`, `~/Library/Application Support/IFL`); what can be made again (programs for the graphics card, logs) in its place for that
 //!   (`%LOCALAPPDATA%\IFL`, `~/.cache/ifl`, `~/Library/Caches/IFL`). Updating is unzipping: nothing of the player's lies among the program's files.
-//! - **Portable**, with a file `portable.txt` beside the program (whatever is in it): everything in the folder `user` beside it.
+//! - **Portable**, with a file `portable.txt` beside the program (whatever is in it): everything in the folder `user` beside it. (A new version in another folder: `carry`.)
 //! - **In one folder**, `--own <folder>` for the game's program or `IFL_HOME` for both: everything there. For tests and development.
 
 use std::path::{Path, PathBuf};
@@ -43,6 +43,11 @@ impl Paths {
         // (No such places at all: beside the program then.)
         let or = |p: Option<PathBuf>| p.unwrap_or_else(|| beside.join("user"));
         Paths { how: How::Installed, user: or(user), made: or(made) }
+    }
+    /// Where an installed copy has them, wherever its program lies. None: this system has no such places.
+    pub fn installed() -> Option<Paths> {
+        let (user, made) = systems();
+        Some(Paths { how: How::Installed, user: user?, made: made? })
     }
     pub fn here() -> Paths {
         Paths::of(&std::env::current_exe().unwrap_or_default())

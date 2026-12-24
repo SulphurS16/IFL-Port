@@ -55,7 +55,9 @@ for_game! {
             n[..l].copy_from_slice(&name.as_bytes()[..l]);
             object.add(3).cast::<[u8; 16]>().write(n);
         }
-        match start(&name, w.map_or(0, |w| w.stack), Rank::Same, host::at(0x97ac40), object as usize) {
+        // (The main thread waits for its workers in every frame: beside other programs at work they come first with it.)
+        let rank = if name.starts_with("JobWorker") { Rank::First } else { Rank::Same };
+        match start(&name, w.map_or(0, |w| w.stack), rank, host::at(0x97ac40), object as usize) {
             Some(t) => {
                 unsafe { object.write(t as u64) };
                 0

@@ -270,6 +270,11 @@ fn framed(d: &[u8]) -> Option<Vec<u8>> {
     let d = d.strip_prefix(DEFLATED)?;
     let n = u32::from_le_bytes(d.get(..4)?.try_into().ok()?);
     let x = miniz_oxide::inflate::decompress_to_vec_with_limit(&d[4..], n as usize).ok().filter(|x| x.len() == n as usize)?;
+    if std::env::var("GPU_PIECES").is_ok_and(|v| v == "packed") {
+        let mut o = n.to_le_bytes().to_vec();
+        o.extend(ruzstd::encoding::compress_to_vec(&x[..], ruzstd::encoding::CompressionLevel::Fastest));
+        return Some(o);
+    }
     let blocks = x.len().div_ceil(BLOCK).max(1);
     let mut o = Vec::with_capacity(16 + x.len() + 3 * blocks);
     o.extend(n.to_le_bytes());

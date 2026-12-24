@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// What a setting may be.
@@ -67,6 +67,8 @@ pub struct Settings {
     state: Mutex<State>,
     changes: AtomicU32,
     first: bool,
+    /// The file is there, but couldn't be read: it isn't written over.
+    unread: AtomicBool,
 }
 
 /// How many copies from before a reset are kept.
@@ -183,15 +185,33 @@ fn stamp(t: SystemTime) -> String {
     format!("{:04}{month:02}{d:02}-{:02}{:02}{:02}", year + era * 400 + (month <= 2) as i64, s / 3600 % 24, s / 60 % 60, s % 60)
 }
 
+/// The text of a file that may be there; None: it isn't. One that is there but can't be read just now (another program has it, the PC has no memory left) is tried again for a third of a
+/// second: whoever took it for missing would write another one in its place.
+pub fn read(file: &Path) -> std::io::Result<Option<String>> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read_to_string(file) {
+            Ok(t) => return Ok(Some(t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries >= 10 || e.kind() == std::io::ErrorKind::InvalidData => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(30)),
+        }
+        tries += 1;
+    }
+}
+
 impl Settings {
     /// Reads the file, if there is one (else everything is as it comes, and the first change makes it). With what was wrong in it.
     pub fn open(list: &'static [Setting], title: &'static str, notes: &'static [(&'static str, &'static str)], file: &Path) -> (Settings, Vec<String>) {
-        let mut s = Settings { list, title, notes, file: file.into(), state: Mutex::default(), changes: AtomicU32::new(0), first: false };
+        let mut s = Settings { list, title, notes, file: file.into(), state: Mutex::default(), changes: AtomicU32::new(0), first: false, unread: AtomicBool::new(false) };
         let mut wrong = Vec::new();
-        match std::fs::read_to_string(file) {
-            Ok(t) => wrong = s.take(t).1,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => s.first = true,
-            Err(e) => wrong.push(format!("{} can't be read: {e}", file.display())),
+        match read(file) {
+            Ok(Some(t)) => wrong = s.take(t).1,
+            Ok(None) => s.first = true,
+            Err(e) => {
+                s.unread.store(true, Relaxed);
+                wrong.push(format!("{} can't be read: {e}. Everything is as it comes, and nothing is written there", file.display()));
+            }
         }
         (s, wrong)
     }
@@ -268,8 +288,12 @@ impl Settings {
             }
             l.stamp = when;
         }
-        match std::fs::read_to_string(&self.file) {
-            Ok(t) => self.take(t),
+        match read(&self.file) {
+            Ok(Some(t)) => {
+                self.unread.store(false, Relaxed);
+                self.take(t)
+            }
+            Ok(None) => Default::default(),
             Err(e) => (Vec::new(), vec![format!("{} can't be read: {e}", self.file.display())]),
         }
     }
@@ -310,6 +334,10 @@ impl Settings {
         let text = written(self.list, (self.title, self.notes), &l.values, &l.unknown);
         if text == l.text && self.file.is_file() {
             return Ok(());
+        }
+        // (What the player had there would be lost.)
+        if self.unread.load(Relaxed) && self.file.exists() {
+            return Err(format!("{} couldn't be read, so it isn't written either", self.file.display()));
         }
         let say = |e: std::io::Error| format!("{} can't be written: {e}", self.file.display());
         if let Some(d) = self.file.parent() {

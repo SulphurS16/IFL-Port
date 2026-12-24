@@ -1,13 +1,19 @@
-// The scene's depth as an image of single numbers: the makers' libraries take no depth target.
+// The scene's depth as an image of single numbers: the makers' libraries take no depth target. And how far each point went, without what is no number: a single one spreads through
+// all that an upscaler keeps from frame to frame, and its picture goes black (seen in two other ports of the author's). Asked of the bits: a driver may take it that floats are
+// numbers always.
 #version 460
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_nonuniform_qualifier : require
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D images[];
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D written[];
-layout(push_constant) uniform Words { uvec2 size; uint from; uint to; };
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D moved[];
+layout(push_constant) uniform Words { uvec2 size; uint from; uint to; uint motion; uint clean; };
 void main() {
     uvec2 p = gl_GlobalInvocationID.xy;
     if (any(greaterThanEqual(p, size))) return;
     imageStore(written[to], ivec2(p), vec4(texelFetch(images[from], ivec2(p), 0).x));
+    vec2 m = texelFetch(images[motion], ivec2(p), 0).xy;
+    if (any(greaterThanEqual(floatBitsToUint(m) & uvec2(0x7fffffffu), uvec2(0x7f800000u)))) m = vec2(0.0);
+    imageStore(moved[clean], ivec2(p), vec4(m, 0.0, 0.0));
 }

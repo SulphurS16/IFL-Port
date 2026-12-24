@@ -194,12 +194,35 @@ impl View {
         }
         v
     }
-    /// Whether the camera went on from `before` to here, and wasn't put somewhere else.
-    fn follows(&self, before: &View) -> bool {
-        let far = (0..3).map(|i| (self.eye[i] - before.eye[i]).powi(2)).sum::<f64>().sqrt();
-        let cos = (0..3).map(|i| (0..3).map(|k| self.axes[i][k] * before.axes[i][k]).sum::<f64>()).sum::<f64>();
-        far < 150.0 && (cos - 1.0) / 2.0 > 0.94
+    /// The camera's step from `before` to here: how far along each axis, how many degrees it turned.
+    fn step(&self, before: &View) -> (V3, f64) {
+        (std::array::from_fn(|i| self.eye[i] - before.eye[i]), part_of(&mul3(&turned(&before.axes), &self.axes)).to_degrees())
     }
+    /// Whether the camera went on from `before` to here, and wasn't put somewhere else; `last`: its step before that one.
+    fn follows(&self, before: &View, last: Option<(V3, f64)>) -> bool {
+        goes_on(self.step(before), last)
+    }
+}
+fn long(v: V3) -> f64 {
+    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+fn less(a: V3, b: V3) -> V3 {
+    std::array::from_fn(|i| a[i] - b[i])
+}
+/// Further than this from one frame to the next (centimetres, degrees) is a cut, or a thing put somewhere else, unless the step before was like it. (Until 2026-12-24 these lengths alone: at 30
+/// frames a second a quick turn with the mouse was one, and what flies at more than 45 metres a second hung in the air in every picture between. The rule: another port of the author's.)
+const FAR: f64 = 150.0;
+const TURNED: f64 = 20.0;
+fn goes_on(step: (V3, f64), last: Option<(V3, f64)>) -> bool {
+    let (way, turn) = last.unwrap_or(([0.0; 3], 0.0));
+    let far = long(step.0) <= FAR.max(2.5 * long(way)) && step.1 <= TURNED.max(2.5 * turn);
+    // (Or it flies on as it did, however far.)
+    far || long(less(step.0, way)) <= 0.5 * long(way) + 50.0 && step.1 <= 2.5 * turn + 5.0
+}
+/// Whether what goes so far in a step after one of `last` was put somewhere else: what flies goes on about as it went, by its way and not by its length alone.
+fn elsewhere(step: V3, last: V3) -> bool {
+    // (What is no number is put somewhere else too.)
+    !(long(step) <= FAR || long(less(step, last)) <= long(last).max(FAR))
 }
 
 /// How words of a constant buffer follow the camera.
@@ -307,11 +330,10 @@ impl Thing {
 /// A way from one place to another: how a thing turns about its own place, and where it goes.
 type Step = (M3, V3);
 const STAYS: Step = ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
-/// None: it was put somewhere else, or changed its size.
-fn step_to(from: &M4, to: &M4) -> Option<Step> {
+/// None: it was put somewhere else (it went `last` in the step before), or changed its size.
+fn step_to(from: &M4, to: &M4, last: V3) -> Option<Step> {
     let way: V3 = std::array::from_fn(|i| to[3][i] - from[3][i]);
-    let far = way.iter().map(|x| x * x).sum::<f64>().sqrt();
-    if !far.is_finite() || far > 150.0 {
+    if elsewhere(way, last) {
         return None;
     }
     let three = |m: &M4| -> M4 { std::array::from_fn(|r| std::array::from_fn(|c| if r < 3 && c < 3 { m[r][c] } else { (r == c) as u32 as f64 })) };
@@ -352,12 +374,13 @@ impl Moving {
         if still(&now, &before) {
             return None;
         }
-        Some(Moving { step: step_to(&before, &now)?, now, before, next: None })
+        Some(Moving { step: step_to(&before, &now, [0.0; 3])?, now, before, next: None })
     }
     /// What moved in the frame's step, or moves in the next one: `by` takes it there. With `ahead` that is known, and without `by` it stands; what is put
     /// somewhere else by the next frame stays until then. None: it stands all the time.
     fn of(now: M4, before: M4, by: Option<&M4>, ahead: bool) -> Option<Moving> {
-        let next = by.map(|by| step_to(&now, &mul(&now, by)).unwrap_or(STAYS)).or(ahead.then_some(STAYS));
+        let last = std::array::from_fn(|i| now[3][i] - before[3][i]);
+        let next = by.map(|by| step_to(&now, &mul(&now, by), last).unwrap_or(STAYS)).or(ahead.then_some(STAYS));
         match Moving::new(now, before) {
             Some(m) => Some(Moving { next, ..m }),
             None => by.map(|_| Moving { now, before, step: STAYS, next }),
@@ -604,8 +627,10 @@ struct Notes {
     lamps: Vec<LampOf>,
     glows: Vec<Glow>,
     lit: Lit,
+    /// The HUD's signs that hang on something, and what of them is drawn.
+    hud: crate::marks::Drawn,
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() } } }; 4] });
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
 static CAME: Condvar = Condvar::new();
 /// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
 const PATIENCE: Duration = Duration::from_millis(200);
@@ -904,7 +929,9 @@ pub fn looks_wider() -> bool {
 }
 fn wider(last: &[u8], now: &[u8]) -> [f32; 2] {
     let (Some(l), Some(n)) = (View::read(last), View::read(now)) else { return [0.0; 2] };
-    if !n.follows(&l) {
+    static LAST: Mutex<Option<(V3, f64)>> = Mutex::new(None);
+    let before = LAST.lock().unwrap().replace(n.step(&l));
+    if !n.follows(&l, before) {
         return [0.0; 2];
     }
     let far = (0..3).map(|i| (n.eye[i] - l.eye[i]).powi(2)).sum::<f64>().sqrt();
@@ -1018,7 +1045,7 @@ pub fn noted(frame: u64, shown: usize) -> (Vec<u8>, Vec<Wanted>) {
             let mut empty = EMPTY.lock().unwrap();
             DRAWINGS.lock().unwrap().iter().map(|l| std::mem::replace(&mut *l.lock().unwrap(), empty.pop().unwrap_or_default())).filter(|l| !l.is_empty()).collect()
         };
-        let notes = Notes { frame, drawn, people: std::mem::take(&mut *PEOPLE.lock().unwrap()), lamps: std::mem::take(&mut *LAMPS.lock().unwrap()), glows: std::mem::take(&mut *GLOWS.lock().unwrap()), lit: std::mem::take(&mut *LISTED.lock().unwrap()) };
+        let notes = Notes { frame, drawn, people: std::mem::take(&mut *PEOPLE.lock().unwrap()), lamps: std::mem::take(&mut *LAMPS.lock().unwrap()), glows: std::mem::take(&mut *GLOWS.lock().unwrap()), lit: std::mem::take(&mut *LISTED.lock().unwrap()), hud: crate::marks::of_this() };
         let mut n = NEXT.lock().unwrap();
         n.handed = frame;
         n.known[frame as usize % 4] = notes;
@@ -1200,7 +1227,8 @@ pub fn step(words: &[&str]) -> Result<(), String> {
             MODE.store(n.parse().unwrap(), Relaxed);
             on(true);
         }
-        _ => return Err("between auto | off | 0 to 3 | same <name> | keep <name> | with <name> | look <name>".into()),
+        ["signs", on] => crate::marks::ON.store(*on != "off", Relaxed),
+        _ => return Err("between auto | off | signs on|off | 0 to 3 | same <name> | keep <name> | with <name> | look <name>".into()),
     }
     if t.same.is_some() || t.keep.is_some() || t.with.is_some() {
         on(true);
@@ -1239,6 +1267,8 @@ struct Ahead {
     /// The same as `ways` for the lamps on objects, and how far those with glares go (by their number in the notes; none: nobody knows).
     lamps: Vec<Option<M4>>,
     glows: Vec<Option<V3>>,
+    /// Where the points are that the HUD's signs hang on.
+    signs: Vec<V3>,
 }
 const STANDS_STILL: u32 = u32::MAX;
 #[derive(Default)]
@@ -1248,6 +1278,9 @@ struct Between {
     pictures: Vec<Planned>,
     /// The camera the last pictures went towards, and of which frame it is to be.
     told: Option<(u64, View)>,
+    /// The frame's camera and the one of the frame before, with their numbers.
+    now: Option<(u64, View)>,
+    stood: Option<(u64, View)>,
     past: [Option<Past>; MOST],
     remembered: Option<View>,
     parts: Vec<Mutex<Part>>,
@@ -1275,6 +1308,9 @@ struct Between {
     /// Where the lamps were in a frame, in the world.
     lamps_were: (u64, Vec<V3>),
     bones: Vec<Bones>,
+    /// The HUD's shapes that belong to signs: where the last row of each one's way to the picture is on the card, that row, the sign. Their letters: where those lie, their numbers, the sign.
+    signs: Vec<(u64, [f32; 4], u32)>,
+    written: Vec<(u64, Vec<f32>, u32)>,
     /// People whose bones the frame doesn't say twice.
     others: Vec<Person>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
@@ -1541,6 +1577,7 @@ impl Between {
         a.bones.clear();
         a.bones.extend(people.iter().zip(bones).filter_map(|(p, b)| Some((p.bones, b.into_inner().unwrap()?))));
         (a.lamps, a.glows) = (lamps.into_inner().unwrap(), glows.into_inner().unwrap());
+        a.signs = notes.hud.signs.iter().map(|s| s.looked_at()).collect();
         a.known = NEXT.lock().unwrap().handed == self.frame;
         if !a.known {
             a = Ahead::default();
@@ -1640,6 +1677,7 @@ impl Between {
         self.follow_lamps(view);
         took(4);
         self.follow_light(k, view, rows, aside);
+        self.follow_signs(k);
         took(5);
         // (The lists go back to those who fill them.)
         let mut empty = EMPTY.lock().unwrap();
@@ -1649,6 +1687,43 @@ impl Between {
         }
     }
 
+    /// What of the HUD belongs to signs in the world: its shapes are found among all that isn't drawn by the scene's camera, by their way to the picture.
+    fn follow_signs(&mut self, k: &'static Card) {
+        self.signs.clear();
+        self.written.clear();
+        let hud = &self.notes.hud;
+        if hud.signs.is_empty() || !crate::marks::ON.load(Relaxed) {
+            return;
+        }
+        let wide = crate::display::wide() as f32;
+        for p in self.parts.iter().filter(|_| !hud.shapes.is_empty()).map(|p| p.lock().unwrap()) {
+            for c in &p.casts {
+                // SAFETY: the frame's own constants, which stay as they are until its last picture is done.
+                let m = unsafe { &*(c.at as *const [f32; 16]) };
+                if m[3] == 0.0 && m[7] == 0.0 && m[15] == 1.0 && let Some(s) = hud.shapes.iter().find(|s| crate::marks::is_drawn_as(&s.0, m, wide)) {
+                    self.signs.push((c.to + 48, [m[12], m[13], m[14], m[15]], s.1));
+                }
+            }
+        }
+        for (at, n, s) in &hud.letters {
+            if let Some(to) = k.address(*at) {
+                // SAFETY: corners the engine's writer, or ours, has written for this frame; that memory is written again only once the frame is done.
+                self.written.push((to, unsafe { std::slice::from_raw_parts(*at as *const f32, *n) }.to_vec(), *s));
+            }
+        }
+    }
+    /// How far each sign is from where the frame has it, in a picture for the camera `to`, a part `f` of the way to the next frame: in shares of half the screen, to the right and up.
+    fn signs_go(&self, view: &View, to: &View, f: f64) -> Vec<Option<[f32; 2]>> {
+        let on = |v: &View, p: &V3| on_picture(&std::array::from_fn(|i| p[i] - v.origin[i]), &v.plain).map(|[x, y]| [2.0 * x - 1.0, 1.0 - 2.0 * y]);
+        let way = |(n, s): (usize, &crate::marks::Sign)| {
+            let next = self.ahead.signs.get(n).unwrap_or(&s.now);
+            let (a, b) = (on(view, &s.now)?, on(to, &std::array::from_fn(|i| s.now[i] + f * (next[i] - s.now[i])))?);
+            let d = [(b[0] - a[0]) as f32, (b[1] - a[1]) as f32];
+            // (Further than a quarter of the screen: not in one frame.)
+            d.iter().all(|x| x.abs() < 0.5).then_some(d)
+        };
+        self.notes.hud.signs.iter().enumerate().map(way).collect()
+    }
     /// The light of the frame's lamps. By four planes each a lamp's tiles and points of the picture are chosen, and those are given in the picture's own
     /// points: another camera needs others (else a lamp lights what it doesn't reach, or doesn't light what it does, along the edges of its reach). What
     /// hangs on something that moves goes along with it.
@@ -2092,6 +2167,7 @@ impl Follow for Between {
             }
         };
         SHARE.store(1 + n as u32, Relaxed);
+        self.stood = std::mem::replace(&mut self.now, self.view.map(|v| (f.number, v)));
         let Some(view) = self.view else { return 0 };
         if let Some((_, told)) = self.told.take().filter(|t| t.0 == f.number) {
             let far = (0..3).map(|i| (view.eye[i] - told.eye[i]).powi(2)).sum::<f64>().sqrt();
@@ -2140,7 +2216,9 @@ impl Follow for Between {
         let Some(next) = View::read(&bytes).map(|v| v.from(view.origin)) else { return 0 };
         self.told = Some((f.number + 1, next));
         let cut = i32::from_le_bytes(bytes[CUT..CUT + 4].try_into().unwrap()) != 0;
-        if cut || !next.follows(&view) {
+        // (Its step before this one, if the frame before was looked at too.)
+        let last = self.stood.filter(|s| s.0 + 1 == f.number).map(|s| view.step(&s.1.from(view.origin)));
+        if cut || !next.follows(&view, last) {
             COUNTS[2].fetch_add(1, Relaxed);
             return 0;
         }
@@ -2305,6 +2383,23 @@ impl Follow for Between {
                 out.rows.add(b.to, w.as_chunks::<4>().0, None, false);
             }
         }
+        // The HUD's signs.
+        if !self.signs.is_empty() || !self.written.is_empty() {
+            let go = self.signs_go(&view, &to, f);
+            let half = [crate::display::wide() as f32 * 0.5, 540.0];
+            for (at, r, s) in &self.signs {
+                if let Some([x, y]) = go[*s as usize] {
+                    out.rows.add(*at, &[[r[0] + x, r[1] + y, r[2], r[3]]], None, false);
+                }
+            }
+            for (at, l, s) in &self.written {
+                if let Some([x, y]) = go[*s as usize] {
+                    let mut l = l.clone();
+                    l.chunks_exact_mut(7).for_each(|c| (c[0], c[1]) = (c[0] + x * half[0], c[1] + y * half[1]));
+                    out.rows.add(*at, l.as_chunks::<4>().0, None, false);
+                }
+            }
+        }
         // Lamps and their glares.
         let places: Vec<V3> = self.lamps.iter().map(|l| self.lamp_at(l, f, on)).collect();
         for (l, p) in self.lamps.iter().zip(&places) {
@@ -2334,11 +2429,16 @@ impl Follow for Between {
             let mut l: Vec<[f32; 4]> = Vec::new();
             for b in &self.bones {
                 // (From somewhere, a part of the way that leads from `a` to `b`.)
+                // (Somebody at light speed goes more than a metre in a thirtieth of a second: all of them, so it goes by what a bone does beside the first one.)
+                let way = |a: &[[f32; 4]], b: &[[f32; 4]]| -> V3 { std::array::from_fn(|r| (b[r][3] - a[r][3]) as f64) };
+                let last = way(&b.before, &b.now);
                 let mut further = |from: &[[f32; 4]], a: &[[f32; 4]], b: &[[f32; 4]], f: f32| {
                     l.clear();
+                    let whole = way(a, b);
+                    let put = elsewhere(whole, last);
                     for (bone, (a, b)) in from.as_chunks::<3>().0.iter().zip(a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0)) {
                         // (A bone that was put somewhere else stays where it is.)
-                        let near = (0..3).all(|r| (b[r][3] - a[r][3]).abs() < 100.0);
+                        let near = !put && (0..3).all(|r| ((b[r][3] - a[r][3]) as f64 - whole[r]).abs() < 100.0);
                         l.extend((0..3).map(|r| -> [f32; 4] { std::array::from_fn(|c| if near { bone[r][c] + f * (b[r][c] - a[r][c]) } else { bone[r][c] }) }));
                     }
                     l.clone()
@@ -2478,7 +2578,7 @@ mod tests {
         // It went 10 cm and turned a little; to the next frame it goes back by 4 and turns the other way.
         let mut m = Moving::new(at(0.3, 1010.0), at(0.2, 1000.0)).unwrap();
         close(&mul(&m.now, &m.further(0.5, 0.75)), &at(0.375, 1017.5), 1e-9);
-        m.next = step_to(&m.now, &at(0.1, 1006.0));
+        m.next = step_to(&m.now, &at(0.1, 1006.0), [0.0; 3]);
         close(&mul(&m.now, &m.further(1.0, 0.75)), &at(0.1, 1006.0), 1e-9);
         close(&mul(&m.now, &m.further(0.5, 0.75)), &at(0.2, 1008.0), 1e-9);
         assert_eq!(m.gone(0.25, 9.0).map(f64::round), [-1.0, 0.0, 0.0]);
@@ -2495,10 +2595,10 @@ mod tests {
         assert!(Moving::of(a, a, None, true).is_none() && Moving::of(a, a, None, false).is_none());
         close(&Moving::of(b, a, Some(&moved([900.0, 0.0, 0.0])), true).unwrap().further(0.5, 9.0), &ONE, 1e-12);
         // Put somewhere else, or larger: no step.
-        assert!(step_to(&m.now, &at(0.3, 2000.0)).is_none());
+        assert!(step_to(&m.now, &at(0.3, 2000.0), [0.0; 3]).is_none());
         let mut large = at(0.3, 1010.0);
         large[..3].iter_mut().flatten().for_each(|x| *x *= 1.5);
-        assert!(step_to(&m.now, &large).is_none());
+        assert!(step_to(&m.now, &large, [0.0; 3]).is_none());
         // Its joint's way in the world moves what hangs on it from the frame's origin.
         let (origin, joint, next) = ([500.0, 100.0, 0.0], at(0.3, 1500.0), at(0.5, 1520.0));
         let hangs = [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [7.0, -5.0, 1.0, 1.0]];
@@ -2544,6 +2644,20 @@ mod tests {
         assert_eq!(bone.map(|r| (0..4).map(|k| r[k] * p[k]).sum::<f32>()), [100.0, 201.0, 300.0]);
     }
 
+    #[test]
+    fn a_cut_is_told_by_the_step_before() {
+        // A quick turn with the mouse at 30 frames a second, begun from rest and gone on with.
+        assert!(goes_on(([5.0, 0.0, 0.0], 18.0), None));
+        assert!(goes_on(([5.0, 0.0, 0.0], 40.0), Some(([5.0, 0.0, 0.0], 18.0))));
+        assert!(!goes_on(([5.0, 0.0, 0.0], 60.0), Some(([5.0, 0.0, 0.0], 3.0))));
+        // A camera that flies, and one that is put somewhere else.
+        assert!(goes_on(([400.0, 10.0, 0.0], 1.0), Some(([390.0, 0.0, 0.0], 1.0))));
+        assert!(!goes_on(([400.0, 0.0, 0.0], 1.0), Some(([20.0, 0.0, 0.0], 1.0))));
+        // Things: what flies on, what goes back as far as it came, what isn't a number.
+        assert!(!elsewhere([200.0, 0.0, 0.0], [190.0, 10.0, 0.0]));
+        assert!(elsewhere([-300.0, 0.0, 0.0], [300.0, 0.0, 0.0]));
+        assert!(elsewhere([f64::NAN, 0.0, 0.0], [0.0; 3]));
+    }
     #[test]
     fn a_moving_thing_goes_on() {
         let at = |a: f64, x: f64| -> M4 { [[a.cos(), a.sin(), 0.0, 0.0], [-a.sin(), a.cos(), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 30.0, 5.0, 1.0]] };

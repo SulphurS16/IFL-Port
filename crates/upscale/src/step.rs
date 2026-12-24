@@ -12,6 +12,8 @@ pub struct Step {
     program: Pipeline,
     /// The depth as the libraries take it; the picture they make. Whether they were used yet.
     depth: (Image, View, Slots),
+    /// How far each point went, without what is no number (`own/depth.comp`).
+    moved: (Image, View, Slots),
     out: (Image, View),
     begun: bool,
     places: Vec<Place>,
@@ -65,6 +67,11 @@ impl Step {
         let depth_view = both(&depth, R32F)?;
         let slots = g.slots(1)?;
         g.put(&[(slots.first, &depth_view, true)]);
+        const RG16F: Format = Format(34);
+        let moved = image(RG16F, render)?;
+        let moved_view = both(&moved, RG16F)?;
+        let moved_slots = g.slots(1)?;
+        g.put(&[(moved_slots.first, &moved_view, true)]);
         let out = image(Format::RGBA8, output)?;
         let out_view = both(&out, Format::RGBA8)?;
         let words: Vec<u32> = include_bytes!("own/depth.comp.spv").chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
@@ -81,7 +88,7 @@ impl Step {
         if !g.wait(n) {
             return Err("the card doesn't answer".into());
         }
-        Ok(Step { g, method, key, program, depth: (depth, depth_view, slots), out: (out, out_view), begun: false, places: l, seen: Vec::new() })
+        Ok(Step { g, method, key, program, depth: (depth, depth_view, slots), moved: (moved, moved_view, moved_slots), out: (out, out_view), begun: false, places: l, seen: Vec::new() })
     }
 
     fn view(&mut self, i: &'static Image) -> Result<usize, String> {
@@ -107,11 +114,12 @@ impl Step {
         let (color, motion, depth) = (self.view(a.color)?, self.view(a.motion)?, self.view(a.depth)?);
         if !std::mem::replace(&mut self.begun, true) {
             c.image(&self.depth.0, Access::Nothing, Access::All);
+            c.image(&self.moved.0, Access::Nothing, Access::All);
             c.image(&self.out.0, Access::Nothing, Access::All);
             c.barriers();
         }
         let (w, h) = self.key.render;
-        c.compute(&self.program, &[w, h, self.seen[depth].2.first, self.depth.2.first], w.div_ceil(8), h.div_ceil(8), 1);
+        c.compute(&self.program, &[w, h, self.seen[depth].2.first, self.depth.2.first, self.seen[motion].2.first, self.moved.2.first], w.div_ceil(8), h.div_ceil(8), 1);
         c.buffers(Access::All, Access::All);
         c.barriers();
         let img = |i: &Image, v: &View| Img::of(i, v);
@@ -120,7 +128,7 @@ impl Step {
         p.last = Some(a.frame);
         let frame = Frame {
             color: &img(a.color, &self.seen[color].1),
-            mv: &img(a.motion, &self.seen[motion].1),
+            mv: &img(&self.moved.0, &self.moved.1),
             depth: &img(&self.depth.0, &self.depth.1),
             mask: None,
             exposure: None,
@@ -136,7 +144,7 @@ impl Step {
             fov_y: a.fov_y,
         };
         // (The makers' libraries take them in the general layout.)
-        let apart: Vec<&Image> = [a.color, a.motion].into_iter().filter(|i| i.apart()).collect();
+        let apart: Vec<&Image> = [a.color].into_iter().filter(|i| i.apart()).collect();
         apart.iter().for_each(|i| c.image(i, Access::All, Access::Storage));
         c.barriers();
         let done = p.with.evaluate(c.raw(), &frame);

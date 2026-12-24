@@ -399,7 +399,7 @@ impl List {
             if a == 0 || n == 0 {
                 return none;
             }
-            let Some(x) = k.space.find(a, &k.work) else {
+            let Some(x) = k.space.find_all(a, n as usize, &k.work) else {
                 k.strange(a, "a buffer");
                 return none;
             };
@@ -498,7 +498,7 @@ impl List {
             let x = if a == 0 || n == 0 {
                 Uniform { piece: k.zeros, at: 0, size: k.zeros.buffer.size }
             } else {
-                let to = match k.space.find(a, &k.work) {
+                let to = match k.space.find_all(a, n as usize, &k.work) {
                     // Memory the card doesn't know: what the program needs of it goes along with the frame, as it is now.
                     None => {
                         let to = record_memory(&mut self.c, &mut self.along, k, n as usize);
@@ -655,7 +655,7 @@ impl List {
         let corners = match shape {
             Shape::Count(0) | Shape::Indices { count: 0, .. } => return,
             Shape::Count(n) => Some(Corners::Count(n)),
-            Shape::Indices { count, at } => find(at).map(|(piece, at)| {
+            Shape::Indices { count, at } => k.space.find_all(at, count as usize * if now.wide_indices { 4 } else { 2 }, &k.work).map(|p| (p, (at - p.from) as u64)).map(|(piece, at)| {
                 if !piece.twin && !std::ptr::eq(piece, k.records) && piece.from != k.both {
                     self.made.across[0] += count as u64 * if now.wide_indices { 4 } else { 2 } * now.instances.max(1) as u64;
                 }

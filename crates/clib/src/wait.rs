@@ -124,7 +124,7 @@ for_game! {
     fn scePthreadCondDestroy(c: *const AtomicPtr<Condition>) -> i32 {
         drop_it(c)
     }
-    fn scePthreadCondBroadcast(c: *const AtomicPtr<Condition>) -> i32 {
+    pub fn scePthreadCondBroadcast(c: *const AtomicPtr<Condition>) -> i32 {
         there(c, Condition::new).broadcast();
         0
     }

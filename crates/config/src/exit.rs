@@ -29,6 +29,8 @@ pub const ADDRESSES: u8 = 10;
 pub const PROCESSOR: u8 = 11;
 /// It didn't start, for a reason of its own (the log has it).
 pub const START: u8 = 12;
+/// The PC has no memory left.
+pub const NO_MEMORY: u8 = 13;
 /// It crashed (the log says where).
 pub const CRASH: u8 = 101;
 /// The game's program gave up by itself.
@@ -54,6 +56,7 @@ pub fn says(code: u32) -> (&'static str, &'static str) {
             "Close other programs, overlays and recording tools and start it again.",
         ),
         PROCESSOR => ("This PC's processor is too old for the game.", "It needs AVX, which processors have had since about 2011."),
+        NO_MEMORY => ("The PC has no memory left for the game.", "Close other programs and start it again. If Windows' page file is turned off or small, let Windows manage its size."),
         CRASH => ("The game crashed.", "Start it again. If it happens again at the same place, try safe mode; the log says more."),
         GAVE_UP => ("The game stopped because of a fault it noticed itself.", "Start it again. If it happens again, the log says more."),
         START => ("The game didn't start.", "The log says why."),

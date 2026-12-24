@@ -51,6 +51,7 @@ pub struct Card {
     pub work: Work,
     /// Textures of files just loaded.
     pub ahead: ahead::Ahead,
+    pub side: Side,
     /// The first words of every record.
     pub head: [u32; 4],
     pub uniform_align: usize,
@@ -97,6 +98,8 @@ pub struct Card {
     crew: crew::Crew,
     /// Lists apart from the frames (the engine's compute queue), on the device's second queue where it has one: they don't wait
     /// behind the frames, as on the console. How many were handed over.
+    /// The programs of the last submissions apart, for the log when the card stops answering.
+    apart_ran: Mutex<std::collections::VecDeque<(u64, Vec<&'static programs::Program>)>>,
     apart_jobs: Mutex<VecDeque<Job>>,
     apart_more: Condvar,
     apart_handed: AtomicU64,
@@ -170,6 +173,8 @@ pub struct Card {
     pub late: std::sync::atomic::AtomicU32,
     /// For tests: lists apart take everything that waits (`work::Work::take_apart`).
     pub take_all: AtomicBool,
+    /// (To compare, `switch waits_name_all on|off` in a list of steps: every wait names everything, the numbers draws read from memory too.)
+    pub names_all: AtomicBool,
     pub follow: Mutex<Option<Box<dyn again::Follow>>>,
     histories: Mutex<again::Histories>,
     /// Pictures on their way into files.
@@ -330,6 +335,18 @@ fn records_block(size: usize) -> Option<usize> {
 }
 
 /// What the port says of the game's memory.
+/// What stands on the processor's side of the card's own memory, which whoever knows the game keeps (`Layout::side`).
+#[derive(Clone, Copy)]
+pub struct Side {
+    /// Hands on those stretches between two addresses that have something; nobody takes memory away there meanwhile.
+    pub there: fn(usize, usize, &mut dyn FnMut(usize, usize)),
+    /// The processor is about to write there.
+    pub needed: fn(usize, usize),
+    /// The card has the pixels that lay there.
+    pub sent: fn(usize, usize),
+    /// Pixels were wanted again that aren't there any more.
+    pub missed: fn(usize, usize),
+}
 pub struct Layout {
     /// Addresses the card will read where they are.
     pub shared: Vec<(usize, usize)>,
@@ -341,8 +358,9 @@ pub struct Layout {
     pub looped: &'static [gpu::Format],
     /// Bytes of memory that both write all the time: the card's own where the processor can write it (`Card::both`).
     pub both: usize,
-    /// What the game took memory in: whole pages of `space::PAGE`.
+    /// What is made ready for the card together around an address of its own memory: whole pages of `space::PAGE`. None: the game took nothing there.
     pub taken: fn(usize) -> Option<(usize, usize)>,
+    pub side: Side,
     /// Blocks of the frames' memory, which the card reads where they lie (for records when `RECORDS`' own memory runs out).
     pub frames: fn(usize) -> Option<usize>,
     /// The card's time, as the game counts it.
@@ -361,13 +379,15 @@ pub struct Layout {
     pub known: programs::Known,
 }
 
+/// Submissions apart whose programs are remembered.
+const RAN: usize = 64;
 /// Frames with at least so many ops are made on several threads.
 const BIG: usize = 2000;
 /// How many threads make a frame: one for each four of the processor's threads, four at most (the game's own threads need the
 /// rest; with four or fewer, one).
 fn makers() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4).clamp(1, 4))
+    *N.get_or_init(|| (sys::cores::count() / 4).clamp(1, 4))
 }
 
 /// The slots (`play::SLOTS`) of a frame's stretches made at once.
@@ -407,7 +427,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     c.copy_buffer(&from, 0, quads, 0, quads.size);
     c.buffers(gpu::Access::CopyTo, gpu::Access::All);
     let opening = g.submit(vec![c.finish()], &[], None)?;
-    let images = Images::new(g, l.targets, l.looped);
+    let images = Images::new(g, l.targets, l.looped, l.side);
     let both: &'static Piece = {
         let b = g.upload_buffer(l.both as u64)?;
         let at = b.ptr() as usize;
@@ -434,7 +454,8 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         g,
         programs: Programs::new(g, helpers, Some(&l.programs), l.moves, l.numbers, l.known.clone()),
         beside: Mutex::default(),
-        space: Space::new(g, &shared, l.own, l.taken)?,
+        space: Space::new(g, &shared, l.own, l.taken, l.side)?,
+        side: l.side,
         images,
         work: Work::default(),
         ahead: Default::default(),
@@ -463,6 +484,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         jobs: Mutex::default(),
         more: Condvar::new(),
         crew: crew::Crew::new("card's helper", makers() - 1),
+        apart_ran: Mutex::default(),
         apart_jobs: Mutex::default(),
         apart_more: Condvar::new(),
         apart_handed: AtomicU64::new(0),
@@ -507,6 +529,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         between_on: AtomicBool::new(false),
         late: std::sync::atomic::AtomicU32::new(0),
         take_all: AtomicBool::new(false),
+        names_all: AtomicBool::new(false),
         follow: Mutex::default(),
         histories: Mutex::default(),
         written: picture::Writer::default(),
@@ -623,14 +646,18 @@ impl Card {
         }
         // (Where the scene is drawn smaller than shown, surfaces keep the detail they have at the size shown: those are the ones read with several
         // looks along their slant.)
+        // (Not where a program says the level itself: that one is another sampler.)
+        let number = |d: &gpu::SamplerDesc| {
+            self.g.sampler(d).unwrap_or_else(|e| {
+                gpu::say(2, &e);
+                0
+            })
+        };
+        let plain = number(&d);
         if d.anisotropy > 1 {
             d.bias = (f32::from_bits(d.bias) + f32::from_bits(self.lod_bias.load(std::sync::atomic::Ordering::Relaxed))).to_bits();
         }
-        let n = self.g.sampler(&d).unwrap_or_else(|e| {
-            gpu::say(2, &e);
-            0
-        });
-        let n = n | if w[0] & 1 << 20 != 0 { shaders::DEGAMMA } else { 0 };
+        let n = plain | number(&d) << shaders::SAMPLER_BITS | if w[0] & 1 << 20 != 0 { shaders::DEGAMMA } else { 0 };
         self.samplers.write().insert(*w, n);
         n
     }
@@ -840,14 +867,14 @@ impl Card {
     }
     /// Textures that lie there have other pixels now, all of them (a movie's next picture): they stay what they are.
     pub fn new_pixels(&self, from: usize, to: usize) {
-        self.images.over(from, to).into_iter().for_each(|x| self.images.renew(x, &self.work));
+        self.images.over(from, to).into_iter().for_each(|x| self.images.renew(x, &self.work, None));
     }
     /// The processor wrote there.
     pub fn wrote(&self, from: usize, to: usize) {
         if self.space.own(from) {
             self.space.wrote(from, to, &self.work);
         }
-        self.images.over(from, to).into_iter().for_each(|x| self.images.renew(x, &self.work));
+        self.images.over(from, to).into_iter().for_each(|x| self.images.renew(x, &self.work, None));
     }
 
     /// The program is about to end.
@@ -960,7 +987,9 @@ impl Card {
                 }
             }
             self.count(&counts);
-            self.wait_for_apart(j.apart_before);
+            if !self.wait_for_apart(j.apart_before) {
+                continue;
+            }
             let submitted = sys::time::ticks();
             let r = self.g.submit_on(gpu::Lane::Main, commands, &[], None, j.apart_before);
             {
@@ -998,6 +1027,7 @@ impl Card {
         c.runs += counts.runs;
         c.passes += counts.passes;
         c.waits += counts.waits;
+        c.numbers += counts.numbers;
         c.lost += counts.lost;
         c.across.iter_mut().zip(counts.across).for_each(|(a, b)| *a += b);
     }
@@ -1007,12 +1037,15 @@ impl Card {
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
     }
-    /// Waits until the lists apart up to `n` are submitted.
-    fn wait_for_apart(&self, n: u64) {
+    /// Waits until the lists apart up to `n` are submitted. False: the program ends, and they never will be. What needs them mustn't go to the card then: it would wait there for good, and
+    /// so would whoever waits for the card to come to rest. (Until 2026-12-24 it went, and on a busy PC the port often didn't end by itself.)
+    #[must_use]
+    fn wait_for_apart(&self, n: u64) -> bool {
         let mut s = self.apart_sent.lock();
         while *s < n && !self.ending() {
             self.apart_sent_now.wait_for(&mut s, std::time::Duration::from_millis(100));
         }
+        *s >= n
     }
     /// The picture as the card's commands so far leave it, brought to the window.
     fn show(&'static self, f: &Frame, after: Option<(u32, std::time::Duration)>) {
@@ -1123,6 +1156,7 @@ impl Card {
                     {
                         let mut c = self.counts.lock();
                         (c.runs, c.waits, c.lost) = (c.runs + p.counts.runs, c.waits + p.counts.waits, c.lost + p.counts.lost);
+                        c.numbers += p.counts.numbers;
                         c.across.iter_mut().zip(p.counts.across).for_each(|(a, b)| *a += b);
                     }
                     // What it needs that is still on its way on the main queue.
@@ -1215,6 +1249,13 @@ impl Card {
         let lists = run.len();
         match r {
             Ok(submission) => {
+                {
+                    let mut l = self.apart_ran.lock();
+                    let mut old = if l.len() >= RAN { l.pop_front().map(|x| x.1).unwrap_or_default() } else { Vec::new() };
+                    old.clear();
+                    old.extend(run.iter().flat_map(|u| &u.made).flat_map(|m| &m.runs).map(|r| r.program));
+                    l.push_back((submission, old));
+                }
                 let marks = run.iter_mut().flat_map(|u| std::mem::take(&mut u.marks)).collect();
                 let trail: Vec<(u32, String)> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.trail)).collect();
                 let parts = run.iter().map(|u| (u.times, u.number, u.list.0, u.list.1)).collect();
@@ -1399,6 +1440,19 @@ impl Card {
             let seen = sys::time::ticks();
             if !waited {
                 gpu::say(2, &format!("the card stopped answering: {}", self.g.tell_waits(lane, w.submission)));
+                // (What the queue for compute work is at: waiting too, or in a program that doesn't end.)
+                let next = self.g.finished_on(gpu::Lane::Apart) + 1;
+                gpu::say(2, &format!("  submission {next} of the queue apart: {}", self.g.tell_waits(gpu::Lane::Apart, next)));
+                if let Some((_, l)) = self.apart_ran.lock().iter().find(|x| x.0 == next) {
+                    let mut names: Vec<(&str, usize)> = Vec::new();
+                    for p in l {
+                        match names.iter_mut().find(|n| n.0 == p.name) {
+                            Some(n) => n.1 += 1,
+                            None => names.push((&p.name, 1)),
+                        }
+                    }
+                    gpu::say(2, &format!("  it runs {}", names.iter().map(|(n, k)| format!("{n} x {k}")).collect::<Vec<_>>().join(", ")));
+                }
                 for p in self.space.all() {
                     gpu::say(1, &format!("  {:#x} to {:#x} lies at {:#x}{}", p.from, p.to, p.buffer.address, if p.twin { ", a copy" } else { "" }));
                 }

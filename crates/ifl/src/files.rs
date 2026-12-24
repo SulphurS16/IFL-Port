@@ -233,7 +233,7 @@ static ANSWERING: Mutex<()> = Mutex::new(());
 fn start_threads() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = (sys::cores::count() / 4).clamp(2, 6);
         for i in 1..=n {
             let name = format!("Files{i}");
             let run = {
@@ -511,6 +511,7 @@ for_game! {
                 let Some(f) = get_open(file) else { return (BAD_NUMBER, 0) };
                 match f.read(std::slice::from_raw_parts_mut(to.get(), n.max(0) as usize), from as u64) {
                     Ok(n) => {
+                        crate::side::stands(to.get() as usize, to.get() as usize + n);
                         if let Some(k) = draw::card() {
                             k.forget(to.get() as usize, to.get() as usize + n);
                         }

@@ -84,6 +84,44 @@ impl State {
     }
 }
 
+/// So many threads this program may run at once, where it was held to fewer than there are (`hold`).
+static HELD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// How many threads run at once here.
+pub fn count() -> usize {
+    HELD.get().copied().unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+/// So many cores of the last half (or of all, where it has fewer), so many threads each.
+fn few(all: &[Place], cores: usize, threads: usize) -> Vec<Place> {
+    let last = all.iter().map(|p| p.cache).max();
+    let mut half: Vec<Place> = all.iter().filter(|p| Some(p.cache) == last).copied().collect();
+    let count = |l: &[Place]| l.iter().map(|p| p.core).collect::<std::collections::BTreeSet<_>>().len();
+    if count(&half) < cores {
+        half = all.to_vec();
+    }
+    half.sort_by_key(|p| p.number);
+    let mut seen: Vec<(u32, usize)> = Vec::new();
+    half.retain(|p| match seen.iter_mut().find(|s| s.0 == p.core) {
+        Some(s) => {
+            s.1 += 1;
+            s.1 <= threads
+        }
+        None => seen.len() < cores && {
+            seen.push((p.core, 1));
+            true
+        },
+    });
+    half
+}
+/// For tests, before any other thread begins: the program runs on so many cores alone, as if the processor had no more.
+pub fn hold(cores: usize, threads: usize) -> String {
+    let l: Vec<u32> = few(&own::places(), cores, threads).iter().map(|p| p.number).collect();
+    if l.is_empty() || !own::hold(&l) {
+        return "the program can't be held to some cores".into();
+    }
+    let _ = HELD.set(l.len());
+    format!("held to the processor's places {l:?}")
+}
+
 /// Lays the program's threads out; what became of it, in words.
 pub fn settle(plan: Plan) -> String {
     let all = own::places();
@@ -176,6 +214,10 @@ mod own {
         // SAFETY: only asks.
         unsafe { GetCurrentThreadId() }
     }
+    pub fn hold(numbers: &[u32]) -> bool {
+        // SAFETY: this program's own setting.
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), numbers.iter().fold(0usize, |m, n| m | 1 << n)) != 0 }
+    }
     /// All threads that say nothing.
     pub fn program(ids: &[u32], _said: &[Thread]) {
         // SAFETY: this program's own setting; none: it has no wish any more.
@@ -231,6 +273,10 @@ mod own {
             libc::sched_setaffinity(t, size_of::<libc::cpu_set_t>(), &s);
         }
     }
+    pub fn hold(numbers: &[u32]) -> bool {
+        program(numbers, &[]);
+        true
+    }
     fn every() -> Vec<u32> {
         numbers(&std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default())
     }
@@ -261,6 +307,9 @@ mod own {
     pub fn this_thread() -> Thread {
         0
     }
+    pub fn hold(_: &[u32]) -> bool {
+        false
+    }
     pub fn program(_: &[u32], _: &[Thread]) {}
     pub fn thread(_: Thread, _: &[u32], _: &[u32]) {}
 }
@@ -290,6 +339,13 @@ mod tests {
         let mut l = cpu(8, 2, 8, 1, 0);
         l.extend(cpu(16, 1, 16, 0, 16).into_iter().map(|p| Place { cache: 0, ..p }));
         assert_eq!(numbers(&l), Some(vec![0, 2, 4, 6, 8, 10, 12, 14]));
+    }
+    #[test]
+    fn held_to_a_few() {
+        let l = |c, t| few(&cpu(12, 2, 6, 0, 0), c, t).iter().map(|p| p.number).collect::<Vec<_>>();
+        assert_eq!(l(4, 2), [12, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(l(4, 1), [12, 14, 16, 18]);
+        assert_eq!(l(8, 1), [0, 2, 4, 6, 8, 10, 12, 14]);
     }
     #[test]
     fn small_processors_are_left_alone() {

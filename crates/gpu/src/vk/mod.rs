@@ -473,6 +473,7 @@ impl Gpu {
                 anisotropy: if f.sampler_anisotropy != 0 { limits.max_sampler_anisotropy } else { 1.0 },
                 storage_read_any: f.shader_storage_image_read_without_format != 0,
                 flush_denormals: p_float.shader_denorm_flush_to_zero_float32 != 0,
+                keeps_nan: p_float.shader_signed_zero_inf_nan_preserve_float32 != 0 && !without("nan"),
                 custom_border: f_border.custom_border_color_without_format != 0 && f_border.custom_border_colors != 0 && !without("border"),
                 robust,
                 max_image: limits.max_image_dimension2_d,
@@ -555,6 +556,11 @@ impl Gpu {
             let mut w_dynamic = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default().extended_dynamic_state3_depth_clamp_enable(true);
             let mut w_parts = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
             let mut names: Vec<*const c_char> = vec![khr::push_descriptor::NAME.as_ptr()];
+            // (How much of the card's memory the system leaves this program.)
+            let budget = dhas(ash::ext::memory_budget::NAME) && !without("budget");
+            if budget {
+                names.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
             for n in [khr::swapchain::NAME, c"VK_KHR_portability_subset"] {
                 if dhas(n) {
                     names.push(n.as_ptr());
@@ -757,7 +763,7 @@ impl Gpu {
                 surface: khr::surface::Instance::new(&entry, &instance),
                 debug_dev: (debug.is_some() || labels).then(|| ash::ext::debug_utils::Device::new(&instance, &dev)),
                 debug,
-                memory: memory::Allocator::new(mem_props, true, caps.direct_memory),
+                memory: memory::Allocator::new(mem_props, true, caps.direct_memory, budget.then(|| (instance.clone(), pdev))),
                 _entry: entry,
                 instance,
                 pdev,
@@ -806,6 +812,14 @@ impl Gpu {
         unsafe { self.dev.get_pipeline_cache_data(self.cache) }.unwrap_or_default()
     }
 
+    /// How much of the card's memory the system leaves this program, and how much it uses, where the driver tells.
+    pub fn memory_budget(&self) -> Option<(u64, u64)> {
+        self.memory.card_budget()
+    }
+    /// What the device's memory in use is made of, for the log.
+    pub fn memory_told(&self) -> String {
+        self.memory.told()
+    }
     /// The number the next submission gets.
     pub fn next_submission(&self) -> u64 {
         self.submitted.load(Acquire) + 1
@@ -843,11 +857,24 @@ impl Gpu {
     }
 
     /// Waits until the device has nothing to do. Before the program ends.
-    pub fn idle(&self) {
+    ///
+    /// Not for good, though: one that stopped answering never comes to rest, and whoever waits for it then never ends. (False: it didn't.)
+    pub fn idle(&self) -> bool {
+        const MOST: u64 = 4_000_000_000;
+        let through = |s: vk::Semaphore, n: u64| {
+            let (s, v) = ([s], [n]);
+            // SAFETY: the device's own semaphore.
+            unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), MOST) }.is_ok()
+        };
+        if !through(self.timeline, self.submitted.load(Acquire)) || self.apart.as_ref().is_some_and(|a| !through(a.timeline, a.submitted.load(Acquire))) {
+            gpu_log!(1, "the device doesn't come to rest: it is left as it is");
+            return false;
+        }
         // SAFETY: all queues are held.
         let _apart = self.apart.as_ref().map(|a| a.queue.lock());
         let _shows = self.shows.as_ref().map(|q| q.lock());
         let _ = self.with_queue(|_| unsafe { self.dev.device_wait_idle() });
+        true
     }
 
     /// Whether there is a second queue for work apart from the frames.

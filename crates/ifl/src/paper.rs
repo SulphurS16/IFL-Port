@@ -218,6 +218,11 @@ const IN_BATCH: usize = 0x92;
 pub fn written(writer: usize) -> i32 {
     get(writer + WRITTEN)
 }
+/// Where the corners of the letter with that number lie, in the half it writes to now.
+pub fn letters_at(writer: usize, number: i32) -> usize {
+    let half: i32 = get(writer + HALF);
+    get::<usize>(writer + HALVES + half as usize * 8) + number as usize * size_of::<[Corner; 4]>()
+}
 /// How far on the next letter stands behind the sign `letter` (which one of its font) of a text with these fonts, if a cap stands for it.
 pub fn cap_on(fonts: usize, letter: u16, size: f32) -> Option<f32> {
     let (main, signs): (usize, usize) = (get(fonts), get(fonts + 8));
@@ -360,7 +365,7 @@ fn corners(list: &[Draw]) -> Vec<(Option<u32>, [Corner; 4])> {
 
 /// Whoever has something to write in this frame.
 type Writer = fn() -> Vec<Draw>;
-static WRITERS: [Writer; 6] = [crate::menus::prompt, crate::inhand::draw, crate::pages::draw, crate::trophies::draw, crate::meter::draw, trial];
+static WRITERS: [Writer; 5] = [crate::inhand::draw, crate::pages::draw, crate::trophies::draw, crate::meter::draw, trial];
 /// A trial for tests: a few lines in each of the fonts (`letters on`).
 pub static TRIAL: AtomicU32 = AtomicU32::new(0);
 fn trial() -> Vec<Draw> {
@@ -404,7 +409,10 @@ static ROOM: Mutex<Room> = Mutex::new(Room { at: 0, turn: 0 });
 /// Writes everything of this frame, into the engine's own list.
 fn write(context: usize) {
     crate::signs::look();
-    let list: Vec<Draw> = WRITERS.iter().flat_map(|w| w()).collect();
+    // (The prompt's own sign is the first of them.)
+    let mut list = crate::menus::prompt();
+    let prompt = if list.is_empty() { 0 } else { corners(&list).len() };
+    list.extend(WRITERS.iter().flat_map(|w| w()));
     let material: usize = get(host::at(at::MATERIAL));
     if list.is_empty() || material == 0 || Font::of(0, false).is_none() {
         return;
@@ -427,6 +435,7 @@ fn write(context: usize) {
         // SAFETY: room for as many, taken above; what the card still reads of earlier frames lies in the other turns.
         unsafe { ((base + i * size_of::<[Corner; 4]>()) as *mut [Corner; 4]).write_unaligned(*c) };
     }
+    crate::marks::letters_of(crate::menus::prompts_thing(), base, prompt.min(l.len()));
     // One after another by font, in the order they came (a box goes with whatever comes before it).
     let mut parts: Vec<(u32, usize, usize)> = Vec::new();
     for (i, (font, _)) in l.iter().enumerate() {

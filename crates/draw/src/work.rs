@@ -25,6 +25,7 @@ enum Source {
     Buffer(Arc<Buffer>),
     /// Few: they go along with the commands.
     Words(Vec<u32>),
+    Zeroes,
 }
 impl Bytes {
     /// Where they go, by the card's addresses.
@@ -208,6 +209,11 @@ impl Work {
         self.waiting.lock().bytes.push(Bytes { to: p, offset: (from - p.from) as u64, size: n as u64, from: Source::Buffer(b) });
     }
 
+    /// Memory of the card's that is to hold zeroes.
+    pub fn zero(&self, p: &'static Piece, from: usize, to: usize) {
+        self.waiting.lock().bytes.push(Bytes { to: p, offset: (from - p.from) as u64, size: (to - from) as u64, from: Source::Zeroes });
+    }
+
     /// Something leaked that nobody finds any more.
     pub fn retire<T: 'static + Send + Sync>(&self, x: &'static T) {
         self.old.lock().push_back((self.frame.load(Relaxed), Box::new(Leaked(x))));
@@ -331,6 +337,7 @@ impl Work {
             match &b.from {
                 Source::Buffer(from) => c.copy_buffer(from, 0, &b.to.buffer, b.offset, b.size),
                 Source::Words(words) => c.write_buffer(&b.to.buffer, b.offset, words),
+                Source::Zeroes => c.fill_buffer(&b.to.buffer, b.offset, b.size, 0),
             }
         }
         // (Those with a layout of their own go back into it.)

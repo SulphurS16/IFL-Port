@@ -29,13 +29,18 @@ pub struct Ahead {
 /// How many bytes may be on their way to the card before the threads wait for it.
 const ON_THE_WAY: u64 = 256 << 20;
 
+/// Where a texture's pixels lie in the game's memory.
+pub fn pixels(words: &[u32; 8]) -> Option<(usize, usize)> {
+    let t = Texture(*words);
+    let (bytes, _) = layout::size(&t).filter(|s| s.0 > 0)?;
+    Some((t.place(), t.place() + bytes as usize))
+}
+
 impl Ahead {
     /// A texture of a file that is loaded: its description, as draws will have it.
     pub fn texture(&self, words: [u32; 8]) {
-        let t = Texture(words);
-        let Some((bytes, _)) = layout::size(&t).filter(|s| s.0 > 0) else { return };
-        let from = t.place();
-        self.l.lock().todo.push_back(Task { words, from, to: from + bytes as usize });
+        let Some((from, to)) = pixels(&words) else { return };
+        self.l.lock().todo.push_back(Task { words, from, to });
         self.more.notify_one();
     }
     /// Other things will lie there: from now on nobody reads it for the card any more.

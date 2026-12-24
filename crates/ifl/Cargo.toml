@@ -27,3 +27,7 @@ saves = { path = "../saves" }
 upscale = { path = "../upscale" }
 watch = { path = "../watch" }
 miniz_oxide = "0.8"
+
+[features]
+# Counts what the port itself takes from the heap (`counted.rs`; for development).
+counted = []

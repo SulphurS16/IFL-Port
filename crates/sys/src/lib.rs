@@ -40,6 +40,10 @@ pub mod memory {
     pub fn set_access(at: usize, size: usize, access: Access) -> bool {
         own::set_access(at, pages(size), access)
     }
+    /// What stands there isn't needed any more: whole pages give their memory back to the PC, but stay, and can be read (whatever then) and written.
+    pub fn forget(at: usize, size: usize) {
+        own::forget(at, size)
+    }
     /// Gives the memory back; the address space stays taken.
     pub fn empty(at: usize, size: usize) -> bool {
         own::empty(at, pages(size))
@@ -56,6 +60,10 @@ pub mod memory {
     /// threads may give memory back meanwhile).
     pub fn peek(at: usize, to: &mut [u8]) -> bool {
         own::peek(at, to)
+    }
+    /// What the heap all parts of the program take small pieces from (the graphics driver included) has given out, and what it takes for that. (For development: it is looked through for it.)
+    pub fn heap() -> Option<(usize, usize)> {
+        own::heap()
     }
     /// How much memory the PC has (0: not known).
     pub fn installed() -> u64 {

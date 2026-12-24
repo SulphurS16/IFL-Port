@@ -325,7 +325,9 @@ impl Card {
         let g = self.g;
         let frame = j.frame.take().unwrap_or_default();
         self.count(&kept.counts);
-        self.wait_for_apart(j.apart_before);
+        if !self.wait_for_apart(j.apart_before) {
+            return;
+        }
         // The recordings of the frame (place 0) or of a picture after it, in their order; the step of the port's own is made anew for each
         // (`instead`).
         let (cut, whens) = (kept.cut, kept.parts.iter().map(|p| p.1).collect::<Vec<_>>());

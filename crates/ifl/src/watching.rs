@@ -340,13 +340,16 @@ fn worth(f: &Found) -> f32 {
         Kind::Pop => 45.0,
         Kind::Flicker => 2.0,
         Kind::Double => 10.0,
+        Kind::Unlike => 3.0,
     }
 }
 
 fn line(e: &Event, told: &str) -> String {
     let f = &e.worst;
     let span = if f.span > 1 { ", against those four before and after" } else { "" };
-    let told = if f.often > 0.0 { format!("{told}; it changes in up to {:.0} % of the pictures", 100.0 * f.often) } else { told.to_string() };
+    let told = if f.kind == Kind::Unlike {
+        format!("{told}; pictures between are always {:.1} of 255 {} there than the game's own", f.often.abs(), if f.often > 0.0 { "brighter" } else { "darker" })
+    } else if f.often > 0.0 { format!("{told}; it changes in up to {:.0} % of the pictures", 100.0 * f.often) } else { told.to_string() };
     format!("#{} {} of {:.0} ({:.1} times what counts) in {} of the pictures {} to {}, the worst {}, at {} {} to {} {}{span}; {told}", e.id, f.kind.name(), f.by, worth(f), e.times, e.first, e.last, f.number, e.at[0], e.at[1], e.at[2], e.at[3])
 }
 
@@ -401,6 +404,21 @@ impl Stays {
     }
 }
 
+/// How much stronger something has to be to count while the camera goes so far between the picture before and the one after: things right before it pass within a picture. (From the
+/// other ports of the author's, by way of his another port: 123 finds became 17 there.)
+fn ease(metres: f64, degrees: f64) -> f32 {
+    (1.0 + ((metres - 0.03).max(0.0) / 0.03).powi(2) + ((degrees - 1.5).max(0.0) / 1.5).powi(2)) as f32
+}
+/// The same for picture `number`, put between those `span` before and after it.
+fn eased(number: u64, span: u64) -> f32 {
+    let of = |n: u64| made(n).and_then(|t| t.camera);
+    let (Some((a, to_a)), Some((b, to_b))) = (of(number.saturating_sub(span)), of(number + span)) else { return 1.0 };
+    let way = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt() / 100.0;
+    let turn = (0..3).map(|k| to_a[k] * to_b[k]).sum::<f64>().clamp(-1.0, 1.0).acos().to_degrees();
+    // (Four pictures further off everything has gone further: by what it goes in two.)
+    ease(way / span as f64, turn / span as f64)
+}
+
 impl Desk {
     fn say(&self, text: &str) {
         use std::io::Write;
@@ -430,7 +448,7 @@ impl Desk {
         let (number, span) = (l.number, l.span);
         let of = made(number).unwrap_or_default();
         let cells = l.cells();
-        let mut found = self.judge.look(number, span, &cells, of.after.is_some());
+        let mut found = self.judge.look(number, span, &cells, of.after.is_some(), eased(number, span));
         if let Some(n) = NOW.lock().unwrap().as_mut() {
             n.watch.read(l);
         }

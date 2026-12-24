@@ -24,6 +24,11 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Microseconds the frames waited to begin.
 static WAITED: AtomicU64 = AtomicU64::new(0);
 
+/// When a frame began, one of the last 64.
+pub fn began(frame: u64) -> Option<Instant> {
+    let (n, at) = STATE.lock().unwrap().as_ref()?.begun[frame as usize % 64];
+    at.filter(|_| n == frame)
+}
 /// The game is about to begin a frame, any limit's wait behind it.
 pub fn begin(frame: u64) {
     let Some(k) = draw::card() else { return };

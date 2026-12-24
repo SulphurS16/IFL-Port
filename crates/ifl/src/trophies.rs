@@ -13,6 +13,7 @@ use host::{for_game, ours};
 use pages::{Draw, Letters, Rect, Style};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "trophies.txt";
@@ -26,6 +27,8 @@ const KNOWN: usize = 0x9d;
 
 /// Those earned, with the time.
 static EARNED: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+/// The file is there, but couldn't be read as the game began.
+static UNREAD: AtomicBool = AtomicBool::new(false);
 /// Notes to be shown, one after the other, and since when the first one is.
 static NOTES: Mutex<(VecDeque<String>, Option<Instant>)> = Mutex::new((VecDeque::new(), None));
 
@@ -110,6 +113,18 @@ fn earn(n: u32, now: u64) {
         note(0, &l);
     }
     let file = places::own().join(FILE);
+    // (Those of before couldn't be read: together with them, or not at all.)
+    if UNREAD.load(Relaxed) {
+        match settings::read(&file) {
+            Ok(t) => {
+                for (n, when) in t.map(|t| read(&t)).unwrap_or_default() {
+                    l.entry(n).or_insert(when);
+                }
+                UNREAD.store(false, Relaxed);
+            }
+            Err(e) => return say!("trophies: {FILE} still can't be read ({e}), so nothing is written there"),
+        }
+    }
     let new = file.with_extension("new");
     if let Err(e) = std::fs::write(&new, written(&l)).and_then(|_| std::fs::rename(&new, &file)) {
         say!("trophies: {FILE} can't be written: {e}");
@@ -125,7 +140,14 @@ pub fn as_if(n: u32) {
 
 for_game! {
     fn start(o: *mut u8) {
-        let l = std::fs::read_to_string(places::own().join(FILE)).map(|t| read(&t)).unwrap_or_default();
+        let l = match settings::read(&places::own().join(FILE)) {
+            Ok(t) => t.map(|t| read(&t)).unwrap_or_default(),
+            Err(e) => {
+                say!("trophies: {FILE} can't be read: {e}");
+                UNREAD.store(true, Relaxed);
+                Default::default()
+            }
+        };
         // SAFETY: the engine's own object.
         unsafe {
             *o.add(FAILED) = 0;

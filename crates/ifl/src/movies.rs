@@ -31,6 +31,13 @@ mod at {
     pub const PLAYER: u32 = 0x1f60d10;
     pub const SHOWN: usize = 0x280;
     pub const SHOWN_NOW: usize = 0x2c0;
+    /// The lock for those two and what a frame's end is told by (a mutex, a condition, whether both are made); what the small ones in the world show, which are drawn a
+    /// frame later; the two textures that stand in where none plays.
+    pub const TURNS: [usize; 3] = [0x40, 0x48, 0x50];
+    pub const SMALL: usize = 0x2c4;
+    pub const NONE: [u32; 2] = [0x7fb0c30, 0x7fb0c40];
+    /// Of the player: the memory for movies of the first of three kinds.
+    pub const ROOM: usize = 0x4b8;
     /// Where the console's decoder had its handle: ours stands there.
     pub const DECODER: usize = 0x2670;
     pub const ERROR: usize = 0x26d8;
@@ -63,6 +70,7 @@ theirs! {
     ring_filled: 0x2f5bb0, fn(usize) -> u8;
     ring_room: 0x2f5f10, fn(usize, *mut *mut Place) -> u8;
     ring_next: 0x2f6020, fn(usize);
+    darkness: 0x4cc260, fn(f32, usize);
 }
 /// All data of one picture.
 #[repr(C)]
@@ -82,6 +90,12 @@ struct Place {
     height: u32,
 }
 
+/// A movie's size by its number.
+fn size_of_movie(number: u32) -> (u32, u32) {
+    if number < 5 && 0x17 >> number & 1 != 0 { (get(host::at(0xa8aec0) + number as usize * 4), get(host::at(0xa8aee0) + number as usize * 4)) } else { (1920, 1080) }
+}
+/// What rings of pictures are divided by.
+const STEP: usize = 64 << 10;
 fn get<T: Copy>(at: usize) -> T {
     // SAFETY: a field of an object of the engine's.
     unsafe { (at as *const T).read_unaligned() }
@@ -205,6 +219,10 @@ pub fn frame_ends() {
     let frame = crate::display::frames();
     TAKEN.lock().unwrap()[frame as usize % 4] = (forward(), frame);
 }
+/// The frame has gone out.
+pub fn frame_gone() {
+    gone_out(host::at(at::PLAYER))
+}
 /// Whether a frame may still take its picture from there: it is put forward, or was for one of the last two. (One is still being made of what was put
 /// forward before the last one ended, and small movies in the world are shown a frame later.)
 fn taken(place: usize) -> bool {
@@ -251,16 +269,84 @@ fn room(thread: usize, movie: usize) -> Option<Option<&'static mut Place>> {
     None
 }
 fn wait_for_change(player: usize) {
+    locked(player, at::CHANGED, |m, c| _ = clib::wait::scePthreadCondWait(c as *mut _, m as *mut _))
+}
+/// With one of the player's locks held, which is made when it is first needed: its mutex and its condition.
+fn locked<T>(player: usize, lock: [usize; 3], f: impl FnOnce(usize, usize) -> T) -> T {
     use clib::wait::*;
-    let [m, c, made] = at::CHANGED.map(|o| player + o);
+    let [m, c, made] = lock.map(|o| player + o);
     if get::<u8>(made) == 0 {
         put(made, 1u8);
         scePthreadMutexInit(m as *mut _, std::ptr::null(), std::ptr::null());
         scePthreadCondInit(c as *mut _, 0, std::ptr::null());
     }
     scePthreadMutexLock(m as *mut _);
-    scePthreadCondWait(c as *mut _, m as *mut _);
+    let r = f(m, c);
     scePthreadMutexUnlock(m as *mut _);
+    r
+}
+
+// --- Which picture is on show -------------------------------------------------------------------------------------------------------------------------------------
+
+/// What the engine says of the movie on show: what it is (3 a film, 4 a menu's, below 3 a small one in the world), how many pictures it holds beside and below each other,
+/// where its brightness and its colour are described.
+///
+/// There are two such pairs of descriptions for a movie, which take turns. Its thread (0x2fde50) waits until a frame has gone out (`gone_out`), puts one pair forward, and at once
+/// writes the other anew for the next picture, without a place at first. Whoever draws asks which pair it is and reads it a little later. At the PS4's pace the thread was through long
+/// before that; here a frame can follow the last within two milliseconds, and when the thread wakes late the pair is wiped between the asking and the reading: that frame is
+/// green. (Found and brought about by another port of the author's; the same code here.) So whoever asks gets a copy, made while the engine's own lock holds the pair, and left alone
+/// while a frame may still read it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct OnShow {
+    kind: i32,
+    _one: i32,
+    _beside: [i32; 2],
+    pair: [usize; 2],
+}
+type Words = [u32; 8];
+/// So many are made before the first is written again: one for each picture that is put forward.
+const COPIES: usize = 256;
+struct Copies {
+    place: usize,
+    next: usize,
+    last: ([usize; 2], [Words; 2], usize),
+}
+static MADE: std::sync::Mutex<Copies> = std::sync::Mutex::new(Copies { place: 0, next: 0, last: ([0; 2], [[0; 8]; 2], 0) });
+fn on_show_now(player: usize) -> OnShow {
+    locked(player, at::TURNS, |_, _| {
+        let mut on: OnShow = get(player + at::SHOWN + (get::<i32>(player + at::SHOWN_NOW) as usize & 1) * 0x20);
+        // (What it leads to may be gone with its movie: looked at with care.)
+        let mut words = [[0u32; 8]; 2];
+        // SAFETY: numbers, seen as their bytes.
+        let there = (0..5).contains(&on.kind) && on.pair.iter().zip(&mut words).all(|(at, w)| *at != 0 && sys::memory::peek(*at, unsafe { std::slice::from_raw_parts_mut(w.as_mut_ptr() as *mut u8, 32) }));
+        if there && !*THEIRS {
+            let mut c = MADE.lock().unwrap();
+            if c.last.2 == 0 || c.last.0 != on.pair || c.last.1 != words {
+                if c.place == 0 {
+                    c.place = Box::leak(vec![[[0u32; 8]; 2]; COPIES].into_boxed_slice()).as_mut_ptr() as usize;
+                }
+                let at = c.place + c.next * size_of::<[Words; 2]>();
+                c.next = (c.next + 1) % COPIES;
+                put(at, words);
+                c.last = (on.pair, words, at);
+            }
+            on.pair = [c.last.2, c.last.2 + size_of::<Words>()];
+        }
+        on
+    })
+}
+/// To bring the fault about (`IFL_MOVIE_LATE=<ms>`): the movies' thread hears so much later that a frame has gone out, as it may on a busy PC, and as much time passes between
+/// asking and drawing.
+static LATE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("IFL_MOVIE_LATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+/// (`IFL_MOVIES=theirs`: the engine's own pair, as it was, to compare.)
+static THEIRS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("IFL_MOVIES").is_ok_and(|v| v == "theirs"));
+/// How many frames of films there were, and in how many of them the engine's own pair was another one by the end of the drawing.
+static WIPED: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// For the log, once a movie closes.
+fn films() -> String {
+    let [n, wiped] = WIPED.each_ref().map(|x| x.swap(0, Relaxed));
+    if n == 0 { String::new() } else { format!("; {n} frames of it drawn, {wiped} of them while the engine wrote their description anew") }
 }
 /// Hands on what is ready. False: there is no more, or the movie is over.
 fn hand_on(thread: usize, movie: usize, d: &mut Decoder) -> bool {
@@ -297,11 +383,70 @@ fn ready() -> Result<(), String> {
 
 // SAFETY: the engine's own objects.
 for_game! {
+    fn on_show(player: usize, to: *mut OnShow) {
+        // SAFETY: the caller's room for it.
+        unsafe { to.write_unaligned(on_show_now(player)) }
+    }
+    /// A film's frame, whole.
+    fn film(player: usize) -> bool {
+        let on = on_show_now(player);
+        if on.kind != 3 {
+            return false;
+        }
+        let theirs = || locked(player, at::TURNS, |_, _| get::<[usize; 2]>(player + at::SHOWN + (get::<i32>(player + at::SHOWN_NOW) as usize & 1) * 0x20 + 0x10));
+        let asked = (*LATE > 0).then(|| {
+            let pair = theirs();
+            std::thread::sleep(std::time::Duration::from_millis(*LATE));
+            pair
+        });
+        over_screen(get(host::at(0x7fb07f0)), get(host::at(0x1153f70)), on.pair[0], on.pair[1]);
+        theirs::darkness()(0.0, host::at(0x7fa7260));
+        WIPED[0].fetch_add(1, Relaxed);
+        WIPED[1].fetch_add(asked.is_some_and(|p| p != theirs()) as u32, Relaxed);
+        true
+    }
+    /// For the small ones in the world, and for the menus.
+    fn small(player: usize, brightness: *mut usize, colour: *mut usize) -> bool {
+        named(on_show_now(player), 0..3, brightness, colour)
+    }
+    fn in_menus(player: usize, brightness: *mut usize, colour: *mut usize) -> bool {
+        named(on_show_now(player), 4..5, brightness, colour)
+    }
+    /// A frame has gone out: what the small ones show is kept for the next, and the movies' thread may put another picture forward. (The engine's own read the pair when it had let
+    /// go of the lock.)
+    fn gone_out(player: usize) {
+        let on = on_show_now(player);
+        let kept: [Words; 2] = if (0..3).contains(&on.kind) { on.pair.map(get) } else { at::NONE.map(|t| get(get::<usize>(host::at(t)) + 0x18)) };
+        put(player + at::SMALL, kept);
+        let tell = move || locked(player, at::TURNS, |_, c| _ = clib::wait::scePthreadCondBroadcast(c as *mut _));
+        if *LATE == 0 {
+            return tell();
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(*LATE));
+            tell()
+        });
+    }
+    /// Room for the pictures of movies, one movie at a time of each of three kinds by their size: rings of ten. (The console's decoder worked there too, and in as much of the heap: the
+    /// engine took 192 MB of what the card reads, which can't be put out of the PC's memory, and 68 of the heap.)
+    fn rings(player: usize) {
+        let mut most = [0usize; 3];
+        for number in 0..5u32 {
+            let (width, height) = size_of_movie(number);
+            let kind = get::<i32>(host::at(0xa8b0a0) + number as usize * 4) as usize;
+            most[kind] = most[kind].max((width * height * 3 / 2) as usize);
+        }
+        for (kind, most) in most.into_iter().enumerate() {
+            let size = 10 * most.next_multiple_of(STEP);
+            let (at, of) = (crate::memory::near(size, STEP, 0x48), player + at::ROOM + kind * 0x48);
+            // (What it is given out in, where it begins and ends, what comes next.)
+            [STEP, at, at + size, at].into_iter().enumerate().for_each(|(i, v)| put(of + 8 * i, v));
+        }
+    }
     /// Makes ready for a movie: a decoder, and the ring its pictures go into. 0: it can't be played.
     fn open(thread: usize, movie: usize) -> u64 {
-        // (The engine knows its movies' sizes by their number.)
         let number: u32 = get(movie + at::SIZE);
-        let (width, height) = if number < 5 && 0x17 >> number & 1 != 0 { (get(host::at(0xa8aec0) + number as usize * 4), get(host::at(0xa8aee0) + number as usize * 4)) } else { (1920, 1080) };
+        let (width, height) = size_of_movie(number);
         put(thread + at::MOVIE, movie);
         // (The logo is the only movie that plays before there is a world.)
         if NONE.load(Relaxed) || NO_LOGOS.load(Relaxed) && !crate::menus::in_a_world() {
@@ -375,6 +520,7 @@ for_game! {
     fn close(movie: usize) {
         let d: *mut Decoder = get(movie + at::DECODER);
         if !d.is_null() {
+            say!("a movie is over{}", films());
             put(movie + at::DECODER, 0usize);
             // SAFETY: made by `open`; the engine closes a movie when its decoding has ended.
             drop(unsafe { Box::from_raw(d) });
@@ -408,15 +554,29 @@ for_game! {
         own::rectangle()(effect, context, tint, &[-x, -y, x, y], &[left, 0.0, right, foot * 2.0 / (1.0 + taller)], kept)
     }
 }
+fn named(on: OnShow, kinds: std::ops::Range<i32>, brightness: *mut usize, colour: *mut usize) -> bool {
+    let is = kinds.contains(&on.kind);
+    if is {
+        // SAFETY: the caller's room for both.
+        unsafe { (brightness.write_unaligned(on.pair[0]), colour.write_unaligned(on.pair[1])) };
+    }
+    is
+}
 thread_local! {
     /// While this thread lays a movie over the screen (others may be drawing rectangles of their own).
     static LAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 ours! {
+    rings: 0x2f86b0, fn(usize), rings;
     open: 0x2f7f00, fn(usize, usize) -> u64, open;
     decode: 0x2f7bb0, fn(usize), decode;
     close (also): 0x2f61c0, fn(usize), close;
     clock: 0x2fe360, fn(usize, f32) -> f32, clock;
+    on_show: 0x2fbfa0, fn(usize, *mut OnShow), on_show;
+    film: 0x2fc0f0, fn(usize) -> bool, film;
+    small: 0x2fb000, fn(usize, *mut usize, *mut usize) -> bool, small;
+    in_menus: 0x2fc1b0, fn(usize, *mut usize, *mut usize) -> bool, in_menus;
+    gone_out: 0x2faee0, fn(usize), gone_out;
     over_screen (also): 0x4f99e0, fn(usize, usize, usize, usize), over_screen;
     rectangle (also): 0x4e80e0, fn(usize, usize, u32, *const [f32; 4], *const [f32; 4], i32), rectangle;
 }

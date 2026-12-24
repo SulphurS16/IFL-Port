@@ -28,6 +28,8 @@ pub struct Caps {
     pub anisotropy: f32,
     pub storage_read_any: bool,
     pub flush_denormals: bool,
+    /// Programs can say that numbers may be infinite or none, and that zero has a sign (`SignedZeroInfNanPreserve` for floats of 32 bits). Only then does Vulkan promise it.
+    pub keeps_nan: bool,
     pub custom_border: bool,
     /// Reads outside buffers give zero, and an index may point to nothing.
     pub robust: bool,
@@ -152,8 +154,13 @@ pub enum Access {
     Present,
     /// Indices, constants, indirect arguments.
     Input,
-    /// Everything compute programs do: read and write, their groups counted by the card; and small writes among them.
+    /// Everything compute programs do: read and write; and small writes among them. (Not their groups counted by the card: `Arguments`.)
     Compute,
+    /// Numbers of draws and runs that the card reads from memory. A barrier that names them costs NVIDIA's cards about nine times one that names anything else (8.4 to 8.9
+    /// microseconds instead of 0.9, and 40 to 70 while other programs draw: measured by two other ports of the author's), so only those name them that have to.
+    Arguments,
+    /// All the work there is but for those: a full stop between what comes before and what comes after. (On the queue for drawing.)
+    Work,
     /// Read by the processor.
     Host,
     /// Triangles are sorted for rays: read, and the trees written.

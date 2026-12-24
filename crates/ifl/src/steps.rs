@@ -140,6 +140,13 @@ fn clock_update(clock: *mut u8) {
         let back = (f32::from_bits(p) as f64 * sys::counter_frequency() as f64) as u64;
         // SAFETY: the clock's own object, which this function is handed each frame.
         unsafe { (clock.add(0x1c0) as *mut u64).write(sys::counter().wrapping_sub(back)) };
+    } else {
+        // SAFETY: as above.
+        let last = unsafe { &mut *(clock.add(0x1c0) as *mut u64) };
+        let (now, frequency) = (sys::counter(), sys::counter_frequency() as f64);
+        if *last != 0 && let Some(step) = crate::evenly::step(now.wrapping_sub(*last) as f64 / frequency) {
+            *last = now.wrapping_sub((step * frequency) as u64);
+        }
     }
     let before = crate::ticks::now(clock);
     own::clock_update()(clock);

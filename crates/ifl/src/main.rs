@@ -34,9 +34,12 @@ mod begins;
 mod between;
 mod upscaler;
 mod compute;
+#[cfg(feature = "counted")]
+mod counted;
 mod display;
 mod film;
 mod effects;
+mod evenly;
 mod fighter;
 mod files;
 mod first;
@@ -47,12 +50,14 @@ mod keeping;
 mod lens;
 mod log;
 mod look;
+mod marks;
 mod memory;
 mod menus;
 mod meter;
 mod mouse;
 mod moves;
 mod movies;
+mod nomemory;
 mod packages;
 mod pads;
 mod pages;
@@ -70,6 +75,7 @@ mod saves;
 mod scenes;
 mod script;
 mod settings;
+mod side;
 mod signs;
 mod sounds;
 mod steps;
@@ -243,11 +249,15 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     gpu::set_log(|level, text| say!("card: {}{text}", ["", "", "FAULT: "][level.min(2) as usize]));
     // (The upscalers' libraries want some things of the device from the start; without them, or where they can't be, nothing changes.)
     let g = gpu::Gpu::new(&[], w.check_card, if w.safe { None } else { upscaler::extras(places::made()) })?;
-    let helpers = w.helpers.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8));
+    let helpers = w.helpers.unwrap_or_else(|| (sys::cores::count() / 2).clamp(1, 8));
     let mut l = memory::layout();
     if let Some(p) = &w.programs {
         l.programs = p.clone();
     }
+    // (With less memory than most, on the PC or the card, programs wait on the disk for the first draw that needs them. `IFL_LEAVE=all|used|asked`: to compare.)
+    let short = sys::memory::installed() < 23 << 30 || g.caps.video_memory < 9 << 30;
+    let which = std::env::var("IFL_LEAVE").ok().and_then(|v| ["all", "used", "asked"].iter().position(|w| *w == v));
+    draw::programs::LEAVE.store(which.map_or(if short { 2 } else { 1 }, |w| w as u8), std::sync::atomic::Ordering::Relaxed);
     let k = draw::open(g, &l, helpers)?;
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
@@ -325,14 +335,32 @@ fn main() {
     // (First of all: whatever else is wrong with a test's options, it tells nobody in a box on the desktop.)
     window::TEST.store(test || std::env::var_os("IFL_TEST").is_some(), std::sync::atomic::Ordering::Relaxed);
     let w = wishes().unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));
+    let mut taken = None;
     let paths = match &w.own {
         Some(own) => Paths::in_one(own),
         // (Whatever a test forgets, it stays away from the player's things.)
         None if test && Paths::here().how == config::paths::How::Installed => Paths::in_one(&std::env::current_exe().unwrap_or_default().with_file_name("data")),
-        None => Paths::here(),
+        // (Started before the launcher of a new copy was.)
+        None => {
+            let (p, t) = config::carry::here(&std::env::current_exe().unwrap_or_default());
+            taken = t;
+            p
+        }
     };
     log::start(&paths.log(std::time::SystemTime::now()), w.console);
     say!("version {} for {}, {}", config::VERSION, std::env::consts::OS, sys::about());
+    if let Some(t) = &taken {
+        let from = config::paths::nobodys(&t.from.display().to_string());
+        say!("settings and saves were taken over from {from}{}", t.wrong.as_ref().map_or(String::new(), |e| format!(", but not all of them: {}", config::paths::nobodys(e))));
+    }
+    nomemory::begin();
+    // (`IFL_CORES=4` or `4x1`: as on a processor with so many cores, two threads each or one.)
+    if let Some((cores, threads)) = std::env::var("IFL_CORES").ok().and_then(|c| {
+        let (cores, threads) = c.split_once('x').unwrap_or((&c, "2"));
+        Some((cores.parse().ok()?, threads.parse().ok()?))
+    }) {
+        say!("{}", sys::cores::hold(cores, threads));
+    }
     let lacks = sys::lacks();
     if !lacks.is_empty() {
         cant_start(exit::PROCESSOR, &format!("the processor has no {}", lacks.join(", ")));
@@ -401,6 +429,8 @@ fn main() {
     }
     watching::set(window::TEST.load(std::sync::atomic::Ordering::Relaxed) && !w.no_watch);
 
+    #[cfg(feature = "counted")]
+    counted::large();
     // (Before any thread of the game's begins; IFL_CORES=all|home|split for comparing, `cores` in a list of steps.)
     say!("{}", sys::cores::settle(std::env::var("IFL_CORES").ok().and_then(|c| script::cores(&c).ok()).unwrap_or(sys::cores::Plan::All)));
 
@@ -410,7 +440,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());

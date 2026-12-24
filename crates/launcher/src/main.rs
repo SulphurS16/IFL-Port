@@ -61,7 +61,7 @@ pub fn picture(paths: &Paths) -> Option<PathBuf> {
 
 fn main() {
     let own = std::env::current_exe().unwrap_or_default();
-    let paths = Paths::of(&own);
+    let (paths, taken) = config::carry::here(&own);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut opened = Opened::ByThePlayer;
@@ -76,7 +76,7 @@ fn main() {
         ["--play"] => opened = Opened::ToPlay,
         _ => {}
     }
-    if let Err(e) = window(paths, own.clone(), opened) {
+    if let Err(e) = window(paths, own.clone(), opened, taken) {
         // (No window at all: the system's own box if SDL is there, else a file beside the program.)
         let t = format!("The launcher can't open its window: {e}.\n\nStart the game itself (ifl{}) beside it.", std::env::consts::EXE_SUFFIX);
         if !(sdl::loaded() && sdl::message(config::NAME, &t)) {
@@ -119,7 +119,7 @@ fn screen(wanted: &str) -> Screen {
     Screen { names: l.iter().map(|s| s.name.clone()).collect(), sizes, rates, size: Some(s.desktop.size), rate: (s.desktop.rate * 1e3) as u32 }
 }
 
-fn window(paths: Paths, own: PathBuf, opened: Opened) -> Result<(), String> {
+fn window(paths: Paths, own: PathBuf, opened: Opened, taken: Option<config::carry::Taken>) -> Result<(), String> {
     use sdl::Event;
     let beside = own.parent().map(Path::to_path_buf).unwrap_or_default();
     sdl::load(&[beside.clone(), beside.join("lib")])?;
@@ -134,6 +134,9 @@ fn window(paths: Paths, own: PathBuf, opened: Opened) -> Result<(), String> {
     let mut work = Work::new(Arc::new(sdl::wake));
     work.test = quiet;
     let mut s = State::new(paths, own, screen(""), opened, &work);
+    if let Some(t) = &taken {
+        s.taken(t);
+    }
     // As large as a window should be on this screen: two thirds of its height, the design's shape.
     let high = s.screen.size.map_or(1080, |s| s[1]);
     let h = (high * 2 / 3).clamp(600, 1600) as i32;

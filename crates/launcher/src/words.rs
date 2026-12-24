@@ -28,6 +28,8 @@ pub fn fill(english: &str, with: &[&str]) -> String {
 
 const WORDS: &[[&str; 4]] = &[
     ["nothing", "rien", "nada", "nada"],
+    ["Settings and saves were taken over from {}. Nothing there was changed.", "Réglages et sauvegardes repris de {}. Rien n'y a été modifié.", "Se tomaron los ajustes y las partidas de {}. Allí no se cambió nada.", "Os ajustes e jogos salvos foram trazidos de {}. Nada foi alterado lá."],
+    ["The settings and saves in {} couldn't all be taken over: {}. They are still there.", "Les réglages et sauvegardes de {} n'ont pas tous pu être repris : {}. Ils s'y trouvent toujours.", "No se pudieron tomar todos los ajustes y partidas de {}: {}. Siguen allí.", "Nem todos os ajustes e jogos salvos de {} puderam ser trazidos: {}. Eles continuam lá."],
     ["The settings can't be written: {}", "Impossible d'écrire les réglages : {}", "No se pueden guardar los ajustes: {}", "Não foi possível gravar os ajustes: {}"],
     ["Play", "Jouer", "Jugar", "Jogar"],
     ["Starts the game.", "Lance le jeu.", "Inicia el juego.", "Inicia o jogo."],

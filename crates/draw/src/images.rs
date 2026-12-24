@@ -147,6 +147,8 @@ pub struct Images {
     targets: (usize, usize),
     /// Formats of targets that are read by their own passes (`Layout::looped`), and those found to be so without standing there, each told once.
     looped: &'static [gpu::Format],
+    /// What of the pixels stands on the processor's side.
+    side: crate::Side,
     found: Mutex<Vec<gpu::Format>>,
     all: RwLock<All>,
     looks: Box<[AtomicPtr<Look>]>,
@@ -175,12 +177,12 @@ fn words7(w: &[u32; 8]) -> [u32; 7] {
 }
 
 impl Images {
-    pub fn new(g: &'static Gpu, targets: (usize, usize), looped: &'static [gpu::Format]) -> Images {
+    pub fn new(g: &'static Gpu, targets: (usize, usize), looped: &'static [gpu::Format], side: crate::Side) -> Images {
         g.empty_slots(0, g.table_size());
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, targets, looped, found: Mutex::default(), all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0),
+        Images { g, targets, looped, side, found: Mutex::default(), all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0),
             reduced: AtomicBool::new(false), changes: AtomicU64::new(0) }
     }
 
@@ -401,7 +403,7 @@ impl Images {
         // (Unpacking takes its time: others find their images meanwhile.)
         drop(all);
         // SAFETY: the game's memory, as long as it names the texture.
-        let r = unsafe { self.send(x, t, at, k) };
+        let r = unsafe { self.send(x, t, at, k, None) };
         let m = self.making.lock();
         x.sent.store(true, Release);
         drop(m);
@@ -429,33 +431,70 @@ impl Images {
         Ok(x)
     }
 
-    /// Pixels of a texture from the game's memory.
-    unsafe fn send(&self, x: &'static Held, t: &Texture, at: usize, k: &Work) -> Result<(), String> {
+    /// Pixels of a texture from the game's memory. `parts`: only those of its levels and layers that lie in these stretches of it.
+    ///
+    /// (The surroundings a place mirrors are one texture of 256 cubes, 174 MB. The game copies them there one by one, as packages bring them; until 2026-12-24 all of it was
+    /// unpacked and sent again for each.)
+    unsafe fn send(&self, x: &'static Held, t: &Texture, at: usize, k: &Work, parts: Option<&[(usize, usize)]>) -> Result<(), String> {
         let f = t.format();
         let (bits, side) = (f.bits_together(), if f.is_block() { 4 } else { 1 });
         let (bytes, deep) = (bits as usize / 8, t.kind() == kind::D3);
         let slices = if deep { 1 } else { x.image.desc.layers };
         let size = |v: u32, mip: u32| (v >> mip).max(1);
-        // Where each level goes.
+        // (All of it stands there but where the game copies cubes together one by one, and where pixels are asked for a second time.)
+        let whole = |from: usize, to: usize| {
+            let mut l = Vec::new();
+            (self.side.there)(from, to, &mut |a, b| l.push((a, b)));
+            l == [(from, to)]
+        };
+        let all_there = parts.is_none() && whole(at, at + x.to - x.from);
+        if parts.is_none() && !all_there {
+            self.black(x, k)?;
+            if !(t.kind() == kind::CUBE && slices > 6) {
+                (self.side.missed)(x.from, x.to);
+                gpu::say(1, &format!("the pixels of a texture of {}x{}x{} {} at {at:#x} are asked for again, and aren't all there any more", x.image.desc.width, x.image.desc.height, slices, x.image.desc.format.name()));
+            }
+        }
+        // Where each run of a level's layers goes.
         let (mut levels, mut all) = (Vec::new(), 0u64);
         for mip in x.less..x.image.desc.mips + x.less {
             let l = layout::level(t, mip).ok_or("no such level")?;
             let (w, h, d) = (size(t.width(), mip).div_ceil(side), size(t.height(), mip).div_ceil(side), if deep { size(t.depth(), mip) } else { 1 });
-            levels.push((l, w, h, d, all));
-            all = (all + (w * h * d) as u64 * bytes as u64 * slices as u64).next_multiple_of(16);
+            let (base, one) = layout::place(t, mip, 0).ok_or("no such level")?;
+            let wanted = |s: u32| {
+                let from = at + (base + one * s as u64) as usize;
+                let to = from + one as usize;
+                parts.is_none_or(|p| p.iter().any(|p| p.0 < to && from < p.1)) && (all_there || whole(from, to))
+            };
+            let mut s = 0;
+            while s < slices {
+                let first = s;
+                while s < slices && wanted(s) {
+                    s += 1;
+                }
+                if s > first {
+                    levels.push((mip, first, s - first, l, w, h, d, all));
+                    all = (all + (w * h * d) as u64 * bytes as u64 * (s - first) as u64).next_multiple_of(16);
+                } else {
+                    s += 1;
+                }
+            }
+        }
+        if all == 0 {
+            return Ok(());
         }
         let b = Arc::new(self.g.staging_buffer(all)?);
         // SAFETY: the buffer is new and mapped.
         let out = unsafe { std::slice::from_raw_parts_mut(b.ptr(), all as usize) };
         let mut l = Vec::new();
-        for (mip, &(laid, w, h, d, to)) in levels.iter().enumerate() {
-            // (The image's own number for the level, and the game's.)
-            let (own, mip) = (mip as u32, mip as u32 + x.less);
+        for &(mip, first, layers, laid, w, h, d, to) in &levels {
+            // (The image's own number for the level.)
+            let own = mip - x.less;
             let flat = (w * h) as usize * bytes;
             let (pitch, rows) = (laid.pitch / side, laid.height / side);
             let thick = if deep { tiling::thickness(laid.mode as u8) } else { 1 };
-            for s in 0..slices {
-                let (from, n) = layout::place(t, mip, s).ok_or("no such slice")?;
+            for s in 0..layers {
+                let (from, n) = layout::place(t, mip, first + s).ok_or("no such slice")?;
                 // SAFETY: the caller's promise.
                 let src = unsafe { std::slice::from_raw_parts((at + from as usize) as *const u8, n as usize) };
                 let dst = &mut out[to as usize + flat * (d * s) as usize..][..flat * d as usize];
@@ -474,15 +513,35 @@ impl Images {
             }
             // (Little-endian: the last byte of each number holds its top bit.)
             if x.biased != 0 {
-                let n = flat * (d * slices) as usize;
+                let n = flat * (d * layers) as usize;
                 out[to as usize..][..n].iter_mut().skip(x.biased - 1).step_by(x.biased).for_each(|b| *b ^= 0x80);
             }
             let px = [size(t.width(), mip), size(t.height(), mip), d];
-            l.push(Pixels { image: x.image, region: Region { mip: own, layer: 0, layers: slices, offset: [0; 3], size: px }, from: b.clone(), at: to });
+            l.push(Pixels { image: x.image, region: Region { mip: own, layer: first, layers, offset: [0; 3], size: px }, from: b.clone(), at: to });
         }
         k.sent.fetch_add(all, Relaxed);
         k.check.sent(x.from, x.to);
         k.pixels(l);
+        // (A single cube of a package is copied among the others by the processor later on.)
+        match parts {
+            Some(p) => p.iter().for_each(|p| (self.side.sent)(p.0, p.1)),
+            None if t.kind() == kind::CUBE => {}
+            None => (self.side.sent)(x.from, x.to),
+        }
+        Ok(())
+    }
+    /// All of an image is black until something is sent. (Those in blocks can't be cleared as others can, and new ones hold what lay there before.)
+    fn black(&self, x: &'static Held, k: &Work) -> Result<(), String> {
+        let d = x.image.desc;
+        if d.format.class() != gpu::FormatClass::Block {
+            return Ok(());
+        }
+        let size = |v: u32, mip: u32| (v >> mip).max(1);
+        let b = Arc::new(self.g.staging_buffer(d.width.div_ceil(4) as u64 * d.height.div_ceil(4) as u64 * 16)?);
+        // SAFETY: the buffer is new and mapped.
+        unsafe { std::ptr::write_bytes(b.ptr(), 0, b.size as usize) };
+        let one = |mip: u32, layer: u32| Pixels { image: x.image, region: Region { mip, layer, layers: 1, offset: [0; 3], size: [size(d.width, mip), size(d.height, mip), 1] }, from: b.clone(), at: 0 };
+        k.pixels((0..d.mips).flat_map(|m| (0..d.layers).map(move |l| (m, l))).map(|(m, l)| one(m, l)).collect());
         Ok(())
     }
 
@@ -588,14 +647,14 @@ impl Images {
     pub fn over(&self, from: usize, to: usize) -> Vec<&'static Held> {
         self.all.read().images.over(from, to).filter(|x| !x.drawn).collect()
     }
-    /// A texture gets its pixels from the game's memory again: the processor wrote there.
-    pub fn renew(&self, x: &'static Held, k: &Work) {
+    /// A texture gets its pixels from the game's memory again: the processor wrote there (`parts`: just in these stretches).
+    pub fn renew(&self, x: &'static Held, k: &Work, parts: Option<&[(usize, usize)]>) {
         let (width, height, mips) = x.own();
         let Some(t) = self.described(x.from, width, height, mips) else { return };
         // (Later pixels must not be overtaken by earlier ones.)
         self.wait_sent(x);
         // SAFETY: the game's memory, as long as it names the texture.
-        if let Err(e) = unsafe { self.send(x, &t, x.from, k) } {
+        if let Err(e) = unsafe { self.send(x, &t, x.from, k, parts) } {
             gpu::say(1, &format!("a texture's new pixels: {e}"));
         }
     }

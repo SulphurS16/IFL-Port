@@ -57,6 +57,7 @@ pub(crate) struct Spec {
     pub subgroup_size: u32,
     pub max_reconverge: bool,
     pub denorm_flush32: bool,
+    pub keep_nan: bool,
     /// The depth test before the program (DB_SHADER_CONTROL asks for it, and the program neither kills nor exports depth).
     pub early_tests: bool,
     pub mrt: [MrtSpec; 8],
@@ -1262,6 +1263,7 @@ fn spec_of(p: &Program, o: &Options, v: &Variant) -> Spec {
         subgroup_size: o.subgroup_size,
         max_reconverge: o.max_reconverge,
         denorm_flush32: (rsrc1 >> 16) & 3 != 3 && o.denorm_flush32,
+        keep_nan: o.keep_nan,
         early_tests: false,
         mrt: [MrtSpec::default(); 8],
         dual: v.dual,
@@ -1612,6 +1614,10 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
     if spec.denorm_flush32 {
         tr.b.capability(Capability::DenormFlushToZero);
         tr.b.execution_mode(func, ExecutionMode::DenormFlushToZero, [32]);
+    }
+    if spec.keep_nan {
+        tr.b.capability(Capability::SignedZeroInfNanPreserve);
+        tr.b.execution_mode(func, ExecutionMode::SignedZeroInfNanPreserve, [32]);
     }
     let subgroups = uses_subgroup_ops(tr.b.module_ref());
     if spec.max_reconverge && subgroups {

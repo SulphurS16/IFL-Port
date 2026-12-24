@@ -155,6 +155,7 @@ for_game! {
         if pads::shown() != Hand::PlayStation {
             paper::caps(writer, batch, text, from);
         }
+        crate::marks::letters(text, paper::letters_at(writer, from), (paper::written(writer) - from).max(0) as usize);
     }
 }
 ours! {

@@ -43,6 +43,8 @@ pub const BY_INSTANCE: u32 = 1 << 31;
 /// In a sampler's word of a record: what it reads has the curve of sRGB taken off, whatever the texture's format says. Such a look at a
 /// texture is the entry behind its own (every texture that is read has two).
 pub const DEGAMMA: u32 = 1 << 31;
+/// A sampler's number in its slot takes so many bits; behind it the one of the same sampler for reads whose level the card picks (`images::sampler_at`).
+pub const SAMPLER_BITS: u32 = 12;
 /// Bytes of a constant buffer a program can reach.
 pub const CONSTANT_BYTES: u32 = 64 << 10;
 
@@ -68,6 +70,9 @@ pub struct Options {
     pub max_reconverge: bool,
     /// Tiny floats can be taken as zero, as the console does.
     pub denorm_flush32: bool,
+    /// Programs say that numbers may be infinite or none (else a driver may take it that they never are; NVIDIA's for the RTX 20 to 40 keeps to it all the same, others don't: the
+    /// other ports of the author's, where RTX 50 cards drew a tunnel black until every program said so).
+    pub keep_nan: bool,
     /// Bytes of group memory a compute program may have.
     pub group_memory: u32,
     /// The programs that move things.
@@ -76,7 +81,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, group_memory: 48 << 10, moves: None }
+        Options { barycentric: true, subgroup_size: 32, max_reconverge: true, denorm_flush32: true, keep_nan: true, group_memory: 48 << 10, moves: None }
     }
 }
 

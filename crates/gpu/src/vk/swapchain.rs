@@ -109,6 +109,22 @@ impl Swapchain {
         unsafe { self.ready.drain(..).for_each(|s| self.gpu.dev.destroy_semaphore(s, None)) };
     }
 
+    /// Another surface for the same window, after the driver has lost this one. (`resize` makes its images.)
+    pub fn resurface(&mut self, new: Surface) {
+        self.quiet();
+        self.let_go();
+        // SAFETY: nothing uses either any more; the surface was made for this device's instance and is nobody else's.
+        unsafe {
+            if self.raw != vk::SwapchainKHR::null() {
+                self.gpu.swap.destroy_swapchain(std::mem::take(&mut self.raw), None);
+            }
+            self.gpu.surface.destroy_surface(self.surface.raw, None);
+        }
+        self.surface = new;
+        self.version += 1;
+        (self.width, self.height) = (0, 0);
+    }
+
     /// Whether the driver has HDR for this display now. (Whether the system has the display set to it is for the system to say: some offer it for every display that
     /// could.)
     pub fn offers_hdr(&self) -> bool {

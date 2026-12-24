@@ -323,7 +323,7 @@ pub struct Dlss {
     handle: *mut c_void,
 }
 
-// (Used by one thread at a time: `upscale::STATE`'s lock.)
+// (Used by one thread at a time: `alone`.)
 unsafe impl Send for Dlss {}
 
 /// NVSDK_NGX_PerfQuality_Value for a render size's fraction of the output
@@ -342,9 +342,17 @@ fn perf_quality(k: Key) -> i32 {
     }
 }
 
+/// Held while the library is at work on something of ours: it isn't made for several threads at once, and an upscaler is made on a thread of its own while the one before it still draws.
+/// (As in two other ports of the author's.)
+static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Dlss {
     pub fn new(k: Key) -> Result<Dlss, String> {
         let n = init()?;
+        let _alone = alone();
         let mut params: *mut Param = std::ptr::null_mut();
         if !ok(unsafe { (n.allocate_parameters)(&mut params) }) || params.is_null() {
             return Err("NGX gave no parameter object".into());
@@ -384,10 +392,12 @@ impl Dlss {
 
 impl Backend for Dlss {
     fn prepare(&mut self, cb: vk::CommandBuffer) -> Result<(), String> {
+        let _alone = alone();
         self.create(cb)
     }
     fn evaluate(&mut self, cb: vk::CommandBuffer, f: &Frame) -> Result<(), String> {
         let n = init()?;
+        let _alone = alone();
         if self.handle.is_null() {
             self.create(cb)?;
         }
@@ -430,6 +440,7 @@ impl Backend for Dlss {
 impl Drop for Dlss {
     fn drop(&mut self) {
         if let Ok(n) = ngx() {
+            let _alone = alone();
             unsafe {
                 if !self.handle.is_null() {
                     (n.release_feature)(self.handle);

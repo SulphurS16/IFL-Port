@@ -75,10 +75,9 @@ pub fn open() -> Result<(), String> {
     let w = sdl::Window::new("inFAMOUS First Light", 1920, 1080, test)?;
     let _ = WINDOW.set(w);
     let Some(k) = draw::card() else { return Ok(()) };
-    let surface = k.g.surface(w.surface(k.g.instance())?)?;
-    let window = screen::Window::new(k.g, surface, size, Present::Wait, false)?;
+    let window = screen::Window::new(k.g, Box::new(move || k.g.surface(w.surface(k.g.instance())?)), size, Present::Wait, false)?;
     let _ = SHOWS.set(window.shows());
-    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now() }));
+    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now(), even: Default::default() }));
     if test {
         sys::window_behind(w.handle());
     } else {
@@ -99,7 +98,10 @@ struct Frames {
     told: bool,
     /// When the last frame was drawn.
     last: Instant,
+    even: screen::even::Even,
 }
+/// (To compare, `switch even_shown on|off` in a list of steps: whether frames are shown the same time after their beginning where there is a limit.)
+pub static EVENLY: AtomicBool = AtomicBool::new(true);
 /// When pictures are on the screen. None: there is no window.
 pub static SHOWS: OnceLock<screen::Shows> = OnceLock::new();
 /// How frames wait for the display (`shows` in a list of steps, to compare).
@@ -127,6 +129,10 @@ impl Show for Frames {
         self.window.set(*MODE.lock().unwrap(), crate::display::HDR_WANTED.load(Relaxed), if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 });
         // (A picture between two frames has its moment after the frame's.)
         if of.1 == 0 {
+            // (With a limit each frame is shown the same time after it began: `screen::even`.)
+            if EVENLY.load(Relaxed) && !crate::packages::HOLDS.load(Relaxed) && let Some(step) = crate::display::step_of() && let Some(began) = crate::begins::began(of.0) {
+                sys::time::sleep_until(began + self.even.turn(began.elapsed(), step));
+            }
             self.last = Instant::now();
         }
         let when = self.last + after;

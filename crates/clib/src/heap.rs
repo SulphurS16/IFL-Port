@@ -4,6 +4,7 @@ use crate::names;
 use host::for_game;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
+use sys::{Access, memory};
 
 /// In front of each piece.
 #[repr(C)]
@@ -15,10 +16,17 @@ struct Before {
 }
 const BEFORE: usize = size_of::<Before>();
 
+/// Told of each piece the game takes of this many bytes or more (development: who asks for the large ones).
+pub static LARGE: std::sync::OnceLock<(usize, fn(usize))> = std::sync::OnceLock::new();
 /// Bytes given out now.
 static OUT: AtomicUsize = AtomicUsize::new(0);
 pub fn given_out() -> usize {
     OUT.load(Relaxed)
+}
+/// Of them those in pieces with pages of their own (`ALONE`).
+static ALONE_OUT: AtomicUsize = AtomicUsize::new(0);
+pub fn given_out_alone() -> usize {
+    ALONE_OUT.load(Relaxed)
 }
 
 /// For finding who writes where it shouldn't (development): behind each piece stands a mark that must stay, and what is given back is held for a while, filled
@@ -200,6 +208,14 @@ pub mod far {
     }
 }
 
+/// The PC has no memory left for what the game asks for: whoever started it says so, and it ends.
+pub static NONE_LEFT: std::sync::OnceLock<fn() -> !> = std::sync::OnceLock::new();
+/// Pieces from this size on have pages of their own from the system: what of them nobody has written to costs nothing, and what is given back is gone at once. (The system's heap
+/// writes zeroes over pieces of up to a megabyte. The engine takes 451 of that size at the start, places for the parts of packages, and most of them stand empty.)
+const ALONE: usize = 256 << 10;
+/// Noted in `Before::align`, of whose bits a power of two of 16 and more leaves the lowest.
+const ITS_OWN: u32 = 1;
+
 /// A piece of zeroes; null when there is no memory.
 pub fn take(size: usize, align: usize) -> *mut u8 {
     let align = align.max(16);
@@ -209,6 +225,36 @@ pub fn take(size: usize, align: usize) -> *mut u8 {
     }
     // (The first place behind `Before` that is aligned: a whole step of the alignment.)
     let Ok(l) = Layout::from_size_align(size + align + behind, align) else { return std::ptr::null_mut() };
+    if behind == 0 && size >= ALONE && align <= memory::PAGE && !far::takes(size) {
+        let all = memory::pages(size + align);
+        let own = || {
+            let p = memory::take(0, all)?;
+            if memory::fill(p, all, Access::Write) {
+                return Some(p);
+            }
+            memory::give_back(p, all);
+            None
+        };
+        // (The system may just be making its page file larger.)
+        let asked = |_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            own()
+        };
+        let Some(p) = own().or_else(|| (0..20).find_map(asked)) else {
+            // (A size no PC has is a wrong number, which the game has to answer for.)
+            if size < 1 << 32 && let Some(end) = NONE_LEFT.get() {
+                end()
+            }
+            return std::ptr::null_mut();
+        };
+        let piece = (p + align) as *mut u8;
+        // SAFETY: in front of it lies a step of the alignment, 16 bytes at least.
+        unsafe { piece.sub(BEFORE).cast::<Before>().write(Before { size: size as u64, back: align as u32, align: align as u32 | ITS_OWN }) };
+        OUT.fetch_add(size, Relaxed);
+        ALONE_OUT.fetch_add(size, Relaxed);
+        told_large(size);
+        return piece;
+    }
     // SAFETY: never of size zero; `Before` lies within the first step.
     unsafe {
         let p = if behind == 0 && far::takes(size) { far::take(size + align) } else { None }.unwrap_or_else(|| alloc_zeroed(l));
@@ -218,10 +264,18 @@ pub fn take(size: usize, align: usize) -> *mut u8 {
         let piece = p.add(align);
         piece.sub(BEFORE).cast::<Before>().write(Before { size: size as u64, back: align as u32, align: align as u32 });
         OUT.fetch_add(size, Relaxed);
+        told_large(size);
         if behind != 0 {
             checked::taken(piece, size);
         }
         piece
+    }
+}
+fn told_large(size: usize) {
+    if let Some((from, tell)) = LARGE.get()
+        && size >= *from
+    {
+        tell(size);
     }
 }
 /// Gives a piece back (nothing for null).
@@ -235,10 +289,16 @@ pub unsafe fn give(piece: *mut u8) {
     // SAFETY: the caller's word.
     unsafe {
         let b = piece.sub(BEFORE).cast::<Before>();
-        let (size, back, align) = ((*b).size as usize, (*b).back as usize, (*b).align as usize);
+        let (size, back, align) = ((*b).size as usize, (*b).back as usize, ((*b).align & !ITS_OWN) as usize);
+        let its_own = (*b).align & ITS_OWN != 0;
         assert!(back == align && align.is_power_of_two(), "memory given back that wasn't given out, or written over in front ({piece:p})");
         (*b).back = 0;
         OUT.fetch_sub(size, Relaxed);
+        if its_own {
+            ALONE_OUT.fetch_sub(size, Relaxed);
+            memory::give_back(piece as usize - back, memory::pages(size + align));
+            return;
+        }
         if checked::is_on() {
             for (at, size, align) in checked::given(piece, size, align) {
                 dealloc((at as *mut u8).sub(align), Layout::from_size_align_unchecked(size + align + checked::MARK, align));
@@ -317,5 +377,25 @@ mod tests {
             }
         }
         assert!(take(1, 3).is_null() || unsafe { give(take(1, 3)) } == ());
+    }
+    #[test]
+    fn large_ones_have_pages_of_their_own() {
+        for (n, a) in [(ALONE, 16), (1 << 20, 0x100), ((3 << 20) + 5, 0x4000), (ALONE - 1, 64)] {
+            let p = take(n, a);
+            assert!((p as usize).is_multiple_of(a));
+            unsafe {
+                assert_eq!((size(p), *p, *p.add(n - 1)), (n, 0, 0));
+                std::ptr::write_bytes(p, 0xCD, n);
+                let q = resize(p, 2 * n, a);
+                assert_eq!((size(q), *q, *q.add(n - 1), *q.add(n)), (2 * n, 0xCD, 0xCD, 0));
+                // (What isn't needed any more can be let go of, and be written again.)
+                let from = (q as usize).next_multiple_of(memory::PAGE);
+                memory::forget(from, memory::PAGE);
+                std::ptr::write_bytes(from as *mut u8, 0xEF, memory::PAGE);
+                assert_eq!(*(from as *const u8).add(7), 0xEF);
+                give(q);
+            }
+        }
+        assert_eq!(given_out_alone(), 0);
     }
 }
