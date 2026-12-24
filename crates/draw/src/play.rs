@@ -691,8 +691,10 @@ impl Player {
         for (p, a, b) in pairs {
             // (Where textures lack their largest level, both do: `Images::reduced`.)
             for level in a.less().max(b.less())..p.levels {
-                let size = (p.side >> level).max(1);
-                let from = gpu::Region { mip: level - a.less(), layer: 0, layers: 1, offset: [(p.at[0] >> level) as i32, (p.at[1] >> level) as i32, 0], size: [size, size, 1] };
+                let wide = (p.side >> level).max(1);
+                // (Some are strips, a single row high.)
+                let high = wide.min((b.image.desc.height >> (level - b.less())).max(1));
+                let from = gpu::Region { mip: level - a.less(), layer: 0, layers: 1, offset: [(p.at[0] >> level) as i32, (p.at[1] >> level) as i32, 0], size: [wide, high, 1] };
                 let to = gpu::Region { mip: level - b.less(), layer: p.layer, offset: [0; 3], ..from };
                 if from.mip < a.image.desc.mips && to.mip < b.image.desc.mips && to.layer < b.image.desc.layers {
                     self.c.copy_image(a.image, &from, b.image, &to);

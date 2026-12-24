@@ -157,8 +157,8 @@ pub enum Op {
     Flush { at: usize, size: usize, targets: u32 },
 }
 
-/// One of `Op::Layers`: a square piece of a texture, `side` pixels wide from `at` on in its first level, and its smaller levels: to be a layer of another texture of the same format, whose
-/// first level is as large as the piece.
+/// One of `Op::Layers`: a piece of a texture, `side` pixels wide from `at` on in its first level, and its smaller levels: to be a layer of another texture of the same format, whose first level
+/// is as large as the piece (a square, or a strip).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Piecework {

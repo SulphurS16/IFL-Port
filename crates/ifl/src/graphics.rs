@@ -413,8 +413,8 @@ for_game! {
             wrote(table, kinds.max(0) as usize * 0x34);
         }
     }
-    /// Three large textures of 32 layers each (two of 256 pixels, one of 512) that the engine fills from packages' textures, a whole one a layer, as they come and go; a layer with none of its
-    /// own is copied from a piece of memory.
+    /// Three large textures of 32 layers each that the lights' step reads: pictures of neon signs (256 pixels), a mask for each, and a strip of 512 for how they fade. The engine fills them from
+    /// packages' textures, a whole one a layer, as they come and go; a layer with none of its own is copied from a piece of memory.
     fn layers_fill(o: usize, c: usize) {
         let (at, l) = Puzzle::of(|| own::layers_fill()(o, c));
         if at != 0 {
