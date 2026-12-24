@@ -142,6 +142,9 @@ pub enum Op {
     Fill { to: Place, value: u32, size: u32 },
     /// Things that programs of the card wrote brought together (`Gathering`): its table, how many parts, the two arrays they go into and how many places those have.
     Gather { table: usize, parts: u32, to: [usize; 2], places: u32, words: [u32; 2] },
+    /// Two numbers out of each of `n` records of the card's, where the processor reads them quickly: a table of the records' addresses for the card, where the pairs go,
+    /// which words of a record.
+    Collect { table: usize, n: u32, to: usize, which: [u32; 2] },
     /// How many samples passed the depth test so far, at the beginning and at the end of what is counted.
     Seen { at: usize, end: bool },
     /// Compute work: what comes after needs what came before (the engine says so where it does).
@@ -175,6 +178,8 @@ pub fn lots_at(words: [u32; 2]) -> usize {
 pub struct Context {
     state: State,
     stages: [Slots; 3],
+    /// Those not cleared yet since the last `reset`: whoever tells them something first does it, on its own thread (some 11 KB a context).
+    stale: [bool; 3],
     /// What was told anew since this was last asked: the state, then each stage.
     pub told: [bool; 4],
     pub ops: Vec<Op>,
@@ -184,12 +189,12 @@ pub struct Context {
 
 impl Context {
     pub fn new(arena: &'static Arena) -> Context {
-        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], told: [true; 4], ops: Vec::new(), piece: Piece::default(), arena }
+        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], stale: [false; 3], told: [true; 4], ops: Vec::new(), piece: Piece::default(), arena }
     }
     /// As if new, with its list empty; the list keeps its memory.
     pub fn reset(&mut self) {
         self.state = State::FRESH;
-        self.stages = [Slots::NONE, Slots::NONE, Slots::NONE];
+        self.stale = [true; 3];
         self.told = [true; 4];
         self.ops.clear();
     }
@@ -202,12 +207,44 @@ impl Context {
     #[inline]
     pub fn stage(&mut self, s: Stage) -> &mut Slots {
         self.told[1 + s as usize] = true;
+        self.stage_as_it_is(s)
+    }
+    /// The same without saying that it is anything new: whoever puts something else into it says so (`new_for`).
+    #[inline]
+    pub fn stage_as_it_is(&mut self, s: Stage) -> &mut Slots {
+        if self.stale[s as usize] {
+            self.fresh(s);
+        }
         &mut self.stages[s as usize]
+    }
+    #[inline]
+    pub fn new_for(&mut self, s: Stage) {
+        self.told[1 + s as usize] = true;
+    }
+    #[cold]
+    #[inline(never)]
+    fn fresh(&mut self, s: Stage) {
+        self.stages[s as usize] = Slots::NONE;
+        self.stale[s as usize] = false;
     }
     /// To tell how things stand for draws.
     #[inline]
     pub fn state(&mut self) -> &mut State {
         self.told[0] = true;
+        &mut self.state
+    }
+    /// To tell one thing of it that may be what it was: only another one is something new. (Else each draw would have all of it worked out again.)
+    #[inline]
+    pub fn tell<T: PartialEq>(&mut self, which: impl FnOnce(&mut State) -> &mut T, to: T) {
+        let is = which(&mut self.state);
+        if *is != to {
+            *is = to;
+            self.told[0] = true;
+        }
+    }
+    /// A draw's own numbers, by which nothing stands otherwise: instances, indices, where its numbers lie.
+    #[inline]
+    pub fn numbers(&mut self) -> &mut State {
         &mut self.state
     }
     #[inline]
@@ -216,7 +253,8 @@ impl Context {
     }
     #[inline]
     pub fn slots(&self, s: Stage) -> &Slots {
-        &self.stages[s as usize]
+        static NONE: Slots = Slots::NONE;
+        if self.stale[s as usize] { &NONE } else { &self.stages[s as usize] }
     }
 
     /// `what`: 1 a number of 32 bits, 2 one of 64, 3 and 4 the card's time.
@@ -252,6 +290,16 @@ impl Context {
         }
         self.ops.push(Op::Gather { table: table as usize, parts: lots.len() as u32, to, places, words });
     }
+    /// Two numbers (`which`: their places in words) out of each of these records, by the card's addresses, as pairs one behind the other.
+    pub fn collect(&mut self, records: &[u64], which: [u32; 2], to: usize) {
+        let table = self.memory(size_of_val(records), 16);
+        if records.is_empty() || table.is_null() {
+            return;
+        }
+        // SAFETY: memory just taken, of that size.
+        unsafe { std::ptr::copy_nonoverlapping(records.as_ptr(), table as *mut u64, records.len()) };
+        self.ops.push(Op::Collect { table: table as usize, n: records.len() as u32, to, which });
+    }
     pub fn fill(&mut self, to: Place, value: u32, size: u32) {
         if size > 0 {
             self.ops.push(Op::Fill { to, value, size });
@@ -269,5 +317,49 @@ pub fn fits(how: u32, is: u32, value: u32) -> bool {
         5 => is >= value,
         6 => is > value,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::Arena;
+
+    static ARENA: Arena = Arena::new(|n| Some(Box::leak(vec![0u64; n / 8].into_boxed_slice()).as_ptr() as usize));
+
+    #[test]
+    fn only_what_is_another_than_before_is_new() {
+        let mut c = Context::new(&ARENA);
+        c.told = [false; 4];
+        let was = c.now().raster;
+        c.tell(|s| &mut s.raster, was);
+        assert_eq!(c.told, [false; 4]);
+        c.tell(|s| &mut s.raster, was ^ 1);
+        assert_eq!((c.now().raster, c.told), (was ^ 1, [true, false, false, false]));
+        // (A draw's own numbers change nothing of how things stand.)
+        c.told = [false; 4];
+        c.numbers().instances = 7;
+        assert_eq!((c.now().instances, c.told), (7, [false; 4]));
+        // (Whoever puts something into a stage says whether it is new; `stage` always does.)
+        c.stage_as_it_is(Stage::Pixel).program = 5;
+        assert_eq!(c.told, [false; 4]);
+        c.new_for(Stage::Pixel);
+        assert_eq!(c.told.iter().filter(|t| **t).count(), 1);
+        c.stage(Stage::Vertex);
+        assert_eq!(c.told.iter().filter(|t| **t).count(), 2);
+    }
+
+    #[test]
+    fn slots_are_cleared_by_whoever_uses_them_first() {
+        let mut c = Context::new(&ARENA);
+        c.stage(Stage::Vertex).program = 1;
+        c.stage(Stage::Compute).samplers[3] = [9; 4];
+        c.reset();
+        // (Read before anybody told them anything: as if new.)
+        assert_eq!((c.slots(Stage::Vertex).program, c.slots(Stage::Compute).samplers[3]), (0, [0; 4]));
+        c.stage(Stage::Compute).program = 2;
+        assert_eq!((c.slots(Stage::Compute).program, c.slots(Stage::Compute).samplers[3]), (2, [0; 4]));
+        assert_eq!(c.slots(Stage::Vertex).program, 0);
+        assert_eq!(c.told, [true; 4]);
     }
 }

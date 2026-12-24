@@ -376,6 +376,8 @@ fn page(name: &'static str) -> Page {
             [
                 vec![heading("Display")],
                 of(&["display.window", "display.monitor", "display.resolution", "display.refresh_rate", "display.frame_limit", "display.v_sync", "display.low_latency", "display.pictures_between", "display.overlay"]),
+                // (Only where the screen is set to HDR.)
+                if crate::display::HDR_THERE.load(Relaxed) || crate::display::HDR_AS_IF.load(Relaxed) { of(&["display.hdr_brightness"]) } else { Vec::new() },
                 vec![heading("Graphics")],
                 of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening"]),
                 vec![config::shown::quality_row(settings::get())],

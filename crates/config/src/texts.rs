@@ -43,7 +43,7 @@ pub fn help(key: &str) -> Option<&'static str> {
     HELP.iter().find(|h| h.0 == key).map(|h| h.1[language()])
 }
 
-const HELP: [(&str, [&str; 4]); 47] = [
+const HELP: [(&str, [&str; 4]); 48] = [
     ("game.folder", ["The folder your copy of the game lies in.", "Le dossier où se trouve votre copie du jeu.", "La carpeta donde está tu copia del juego.", "A pasta onde está a sua cópia do jogo."]),
     ("display.window", [
         "Borderless: over the whole screen, and quick to leave.\n\nWindowed: in a frame.\n\nExclusive: the screen is the game's alone, with the resolution and refresh rate chosen here.\n\nAlt+Enter and F11 change between a window and the whole screen.",
@@ -75,6 +75,12 @@ const HELP: [(&str, [&str; 4]); 47] = [
         "Oui : l'image ne se déchire jamais.\n\nRapide : pas de déchirure non plus, et moins de délai, si ce PC produit plus d'images que l'écran n'en affiche.\n\nNon : le délai le plus court, mais l'image peut se déchirer.",
         "Sí: la imagen nunca se corta.\n\nRápida: tampoco se corta, y hay menos demora, si esta PC produce más imágenes de las que la pantalla muestra.\n\nNo: la menor demora, pero la imagen puede cortarse.",
         "Sim: a imagem nunca se rasga.\n\nRápida: também sem cortes, e com menos atraso, se este PC produzir mais imagens do que a tela mostra.\n\nNão: o menor atraso, mas a imagem pode se rasgar.",
+    ]),
+    ("display.hdr_brightness", [
+        "How bright the picture is on a screen set to HDR.\n\nAs on the desktop: white is as bright as everywhere else on this screen.\n\n100 %: as on the PS4, where it was made for a dark room.",
+        "La luminosité de l'image sur un écran réglé en HDR.\n\nComme sur le bureau : le blanc est aussi lumineux que partout ailleurs sur cet écran.\n\n100 % : comme sur la PS4, où elle était faite pour une pièce sombre.",
+        "El brillo de la imagen en una pantalla con HDR.\n\nComo en el escritorio: el blanco es tan brillante como en el resto de esta pantalla.\n\n100 %: como en la PS4, donde estaba hecho para una habitación oscura.",
+        "O brilho da imagem em uma tela com HDR.\n\nComo na área de trabalho: o branco é tão brilhante quanto no resto desta tela.\n\n100 %: como no PS4, onde era feito para uma sala escura.",
     ]),
     ("display.low_latency", [
         "Each frame begins as late as it can, so that what you do is seen sooner: with V-Sync, and when the graphics card is the slow part.",
@@ -311,6 +317,7 @@ const WORDS: &[[&str; 4]] = &[
     ["Resolution", "Résolution", "Resolución", "Resolução"],
     ["Frame rate limit", "Limite d'images par seconde", "Límite de cuadros por segundo", "Limite de quadros por segundo"],
     ["V-Sync", "V-Sync", "V-Sync", "V-Sync"],
+    ["HDR brightness", "Luminosité HDR", "Brillo HDR", "Brilho HDR"],
     ["Low latency", "Faible latence", "Baja latencia", "Baixa latência"],
     ["Pictures between frames", "Images intermédiaires", "Imágenes intermedias", "Imagens intermediárias"],
     ["Performance overlay", "Affichage des performances", "Indicador de rendimiento", "Indicador de desempenho"],

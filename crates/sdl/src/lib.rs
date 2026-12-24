@@ -48,6 +48,8 @@ functions! {
     desktop_mode = "SDL_GetDesktopDisplayMode", fn(u32) -> *const DisplayMode;
     properties = "SDL_GetWindowProperties", fn(Thing) -> u32;
     pointer = "SDL_GetPointerProperty", fn(u32, *const c_char, Thing) -> Thing;
+    number = "SDL_GetFloatProperty", fn(u32, *const c_char, f32) -> f32;
+    is_so = "SDL_GetBooleanProperty", fn(u32, *const c_char, bool) -> bool;
     surface = "SDL_Vulkan_CreateSurface", fn(Thing, Thing, *const c_void, *mut u64) -> bool;
     event = "SDL_WaitEventTimeout", fn(*mut Raw, i32) -> bool;
     hide = "SDL_HideWindow", fn(Thing) -> bool;
@@ -370,6 +372,20 @@ impl Window {
     pub fn mouse_to_the_middle(self) {
         let (w, h) = self.size();
         unsafe { (sdl().put_mouse)(self.0, w as f32 * 0.5, h as f32 * 0.5) };
+    }
+    /// Whether the display it is on is set to HDR in the system. (What the graphics driver offers doesn't say so: NVIDIA's offers HDR for every display that could.)
+    pub fn hdr(self) -> bool {
+        // SAFETY: the window's own properties.
+        unsafe { (sdl().is_so)((sdl().properties)(self.0), c"SDL.window.HDR_enabled".as_ptr(), false) }
+    }
+    /// Of a display set to HDR: how bright the system has ordinary white there, and the brightest there is, in nits. (Of any other: 80 and 80.)
+    pub fn light(self) -> (f32, f32) {
+        // SAFETY: the window's own properties; SDL answers with the value given where it has none.
+        let (white, over) = unsafe {
+            let p = (sdl().properties)(self.0);
+            ((sdl().number)(p, c"SDL.window.SDR_white_level".as_ptr(), 1.0), (sdl().number)(p, c"SDL.window.HDR_headroom".as_ptr(), 1.0))
+        };
+        (white * 80.0, white * over.max(1.0) * 80.0)
     }
     /// What Windows calls it; 0 elsewhere.
     pub fn handle(self) -> usize {

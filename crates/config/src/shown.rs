@@ -51,6 +51,7 @@ pub fn offered(s: &Setting, now: &str, here: &dyn Here) -> Vec<String> {
             l.dedup();
             words(w).into_iter().chain(l.iter().map(|[w, h]| format!("{w}x{h}"))).collect()
         }
+(Kind::Number(w, ..), "display.hdr_brightness") => words(w).into_iter().chain([75, 100, 125, 150, 200, 250, 300, 400].map(|n| n.to_string())).collect(),
         (Kind::Number(w, ..), "display.refresh_rate") => words(w).into_iter().chain(here.rates().iter().map(|n| n.to_string())).collect(),
         (Kind::Text, "saves.folder") => std::iter::once(String::new()).chain(crate::keeping::systems().map(|p| p.display().to_string())).collect(),
         (Kind::Number(w, ..), "saves.backups") => words(w).into_iter().chain([5, 10, 20, 50, 100].map(|n| n.to_string())).collect(),
@@ -105,7 +106,8 @@ pub fn called(s: &Setting, value: &str, here: &dyn Here) -> String {
         ("saves.folder", v) if crate::keeping::systems().is_some_and(|p| p.display().to_string() == v) => say("The system's folder for saves").into(),
         ("saves.folder", v) => v.into(),
         ("saves.backups", v) if v != "none" => v.into(),
-        ("display.refresh_rate", "display") => say("As on the desktop").into(),
+        ("display.refresh_rate", "display") | ("display.hdr_brightness", "desktop") => say("As on the desktop").into(),
+        ("display.hdr_brightness", v) => format!("{v} %"),
         ("display.refresh_rate", v) => format!("{v} Hz"),
         ("graphics.field_of_view", v) => format!("{v}\u{b0}"),
         (_, "same") => say("As sideways").into(),
@@ -119,7 +121,7 @@ pub fn called(s: &Setting, value: &str, here: &dyn Here) -> String {
 }
 /// A number the page shows as a bar.
 pub fn is_bar(s: &Setting) -> bool {
-    matches!(s.kind, Kind::Number(..)) && !["display.frame_limit", "display.refresh_rate", "saves.backups"].contains(&s.key)
+    matches!(s.kind, Kind::Number(..)) && !["display.frame_limit", "display.refresh_rate", "display.hdr_brightness", "saves.backups"].contains(&s.key)
 }
 /// A setting as a row, as it is now.
 pub fn row(s: &Setting, now: String, here: &dyn Here) -> Row {
@@ -211,6 +213,7 @@ mod tests {
         assert_eq!(called("graphics.render_scale", "67"), "67 %");
         assert_eq!(called("display.frame_limit", "144"), "144");
         assert_eq!(called("display.v_sync", "off"), "Off");
+        assert_eq!((called("display.hdr_brightness", "desktop"), called("display.hdr_brightness", "150")), ("As on the desktop".into(), "150 %".into()));
         assert_eq!(called("display.resolution", "2560x1440"), "2560 x 1440");
         assert_eq!(pulled(&about("sound.volume"), 0.5).as_deref(), Some("50"));
     }

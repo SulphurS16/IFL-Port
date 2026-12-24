@@ -23,7 +23,7 @@ pub struct Window {
     mode: Present,
     hdr: bool,
     takes_hdr: bool,
-    /// The display is set to HDR, whether pictures go to it so or not.
+    /// The driver has HDR for the display, whether pictures go to it so or not.
     offers_hdr: bool,
     /// When it was last asked for that.
     asked_hdr: Instant,
@@ -221,7 +221,7 @@ impl Window {
     pub fn takes_hdr(&self) -> bool {
         self.takes_hdr
     }
-    /// Whether the display is set to HDR (looked at every two seconds).
+    /// Whether the driver has HDR for the display (looked at every two seconds).
     pub fn offers_hdr(&self) -> bool {
         self.offers_hdr
     }

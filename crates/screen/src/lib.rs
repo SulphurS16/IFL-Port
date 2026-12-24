@@ -17,6 +17,20 @@ pub struct Hdr {
     pub peak: f32,
 }
 
+/// How bright the picture is to be: a curve (the game's own brightness; in HDR it keeps 100 nits where they are). In HDR also so many times its light, and no more nits
+/// than the display has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub scale: f32,
+    pub power: f32,
+    pub peak: f32,
+}
+impl Default for Light {
+    fn default() -> Light {
+        Light { scale: 1.0, power: 1.0, peak: 10_000.0 }
+    }
+}
+
 /// How the picture is to look. Numbers are places in the device's table.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Look {
@@ -35,6 +49,7 @@ pub struct Look {
     pub only_menus: bool,
     /// The picture is in HDR10's terms itself (its curve, its colours).
     pub coded: bool,
+    pub light: Light,
 }
 
 /// Light (of 1) above which the scene is brought up on an HDR display.
@@ -113,7 +128,7 @@ impl Screen {
         }
         let f = f32::to_bits;
         let gamma = look.gamma.unwrap_or(0);
-        c.words(0, &[size.0, size.1, picture, self.smoothed, look.over.unwrap_or(0), look.before.unwrap_or(0), gamma as u32, (gamma >> 32) as u32, flags, f(look.sharpen), f(paper), f(ratio), f(KNEE)]);
+        c.words(0, &[size.0, size.1, picture, self.smoothed, look.over.unwrap_or(0), look.before.unwrap_or(0), gamma as u32, (gamma >> 32) as u32, flags, f(look.sharpen), f(paper), f(ratio), f(KNEE), f(look.light.power), f(look.light.scale), f(look.light.peak)]);
         c.draw(3, 1, 0, 0);
         c.end();
         Ok(())

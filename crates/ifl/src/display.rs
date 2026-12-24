@@ -123,6 +123,28 @@ pub static HDR_ANYWAY: AtomicBool = AtomicBool::new(false);
 pub static HDR_AS_IF: AtomicBool = AtomicBool::new(false);
 /// For tests: the display counts as it is set.
 pub static HDR_ASKED: AtomicBool = AtomicBool::new(false);
+/// How bright it is to be: in percent of the game's own, whose white is at about 100 nits; 0: with white where the system has it on that screen.
+pub static HDR_BRIGHT: AtomicU32 = AtomicU32::new(0);
+/// The screen's white and its brightest, in nits (`window.rs`).
+pub static HDR_LIGHT: Mutex<(f32, f32)> = Mutex::new((80.0, 80.0));
+/// The game's own brightness is a curve of the video output's in the original (0x237250), and a factor on the scene that keeps the middle where it is (0x1da1c0): the
+/// picture's last step draws the curve. In HDR the original leaves it out, so that its option did the reverse of what it says there: here it counts then too.
+/// (Until 2026-12-24 nobody drew it, and the option did the reverse everywhere.) `hdr`: the picture is in HDR10's terms.
+pub fn light(hdr: bool) -> screen::Light {
+    let curve = get::<f32>(host::at(0x1113498)) * 0.916_666_6;
+    let power = if curve.is_finite() && (0.25..=4.0).contains(&curve) && (curve - 1.0).abs() > 0.002 { 1.0 / curve } else { 1.0 };
+    if !hdr {
+        return screen::Light { power, ..Default::default() };
+    }
+    let (white, most) = *HDR_LIGHT.lock().unwrap();
+    let scale = match HDR_BRIGHT.load(Relaxed) {
+        // (Its texts and movies have white at 108.)
+        0 => (white / 108.0).clamp(1.0, 4.0),
+        n => n as f32 / 100.0,
+    };
+    // (A screen that doesn't say how bright it can be is taken for one of 1,000 nits.)
+    screen::Light { scale, power, peak: if most > 250.0 { most } else { 1000.0 } }
+}
 fn hdr_wished() -> bool {
     HDR_ANYWAY.load(Relaxed) || HDR_WANTED.load(Relaxed) && (HDR_TAKEN.load(Relaxed) || HDR_AS_IF.load(Relaxed))
 }
@@ -491,17 +513,48 @@ for_game! {
         put(c + 0xde38, pair);
         let p: usize = get(pair + 0x10);
         use_program(c + 0x128, 2, get(p + 0x38));
-        of(c + 8).stage(gnm::Stage::Vertex).fetch = get(p + 0x30);
+        crate::graphics::fetch_program(c + 0x128, get(p + 0x30));
         use_program(c + 0x128, 1, get(p + 0x40));
         // What the engine has in its own slots must be told again.
         for f in [0xd189, 0xd2e9, 0xd389, 0xd459, 0xd7a9, 0xd839, 0xd889, 0xd939, 0xd989, 0xda11] {
             put(c + f, 1u8);
         }
     }
+    /// Into how large pieces a pass's draws are cut, each a job with a context of its own (0x1cb2a0 and three like it; the cut comes between two materials).
+    /// The game takes 1,000 for nearly every pass, for a console's six processors: the largest pass was one or two long jobs, and the main thread waited for them (0x2398d0)
+    /// while the other workers had nothing to do.
+    fn draws_a_job(pass: i32) -> i32 {
+        let its = own::draws_a_job()(pass);
+        let most = SPLIT.load(Relaxed);
+        if most == 0 || contexts_used() > SPLIT_UNTIL { its } else { its.min(most as i32) }
+    }
+    /// Where a piece (its first and last draw at +0x18) is cut. The engine doesn't look whether it has a context left for the next one, and past the 254th it writes
+    /// over other memory: once few are left the cut comes at the very end, as the engine itself has it where everything left is of one material.
+    fn cut_at(piece: usize, pass: u32, most: i32, at: *mut i32) {
+        if contexts_used() < CUT_UNTIL {
+            return own::cut_at()(piece, pass, most, at);
+        }
+        // SAFETY: the engine's place for the answer.
+        unsafe { *at = get::<[i32; 2]>(piece + 0x18)[1] }
+    }
+    /// A context that goes on where another was cut: the next piece of a pass's draws (0x1cb2a0) and the like. The engine hands on only what it notes itself (how
+    /// corners, depth and stencil are treated, the targets); all else the console's card simply still had from the commands before. Our lists begin as new, so the
+    /// piece gets it from the context it was cut from. (Without that every second piece of the decals was drawn without blending: white sheets on the ground.)
+    fn context_from(d: usize, from: usize, state: usize) -> usize {
+        CUT_FROM.set(from);
+        let c = own::context_from()(d, from, state);
+        CUT_FROM.set(0);
+        c
+    }
     /// A job's context goes on with how things stood for another. (On the PS4 only the engine's note of it was copied: the card was
     /// told at the end of the list before.)
     fn go_on_as(c: usize, state: *const u32) {
         own::go_on_as()(c, state);
+        // (A piece of a pass goes on with everything its context was told before the cut, blending for one: `context_from`.)
+        let from = CUT_FROM.get();
+        if from != 0 {
+            *of(c + 8).state() = of(from + 8).now().clone();
+        }
         let w: [u32; 8] = get(state as usize);
         let s = of(c + 8).state();
         let into = [&mut s.raster, &mut s.clip, &mut s.render_control];
@@ -563,6 +616,7 @@ for_game! {
 
         // The contexts in the order the engine gives them.
         let light = (0..5).map(|i| host::at(0xf300a0) + i * 0xde90);
+        CONTEXTS.fetch_max(get(d + at::OTHERS_USED), Relaxed);
         let mut jobs: Vec<usize> = (0..get::<u32>(d + at::OTHERS_USED) as usize).map(|i| d + at::OTHERS + i * at::OTHERS_SIZE).collect();
         jobs.sort_by_key(|c| (get::<i32>(c + 0xde90), get::<u32>(c + 0xde94), *c));
         let all: Vec<usize> = light.chain([d + at::FIRST]).chain(jobs.iter().copied()).chain([d + at::LAST]).collect();
@@ -627,6 +681,20 @@ for_game! {
         put(d + at::GAMMA, to);
     }
 }
+thread_local! {
+    /// The context another is being cut from just now, on this thread.
+    static CUT_FROM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// How many draws one of the engine's jobs writes down at most (`split <n>` in a list of steps; 0: the game's own way), how many of its contexts may be in use for
+/// that, and the most that were in one frame.
+pub static SPLIT: AtomicU32 = AtomicU32::new(150);
+const SPLIT_UNTIL: u32 = 160;
+/// With so many in use no pass is cut any further. (As many cuts as there are threads can be under way at that moment; what isn't cut from a pass takes a few more.)
+const CUT_UNTIL: u32 = 190;
+fn contexts_used() -> u32 {
+    get(host::at(0x11362d0) + at::OTHERS_USED)
+}
+static CONTEXTS: AtomicU32 = AtomicU32::new(0);
 /// The engine's own fields of a job's context.
 fn clean(c: usize) {
     put(c + 0xde90, -1i32);
@@ -712,6 +780,7 @@ fn pace(_d: usize) {
         say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records{more}{}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20, crate::begins::told());
         let w = crate::compute::waited();
         let ms = |i: usize| w[i] as f64 / 1e3 / of as f64;
+        say!("  at most {} of the engine's {OTHERS} contexts in use", CONTEXTS.swap(0, Relaxed));
         say!("  the main thread waited for the particles {:.2} ms a frame before their results, {:.2} behind them, {:.2} before the next frame; {:.0} of their lights a frame, {} had no place", ms(0), ms(1), ms(2), w[3] as f64 / of as f64, w[4]);
         if crate::files::TELL.load(Relaxed) {
             crate::memory::tell();
@@ -766,6 +835,9 @@ ours! {
     card_as_new: 0x13f9c0, fn(usize), nothing;
     programs: 0x13fa50, fn(usize, usize), programs;
     go_on_as (also): 0x140670, fn(usize, *const u32), go_on_as;
+    draws_a_job (also): 0x1c6d40, fn(i32) -> i32, draws_a_job;
+    cut_at (also): 0x1c6d60, fn(usize, u32, i32, *mut i32), cut_at;
+    context_from (also): 0x2397a0, fn(usize, usize, usize) -> usize, context_from;
     light_used: 0x196160, fn(usize, i32) -> bool, light_used;
 }
 

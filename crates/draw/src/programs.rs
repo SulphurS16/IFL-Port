@@ -5,11 +5,12 @@
 //! Everything made is kept (`store`), what is made while playing too, and found again by names of the port's own: a later start neither translates a
 //! program nor has the driver compile one. What isn't there is made as its package is loaded, first the programs play is known to use (`USED`).
 
-use crate::quick::QuickMap;
+use crate::quick::{Lately, QuickMap};
 use crate::store::{Shared, Store};
 use gpu::{Blend, Format, Gpu, Module, Part, Pipeline, PipelineDesc, Topology};
 use parking_lot::{Condvar, Mutex, RwLock};
 use shaders::{Class, Options, Shader, Shape, Stage, Variant};
+use std::cell::UnsafeCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
@@ -192,6 +193,13 @@ enum Task {
     Corners(&'static Program),
 }
 
+thread_local! {
+    /// What this thread found last (`quick::Lately`): programs by where the game's record of them lies, pipelines, lists of format words.
+    static PROGRAMS: UnsafeCell<Lately<usize, &'static Program, 256>> = const { UnsafeCell::new(Lately::new()) };
+    static PIPELINES: UnsafeCell<Lately<Key, &'static Planned, 256>> = const { UnsafeCell::new(Lately::new()) };
+    static WORDS: UnsafeCell<Lately<([u32; 16], usize), u32, 64>> = const { UnsafeCell::new(Lately::new()) };
+}
+
 pub struct Programs {
     g: &'static Gpu,
     options: Options,
@@ -199,7 +207,7 @@ pub struct Programs {
     by_hash: Mutex<HashMap<u64, &'static Program>>,
     /// By where the game keeps its record of them.
     by_place: RwLock<QuickMap<usize, &'static Program>>,
-    /// The same places in their order, to find those in a stretch of memory.
+    /// Their places and those of the fetch programs in their order, to find those in a stretch of memory.
     places: Mutex<BTreeSet<usize>>,
     fetches: RwLock<QuickMap<usize, &'static Fetch>>,
     pipelines: RwLock<QuickMap<Key, &'static Planned>>,
@@ -550,10 +558,16 @@ impl Programs {
     /// The record and the code it names are the game's, whole in its memory.
     #[inline]
     pub unsafe fn of(&self, place: usize) -> Option<&'static Program> {
-        if let Some(p) = self.by_place.read().get(&place) {
-            return Some(p);
-        }
-        unsafe { self.read(place) }
+        PROGRAMS.with(|l| {
+            // SAFETY: this thread's own, and nothing called here comes back to it; the caller's promise for the game's record.
+            unsafe {
+                (*l.get()).get(&place, self.changes.load(Acquire), || {
+                    // (Two steps: reading it in needs the table for itself.)
+                    let known = self.by_place.read().get(&place).copied();
+                    known.or_else(|| self.read(place))
+                })
+            }
+        })
     }
     #[cold]
     unsafe fn read(&self, place: usize) -> Option<&'static Program> {
@@ -588,30 +602,32 @@ impl Programs {
             None
         })?));
         self.fetches.write().insert(place, f);
+        self.places.lock().insert(place);
         Some(f)
     }
     /// Other bytes lie there now than when its programs were read.
     pub fn changed(&self, from: usize, to: usize) {
-        let there = |p: &usize| (from..to).contains(p);
-        // (What lists found before holds no more: `changes`.)
-        self.changes.fetch_add(1, Relaxed);
         let gone: Vec<usize> = {
             let mut l = self.places.lock();
             let gone: Vec<usize> = l.range(from..to).copied().collect();
-            for p in &gone {
+            gone.iter().for_each(|p| {
                 l.remove(p);
-            }
+            });
             gone
         };
-        if !gone.is_empty() {
-            let mut l = self.by_place.write();
+        // (Mostly no program lay there: the game gives memory back several times a frame. Then all that was found holds.)
+        if gone.is_empty() {
+            return;
+        }
+        {
+            let (mut programs, mut fetches) = (self.by_place.write(), self.fetches.write());
             for p in &gone {
-                l.remove(p);
+                programs.remove(p);
+                fetches.remove(p);
             }
         }
-        if self.fetches.read().keys().any(there) {
-            self.fetches.write().retain(|p, _| !there(p));
-        }
+        // (What lists and threads found before holds no more. Counted only now: who sees the new number mustn't find the old ones.)
+        self.changes.fetch_add(1, Release);
     }
     /// The same program where some of its images are of another kind.
     pub fn with_images(&self, p: &'static Program, images: &[(u32, Shape, Class)]) -> &'static Program {
@@ -781,7 +797,12 @@ impl Programs {
     }
 
     /// A draw's pipeline; a helper begins making it if it is new.
+    #[inline]
     pub fn graphics(&self, k: &Key) -> &'static Planned {
+        // SAFETY: this thread's own, and nothing called here comes back to it. (They stay for good.)
+        PIPELINES.with(|l| unsafe { (*l.get()).get(k, 0, || Some(self.planned(k))) }).unwrap_or_else(|| self.planned(k))
+    }
+    fn planned(&self, k: &Key) -> &'static Planned {
         if let Some(p) = self.pipelines.read().get(k) {
             return p;
         }
@@ -805,6 +826,15 @@ impl Programs {
         if w.is_empty() {
             return 0;
         }
+        if w.len() > 16 {
+            return self.numbered(w);
+        }
+        let mut key = ([0; 16], w.len());
+        key.0[..w.len()].copy_from_slice(w);
+        // SAFETY: this thread's own, and nothing called here comes back to it. (Numbers stay for good.)
+        WORDS.with(|l| unsafe { (*l.get()).get(&key, 0, || Some(self.numbered(w))) }).unwrap_or(0)
+    }
+    fn numbered(&self, w: &[u32]) -> u32 {
         if let Some(&n) = self.formats.read().1.get(w) {
             return n;
         }

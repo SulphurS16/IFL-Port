@@ -20,18 +20,22 @@ mod at {
     pub const MARK: usize = 0x1b8c;
     pub const PROGRAM: usize = 0x1b90;
 }
-// (`pause`: so many microseconds, awake. `lamps_keep`: so many places in both lists of lamps, from where on, how many there were. `note`: a system's hits are looked
-// through by a job.)
+// (`pause`: so many microseconds, awake. `lamps_keep`: so many places in both lists of lamps, from where on, how many there were. `let_go`: what nobody holds any more.
+// The engine's jobs: memory until the frame's end, a list of them, on they go.)
 theirs! {
     mark_take: 0x18d220, fn(usize, u64) -> u32;
     mark_give: 0x18d240, fn(usize, i32);
     pause: 0x60bb40, fn(u32);
     lamps_keep: 0x1925e0, fn(usize, i32, *mut usize, *mut usize) -> i32;
-    note: 0x480db0, fn(usize, usize);
+    let_go: 0xbc930, fn(usize);
+    job_memory: 0x29f790, fn(usize, u32, u32) -> usize;
+    jobs_add: 0x29f8a0, fn(usize, usize);
+    jobs_go: 0x29f6e0, fn(usize);
+    by_chance: 0x6f3e20, fn(usize) -> u32;
 }
 const MARKS: u32 = 0xf2e0b0;
-/// The engine's object for all particles.
-const PARTICLES: u32 = 0x7f9bfa0;
+/// The engine's jobs.
+const JOBS: u32 = 0x1f40f00;
 
 /// Where one of the engine's marks lies: numbers of 64 bits the card writes and the processor waits for.
 pub fn mark(n: u32) -> usize {
@@ -69,9 +73,10 @@ fn put<T: Copy>(into: Option<&mut T>, from: *const T) {
 // - what they hit: sounds and marks, made by jobs that 0x480f20 waits for; seen in the next frame at the earliest;
 // - how many lights they give off (+0x28 of a system's results): places for those are kept in the frame's lists of lamps (0x1925e0), and the card copies them there,
 //   system by system. These belong to this very frame.
-// So the piece is done in two. Where it was, places are kept for the lights of all systems together, as many as there were in the frame before and some more, and
+// So the piece is done in two. Where it was, the systems with results are noted, and places are kept for the lights of all systems together, as many as there were in the frame before and some more, and
 // one step on the card brings them there by its own counts and puts the engine's empty lamp into what is left (`gnm::record::Lot`). The rest is taken in once the frame
-// is handed over, before the next one begins. By then the work is long done. The second wait the card sees to itself: a frame's lists wait on it for the compute
+// is handed over, before the next one begins. By then the work is long done. How many live and shine the card writes for each of them into memory the processor reads
+// quickly (`Op::Collect`): the results themselves lie in the card's own, and each number read there took 0.7 microseconds, for some 500 systems. The second wait the card sees to itself: a frame's lists wait on it for the compute
 // lists before them (`draw::Card`).
 
 /// Off: all of it where the game has it, with both waits.
@@ -84,11 +89,9 @@ pub static CHECKED: AtomicBool = AtomicBool::new(false);
 enum At {
     /// Somewhere else.
     Elsewhere,
-    /// Where the game takes it in: the lights only.
+    /// Where the game takes it in: what there is, and the lights.
     Lights,
-    /// The frame is handed over: the rest.
-    Rest,
-    /// At the end of either.
+    /// At the end of the piece, there or once the frame is handed over.
     End,
 }
 struct Taking {
@@ -99,13 +102,17 @@ struct Taking {
     whence: Vec<[usize; 3]>,
     particles: usize,
     until: u32,
+    /// The systems with results (each held while it stands here), where the card has them, and which part of `draw::Card::answers` their numbers go to.
+    waits: Vec<usize>,
+    results: Vec<u64>,
+    turn: usize,
     /// Places kept for lights in this frame and where, how many there were; the most lately, which goes down slowly.
     places: u32,
     to: [usize; 2],
     lights: u32,
     lately: f32,
 }
-static TAKING: Mutex<Taking> = Mutex::new(Taking { at: At::Elsewhere, lots: Vec::new(), whence: Vec::new(), particles: 0, until: 0, places: 0, to: [0; 2], lights: 0, lately: 0.0 });
+static TAKING: Mutex<Taking> = Mutex::new(Taking { at: At::Elsewhere, lots: Vec::new(), whence: Vec::new(), particles: 0, until: 0, waits: Vec::new(), results: Vec::new(), turn: 0, places: 0, to: [0; 2], lights: 0, lately: 0.0 });
 fn go(at: At) {
     TAKING.lock().unwrap().at = at;
 }
@@ -129,8 +136,15 @@ fn get<T: Copy>(at: usize) -> T {
     // SAFETY: a field of an object of the engine's, on its main thread.
     unsafe { (at as *const T).read_unaligned() }
 }
-/// Of a system of particles: what it is made after, how many it has, what the card found out, its lights' two arrays.
+/// Systems whose numbers go through `Card::answers` in one frame, and how many frames' there is room for.
+const ANSWERED: usize = 4096;
+const TURNS: usize = draw::ANSWERS / (ANSWERED * 8);
+fn answers(k: &draw::Card, turn: usize) -> usize {
+    k.answers.from + turn % TURNS * ANSWERED * 8
+}
+/// Of a system of particles: by how many it is held, what it is made after, how many it has, what the card found out, its lights' two arrays.
 mod system {
+    pub const HELD: usize = 8;
     pub const KIND: usize = 0x28;
     pub const COUNTS: usize = 0xe8;
     pub const RESULTS: usize = 0xf0;
@@ -143,36 +157,39 @@ fn lights_of(s: usize) -> Option<(usize, u32)> {
     let has = results != 0 && most > 0 && get::<i32>(get::<usize>(s + system::KIND) + 0x8c) == 0 && system::LIGHTS.iter().all(|l| get::<usize>(s + l) != 0);
     has.then_some((results + 0x28, most as u32))
 }
-/// Places for the lights of all systems, and the step that brings them there.
-fn keep_places(q: usize) {
+/// Places for the lights of all systems with the step that brings them there, and the step that brings all systems' numbers to where the processor reads them.
+fn hand_on(k: &draw::Card, q: usize) {
     let mut t = TAKING.lock().unwrap();
-    // SAFETY: the queue's own count.
-    t.until = unsafe { *word(q, at::COUNT) };
     (t.places, t.lights) = (0, 0);
-    if t.lots.is_empty() {
+    if t.waits.is_empty() {
+        // SAFETY: the queue's own count.
+        t.until = unsafe { *word(q, at::COUNT) };
         return;
     }
-    let lots = std::mem::take(&mut t.lots);
-    let want = (t.lately * 1.5) as i32 + 32;
-    let (lamps, mut to) = (host::at(LAMPS), [0usize; 2]);
-    let [first, second] = &mut to;
-    let places = theirs::lamps_keep()(lamps, want, first, second).max(0) as u32;
-    (t.places, t.to) = (places, to);
-    if places == 0 {
-        return;
-    }
-    // (As 0x1927c0 has it: one that shines nowhere, all round, very far off.)
-    let (mut how, mut whence) = ([0u32; LAMP[0]], [0u32; LAMP[1]]);
-    how[11] = 1;
-    whence[..3].copy_from_slice(&get::<[u32; 3]>(lamps + 0x1c0));
     let c = of(q + at::COMMANDS);
-    c.gather(&lots, [&how, &whence], to, places);
-    if CHECKED.load(Relaxed) {
-        t.lots = lots;
-        copied(c, &mut t);
+    if !t.lots.is_empty() {
+        let want = (t.lately * 1.5) as i32 + 32;
+        let (lamps, mut to) = (host::at(LAMPS), [0usize; 2]);
+        let [first, second] = &mut to;
+        let places = theirs::lamps_keep()(lamps, want, first, second).max(0) as u32;
+        (t.places, t.to) = (places, to);
+        if places > 0 {
+            // (As 0x1927c0 has it: one that shines nowhere, all round, very far off.)
+            let (mut how, mut whence) = ([0u32; LAMP[0]], [0u32; LAMP[1]]);
+            how[11] = 1;
+            whence[..3].copy_from_slice(&get::<[u32; 3]>(lamps + 0x1c0));
+            c.gather(&t.lots, [&how, &whence], to, places);
+            if CHECKED.load(Relaxed) {
+                copied(c, &mut t);
+            }
+        }
     }
+    t.turn += 1;
+    // (Words 1 and 10 of a system's results: how many live, how many lights there are.)
+    c.collect(&t.results[..t.results.len().min(ANSWERED)], [1, 10], answers(k, t.turn));
     drop(t);
-    hand_over(q);
+    let n = hand_over(q);
+    TAKING.lock().unwrap().until = n;
 }
 /// For development: the card copies what the step for the lights read and wrote to where the processor sees it, right behind that step.
 fn copied(c: &mut gnm::record::Context, t: &mut Taking) {
@@ -187,9 +204,10 @@ fn copied(c: &mut gnm::record::Context, t: &mut Taking) {
     }
     t.to = [kept(t.to[0], t.places as usize * LAMP[0]), kept(t.to[1], t.places as usize * LAMP[1])];
 }
-/// Each light of each system against what stands in the frame's lists, by the processor.
-fn check(t: &Taking) {
-    static TOLD: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+/// Each light of each system against what stands in the frame's lists, by the processor. `counts`: how many systems' numbers came otherwise than they stand in the
+/// results, of how many.
+fn check(t: &Taking, counts: usize, systems: usize) {
+    static TOLD: Mutex<[u64; 5]> = Mutex::new([0; 5]);
     // SAFETY, for all of these: the frame's own memory, of that many words, which the card has filled.
     let of = |at: usize, first: usize, n: usize, words: usize| unsafe { std::slice::from_raw_parts((at as *const u32).add(first * words), n * words) };
     let (mut at, mut wrong) = (0usize, 0);
@@ -206,10 +224,12 @@ fn check(t: &Taking) {
     told[0] += 1;
     told[1] += at as u64;
     told[2] += wrong as u64;
+    told[3] += systems as u64;
+    told[4] += counts as u64;
     if wrong > 0 && told[2] == wrong as u64 || told[0] == 240 {
-        say!("the particles' lights: {} in {} frames, {} of them (or of the empty places) not as they should be", told[1], told[0], told[2]);
+        say!("the particles' lights: {} in {} frames, {} of them (or of the empty places) not as they should be; numbers of {} systems, {} of them wrong", told[1], told[0], told[2], told[3], told[4]);
         if told[0] == 240 {
-            *told = [0; 3];
+            *told = [0; 5];
         }
     }
 }
@@ -222,29 +242,97 @@ pub fn settle() {
     if particles == 0 {
         return;
     }
-    let q = host::at(QUEUE);
-    let checked = CHECKED.load(Relaxed);
-    let until = until + checked as u32;
+    let (q, k) = (host::at(QUEUE), draw::card());
     // SAFETY: the engine's mark, which the card writes.
     let reached = || unsafe { (mark(*word(q, at::MARK)) as *const u32).read_volatile() } >= until;
     timed(2, || {
-        // (With the check the step for the lights is one more list, if there was one.)
-        while !reached() && (!checked || TAKING.lock().unwrap().places > 0) {
+        while !reached() {
             theirs::pause()(50);
         }
     });
-    go(At::Rest);
-    own::take_in()(particles);
-    go(At::End);
+    let (waits, turn) = {
+        let mut t = TAKING.lock().unwrap();
+        t.at = At::End;
+        (std::mem::take(&mut t.waits), t.turn)
+    };
+    let (mut lights, mut hits) = (0, Vec::with_capacity(waits.len()));
+    let checked = CHECKED.load(Relaxed);
+    let mut wrong = 0;
+    for (i, &s) in waits.iter().enumerate() {
+        let (counts, results): (usize, usize) = (get(s + system::COUNTS), get(s + system::RESULTS));
+        let [live, shine]: [u32; 2] = match k {
+            _ if results == 0 => [0, 0],
+            Some(k) if i < ANSWERED => get(answers(k, turn) + i * 8),
+            _ => [get(results + 4), get(results + 0x28)],
+        };
+        if checked && results != 0 {
+            wrong += ([live, shine] != [get(results + 4), get(results + 0x28)]) as usize;
+        }
+        // SAFETY: the system's own count, as 0x486ff0 writes it.
+        unsafe { ((counts + 8) as *mut u32).write_unaligned(live) };
+        lights += lights_of(s).map_or(0, |(_, most)| shine.min(most));
+        if results != 0 && get::<i32>(get::<usize>(s + system::KIND) + 0x12c) != -1 {
+            hits.push(s);
+        }
+    }
+    look_through(particles, &hits);
     own::ends()(particles);
+    for &s in &waits {
+        // SAFETY: the engine's own count of who holds it, on the thread that counts.
+        let left = unsafe {
+            let held = (s + system::HELD) as *mut i32;
+            *held -= 1;
+            *held
+        };
+        if left == 0 {
+            theirs::let_go()(s);
+        }
+    }
     let mut t = TAKING.lock().unwrap();
     t.at = At::Elsewhere;
+    t.lights = lights;
     if checked && t.places > 0 {
-        check(&t);
+        check(&t, wrong, waits.len());
     }
+    // (Its memory again next time.)
+    t.waits = waits;
+    t.waits.clear();
     WAITED[3].fetch_add(t.lights as u64, Relaxed);
     WAITED[4].fetch_add(t.lights.saturating_sub(t.places) as u64, Relaxed);
     t.lately = (t.lights as f32).max(t.lately * 0.97);
+}
+/// What these systems' particles hit is looked through by the engine's jobs (0x480c40), as 0x4809a0 starts them; 0x480f20 waits for them.
+fn look_through(particles: usize, l: &[usize]) {
+    if l.is_empty() {
+        return;
+    }
+    let jobs = host::at(JOBS);
+    let list = theirs::job_memory()(jobs, (l.len() * 0x18 + 0x18) as u32, 16);
+    if list == 0 {
+        return;
+    }
+    // SAFETY: the engine's own memory for its jobs, just taken, as large; a list: how far it is, how many, two links; each job: how far it is, what it calls, for what.
+    unsafe {
+        std::ptr::write_bytes(list as *mut u8, 0, 0x18);
+        let mut n = 0;
+        for &s in l {
+            let what = theirs::job_memory()(jobs, 0x10, 8);
+            if what == 0 {
+                break;
+            }
+            *(what as *mut usize) = s;
+            *((what + 8) as *mut u32) = theirs::by_chance()(host::at(0x82228b0));
+            let one = list + 0x18 + n * 0x18;
+            *(one as *mut u32) = 0;
+            *((one + 8) as *mut usize) = host::at(0x480c40);
+            *((one + 0x10) as *mut usize) = what;
+            n += 1;
+        }
+        *((list + 4) as *mut i32) = n as i32;
+        *((particles + 0x2f8) as *mut usize) = list;
+    }
+    theirs::jobs_add()(jobs, list);
+    theirs::jobs_go()(jobs);
 }
 
 // SAFETY, for all of these: `q` is the engine's one queue.
@@ -258,20 +346,19 @@ for_game! {
         }
     }
     fn take_in(particles: usize) {
-        if !LATER.load(Relaxed) {
-            return own::take_in()(particles);
-        }
+        let Some(k) = draw::card().filter(|_| LATER.load(Relaxed)) else { return own::take_in()(particles) };
         // (Nothing, unless a frame wasn't handed over.)
         settle();
         {
             let mut t = TAKING.lock().unwrap();
             t.lots.clear();
             t.whence.clear();
+            t.results.clear();
         }
         go(At::Lights);
         own::take_in()(particles);
         go(At::Elsewhere);
-        keep_places(host::at(QUEUE));
+        hand_on(k, host::at(QUEUE));
         TAKING.lock().unwrap().particles = particles;
     }
     fn ends(particles: usize) {
@@ -284,26 +371,24 @@ for_game! {
         let mut t = TAKING.lock().unwrap();
         match t.at {
             At::Lights => {
-                if let (Some((count, most)), Some(k)) = (lights_of(s), draw::card()) {
-                    let card = |a: usize| k.address(a).unwrap_or(0);
+                let results: usize = get(s + system::RESULTS);
+                let Some(k) = draw::card() else { return };
+                let card = |a: usize| k.address(a).unwrap_or(0);
+                let there = if results == 0 { 0 } else { card(results) };
+                if there == 0 {
+                    // SAFETY: the system's own count, as 0x486ff0 writes it.
+                    return unsafe { ((get::<usize>(s + system::COUNTS) + 8) as *mut i32).write_unaligned(0) };
+                }
+                // SAFETY: the engine's own count of who holds it, on the thread that counts.
+                unsafe { *((s + system::HELD) as *mut i32) += 1 };
+                t.waits.push(s);
+                t.results.push(there);
+                if let Some((count, most)) = lights_of(s) {
                     let l = Lot { longer: card(get(s + system::LIGHTS[0])), shorter: card(get(s + system::LIGHTS[1])), count: card(count), most, none: 0 };
                     if l.longer != 0 && l.shorter != 0 && l.count != 0 {
                         t.lots.push(l);
                         t.whence.push([get(s + system::LIGHTS[0]), get(s + system::LIGHTS[1]), count]);
                     }
-                }
-            }
-            At::Rest => {
-                if let Some((count, most)) = lights_of(s) {
-                    t.lights += get::<u32>(count).min(most);
-                }
-                drop(t);
-                let (counts, results): (usize, usize) = (get(s + system::COUNTS), get(s + system::RESULTS));
-                let live = if results == 0 { 0 } else { get::<i32>(results + 4) };
-                // SAFETY: the system's own count, as 0x486ff0 writes it.
-                unsafe { ((counts + 8) as *mut i32).write_unaligned(live) };
-                if results != 0 && get::<i32>(get::<usize>(s + system::KIND) + 0x12c) != -1 {
-                    theirs::note()(host::at(PARTICLES), s);
                 }
             }
             _ => {

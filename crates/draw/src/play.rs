@@ -460,7 +460,7 @@ impl Player {
         for (i, op) in m.ops.iter().enumerate() {
             // (Marks and the like in between go with either.)
             if let Some(o) = &self.alone
-                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Seen { .. })
+                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Collect { .. } | Op::Seen { .. })
             {
                 let when = if o.contains(&(list, i)) { When::Once } else { When::Always };
                 self.turn(when);
@@ -497,6 +497,7 @@ impl Player {
                 Op::Copy { to, from, size } => self.copy(to, from, size),
                 Op::Fill { to, value, size } => self.fill(to, value, size),
                 Op::Gather { table, parts, to, places, words } => self.gather(table, parts, to, places, words),
+                Op::Collect { table, n, to, which } => self.collect(table, n, to, which),
                 Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
                 Op::Seen { end: true, .. } => {
                     self.count(false);
@@ -618,6 +619,24 @@ impl Player {
             self.wait(Access::CopyTo, Access::All);
         }
         self.step_done(|_| format!("copy {n}"));
+    }
+    /// Two numbers of each of many records, for the processor (`own/collect.comp`): after all that was handed over before.
+    fn collect(&mut self, table: usize, n: u32, to: usize, which: [u32; 2]) {
+        let k = self.k;
+        let (Some(t), Some(a)) = (k.address(table), k.address(to)) else {
+            self.counts.lost += 1;
+            return;
+        };
+        let one = |from: u64, writes: bool| BufferUse { from, to: from + n as u64 * 8, writes, loose: false, stride: 0 };
+        self.step_as(&[one(t, false), one(a, true)], true);
+        self.wait(Access::Compute, Access::Compute);
+        self.c.barriers();
+        self.c.pipeline(&k.own.collect);
+        self.told.compute = 0;
+        let two = |x: u64| [x as u32, (x >> 32) as u32];
+        self.c.words(0, &[&two(t)[..], &two(a), &which, &[n]].concat());
+        self.c.dispatch(n.div_ceil(64), 1, 1);
+        self.step_done(|_| format!("collect from {n}"));
     }
     /// What several programs wrote brought together, by a program of the port's (`own/gather.comp`): after all that was handed over before.
     fn gather(&mut self, table: usize, parts: u32, to: [usize; 2], places: u32, words: [u32; 2]) {

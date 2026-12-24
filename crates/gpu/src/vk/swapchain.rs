@@ -109,7 +109,8 @@ impl Swapchain {
         unsafe { self.ready.drain(..).for_each(|s| self.gpu.dev.destroy_semaphore(s, None)) };
     }
 
-    /// Whether the display is set to HDR now: it may be switched while the program runs.
+    /// Whether the driver has HDR for this display now. (Whether the system has the display set to it is for the system to say: some offer it for every display that
+    /// could.)
     pub fn offers_hdr(&self) -> bool {
         // SAFETY: asks alone.
         let l = unsafe { self.gpu.surface.get_physical_device_surface_formats(self.gpu.pdev, self.surface.raw) }.unwrap_or_default();

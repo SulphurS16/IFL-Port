@@ -126,6 +126,10 @@ fn put(key: &str) {
             };
             Ok(())
         }
+        "display.hdr_brightness" => {
+            crate::display::HDR_BRIGHT.store(if s.get(key) == "desktop" { 0 } else { number(key) as u32 }, Relaxed);
+            Ok(())
+        }
         // (`--no-card`: nothing is drawn.)
         k if (["display.pictures_between", "display.resolution"].contains(&k) || k.starts_with("graphics.")) && draw::card().is_none() => Ok(()),
         "display.pictures_between" => crate::between::step(&[s.get(key).as_str()]),

@@ -134,10 +134,20 @@ struct Along {
     records: gnm::arena::Piece,
     /// Stretches carried since the list was last handed over, by where they lie, how long and whether as constants: their copies.
     carried: crate::quick::QuickMap<(usize, usize, bool), usize>,
+    /// The constants each stage's slots had last, found without a look into that: where they lie, how long, their copy. (Most draws have the same ones as the draw
+    /// before at most slots.)
+    at_slots: [[(usize, usize, usize); 20]; 3],
     /// Copies to make when the list is handed over: from, to, bytes.
     copies: Vec<(usize, usize, usize)>,
     copied: u64,
     frame: u64,
+}
+impl Along {
+    /// Nothing is carried yet.
+    fn start(&mut self) {
+        self.carried.clear();
+        self.at_slots = Default::default();
+    }
 }
 /// The colour and depth targets a list found last, by their words (depth ones marked), while the table of images stays as it was
 /// (`Images::changes`): so that draws onto the same targets don't all ask the table, which every thread shares.
@@ -190,7 +200,7 @@ fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: us
     }
     let frame = crate::RECORDS.frame();
     if along.frame != frame {
-        along.carried.clear();
+        along.start();
         along.frame = frame;
     }
     let Along { records, carried, copies, copied, .. } = along;
@@ -200,6 +210,23 @@ fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: us
         *copied += n as u64;
         to
     }))
+}
+
+/// The same for constants, `at`: the stage and its slot.
+#[inline]
+fn carry_at(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: usize, at: (usize, usize)) -> Option<usize> {
+    if along.frame == crate::RECORDS.frame()
+        && let Some(&(from, bytes, to)) = along.at_slots[at.0].get(at.1)
+        && (from, bytes) == (a, n)
+        && to != 0
+    {
+        return Some(to);
+    }
+    let to = carry(k, along, x, a, n, true)?;
+    if let Some(s) = along.at_slots[at.0].get_mut(at.1) {
+        *s = (a, n, to);
+    }
+    Some(to)
 }
 
 /// One of the game's contexts with what was made of it.
@@ -213,13 +240,15 @@ pub struct List {
     stand: u32,
     pipeline: Option<(Key, &'static Planned)>,
     lost: u32,
-    /// The vertex program bound last is one whose triangles are cut (`Programs::cut`).
-    cut: bool,
+    /// The plane that cuts the triangles of the vertex program bound last (`Programs::cut`), if one does.
+    cut: Option<[u32; 4]>,
     /// What goes along with it in the frame's records, and a record being made.
     along: Along,
     record: Vec<u32>,
     /// The targets it found last.
     targets: Targets,
+    /// How often programs and images had changed when anything was last found (`still`).
+    found_at: (u64, u64),
     /// For each stage the program found last by its place, and the fetch program, while programs stay the same
     /// (`Programs::changes`); for each stage the number of the format words found last.
     known: Known,
@@ -248,7 +277,7 @@ unsafe impl Send for Made {}
 
 impl List {
     pub fn new(arena: &'static Arena) -> List {
-        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, cut: false, along: Along::default(), record: Vec::new(), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 }, known: Known { programs: [(0, None); 3], fetch: (0, None), seen: u64::MAX, formats: [([0; 16], usize::MAX, 0); 3] } }
+        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, cut: None, along: Along::default(), record: Vec::new(), found_at: (0, 0), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 }, known: Known { programs: [(0, None); 3], fetch: (0, None), seen: u64::MAX, formats: [([0; 16], usize::MAX, 0); 3] } }
     }
     /// As if new.
     pub fn reset(&mut self) {
@@ -264,7 +293,7 @@ impl List {
     pub fn hand_over(&mut self, mut empty: Made) -> Made {
         // (What goes along is copied by whoever makes the commands: `Card::bring_along`.)
         self.made.carried.append(&mut self.along.copies);
-        self.along.carried.clear();
+        self.along.start();
         empty.clear();
         let mut m = std::mem::replace(&mut self.made, empty);
         m.across[4] += std::mem::take(&mut self.along.copied);
@@ -279,13 +308,27 @@ impl List {
         }
     }
 
+    /// What was found for the stages and targets holds only while the tables of programs and textures stay as they were: something else may lie at the same place.
+    #[inline]
+    fn still(&mut self, k: &'static Card) {
+        use std::sync::atomic::Ordering::Acquire;
+        let now = (k.programs.changes.load(Acquire), k.images.changes.load(Acquire));
+        if now != self.found_at {
+            self.found_at = now;
+            self.c.told = [true; 4];
+        }
+    }
     /// Finds what a stage needs. None: it has no program, or one that can't be had.
     fn bind(&mut self, k: &'static Card, s: Stage) -> Option<(&'static Program, u32)> {
         // (The first of the console's six planes that cut triangles, the only one the game uses: in the mirror image on wet ground, for what is below it.)
         let state = self.c.now();
         let (cut, plane) = (s == Stage::Vertex && state.clip & 1 != 0, state.planes[0]);
-        if s == Stage::Vertex && std::mem::replace(&mut self.cut, cut) != cut {
-            self.c.told[1 + s as usize] = true;
+        if s == Stage::Vertex {
+            // (The plane goes into the program's record.)
+            let by = cut.then(|| plane.map(f32::to_bits));
+            if std::mem::replace(&mut self.cut, by) != by {
+                self.c.told[1 + s as usize] = true;
+            }
         }
         if !std::mem::take(&mut self.c.told[1 + s as usize]) {
             return self.bound[s as usize];
@@ -298,7 +341,7 @@ impl List {
             return None;
         }
         // (What was found before holds while the programs stay the same.)
-        let changes = k.programs.changes.load(std::sync::atomic::Ordering::Relaxed);
+        let changes = k.programs.changes.load(std::sync::atomic::Ordering::Acquire);
         if self.known.seen != changes {
             self.known.programs = [(0, None); 3];
             self.known.fetch = (0, None);
@@ -463,7 +506,7 @@ impl List {
                         unsafe { std::ptr::copy_nonoverlapping(a as *const u8, to, n as usize) };
                         to as usize
                     }
-                    Some(x) => match carry(k, &mut self.along, x, a, n as usize, true) {
+                    Some(x) => match carry_at(k, &mut self.along, x, a, n as usize, (s as usize, c.slot as usize)) {
                         Some(to) => to,
                         None if a % k.uniform_align != 0 => {
                             // (The card wants them at round places.)
@@ -601,6 +644,7 @@ impl List {
             self.c.ops.push(Op::Draw { made: NONE });
             return;
         };
+        self.still(k);
         let Some((vertex, vs)) = self.bind(k, Stage::Vertex) else { return self.lose("a draw", "no vertex program") };
         let pixel = self.bind(k, Stage::Pixel);
         if !self.restate(k) {
@@ -659,6 +703,7 @@ impl List {
         }
     }
     fn run_made(&mut self, k: &'static Card, groups: Groups) {
+        self.still(k);
         let Some((program, set)) = self.bind(k, Stage::Compute) else { return self.lose("a run", "no program") };
         let Some(pipeline) = k.programs.runs(program) else { return self.lose("a run", "no pipeline") };
         self.made.runs.push(Run { program, pipeline, set, groups });

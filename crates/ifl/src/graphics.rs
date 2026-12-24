@@ -3,7 +3,7 @@
 //! lies in a context of ours each of them points to.
 
 use draw::List;
-use gnm::record::{Place, Shape};
+use gnm::record::{Place, Shape, Slots};
 use gnm::words::{Color, Depth, TextureWish};
 use gnm::{Arena, Buffer, Format, Stage, Texture, layout};
 use host::{for_game, ours};
@@ -29,39 +29,67 @@ pub fn of(commands: usize) -> &'static mut List {
         &mut **p
     }
 }
-fn slots(table: usize, stage: u32) -> &'static mut gnm::record::Slots {
-    let c = of(table - SLOTS);
-    c.stage(Stage::of(stage).unwrap_or_else(|| crate::end(Err(&format!("it uses a program of kind {stage}")))))
+fn stage_of(stage: u32) -> Stage {
+    Stage::of(stage).unwrap_or_else(|| crate::end(Err(&format!("it uses a program of kind {stage}"))))
+}
+/// Changes a stage's slots: `with` says whether anything is another than before. (What is put there again as it was is nothing new: the next draw needs nothing found
+/// anew for that stage.)
+#[inline]
+fn slots(table: usize, stage: u32, with: impl FnOnce(&mut Slots) -> bool) {
+    let (c, s) = (of(table - SLOTS), stage_of(stage));
+    if with(c.stage_as_it_is(s)) {
+        c.new_for(s);
+    }
+}
+#[inline]
+fn set<T: PartialEq>(is: &mut T, to: T) -> bool {
+    let new = *is != to;
+    *is = to;
+    new
 }
 /// A stage's program. The engine looks itself where the library keeps which one it is.
 pub fn use_program(table: usize, stage: u32, p: usize) {
     const KEPT: usize = 0xc0a0;
     // SAFETY: the library's own part of the context, which only we fill.
     unsafe { *((table + KEPT + stage as usize * 8) as *mut usize) = p };
-    slots(table, stage).program = p;
+    slots(table, stage, |s| set(&mut s.program, p));
 }
-/// Puts `n` descriptions into slots from `first` on; what is beyond the last slot is said.
-fn put<T: Copy, const N: usize>(into: &mut [T; N], first: u32, n: u32, from: *const T) {
+/// The program that fetches a vertex program's corners.
+pub fn fetch_program(table: usize, p: usize) {
+    slots(table, 2, |s| set(&mut s.fetch, p));
+}
+/// Puts `n` descriptions into slots from `first` on; what is beyond the last slot is said. Whether any is another than before.
+fn put<T: Copy + PartialEq, const N: usize>(into: &mut [T; N], first: u32, n: u32, from: *const T) -> bool {
+    let mut new = false;
     for i in 0..n as usize {
         match into.get_mut(first as usize + i) {
             // SAFETY: the game's list of as many descriptions.
-            Some(s) => *s = unsafe { from.add(i).read_unaligned() },
-            None => return crate::say!("a slot that isn't there: {}", first as usize + i),
+            Some(s) => new |= set(s, unsafe { from.add(i).read_unaligned() }),
+            None => {
+                crate::say!("a slot that isn't there: {}", first as usize + i);
+                break;
+            }
         }
     }
+    new
 }
 /// Buffers share their slots with textures, which are twice as long.
-fn put_buffers<const N: usize>(into: &mut [[u32; 8]; N], first: u32, n: u32, from: *const [u32; 4]) {
+fn put_buffers<const N: usize>(into: &mut [[u32; 8]; N], first: u32, n: u32, from: *const [u32; 4]) -> bool {
+    let mut new = false;
     for i in 0..n as usize {
         match into.get_mut(first as usize + i) {
             Some(s) => {
                 // SAFETY: as above.
-                s[..4].copy_from_slice(&unsafe { from.add(i).read_unaligned() });
-                s[4..].fill(0);
+                let [a, b, c, d] = unsafe { from.add(i).read_unaligned() };
+                new |= set(s, [a, b, c, d, 0, 0, 0, 0]);
             }
-            None => return crate::say!("a slot that isn't there: {}", first as usize + i),
+            None => {
+                crate::say!("a slot that isn't there: {}", first as usize + i);
+                break;
+            }
         }
     }
+    new
 }
 /// Changes some bits of a word.
 #[inline]
@@ -358,66 +386,65 @@ fn wrote(at: usize, size: usize) {
 
 // What a context is told. `c`: its command buffer.
 for_game! {
-    fn depth_control(c: usize, w: u32) { of(c).state().depth_control = w & 0xC070_07FF }
-    fn raster(c: usize, w: u32) { of(c).state().raster = w & 0x39_3FFF }
-    fn target_mask(c: usize, w: u32) { of(c).state().mask = w }
-    fn stencil_refs(c: usize, w: u32) { of(c).state().stencil_refs = [w; 2] }
-    fn stencil_control(c: usize, w: u32) { of(c).state().stencil_ops = w & 0xFF_FFFF }
-    fn clip(c: usize, w: u32) { of(c).state().clip = w & 0xF7F_E03F }
-    fn render_control(c: usize, w: u32) { of(c).state().render_control = w & 0x1FFF }
-    fn blend(c: usize, target: u32, w: u32) { of(c).state().blend[target as usize & 7] = w & 0xFFFF_1FFF }
-    fn blend_color(r: f32, g: f32, b: f32, a: f32, c: usize) { of(c).state().blend_color = [r, g, b, a] }
-    fn color_control(c: usize, mode: u32, how: u32) { of(c).state().color_control = (mode & 7) << 4 | (how & 0xFF) << 16 }
-    fn primitive(c: usize, kind: u32) { of(c).state().primitive = kind & 0x3F }
-    fn instances(c: usize, n: u32) { of(c).state().instances = n }
-    fn instance_steps(c: usize, a: u32, b: u32) { of(c).state().steps = [a, b] }
-    fn index_size(c: usize, wide: u32, _policy: u32) { of(c).state().wide_indices = wide & 1 != 0 }
-    fn index_base(c: usize, at: usize) { of(c).state().indices = at & !1 }
-    fn index_count(c: usize, n: u32) { of(c).state().index_count = n }
-    fn depth_bounds(least: f32, most: f32, c: usize) { of(c).state().depth_bounds = [least, most] }
-    fn depth_clear(to: f32, c: usize) { of(c).state().depth_clear = to }
-    fn stencil_clear(c: usize, to: u32) { of(c).state().stencil_clear = to & 0xFF }
-    fn bias_front(slope: f32, constant: f32, c: usize) { of(c).state().bias[0] = [slope, constant] }
-    fn bias_back(slope: f32, constant: f32, c: usize) { of(c).state().bias[1] = [slope, constant] }
+    fn depth_control(c: usize, w: u32) { of(c).tell(|s| &mut s.depth_control, w & 0xC070_07FF) }
+    fn raster(c: usize, w: u32) { of(c).tell(|s| &mut s.raster, w & 0x39_3FFF) }
+    fn target_mask(c: usize, w: u32) { of(c).tell(|s| &mut s.mask, w) }
+    fn stencil_refs(c: usize, w: u32) { of(c).tell(|s| &mut s.stencil_refs, [w; 2]) }
+    fn stencil_control(c: usize, w: u32) { of(c).tell(|s| &mut s.stencil_ops, w & 0xFF_FFFF) }
+    fn clip(c: usize, w: u32) { of(c).tell(|s| &mut s.clip, w & 0xF7F_E03F) }
+    fn render_control(c: usize, w: u32) { of(c).tell(|s| &mut s.render_control, w & 0x1FFF) }
+    fn blend(c: usize, target: u32, w: u32) { of(c).tell(|s| &mut s.blend[target as usize & 7], w & 0xFFFF_1FFF) }
+    fn blend_color(r: f32, g: f32, b: f32, a: f32, c: usize) { of(c).tell(|s| &mut s.blend_color, [r, g, b, a]) }
+    fn color_control(c: usize, mode: u32, how: u32) { of(c).tell(|s| &mut s.color_control, (mode & 7) << 4 | (how & 0xFF) << 16) }
+    fn primitive(c: usize, kind: u32) { of(c).tell(|s| &mut s.primitive, kind & 0x3F) }
+    fn instances(c: usize, n: u32) { of(c).numbers().instances = n }
+    fn instance_steps(c: usize, a: u32, b: u32) { of(c).numbers().steps = [a, b] }
+    fn index_size(c: usize, wide: u32, _policy: u32) { of(c).numbers().wide_indices = wide & 1 != 0 }
+    fn index_base(c: usize, at: usize) { of(c).numbers().indices = at & !1 }
+    fn index_count(c: usize, n: u32) { of(c).numbers().index_count = n }
+    fn depth_bounds(least: f32, most: f32, c: usize) { of(c).tell(|s| &mut s.depth_bounds, [least, most]) }
+    fn depth_clear(to: f32, c: usize) { of(c).tell(|s| &mut s.depth_clear, to) }
+    fn stencil_clear(c: usize, to: u32) { of(c).tell(|s| &mut s.stencil_clear, to & 0xFF) }
+    fn bias_front(slope: f32, constant: f32, c: usize) { of(c).tell(|s| &mut s.bias[0], [slope, constant]) }
+    fn bias_back(slope: f32, constant: f32, c: usize) { of(c).tell(|s| &mut s.bias[1], [slope, constant]) }
     fn plane(x: f32, y: f32, z: f32, w: f32, c: usize, i: u32) {
-        if let Some(p) = of(c).state().planes.get_mut(i as usize) {
-            *p = [x, y, z, w];
+        if (i as usize) < of(c).now().planes.len() {
+            of(c).tell(|s| &mut s.planes[i as usize], [x, y, z, w]);
         }
     }
     fn view(scale: f32, offset: f32, c: usize, left: i32, top: i32, right: i32, bottom: i32) {
-        let s = of(c).state();
-        s.view = [left, top, right, bottom];
-        s.view_depth = [scale, offset];
+        of(c).tell(|s| &mut s.view, [left, top, right, bottom]);
+        of(c).tell(|s| &mut s.view_depth, [scale, offset]);
     }
-    fn scissor(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state().scissor = [left, top, right, bottom] }
-    fn scissor2(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).state().scissor2 = [left, top, right, bottom] }
-    fn color(c: usize, slot: u32, t: *const Color) { of(c).state().colors[slot as usize & 7] = (!t.is_null()).then(|| unsafe { t.read_unaligned() }) }
+    fn scissor(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).tell(|s| &mut s.scissor, [left, top, right, bottom]) }
+    fn scissor2(c: usize, left: i32, top: i32, right: i32, bottom: i32, _moves: i32) { of(c).tell(|s| &mut s.scissor2, [left, top, right, bottom]) }
+    fn color(c: usize, slot: u32, t: *const Color) { of(c).tell(|s| &mut s.colors[slot as usize & 7], (!t.is_null()).then(|| unsafe { t.read_unaligned() })) }
     fn depth(c: usize, t: *const Depth) {
-        of(c).state().depth = (!t.is_null()).then(|| unsafe { t.read_unaligned() }).filter(|d| d.address() | d.stencil_address() != 0)
+        of(c).tell(|s| &mut s.depth, (!t.is_null()).then(|| unsafe { t.read_unaligned() }).filter(|d| d.address() | d.stencil_address() != 0))
     }
     /// What the console's card needs to be told and ours doesn't: caches, how it splits its work, tiles of its own compression.
     fn nothing() {}
 
     fn vertex_program(t: usize, p: usize, _kind: u32, fetch: usize, _places: usize) {
         use_program(t, 2, p);
-        slots(t, 2).fetch = fetch;
+        fetch_program(t, fetch);
     }
     fn pixel_program(t: usize, p: usize, _places: usize) { use_program(t, 1, p) }
     fn compute_program(t: usize, p: usize, _places: usize) { use_program(t, 0, p) }
-    fn put_constants(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { put(&mut slots(t, stage).constants, first, n, d) }
-    fn put_vertices(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { put(&mut slots(t, stage).vertices, first, n, d) }
-    fn put_buffers_to_read(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { put_buffers(&mut slots(t, stage).read, first, n, d) }
-    fn put_buffers_to_write(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { put_buffers(&mut slots(t, stage).written, first, n, d) }
-    fn put_textures_to_read(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 8]) { put(&mut slots(t, stage).read, first, n, d) }
-    fn put_textures_to_write(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 8]) { put(&mut slots(t, stage).written, first, n, d) }
-    fn put_samplers(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { put(&mut slots(t, stage).samplers, first, n, d) }
-    fn put_counters(t: usize, stage: u32, first: u32, size: u32) { slots(t, stage).counters = first << 16 | size }
+    fn put_constants(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { slots(t, stage, |s| put(&mut s.constants, first, n, d)) }
+    fn put_vertices(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { slots(t, stage, |s| put(&mut s.vertices, first, n, d)) }
+    fn put_buffers_to_read(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { slots(t, stage, |s| put_buffers(&mut s.read, first, n, d)) }
+    fn put_buffers_to_write(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { slots(t, stage, |s| put_buffers(&mut s.written, first, n, d)) }
+    fn put_textures_to_read(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 8]) { slots(t, stage, |s| put(&mut s.read, first, n, d)) }
+    fn put_textures_to_write(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 8]) { slots(t, stage, |s| put(&mut s.written, first, n, d)) }
+    fn put_samplers(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { slots(t, stage, |s| put(&mut s.samplers, first, n, d)) }
+    fn put_counters(t: usize, stage: u32, first: u32, size: u32) { slots(t, stage, |s| set(&mut s.counters, first << 16 | size)) }
 
     fn draw(c: usize, count: u32, _kind: u32) { of(c).draw(Shape::Count(count)) }
     fn draw_indexed(c: usize, count: u32, at: usize, _kind: u32) { of(c).draw(Shape::Indices { count, at }) }
     fn draw_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, false) }
     fn draw_indexed_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, true) }
-    fn arguments(c: usize, compute: u32, at: usize) { of(c).state().arguments[compute as usize & 1] = at & !7 }
+    fn arguments(c: usize, compute: u32, at: usize) { of(c).numbers().arguments[compute as usize & 1] = at & !7 }
     fn run(c: usize, x: u32, y: u32, z: u32) { crate::tiles::run(of(c), [x, y, z]) }
 
     fn frame_memory(c: usize, size: u32, align: u32) -> *mut u8 { of(c).memory(size as usize, 1 << (align & 31)) }

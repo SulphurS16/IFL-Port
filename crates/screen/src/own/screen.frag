@@ -21,6 +21,9 @@ layout(push_constant) uniform Constants {
     float paper;      // nits of the picture's white
     float ratio;      // the display's brightest over that
     float knee;       // light above this is brought up
+    float power;      // the game's own brightness as a curve (in HDR 100 nits stay)
+    float scale;      // the game's own HDR: so many times its light, at most so many nits
+    float peak;
 };
 const uint BICUBIC = 1, GAMMA = 2, OVER = 4, PQ = 8, LINEAR = 16, BEFORE = 32, ONLY_MENUS = 64, CODED = 128;
 layout(location = 0) in vec2 at;
@@ -78,6 +81,14 @@ vec3 from_pq(vec3 v) {
     vec3 p = pow(clamp(v, 0.0, 1.0), vec3(1.0 / m2));
     return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1));
 }
+// The game's own HDR as bright as the player wants it. What would go beyond the display's brightest is brought below it, smoothly from half of that on.
+vec3 brighter(vec3 nits) {
+    float m = max(nits.r, max(nits.g, nits.b));
+    if (m <= 0.0) return nits;
+    float to = 100.0 * pow(m / 100.0, power) * scale, from = 0.5 * peak;
+    if (to > from) to = from + (peak - from) * (1.0 - exp((from - to) / (peak - from)));
+    return nits * (to / m);
+}
 void main() {
     vec2 p = at * vec2(size);
     vec3 c = (flags & BICUBIC) != 0 ? bicubic(p) : smoothly(at);
@@ -85,18 +96,31 @@ void main() {
     // (The game's own HDR: in HDR10's terms already. As it is for a window that takes those, as light for one that takes that, and for any other display with
     // everything above the paper white cut off.)
     if ((flags & CODED) != 0) {
-        if ((flags & PQ) != 0) {
+        bool asItIs = scale == 1.0 && power == 1.0;
+        if ((flags & PQ) != 0 && asItIs) {
             color = vec4(c, 1.0);
             return;
         }
+        vec3 nits = from_pq(c);
+        if (!asItIs) nits = brighter(nits);
+        if ((flags & PQ) != 0) {
+            float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+            color = vec4(to_pq(nits) + noise / 1023.0, 1.0);
+            return;
+        }
         const mat3 NARROWER = mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187);
-        vec3 light = NARROWER * from_pq(c);
+        vec3 light = NARROWER * nits;
         color = vec4((flags & LINEAR) != 0 ? light / 80.0 : pow(clamp(light / paper, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
         return;
     }
     bool dither = false;
     if ((flags & GAMMA) != 0) {
         c = vec3(curve(c.r, 0), curve(c.g, 1), curve(c.b, 2));
+        dither = true;
+    }
+    // (The game's own brightness: on the console a curve of the video output.)
+    if (power != 1.0) {
+        c = pow(max(c, 0.0), vec3(power));
         dither = true;
     }
     // (Noise of one step of the display, so that the curve leaves no bands.)

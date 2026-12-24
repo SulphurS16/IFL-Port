@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub static TEST: AtomicBool = AtomicBool::new(false);
 /// No window at all.
 pub static NONE: AtomicBool = AtomicBool::new(false);
+/// The system has the display the window is on set to HDR.
+static HDR_ON: AtomicBool = AtomicBool::new(false);
 /// The window has the keyboard.
 pub static IN_FRONT: AtomicBool = AtomicBool::new(false);
 static WINDOW: OnceLock<sdl::Window> = OnceLock::new();
@@ -130,11 +132,14 @@ impl Show for Frames {
         let when = self.last + after;
         crate::meter::picture(when);
         // (Ten bits a colour: the game's HDR, in HDR10's terms.)
-        let look = screen::Look { coded: d.format.family().0 == 23, ..Default::default() };
+        let coded = d.format.family().0 == 23;
+        let look = screen::Look { coded, light: crate::display::light(coded), ..Default::default() };
         let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &look, when, of));
         crate::display::HDR_TAKEN.store(self.window.takes_hdr(), Relaxed);
-        // (Tests take the author's display as an ordinary one however it is set just then, unless they ask.)
-        crate::display::HDR_THERE.store(self.window.offers_hdr() && (!TEST.load(Relaxed) || crate::display::HDR_ASKED.load(Relaxed)), Relaxed);
+        // (The driver has to offer it, and the system to have the display set to it: else it would be HDR's terms on an ordinary desktop, about half as bright as it
+        // should be. Tests take the author's display as an ordinary one however it is set just then, unless they ask.)
+        let on = self.window.offers_hdr() && HDR_ON.load(Relaxed);
+        crate::display::HDR_THERE.store(on && (!TEST.load(Relaxed) || crate::display::HDR_ASKED.load(Relaxed)), Relaxed);
         if let Err(e) = r && !std::mem::replace(&mut self.told, true) {
             say!("the window: {e}");
         }
@@ -314,6 +319,10 @@ pub fn run(until: impl Fn() -> bool) {
             if RATE.swap(now, Relaxed) != now {
                 say!("the display shows {:.2} pictures a second", now as f64 / 1e3);
                 crate::settings::limit();
+            }
+            let (on, light) = (w.hdr(), w.light());
+            if (HDR_ON.swap(on, Relaxed), std::mem::replace(&mut *crate::display::HDR_LIGHT.lock().unwrap(), light)) != (on, light) {
+                say!("the screen is {}, ordinary white at {:.0} nits, its brightest {:.0}", if on { "set to HDR" } else { "an ordinary one" }, light.0, light.1);
             }
             crate::settings::look();
             look_at_screens();

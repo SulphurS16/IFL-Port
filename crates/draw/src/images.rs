@@ -608,6 +608,10 @@ impl Images {
 
     /// All that lay there is gone, or something else comes.
     pub fn forget(&self, from: usize, to: usize, k: &Work) {
+        // (Mostly nothing lay there: the game gives memory back several times a frame, and writing's lock waits for all who read.)
+        if self.all.read().images.over(from, to).next().is_none() && self.by_place.lock().range(from..to).next().is_none() {
+            return;
+        }
         let mut all = self.all.write();
         let gone: Vec<&'static Held> = all.images.over(from, to).collect();
         gone.iter().for_each(|x| all.images.take(x));

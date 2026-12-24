@@ -54,6 +54,8 @@ pub struct Card {
     /// The first words of every record.
     pub head: [u32; 4],
     pub uniform_align: usize,
+    /// Memory for small numbers the card has for the processor, which reads it quickly (`ANSWERS` bytes).
+    pub answers: &'static Piece,
     /// Where the memory lies that both write (`Layout::both`).
     pub both: usize,
     /// Memory for the records of draws and runs (`RECORDS`), and how much of it was given out.
@@ -83,6 +85,8 @@ pub struct Card {
     counted_next: AtomicU64,
     own: Own,
     samplers: RwLock<quick::QuickMap<[u32; 4], u32>>,
+    /// How often they were all forgotten.
+    samplers_gone: AtomicU64,
     /// How much finer levels of surfaces' textures are taken than their size asks for (a float, 0 or less), set before anything is drawn.
     lod_bias: std::sync::atomic::AtomicU32,
     anisotropy: std::sync::atomic::AtomicU32,
@@ -189,12 +193,13 @@ struct Own {
     rows: gpu::Pipeline,
     ways: gpu::Pipeline,
     gather: gpu::Pipeline,
+    collect: gpu::Pipeline,
 }
 impl Own {
     fn new(g: &'static Gpu) -> Result<Own, String> {
         let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
         let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
-        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))? })
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))?, collect: one(include_bytes!("own/collect.comp.spv"))? })
     }
 }
 
@@ -316,6 +321,8 @@ pub static RECORDS: gnm::arena::Arena = gnm::arena::Arena::new(records_block);
 /// What `RECORDS` has of memory of its own: the busy city takes some 4 MB a frame for records and a few for what is carried along,
 /// kept for `gnm::arena::KEPT` frames.
 const RECORDS_ROOM: usize = 64 << 20;
+/// Bytes of `Card::answers`.
+pub const ANSWERS: usize = 256 << 10;
 fn records_block(size: usize) -> Option<usize> {
     let k = card()?;
     let at = k.records_next.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
@@ -416,7 +423,12 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         let at = b.ptr() as usize;
         Box::leak(Box::new(Piece { from: at, to: at + RECORDS_ROOM, buffer: b, twin: false }))
     };
-    let shared: Vec<_> = l.shared.iter().copied().chain([(both.from, both.to), (records.from, records.to)]).collect();
+    let answers: &'static Piece = {
+        let b = g.readback_buffer(ANSWERS as u64)?;
+        let at = b.ptr() as usize;
+        Box::leak(Box::new(Piece { from: at, to: at + ANSWERS, buffer: b, twin: false }))
+    };
+    let shared: Vec<_> = l.shared.iter().copied().chain([both, records, answers].map(|p| (p.from, p.to))).collect();
     let a = zeros.buffer.address;
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
@@ -430,6 +442,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         uniform_align: g.caps.uniform_align as usize,
         both: both.from,
         records,
+        answers,
         records_next: std::sync::atomic::AtomicUsize::new(0),
         records_on: AtomicBool::new(true),
         carry_on: AtomicBool::new(std::env::var_os("IFL_NO_CARRY").is_none()),
@@ -443,6 +456,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         counted_next: AtomicU64::new(0),
         own: Own::new(g)?,
         samplers: RwLock::default(),
+        samplers_gone: AtomicU64::new(0),
         lod_bias: std::sync::atomic::AtomicU32::new(0),
         anisotropy: std::sync::atomic::AtomicU32::new(1),
         strange: Mutex::default(),
@@ -507,6 +521,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     }));
     k.space.add(both);
     k.space.add(records);
+    k.space.add(answers);
     g.when_lost(|| {
         if let Some(k) = card() {
             (k.lost)()
@@ -584,9 +599,18 @@ impl Card {
         anisotropy.into_iter().for_each(|a| self.anisotropy.store(a, Relaxed));
         // (Found again by what they are then; the device keeps those it has made.)
         self.samplers.write().clear();
+        self.samplers_gone.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     /// The number of a sampler, with its wish to have sRGB's curve taken off.
+    #[inline]
     pub fn sampler(&self, w: &[u32; 4]) -> u32 {
+        thread_local! {
+            static SAMPLERS: std::cell::UnsafeCell<quick::Lately<[u32; 4], u32, 64>> = const { std::cell::UnsafeCell::new(quick::Lately::new()) };
+        }
+        // SAFETY: this thread's own, and nothing called here comes back to it.
+        SAMPLERS.with(|l| unsafe { (*l.get()).get(w, self.samplers_gone.load(std::sync::atomic::Ordering::Acquire), || Some(self.sampler_numbered(w))) }).unwrap_or(0)
+    }
+    fn sampler_numbered(&self, w: &[u32; 4]) -> u32 {
         if let Some(n) = self.samplers.read().get(w) {
             return *n;
         }
@@ -626,6 +650,10 @@ impl Card {
             let l = match *op {
                 Op::Copy { to, from, size } => [Some((to, size)), Some((from, size))],
                 Op::Fill { to, size, .. } => [Some((to, size)), None],
+                Op::Collect { table, n, .. } => {
+                    copied.extend(self.address(table).map(|t| (t, t + n as u64 * 8)));
+                    continue;
+                }
                 Op::Gather { table, parts, to, places, words } => {
                     copied.extend(self.gathers(table, parts, to, places, words).iter().map(|x| (x.from, x.to)));
                     continue;
