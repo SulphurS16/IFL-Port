@@ -86,11 +86,12 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 4] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 5] = [
     ("even_steps", &crate::evenly::ON),
     ("even_shown", &crate::window::EVENLY),
     ("loads_wait", &display::WAITS_FOR_LOADS),
     ("signs_go", &crate::marks::ON),
+    ("steady", &gpu::STEADY),
 ];
 enum Step {
     Wait(f64),

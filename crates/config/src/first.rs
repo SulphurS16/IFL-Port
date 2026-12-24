@@ -1,8 +1,8 @@
 //! The first start: settings that suit the device.
 //!
-//! What the graphics card, the processor and the memory are is known, not how quick they are; so this is a careful guess by their sizes, written into the
-//! settings' file like anything the player chooses, and theirs to change. (After another port of the author's, `crates/config/src/auto.rs`, which goes by the same
-//! steps.)
+//! How quick the graphics card is tells a short measurement (`draw::speed`), what a frame of the game costs was measured on one card; the rest is a careful
+//! guess by the sizes of the processor and the memories. It is written into the settings' file like anything the player chooses, and theirs to change.
+//! (After another port of the author's, `crates/config/src/auto.rs`, which goes by the same steps.)
 
 /// What there is to go by.
 #[derive(Clone, Debug)]
@@ -16,8 +16,28 @@ pub struct Device {
     pub threads: usize,
     /// The picture's size.
     pub picture: [u32; 2],
+    /// How long the card takes for a step of work, in milliseconds, if that could be measured.
+    pub step: Option<f64>,
     /// Which of the upscalers can run here, the best first.
     pub upscaler: Option<&'static str>,
+}
+
+/// That step on the card the frames below were measured with (an RTX 4090).
+const STEP: f64 = 0.17;
+/// A frame there as on the PS4, at the heaviest places known: millions of points of the scene, and milliseconds.
+const FRAMES: [(f64, f64); 3] = [(0.52, 3.0), (2.07, 4.5), (8.29, 9.5)];
+/// How many times as long it takes at each step of quality (`list::QUALITY`).
+const LONGER: [f64; 3] = [0.85, 1.0, 1.25];
+/// What such a frame may take, so that 60 a second stay where more goes on.
+const GOAL: f64 = 12.5;
+
+/// Milliseconds the card takes for a frame with a scene of so many points at this step of quality. None: how quick it is isn't known.
+fn takes(d: &Device, points: f64, quality: usize) -> Option<f64> {
+    let slower = d.step.filter(|s| *s > 0.0)? / STEP;
+    let m = points / 1e6;
+    let i = FRAMES.iter().position(|f| m <= f.0).unwrap_or(FRAMES.len() - 1).max(1);
+    let ((x0, y0), (x1, y1)) = (FRAMES[i - 1], FRAMES[i]);
+    Some((y0 + (m - x0) * (y1 - y0) / (x1 - x0)).max(0.5 * FRAMES[0].1) * slower * LONGER[quality])
 }
 
 /// 0: graphics in the processor, or a small PC; 1: an old or small card; 2: one in the middle; 3: a large one.
@@ -40,19 +60,28 @@ fn size_of(d: &Device) -> usize {
 /// The settings that aren't to be as they come.
 pub fn choose(d: &Device) -> Vec<(&'static str, String)> {
     let n = size_of(d);
-    let quality = &crate::list::QUALITY;
-    let as_it_comes = &quality[1].1;
-    let mut l: Vec<(&str, String)> = quality[[0, 1, 1, 2][n]].1.iter().filter(|x| !as_it_comes.contains(x)).map(|(k, v)| (*k, v.to_string())).collect();
+    let steps = &crate::list::QUALITY;
+    let points = d.picture[0] as f64 * d.picture[1] as f64;
+    // The best that is quick enough: as large as the screen first, then finer or coarser, then smaller and brought up to it. (No finer than the memories and
+    // the processor bear.)
+    let most = [0, 1, 1, 2][n];
+    let tries = [(100, 2), (100, 1), (100, 0), (67, 1), (67, 0), (58, 0), (50, 0), (33, 0)];
+    let quick = |&(scale, quality): &(i32, usize)| takes(d, points * crate::list::scale(scale).powi(2), quality).map(|ms| ms <= GOAL);
+    let (scale, quality) = if quick(&tries[0]).is_some() {
+        tries.into_iter().filter(|t| t.1 <= most).find(|t| quick(t) == Some(true)).unwrap_or((33, 0))
+    } else {
+        // By sizes alone, then: as many points as the scene may have. (A card of 16 GB and more is taken to be quick enough for 4K.)
+        let may = [1.1e6, 2.1e6, 3.7e6, if d.video >= 15_000 { 8.3e6 } else { 4.0e6 }][n];
+        let fits = |percent: &i32| points * crate::list::scale(*percent).powi(2) <= may * 1.02;
+        ([100, 67, 58, 50, 33].into_iter().find(fits).unwrap_or(33), most)
+    };
+    let as_it_comes = &steps[1].1;
+    let mut l: Vec<(&str, String)> = steps[quality].1.iter().filter(|x| !as_it_comes.contains(x)).map(|(k, v)| (*k, v.to_string())).collect();
     // (With less than about 5 GB textures as on the PS4 would push other things out of the card's memory.)
     if d.video < 5000 {
         l.push(("graphics.texture_detail", "reduced".into()));
     }
-    // As many points as the scene may have: a card of 16 GB and more is taken to be quick enough for 4K.
-    let most: u64 = [1_100_000, 2_100_000, 3_700_000, if d.video >= 15_000 { 8_300_000 } else { 4_000_000 }][n];
-    let points = d.picture[0] as u64 * d.picture[1] as u64;
-    if points > most {
-        let fits = |percent: i32| points as f64 * crate::list::scale(percent).powi(2) <= most as f64 * 1.02;
-        let scale = [67, 58, 50, 33].into_iter().find(|p| fits(*p)).unwrap_or(33);
+    if scale < 100 {
         l.push(("graphics.render_scale", scale.to_string()));
         l.extend(d.upscaler.map(|u| ("graphics.smoothing", u.to_string())));
     }
@@ -61,14 +90,15 @@ pub fn choose(d: &Device) -> Vec<(&'static str, String)> {
 /// The same in a line for the log.
 pub fn said(d: &Device) -> String {
     let kind = ["graphics in the processor, or a small PC", "a small card", "a card in the middle", "a large card"][size_of(d)];
-    format!("{} ({}, {} MB), {} threads, {} MB of memory: {kind}", d.card, if d.discrete { "a card of its own" } else { "part of the processor" }, d.video, d.threads, d.memory)
+    let step = d.step.map_or("not measured".into(), |s| format!("a step of work in {s:.2} ms"));
+    format!("{} ({}, {} MB, {step}), {} threads, {} MB of memory: {kind}", d.card, if d.discrete { "a card of its own" } else { "part of the processor" }, d.video, d.threads, d.memory)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn device(discrete: bool, video: u64, threads: usize, memory: u64, picture: [u32; 2]) -> Device {
-        Device { card: "a card".into(), discrete, video, memory, threads, picture, upscaler: Some("fsr") }
+        Device { card: "a card".into(), discrete, video, memory, threads, picture, step: None, upscaler: Some("fsr") }
     }
     #[test]
     fn what_suits_the_owners_pcs_and_small_ones() {
@@ -88,6 +118,25 @@ mod tests {
         // The weakest part decides.
         assert_eq!(size_of(&device(true, 24_564, 4, 32_768, [1920, 1080])), 1);
         assert_eq!(size_of(&device(true, 24_564, 24, 8192, [1920, 1080])), 1);
+    }
+    #[test]
+    fn a_measured_card_gets_what_it_can_carry() {
+        let of = |slower: f64, picture: [u32; 2]| {
+            let l = choose(&Device { step: Some(STEP * slower), ..device(true, 12_000, 12, 32_768, picture) });
+            let get = |k: &str| l.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+            (get("graphics.render_scale").map_or(100, |s| s.parse().unwrap()), get("graphics.shadows").unwrap_or("game".into()))
+        };
+        // The one the frames were measured with: everything, 4K too.
+        assert_eq!([of(1.0, [2560, 1440]), of(1.0, [3840, 2160])], [(100, "high".into()), (100, "high".into())]);
+        // The slower, the fewer points and the coarser; never the other way round.
+        for picture in [[1920, 1080], [2560, 1440], [3840, 2160]] {
+            let l: Vec<i32> = (0..60).map(|i| of(0.5 * 1.1f64.powi(i), picture).0).collect();
+            assert!(l.windows(2).all(|w| w[1] <= w[0]), "{l:?}");
+            assert_eq!((l[0], l[59]), (100, 33));
+        }
+        // A small memory still means coarser textures and no finer shadows, however quick the card.
+        let l = choose(&Device { step: Some(STEP), ..device(true, 4000, 12, 16_384, [1920, 1080]) });
+        assert_eq!(l, [("graphics.texture_detail", "reduced".to_string())]);
     }
     #[test]
     fn everything_chosen_can_be() {

@@ -17,6 +17,7 @@ pub mod programs;
 pub mod rays;
 pub mod quick;
 pub mod space;
+pub mod speed;
 pub mod store;
 mod tell;
 pub mod work;
@@ -1070,6 +1071,16 @@ impl Card {
         }
     }
 
+    /// What the card was at on each queue, by the programs' names, when it doesn't answer: read from the PC's own memory, without a word to its driver.
+    pub fn tell_where(&self) {
+        for (lane, name) in [(gpu::Lane::Main, "the frames'"), (gpu::Lane::Apart, "the other")] {
+            if let Some(l) = self.g.came(lane) {
+                let l: Vec<String> = l.into_iter().map(|h| self.programs.called(h)).collect();
+                gpu::say(2, &format!("on {name} queue the card was done with all before {}; behind that come {}", l[0], if l.len() > 1 { l[1..].join(", ") } else { "nothing more".into() }));
+            }
+        }
+    }
+
     /// `stuck`: where the card came to. `to`: a file for all steps, with the time between their ends (microseconds).
     fn tell_trail(&self, l: &[(u32, String)], stuck: bool, to: Option<PathBuf>) {
         let times: Vec<Option<u64>> = l.iter().map(|x| self.g.answer(gpu::Query::Time, x.0)).collect();
@@ -1450,6 +1461,7 @@ impl Card {
             let waited = self.g.wait_on(lane, w.submission);
             let seen = sys::time::ticks();
             if !waited {
+                self.tell_where();
                 gpu::say(2, &format!("the card stopped answering: {}", self.g.tell_waits(lane, w.submission)));
                 // (What the queue for compute work is at: waiting too, or in a program that doesn't end.)
                 let next = self.g.finished_on(gpu::Lane::Apart) + 1;

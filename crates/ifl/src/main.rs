@@ -285,6 +285,8 @@ fn asked() -> Option<u8> {
         ["--version"] => println!("{}", config::VERSION),
         // (For tests: whether a list of steps can be read, before a run is begun with it.)
         ["--check-steps", file] => {
+            // (Some steps name files they write into the run's folder: here nothing is written.)
+            places::set(places::Places { game: Vec::new(), own: PathBuf::new(), made: PathBuf::new() });
             if let Err(e) = script::check(Path::new(file)) {
                 println!("{e}");
                 return Some(exit::ARGUMENTS);
@@ -305,7 +307,7 @@ fn asked() -> Option<u8> {
                     return Some(exit::GRAPHICS);
                 }
             };
-            let d = first::of(&g.caps, size);
+            let d = first::of(g, size);
             println!("{}", first::said(&d));
             first::choose(&d).iter().for_each(|(k, v)| println!("{k} = {v}"));
         }

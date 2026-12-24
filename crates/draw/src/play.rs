@@ -116,6 +116,8 @@ pub struct Player {
     /// For the other queue: all stretches of the card's memory and the images its steps touch.
     pub touched: Vec<(u64, u64)>,
     pub touched_images: Vec<usize>,
+    /// A pass has begun, and nobody has said yet what it draws (`Commands::mile_is`).
+    unsaid: bool,
     phase: Phase,
     /// Between which of our waits we are.
     now: u32,
@@ -225,7 +227,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
     }
     /// The frame is to be run again: what of it isn't.
     pub(crate) fn again(&mut self, alone: Option<&std::sync::Arc<crate::again::Once>>) {
@@ -743,6 +745,7 @@ impl Player {
         let p = r.pipeline as *const _ as usize;
         if self.told.compute != p {
             self.told.compute = p;
+            self.c.mile(r.program.hash);
             self.c.pipeline(r.pipeline);
         }
         self.uniforms(m, s, true, 0);
@@ -807,6 +810,9 @@ impl Player {
         if self.reads_numbers {
             self.wait_for_numbers();
         }
+        // (What it draws first is known in a moment: `draw`.)
+        self.c.mile(0);
+        self.unsaid = true;
         self.c.begin(&p);
         self.phase = Phase::Pass;
         self.counts.passes += 1;
@@ -952,6 +958,10 @@ impl Player {
         let (c, told) = (&mut self.c, &mut self.told);
         let a = d.pipeline as *const Planned as usize;
         let switched = told.pipeline != a;
+        if std::mem::take(&mut self.unsaid) {
+            let (v, p) = d.pipeline.programs();
+            c.mile_is(p.map_or(v.hash, |p| p.hash));
+        }
         if switched {
             told.pipeline = a;
             c.pipeline(pipeline);

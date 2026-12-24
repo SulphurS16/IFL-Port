@@ -1,7 +1,7 @@
 //! Programs and pipelines.
 
 use super::pieces::in_front;
-use super::resources::{compare, vk_format};
+use super::layout::{compare, vk_format};
 use super::{Garbage, Gpu, err};
 use crate::{Blend, Format, FormatClass, PipelineDesc, Topology};
 use ash::vk;

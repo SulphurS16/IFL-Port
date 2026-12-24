@@ -2,7 +2,9 @@
 
 mod commands;
 mod fault;
+mod layout;
 mod memory;
+mod miles;
 mod pieces;
 mod pipeline;
 mod query;
@@ -21,7 +23,7 @@ pub use rays::{Tree, TreeSize, Triangles, place};
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
 pub use resources::{Buffer, Image, Slots, View};
-pub use swapchain::{Present, Refusal, Surface, Swapchain};
+pub use swapchain::{Present, Refusal, STEADY, Surface, Swapchain};
 pub use wide::Wide;
 
 use crate::{Caps, gpu_log};
@@ -40,6 +42,8 @@ pub struct Gpu {
     pub(crate) swap: khr::swapchain::Device,
     /// Only with `Caps::present_wait`.
     pub(crate) on_screen: Option<khr::present_wait::Device>,
+    /// What tells NVIDIA's driver to keep the card's clocks up while a window of ours shows pictures (`swapchain`), where it has that.
+    pub(crate) steady: Option<ash::nv::low_latency2::Device>,
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
@@ -79,6 +83,8 @@ pub struct Gpu {
     /// Asks the cleaner to look what the device is done with.
     clean: (Mutex<bool>, Condvar),
     pub(crate) fault: fault::Fault,
+    /// How far each queue has come (`Commands::mile`), where the driver has the means.
+    pub(crate) miles: Option<miles::Miles>,
     /// Counts the times memory was put behind a buffer (`Wide`): what the device has done of it, what it was told.
     pub(crate) binds: vk::Semaphore,
     pub(crate) bound: AtomicU64,
@@ -367,6 +373,7 @@ impl Gpu {
                 f2 = f2.push_next(&mut f_corners);
             }
             let present_wait = dhas(khr::present_id::NAME) && dhas(khr::present_wait::NAME) && !without("present_wait");
+            let steady = present_wait && dhas(ash::nv::low_latency2::NAME) && !without("steady");
             if present_wait {
                 f2 = f2.push_next(&mut f_numbers).push_next(&mut f_waits);
             }
@@ -674,9 +681,16 @@ impl Gpu {
             let mut w_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
             if caps.present_wait {
                 names.extend([khr::present_id::NAME.as_ptr(), khr::present_wait::NAME.as_ptr()]);
+                if steady {
+                    names.push(ash::nv::low_latency2::NAME.as_ptr());
+                }
                 info = info.push_next(&mut w_numbers).push_next(&mut w_waits);
             }
             // (Why it was lost, should it be.)
+            let miles = dhas(ash::amd::buffer_marker::NAME) && !without("miles") && !pretended;
+            if miles {
+                names.push(ash::amd::buffer_marker::NAME.as_ptr());
+            }
             let faults = dhas(ash::ext::device_fault::NAME);
             let mut w_fault = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
             if faults {
@@ -732,24 +746,21 @@ impl Gpu {
                 None => None,
             };
             let fault = fault::Fault::new(&instance, &dev, faults, points);
+            let miles = miles.then(|| miles::Miles::new(&instance, &dev));
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let timeline = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let behind = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
             let table = resources::Table::new(&dev, p_index.max_descriptor_set_update_after_bind_sampled_images.min(p_index.max_descriptor_set_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_storage_images).min(p_index.max_per_stage_descriptor_update_after_bind_sampled_images))?;
             let queries = query::Queries::new(&dev)?;
-            // What a draw or run brings along: a uniform buffer at each binding, the first half for vertex and compute programs.
-            let binds: Vec<_> = (0..crate::UNIFORMS).map(|i| vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::ALL)).collect();
-            let draws = err("uniform buffers", dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds).flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR), None))?;
+            let draws = layout::draws(&dev)?;
             let calibrated = calibrated.then(|| {
                 let domains = khr::calibrated_timestamps::Instance::new(&entry, &instance).get_physical_device_calibrateable_time_domains(pdev).unwrap_or_default();
                 (khr::calibrated_timestamps::Device::new(&instance, &dev), domains)
             });
             let executables = statistics.then(|| khr::pipeline_executable_properties::Device::new(&instance, &dev));
             let push = khr::push_descriptor::Device::new(&instance, &dev);
-            let sets = [table.layout, draws];
-            let pc = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::ALL).size(128)];
-            let layout = err("pipeline layout", dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&pc), None))?;
+            let layout = layout::all(&dev, table.layout, draws)?;
             let cache = match dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(cache), None) {
                 Ok(c) => c,
                 Err(_) => err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?,
@@ -759,6 +770,7 @@ impl Gpu {
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 on_screen: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
+                steady: (caps.present_wait && steady).then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 loops: ash::ext::attachment_feedback_loop_dynamic_state::Device::new(&instance, &dev),
@@ -792,6 +804,7 @@ impl Gpu {
                 for_more: AtomicBool::new(false),
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
+                miles,
                 binds: behind,
                 bound: AtomicU64::new(0),
                 staging: AtomicU64::new(0),
@@ -799,6 +812,7 @@ impl Gpu {
                 executables,
                 calibrated,
             }));
+            g.begin_miles();
             std::thread::Builder::new().name("cleaner".into()).spawn(move || g.cleaner()).map_err(|e| e.to_string())?;
             Ok(g)
         }
@@ -963,6 +977,7 @@ impl Gpu {
             }
             self.make_ready();
             self.free_garbage();
+            self.memory.tidy(&self.dev);
         }
     }
 

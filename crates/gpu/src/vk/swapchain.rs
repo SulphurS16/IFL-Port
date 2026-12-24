@@ -20,6 +20,9 @@ pub enum Present {
     Immediate,
 }
 
+/// The card's clocks are kept up while a window of ours shows pictures, where the driver has the means (`VK_NV_low_latency2`'s boost).
+pub static STEADY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub struct Surface {
     raw: vk::SurfaceKHR,
 }
@@ -44,6 +47,8 @@ pub struct Swapchain {
     pub width: u32,
     pub height: u32,
     pub mode: Present,
+    /// What the driver was told of `STEADY` for this swapchain.
+    steady: Option<bool>,
     /// Images beyond the usual number (for pictures between frames, which wait for their moment).
     pub more: u32,
 }
@@ -66,7 +71,7 @@ impl Gpu {
     pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool) -> Result<Swapchain, String> {
         // SAFETY: a plain fence.
         let given = err("fence", unsafe { self.dev.create_fence(&Default::default(), None) })?;
-        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], given, asked: None, version: 0, width: 0, height: 0, mode, more: 0 };
+        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], given, asked: None, version: 0, width: 0, height: 0, mode, steady: None, more: 0 };
         s.resize(size, mode, hdr)?;
         Ok(s)
     }
@@ -171,6 +176,8 @@ impl Swapchain {
                 .present_mode(pm)
                 .clipped(false)
                 .old_swapchain(self.raw);
+            let mut steady = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
+            let info = if g.steady.is_some() { info.push_next(&mut steady) } else { info };
             self.quiet();
             let made = err("swapchain", g.swap.create_swapchain(&info, None));
             // (Retired by the attempt, whether it came to anything or not.)
@@ -181,6 +188,8 @@ impl Swapchain {
             self.version += 1;
             (self.width, self.height) = (0, 0);
             self.raw = made?;
+            self.steady = None;
+            self.keep_up();
             let d = ImageDesc { kind: ImageKind::D2, format: match f.format { vk::Format::R8G8B8A8_UNORM => Format::RGBA8, vk::Format::A2B10G10R10_UNORM_PACK32 => Format(24), vk::Format::R16G16B16A16_SFLOAT => Format::RGBA16F, _ => Format::BGRA8 }, width: e.width, height: e.height, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::COLOR, cube: false };
             for i in err("swapchain images", g.swap.get_swapchain_images(self.raw))? {
                 let i = Image::borrowed(g, i, d, f.format);
@@ -191,6 +200,19 @@ impl Swapchain {
             (self.width, self.height, self.mode, self.hdr) = (e.width, e.height, mode, wide.map(|w| w.1));
             gpu_log!(0, "swapchain {}x{} {:?} {:?}, {} images, {pm:?}", e.width, e.height, f.format, f.color_space, self.images.len());
             Ok(true)
+        }
+    }
+
+    /// Tells the driver what `STEADY` says, if it doesn't know yet. (By whoever has the swapchain: it takes one call at a time.)
+    fn keep_up(&mut self) {
+        let on = STEADY.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(l) = self.gpu.steady.as_ref().filter(|_| self.steady != Some(on)) else { return };
+        self.steady = Some(on);
+        // (Nothing of the driver's own pacing: the clocks alone.)
+        let how = vk::LatencySleepModeInfoNV::default().low_latency_mode(false).low_latency_boost(on);
+        // SAFETY: a swapchain of ours, made for this.
+        if let Err(e) = unsafe { l.set_latency_sleep_mode(self.raw, Some(&how)) } {
+            gpu_log!(1, "the driver doesn't keep the clocks up: {e}");
         }
     }
 
@@ -245,6 +267,7 @@ impl Swapchain {
 
     /// Hands an image over, its work submitted. May wait for the display. `number`: the picture's (`on_screen`), each higher than the one before.
     pub fn present(&mut self, i: usize, number: u64) -> Result<(), Refusal> {
+        self.keep_up();
         let (w, s, k, n) = ([self.ready[i]], [self.raw], [i as u32], [number]);
         let mut numbers = vk::PresentIdKHR::default().present_ids(&n);
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&k);

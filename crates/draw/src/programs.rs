@@ -399,6 +399,11 @@ impl Programs {
         }
     }
 
+    /// The name of the program with this hash of all that makes it what it is, for the log. (Asked when the card has stopped: nobody is waited for long.)
+    pub fn called(&self, hash: u64) -> String {
+        let l = self.by_hash.try_lock_for(std::time::Duration::from_millis(200));
+        l.and_then(|l| l.get(&hash).map(|p| p.name.clone())).unwrap_or_else(|| if hash == 0 { "a pass that drew nothing".into() } else { format!("{hash:016x}") })
+    }
     fn helper(&self, ahead: bool) {
         loop {
             let t = {

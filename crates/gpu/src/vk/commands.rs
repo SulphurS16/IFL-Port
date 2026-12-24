@@ -1,7 +1,8 @@
 //! Recording and submitting. One recording has one thread; different ones are made in parallel.
 
 use super::pipeline::{compare_index, stencil_op};
-use super::resources::{Buffer, Image, View, compare};
+use super::layout::compare;
+use super::resources::{Buffer, Image, View};
 use super::{Gpu, Lane, Pipeline, err};
 use crate::{Access, Load, RasterState, Rect, Region, Topology, Viewport};
 use ash::vk;
@@ -40,6 +41,9 @@ pub struct Commands {
     compute_only: bool,
     /// Images with a layout of their own that are out of it just now (`Image::apart`).
     out: Vec<vk::Image>,
+    pub(crate) lane: Lane,
+    /// What it said last of what it does (`miles`).
+    pub(crate) mile: u32,
 }
 
 // SAFETY: a recording moves between threads only as a whole.
@@ -172,7 +176,7 @@ impl Gpu {
                 g.iter().position(|x| x.0 == Lane::Apart && x.1 <= done).map(|i| g.swap_remove(i).2)
             };
             let r = self.begin_in(free, a.family)?;
-            return Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true, out: Vec::new() });
+            return Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true, out: Vec::new(), lane, mile: 0 });
         }
         // (Those begun ahead before it was asked for recordings to submit more than once are of no use then.)
         let ready = self.ready_commands.lock().pop().and_then(|r| {
@@ -194,7 +198,7 @@ impl Gpu {
                 self.begin(free)?
             }
         };
-        Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false, out: Vec::new() })
+        Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false, out: Vec::new(), lane, mile: 0 })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.

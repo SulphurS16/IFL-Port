@@ -647,6 +647,7 @@ for_game! {
                 // (The next frame writes where the one before this did.)
                 let t = Instant::now();
                 if !k.wait_for(count - 1) {
+                    k.tell_where();
                     crate::stop(config::exit::CARD_LOST, Err("the graphics card doesn't answer any more"));
                 }
                 WAITED.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
