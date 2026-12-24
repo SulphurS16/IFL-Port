@@ -282,20 +282,7 @@ fn is_texture(w: &[u32; 8]) -> bool {
     let t = gnm::Texture(*w);
     (gnm::words::kind::D1..=gnm::words::kind::SAMPLES_ARRAY).contains(&t.kind()) && t.format().data() != 0 && w[5..] == [0; 3]
 }
-/// The city's blocks without their finest textures (a setting, for graphics cards with little memory): each block's table (at 0xf221e0) has the number of
-/// the package that holds them, -1 where there is none, and the engine does without then. Counts from the next world that is loaded.
-pub static WITHOUT_FINEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-for_game! {
-    fn blocks(o: usize, world: usize) {
-        own::blocks()(o, world);
-        if WITHOUT_FINEST.load(Relaxed) {
-            // SAFETY: the table the engine has just written: 0x14 bytes a block from +0x98, as many as +0x1498 says.
-            unsafe { (0..(*((o + 0x1498) as *const i32)).clamp(0, 256) as usize).for_each(|i| *((o + 0xa0 + i * 0x14) as *mut i32) = -1) };
-        }
-    }
-}
 ours! {
-    blocks (also): 0x112580, fn(usize, usize), blocks;
     stream: 0x387420, fn(usize), stream;
     closing (also): 0x392ac0, fn(usize), closing;
     put_right (also): 0x38e260, fn(usize, *const i32), put_right;

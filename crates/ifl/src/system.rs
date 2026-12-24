@@ -96,10 +96,6 @@ for_game! {
         languages_known(host::at(0xf281e0));
         true
     }
-    /// Trophies aren't there yet: the engine goes without.
-    fn start_trophies(o: *mut u8) {
-        unsafe { *o = 1 };
-    }
     /// Online accounts, leaderboards, the web: not there, and the engine is told so by never hearing of them.
     fn nothing_online() {}
     /// This PC's name and address, for folders on the developers' network: none. (The engine's empty text, which it shares.)
@@ -133,7 +129,6 @@ for_game! {
 }
 ours! {
     start_installation: 0x4514d0, fn(*mut u8) -> bool, start_installation;
-    start_trophies: 0x62d840, fn(*mut u8), start_trophies;
     start_network: 0x6cf8b0, fn(), nothing_online;
     end_network: 0x6cfb90, fn(), nothing_online;
     name_on_the_network: 0x6e0080, fn(*mut usize) -> *mut usize, no_address;

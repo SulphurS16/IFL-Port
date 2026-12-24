@@ -23,7 +23,9 @@ pub struct Window {
     mode: Present,
     hdr: bool,
     takes_hdr: bool,
-    /// When it was last asked whether the display is set to HDR.
+    /// The display is set to HDR, whether pictures go to it so or not.
+    offers_hdr: bool,
+    /// When it was last asked for that.
     asked_hdr: Instant,
     more: u32,
     /// The images are of another size than the window, or wrong otherwise.
@@ -212,11 +214,16 @@ impl Window {
             let of = shared.clone();
             std::thread::Builder::new().name("on the screen".into()).spawn(move || of.ask()).map_err(|e| e.to_string())?;
         }
-        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, asked_hdr: Instant::now(), more: 0, stale: false, rests: false })
+        let offers_hdr = shared.images.lock().unwrap().offers_hdr();
+        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, offers_hdr, asked_hdr: Instant::now(), more: 0, stale: false, rests: false })
     }
     /// Whether the last picture went to a display that is set to HDR.
     pub fn takes_hdr(&self) -> bool {
         self.takes_hdr
+    }
+    /// Whether the display is set to HDR (looked at every two seconds).
+    pub fn offers_hdr(&self) -> bool {
+        self.offers_hdr
     }
     /// How frames wait for the display from now on, whether an HDR display gets HDR, how many pictures between two frames there may be.
     pub fn set(&mut self, mode: Present, hdr: bool, more: u32) {
@@ -248,9 +255,10 @@ impl Window {
             let Some(mut images) = shared.images(until) else { return self.nothing(between) };
             self.stale |= size != (images.width, images.height);
             // (HDR is wished for, but the display wasn't set to it, or isn't any more: looked at again every two seconds.)
-            if self.hdr && self.asked_hdr.elapsed() > Duration::from_secs(2) {
+            if self.asked_hdr.elapsed() > Duration::from_secs(2) {
                 self.asked_hdr = Instant::now();
-                self.stale |= images.offers_hdr() != images.hdr.is_some();
+                self.offers_hdr = images.offers_hdr();
+                self.stale |= self.hdr && self.offers_hdr != images.hdr.is_some();
             }
             if self.stale {
                 // (What was drawn into the old images goes with them.)

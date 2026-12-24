@@ -741,7 +741,7 @@ impl State {
             thing("made", "Prepared files and logs", format!("{}\n\n{}", say("What the game makes again when it is needed."), at(&self.paths.made)), self.paths.makes(), true),
             thing("sets", "Settings and keys", at(&self.paths.user), self.paths.sets(), true),
             thing("links", "Shortcuts", say("On the desktop and in the menu of programs.").into(), links, true),
-            thing("saves", "Saves and their backups", format!("{}\n\n{}\n{}", say("Everything you have played."), at(&saves), at(&backups)), vec![saves, backups, self.paths.user.join(keeping::IMPORT), self.paths.user.join("download")], false),
+            thing("saves", "Saves and their backups", format!("{}\n\n{}\n{}", say("Everything you have played."), at(&saves), at(&backups)), vec![saves, backups, self.paths.user.join(keeping::IMPORT), self.paths.user.join("download"), self.paths.user.join("trophies.txt")], false),
         ]
     }
 

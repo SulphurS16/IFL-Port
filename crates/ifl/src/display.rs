@@ -41,6 +41,9 @@ mod at {
     pub const OTHERS_NUMBER: usize = 0xdf0ee0;
     pub const OTHERS_USED: usize = 0xdf0ef0;
     pub const OTHERS_DONE: usize = 0xdf0ef4;
+    /// There is a screen that can show HDR; the player's wish for it (the game's own option).
+    pub const HDR_CAN: usize = 0xdf0f09;
+    pub const HDR_WISH: usize = 0xdf0f0c;
     pub const LOCK_30: usize = 0xdf0ef8;
     pub const MOVIES: usize = 0xdf0efc;
     pub const OPENED: usize = 0xdf0f00;
@@ -111,12 +114,21 @@ static NEXT: Mutex<Option<([u32; 2], [u32; 2])>> = Mutex::new(None);
 pub fn wished() -> ([u32; 2], [u32; 2]) {
     *WISHED.lock().unwrap()
 }
-/// The game's own HDR: the player wants it; the window's display takes it now; a test wants it on any display.
+/// The game's own HDR, which has a row on its page of options ("Unavailable" unless it is told that there is such a screen): the window's display is set to HDR; the
+/// player wants it; the display takes it now. For tests: on any display, or only as if there were such a one.
+pub static HDR_THERE: AtomicBool = AtomicBool::new(false);
 pub static HDR_WANTED: AtomicBool = AtomicBool::new(false);
 pub static HDR_TAKEN: AtomicBool = AtomicBool::new(false);
 pub static HDR_ANYWAY: AtomicBool = AtomicBool::new(false);
+pub static HDR_AS_IF: AtomicBool = AtomicBool::new(false);
 fn hdr_wished() -> bool {
-    HDR_ANYWAY.load(Relaxed) || HDR_WANTED.load(Relaxed) && HDR_TAKEN.load(Relaxed)
+    HDR_ANYWAY.load(Relaxed) || HDR_WANTED.load(Relaxed) && (HDR_TAKEN.load(Relaxed) || HDR_AS_IF.load(Relaxed))
+}
+/// Tells the game what the display is, and takes its player's wish.
+fn look_at_hdr(d: usize) {
+    let there = HDR_THERE.load(Relaxed) || HDR_AS_IF.load(Relaxed);
+    put(d + at::HDR_CAN, there as u8);
+    HDR_WANTED.store(there && get::<i32>(d + at::HDR_WISH) != 0, Relaxed);
 }
 /// Another size of the picture, or of the scene drawn for it. Before the engine has opened its display they are what it begins with.
 pub fn resize(out: [u32; 2], render: [u32; 2]) -> Result<(), String> {
@@ -169,6 +181,7 @@ const SHAPE: usize = 0x59c;
 ///
 /// The same way goes over to HDR and back (0x237670 does both): what is drawn for the screen lies in ten bits a colour then, in HDR10's terms.
 fn change_sizes(d: usize) {
+    look_at_hdr(d);
     let was = sizes();
     let (is, hdr) = (get::<u8>(d + at::HDR[0]) != 0, hdr_wished());
     let (out, render) = NEXT.lock().unwrap().take().unwrap_or(([was.0.0, was.0.1], [was.1.0, was.1.1]));

@@ -43,7 +43,7 @@ pub fn choose(d: &Device) -> Vec<(&'static str, String)> {
     let quality = &crate::list::QUALITY;
     let as_it_comes = &quality[1].1;
     let mut l: Vec<(&str, String)> = quality[[0, 1, 1, 2][n]].1.iter().filter(|x| !as_it_comes.contains(x)).map(|(k, v)| (*k, v.to_string())).collect();
-    // (With less than about 5 GB the city's finest textures would push other things out of the card's memory.)
+    // (With less than about 5 GB textures as on the PS4 would push other things out of the card's memory.)
     if d.video < 5000 {
         l.push(("graphics.texture_detail", "reduced".into()));
     }

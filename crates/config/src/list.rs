@@ -10,7 +10,7 @@ const fn now(key: &'static str, label: &'static str, kind: Kind, default: &'stat
 const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
     Setting { next_start: true, ..now(key, label, kind, default, help) }
 }
-static ALL: [Setting; 44] = [
+static ALL: [Setting; 43] = [
     now(
         "display.window",
         "Window",
@@ -48,14 +48,6 @@ static ALL: [Setting; 44] = [
         // (Off until it was measured in the game that it costs no frames: `docs/STATUS.md`, Next.)
         "off",
         "A frame begins as late as it can without being late, so that what you do is seen sooner: with V-Sync, and where the graphics card is what holds the game up.",
-    ),
-    now(
-        "display.hdr",
-        "HDR",
-        Kind::Switch,
-        // (Off until somebody has seen it on such a screen.)
-        "off",
-        "The game's own HDR, on a screen that is set to HDR: lamps, neon and the sky as bright as the screen can show them. On any other screen it changes nothing.",
     ),
     now(
         "display.pictures_between",
@@ -106,7 +98,7 @@ static ALL: [Setting; 44] = [
         "Texture detail",
         Kind::Choice(&["reduced", "game"]),
         "game",
-        "Whether the city's ground, houses and things have their finest textures. Reduced needs less of the graphics card's memory.",
+        "How fine the pictures on surfaces are: as on the PS4, or the large ones half as fine each way. Reduced needs much less of the graphics card's memory.",
     ),
     now(
         "graphics.shadows",

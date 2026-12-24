@@ -4,6 +4,8 @@
 //!   wait <seconds>                 press <button>[+<button>...] [<seconds>]     hold <button>...     let <button>...
 //!   left <x> <y>   right <x> <y>   (sticks, -1 to 1, up is 1)                   until <part of a file's name> [<seconds at most>]
 //!   picture <name>                 targets <name> (a picture of every target)    say <text> (with the frame and clock)   end
+//!   images                         (what images the card holds, by kind and size: into the log)
+//!   trophy <number>                (as if the game had given it)
 //!   alone <seconds at most>        (for measuring: until nobody else is at work on this PC, which `tools/alone.ps1` tells by the file `alone` in the port's folder)
 //!   still                          (whether it stayed so since then: into the log)
 //!   begins <name> [<frames>] [<draws>]   (every target of the first 3 frames, or so many, that have 100 draws or more, or so many)
@@ -38,6 +40,8 @@
 //!   menus                          (everything of the menus and the HUD, as it hangs together: <own folder>/menus<n>.txt)
 //!   objects <table> [<offset>...]  (every object of a class, nearest first: `object<n>` in a place; `log <n> objects+120 f 3` logs each)
 //!   near <metres>                  (the classes of what stands so near the hero, by their tables, the most first)
+//!   mark <name> <x> <y>            (the open map: the place in the world under that point of a 1920x1080 picture gets a name)
+//!   land <name> [<cm up>]          (the hero put over it, 6000 cm above the world's zero if not said, to come down by herself)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
 //!   watch on|off                  (the watch over the pictures shown, on in test runs: `watching.rs`)
@@ -81,6 +85,10 @@ enum Step {
     Hold(u32),
     Let(u32),
     Stick(usize, f64, f64),
+    Images,
+    Trophy(u32),
+    Mark(String, f32, f32),
+    Land(String, f32),
     Alone(f64),
     StillAlone,
     Until(String, f64),
@@ -150,7 +158,7 @@ enum Step {
     /// The scripts' collector: often, or as the game has it.
     Collect(String),
     /// The game's HDR, whatever the display takes.
-    Hdr(bool),
+    Hdr(String),
     Lost,
     Mouse(f64, f64),
     More,
@@ -189,6 +197,8 @@ fn step(line: &str) -> Result<Step, String> {
         "targets" => Step::Picture(rest(), true),
         "begins" => Step::Begins(word(1)?.into(), number(2, Some(3.0))? as u32, number(3, Some(100.0))? as usize),
         "say" => Step::Say(rest()),
+        "images" => Step::Images,
+        "trophy" => Step::Trophy(number(1, None)? as u32),
         "alone" => Step::Alone(number(1, Some(600.0))?),
         "still" => Step::StillAlone,
         "stop" => Step::Still(true),
@@ -282,13 +292,15 @@ fn step(line: &str) -> Result<Step, String> {
         "letters" => Step::Letters(word(1)? == "on"),
         "objects" => Step::Objects(rest()),
         "near" => Step::Near(number(1, Some(30.0))? as f32),
+        "mark" => Step::Mark(word(1)?.into(), number(2, None)? as f32, number(3, None)? as f32),
+        "land" => Step::Land(word(1)?.into(), number(2, Some(6000.0))? as f32),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
         "lost" => Step::Lost,
         "slice" => Step::Slice(number(1, None)?),
         "pool" => Step::Pool(word(1)?.into()),
         "collect" => Step::Collect(word(1)?.into()),
-        "hdr" => Step::Hdr(word(1)? == "on"),
+        "hdr" => Step::Hdr(word(1)?.into()),
         "watch" => Step::Watch(matches!(word(1)?, "on")),
         "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
         "more" => Step::More,
@@ -428,6 +440,8 @@ fn play(line: &str, s: Step) {
         }
         Step::Begins(name, frames, draws) => *display::BEGINS.lock().unwrap() = Some((name, 0, frames, draws)),
         // (With the frame and the game's clock 0 in 1/1440 s, to line a log or a film up with what the list did.)
+        Step::Images => draw::card().into_iter().flat_map(|k| k.images.told()).take(60).for_each(|l| say!("  {l}")),
+        Step::Trophy(n) => crate::trophies::as_if(n),
         Step::Alone(most) => {
             let (t, mut since) = (Instant::now(), None::<Instant>);
             while since.is_none_or(|s| s.elapsed().as_secs_f64() < 4.0) && t.elapsed().as_secs_f64() < most {
@@ -607,13 +621,26 @@ fn play(line: &str, s: Step) {
                 say!("near: {e}");
             }
         }
+        Step::Mark(name, x, y) => {
+            if let Err(e) = crate::probe::mark(&name, x, y) {
+                say!("mark: {e}");
+            }
+        }
+        Step::Land(name, up) => {
+            if let Err(e) = crate::probe::land(&name, up) {
+                say!("land: {e}");
+            }
+        }
         Step::Goto(at, ahead, up) => {
             if let Err(e) = crate::probe::goto(&at, ahead, up) {
                 say!("goto: {e}");
             }
         }
         Step::Lost => drop(draw::card().map(|k| k.g.as_if_lost())),
-        Step::Hdr(on) => display::HDR_ANYWAY.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Hdr(how) => {
+            display::HDR_ANYWAY.store(how == "on", std::sync::atomic::Ordering::Relaxed);
+            display::HDR_AS_IF.store(how == "there", std::sync::atomic::Ordering::Relaxed);
+        }
         Step::Collect(how) => crate::probe::collect(&how),
         Step::Pool(at) => {
             if let Err(e) = crate::probe::pool(&at) {

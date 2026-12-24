@@ -114,10 +114,6 @@ fn put(key: &str) {
             crate::begins::ON.store(s.on(key), Relaxed);
             Ok(())
         }
-        "display.hdr" => {
-            crate::display::HDR_WANTED.store(s.on(key), Relaxed);
-            Ok(())
-        }
         "display.overlay" => {
             crate::meter::set(&s.get(key));
             Ok(())
@@ -144,7 +140,7 @@ fn put(key: &str) {
             Ok(())
         }
         "graphics.texture_detail" => {
-            crate::packages::WITHOUT_FINEST.store(s.get(key) == "reduced", Relaxed);
+            draw::card().into_iter().for_each(|k| k.images.reduced.store(s.get(key) == "reduced", Relaxed));
             Ok(())
         }
         "graphics.shadow_distance" => {

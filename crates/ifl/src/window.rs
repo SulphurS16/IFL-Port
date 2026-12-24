@@ -133,6 +133,7 @@ impl Show for Frames {
         let look = screen::Look { coded: d.format.family().0 == 23, ..Default::default() };
         let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &look, when, of));
         crate::display::HDR_TAKEN.store(self.window.takes_hdr(), Relaxed);
+        crate::display::HDR_THERE.store(self.window.offers_hdr(), Relaxed);
         if let Err(e) = r && !std::mem::replace(&mut self.told, true) {
             say!("the window: {e}");
         }

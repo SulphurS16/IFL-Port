@@ -830,6 +830,39 @@ pub fn goto(at: &str, ahead: f32, up: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// Places in the world by names of a list's own (`mark`), read off the open map.
+static MARKS: Mutex<Vec<(String, [f32; 2])>> = Mutex::new(Vec::new());
+/// Remembers the place in the world that lies under a point of the open map (`mark <name> <x> <y>`, in points of a 1920x1080 picture).
+pub fn mark(name: &str, x: f32, y: f32) -> Result<(), String> {
+    let p = there(move || crate::pointer::on_the_map([x - 960.0, 540.0 - y]))?.ok_or("the map isn't open")?;
+    say!("mark {name}: {:.0} {:.0}", p[0], p[1]);
+    let mut l = MARKS.lock().unwrap();
+    l.retain(|m| m.0 != name);
+    l.push((name.into(), p));
+    Ok(())
+}
+/// Puts the hero over a marked place (`land <name> [<cm up>]`), to come down there by herself: so high above where she is now, or above the world's zero.
+pub fn land(name: &str, up: f32) -> Result<(), String> {
+    let p = MARKS.lock().unwrap().iter().find(|m| m.0 == name).map(|m| m.1).ok_or_else(|| format!("nothing is marked as {name}"))?;
+    let told = there(move || -> Result<String, String> {
+        let hero = crate::steps::hero() as usize;
+        if hero == 0 {
+            return Err("the hero isn't in the world".into());
+        }
+        let to = [p[0], p[1], up];
+        let b: Vec<u8> = to.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let set = word(word(hero)? as usize + 0x118)? as usize;
+        // SAFETY: as in `goto`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), (hero + 0x120) as *mut u8, b.len());
+            std::mem::transmute::<usize, game_fn!(fn(u64, u32))>(set)(hero as u64, 1);
+        }
+        Ok(format!("the hero put over {:.0} {:.0}, {:.0} up", to[0], to[1], to[2]))
+    })??;
+    say!("{told}");
+    Ok(())
+}
+
 /// The number the game has for a name (each character, in lower case, added onto the sum times 101).
 fn number(name: &str) -> u64 {
     name.bytes().fold(0, |h: u64, c| h.wrapping_mul(101).wrapping_add(c.to_ascii_lowercase() as u64))

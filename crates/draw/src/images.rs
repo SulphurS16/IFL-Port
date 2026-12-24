@@ -34,6 +34,8 @@ pub struct Held {
     order: [u32; 4],
     /// Its numbers count from the middle of their range in the game's memory (`formats::biased`).
     biased: usize,
+    /// So many of the texture's largest levels aren't there (`Images::reduced`): the image's first one is this one of the game's.
+    less: u32,
     /// Its pixels from the game's memory are on their way (whoever wants it before waits for that).
     sent: AtomicBool,
     pub number: u32,
@@ -58,6 +60,11 @@ impl Drop for Held {
 impl Held {
     pub fn is_depth(&self) -> bool {
         self.image.desc.usage & usage::DEPTH != 0
+    }
+    /// How the game has it: how wide, how high, how many levels.
+    fn own(&self) -> (u32, u32, u32) {
+        let d = self.image.desc;
+        (d.width << self.less, d.height << self.less, d.mips + self.less)
     }
 }
 
@@ -133,6 +140,9 @@ pub struct Images {
     /// What a T# of nothing leads to.
     nothing: &'static Look,
     pub bytes: AtomicU64,
+    /// Large textures come without their largest level, for cards with little memory: what is loaded from then on. (Block-compressed ones with levels down to small
+    /// ones, seen on surfaces: what the interface is made of has no such levels, and what reflections are taken from is read by the levels' numbers.)
+    pub reduced: AtomicBool,
     /// Counts each image added to the table or taken out of it: a target found before stands while this is the same (`List`).
     pub changes: AtomicU64,
 }
@@ -147,7 +157,8 @@ impl Images {
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, targets, all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0), changes: AtomicU64::new(0) }
+        Images { g, targets, all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0),
+            reduced: AtomicBool::new(false), changes: AtomicU64::new(0) }
     }
 
     /// The number of a T#, for its last word. Nothing is made of it yet.
@@ -261,7 +272,7 @@ impl Images {
         let (first, last) = if t.kind() == kind::CUBE || t.kind() >= kind::D1_ARRAY { (first.min(d.layers - 1), last.min(d.layers - 1)) } else { (first.min(d.layers - 1), first.min(d.layers - 1)) };
         let cube = t.kind() == kind::CUBE && d.cube;
         let layers = if cube { (last.max(first) + 1 - first).max(6).min(d.layers) / 6 * 6 } else { last.max(first) + 1 - first };
-        let (mip, last_mip) = (t.first_level().min(d.mips - 1), (t.mips() - 1).min(d.mips - 1));
+        let (mip, last_mip) = (t.first_level().saturating_sub(held.less).min(d.mips - 1), (t.mips() - 1).saturating_sub(held.less).min(d.mips - 1));
         let mips = last_mip.max(mip) + 1 - mip;
         let kinds: &[(ViewKind, u32)] = if deep {
             &[(ViewKind::D3, 1)]
@@ -309,7 +320,8 @@ impl Images {
             let fits = |x: &&Held| {
                 let d = x.image.desc;
                 let same = if x.is_depth() { format.0 == 41 } else { family(d.format) == family(format) && x.biased == formats::biased(t.format()) };
-                (d.width, d.height) == (w, h) && same && d.mips >= mips.min(t.first_level() + 1) && (deep == (d.kind == ImageKind::D3)) && (deep || d.layers >= t.shown_slices()[0] + 1)
+                let own = x.own();
+                (own.0, own.1) == (w, h) && same && own.2 >= mips.min(t.first_level() + 1) && (deep == (d.kind == ImageKind::D3)) && (deep || d.layers >= t.shown_slices()[0] + 1)
             };
             // (The latest: what was made last at a place is what is meant.)
             if let Some(x) = l.iter().rev().find(|x| fits(x)).copied() {
@@ -326,14 +338,17 @@ impl Images {
         // (Others look at the same bytes as another kind of number, with or without sRGB's curve: the whole family is allowed.)
         let biased = formats::biased(t.format());
         let made = if format.srgb_pair().is_none() && (block || format.family() == format || biased != 0) { format } else { format.family() };
+        // (Its sides whole pairs of blocks, so that the smaller level is exactly half.)
+        let flat = matches!(t.kind(), kind::D2 | kind::D2_ARRAY);
+        let less = (self.reduced.load(Relaxed) && block && flat && mips >= 5 && w.max(h) >= 1024 && w % 8 == 0 && h % 8 == 0 && t.first_level() == 0) as u32;
         let d = ImageDesc {
             kind: if deep { ImageKind::D3 } else { ImageKind::D2 },
             format: made,
-            width: w,
-            height: h,
+            width: w >> less,
+            height: h >> less,
             depth: t.depth(),
             layers: if deep { 1 } else { slices },
-            mips,
+            mips: mips - less,
             samples: 1,
             usage: usage::SAMPLED | if block || format.0 == 67 || biased != 0 { 0 } else { usage::STORAGE | usage::COLOR },
             cube: t.kind() == kind::CUBE,
@@ -341,9 +356,9 @@ impl Images {
         let (bytes, _) = layout::size(t).ok_or("no such layout")?;
         if (self.targets.0..self.targets.1).contains(&at) {
             // (A look from before the picture got another size, or one that comes before the target itself.)
-            return self.add(d, at, at + bytes as usize, 0, Some(PLAIN), biased, &mut all, k);
+            return self.add(ImageDesc { width: w, height: h, mips, ..d }, at, at + bytes as usize, 0, Some(PLAIN), biased, 0, &mut all, k);
         }
-        let x = self.add(d, at, at + bytes as usize, 0, None, biased, &mut all, k)?;
+        let x = self.add(d, at, at + bytes as usize, 0, None, biased, less, &mut all, k)?;
         // (Unpacking takes its time: others find their images meanwhile.)
         drop(all);
         // SAFETY: the game's memory, as long as it names the texture.
@@ -356,13 +371,13 @@ impl Images {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add(&self, d: ImageDesc, from: usize, to: usize, stencil: usize, drawn: Option<[u32; 4]>, biased: usize, all: &mut All, k: &Work) -> Result<&'static Held, String> {
+    fn add(&self, d: ImageDesc, from: usize, to: usize, stencil: usize, drawn: Option<[u32; 4]>, biased: usize, less: u32, all: &mut All, k: &Work) -> Result<&'static Held, String> {
         let image: &'static Image = Box::leak(Box::new(self.g.image(&d)?));
         self.bytes.fetch_add(image.bytes(), Relaxed);
         self.changes.fetch_add(1, Release);
         all.number += 1;
         let (drawn, order) = (drawn.is_some(), drawn.unwrap_or(PLAIN));
-        let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, biased, sent: AtomicBool::new(drawn), number: all.number, read: Default::default(), written: Default::default(), targets: Mutex::default() }));
+        let x: &'static Held = Box::leak(Box::new(Held { image, from, to, stencil, drawn, order, biased, less, sent: AtomicBool::new(drawn), number: all.number, read: Default::default(), written: Default::default(), targets: Mutex::default() }));
         k.new_image(image);
         if let Some(o) = all.images.range(..to).next_back().and_then(|o| o.1.iter().rev().find(|o| o.to > from && (o.drawn || drawn) && to - from >= 64 << 10)) {
             let say = |x: &Held| format!("{} ({}x{}x{} {} at {:#x}{})", x.number, x.image.desc.width, x.image.desc.height, x.image.desc.layers, x.image.desc.format.name(), x.from, if x.drawn { "" } else { ", from a file" });
@@ -385,7 +400,7 @@ impl Images {
         let size = |v: u32, mip: u32| (v >> mip).max(1);
         // Where each level goes.
         let (mut levels, mut all) = (Vec::new(), 0u64);
-        for mip in 0..x.image.desc.mips {
+        for mip in x.less..x.image.desc.mips + x.less {
             let l = layout::level(t, mip).ok_or("no such level")?;
             let (w, h, d) = (size(t.width(), mip).div_ceil(side), size(t.height(), mip).div_ceil(side), if deep { size(t.depth(), mip) } else { 1 });
             levels.push((l, w, h, d, all));
@@ -396,7 +411,8 @@ impl Images {
         let out = unsafe { std::slice::from_raw_parts_mut(b.ptr(), all as usize) };
         let mut l = Vec::new();
         for (mip, &(laid, w, h, d, to)) in levels.iter().enumerate() {
-            let mip = mip as u32;
+            // (The image's own number for the level, and the game's.)
+            let (own, mip) = (mip as u32, mip as u32 + x.less);
             let flat = (w * h) as usize * bytes;
             let (pitch, rows) = (laid.pitch / side, laid.height / side);
             let thick = if deep { tiling::thickness(laid.mode as u8) } else { 1 };
@@ -424,7 +440,7 @@ impl Images {
                 out[to as usize..][..n].iter_mut().skip(x.biased - 1).step_by(x.biased).for_each(|b| *b ^= 0x80);
             }
             let px = [size(t.width(), mip), size(t.height(), mip), d];
-            l.push(Pixels { image: x.image, region: Region { mip, layer: 0, layers: slices, offset: [0; 3], size: px }, from: b.clone(), at: to });
+            l.push(Pixels { image: x.image, region: Region { mip: own, layer: 0, layers: slices, offset: [0; 3], size: px }, from: b.clone(), at: to });
         }
         k.sent.fetch_add(all, Relaxed);
         k.check.sent(x.from, x.to);
@@ -463,7 +479,7 @@ impl Images {
         let made = if format.srgb_pair().is_none() && format.family() == format { format } else { format.family() };
         let bytes = layout::rows(w, h, f.bits()).slice as usize * (last + 1) as usize;
         let d = ImageDesc { kind: ImageKind::D2, format: made, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::COLOR | usage::STORAGE, cube: (last + 1) % 6 == 0 && w == h };
-        let x = self.add(d, at, at + bytes, 0, Some(order), 0, &mut all, k)?;
+        let x = self.add(d, at, at + bytes, 0, Some(order), 0, 0, &mut all, k)?;
         self.target(x, 0, first, last + 1 - first, format)
     }
     /// Which level and layer of a texture a target's words name.
@@ -488,7 +504,7 @@ impl Images {
                 let format = if stencil != 0 { gpu::Format(20) } else { gpu::Format::D32F };
                 let bytes = layout::rows(w, h, 32).slice as usize * (last + 1) as usize;
                 let d = ImageDesc { kind: ImageKind::D2, format, width: w, height: h, depth: 1, layers: last + 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::DEPTH, cube: (last + 1) % 6 == 0 && w == h };
-                self.add(d, at, at + bytes, stencil, Some(PLAIN), 0, &mut all, k)?
+                self.add(d, at, at + bytes, stencil, Some(PLAIN), 0, 0, &mut all, k)?
             }
         };
         self.target(x, 0, first, last + 1 - first, x.image.desc.format)
@@ -524,8 +540,8 @@ impl Images {
     }
     /// A texture gets its pixels from the game's memory again: the processor wrote there.
     pub fn renew(&self, x: &'static Held, k: &Work) {
-        let d = x.image.desc;
-        let Some(t) = self.described(x.from, d.width, d.height, d.mips) else { return };
+        let (width, height, mips) = x.own();
+        let Some(t) = self.described(x.from, width, height, mips) else { return };
         // (Later pixels must not be overtaken by earlier ones.)
         self.wait_sent(x);
         // SAFETY: the game's memory, as long as it names the texture.
@@ -592,6 +608,19 @@ impl Images {
             self.bytes.fetch_sub(x.image.bytes(), Relaxed);
             k.retire(x);
         }
+    }
+    /// What there is, by kind and size, the most memory first (for development): how many, and their megabytes.
+    pub fn told(&self) -> Vec<String> {
+        let mut by: BTreeMap<(bool, u32, String), (usize, u64)> = BTreeMap::new();
+        for x in self.all.read().images.values().flatten() {
+            let d = x.image.desc;
+            let side = d.width.max(d.height);
+            let e = by.entry((x.drawn, side.next_power_of_two(), format!("{}{}", d.format.name(), if d.layers > 1 { " in layers" } else if d.kind == ImageKind::D3 { " deep" } else { "" }))).or_default();
+            (e.0, e.1) = (e.0 + 1, e.1 + x.image.bytes());
+        }
+        let mut l: Vec<_> = by.into_iter().collect();
+        l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+        l.into_iter().map(|((drawn, side, kind), (n, b))| format!("{} up to {side}: {n} of {kind}, {} MB", if drawn { "drawn" } else { "from files" }, b >> 20)).collect()
     }
     pub fn count(&self) -> (usize, usize) {
         (self.all.read().images.values().map(|l| l.len()).sum(), self.by_words.read().len())

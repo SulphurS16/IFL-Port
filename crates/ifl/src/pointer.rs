@@ -339,6 +339,10 @@ impl Map {
         [self.middle[0] + d[0], self.middle[1] + d[1]]
     }
 }
+/// The place in the world under a point of the open map (in the menus' units).
+pub fn on_the_map(at: [f32; 2]) -> Option<[f32; 2]> {
+    Map::now().map(|m| m.place(at))
+}
 fn map_goes(p: &mut Pointer, click: bool) {
     let (Some(m), Some(at)) = (Map::now(), p.at) else { return };
     if click && MAP_AT.has(at) {

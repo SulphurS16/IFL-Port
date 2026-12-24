@@ -43,7 +43,7 @@ pub fn help(key: &str) -> Option<&'static str> {
     HELP.iter().find(|h| h.0 == key).map(|h| h.1[language()])
 }
 
-const HELP: [(&str, [&str; 4]); 44] = [
+const HELP: [(&str, [&str; 4]); 43] = [
     ("game.folder", ["The folder your copy of the game lies in.", "Le dossier où se trouve votre copie du jeu.", "La carpeta donde está tu copia del juego.", "A pasta onde está a sua cópia do jogo."]),
     ("display.window", [
         "Borderless: over the whole screen, and quick to leave.\n\nWindowed: in a frame.\n\nExclusive: the screen is the game's alone, with the resolution and refresh rate chosen here.\n\nAlt+Enter and F11 change between a window and the whole screen.",
@@ -94,12 +94,6 @@ const HELP: [(&str, [&str; 4]); 44] = [
         "El tamaño con que se dibuja la escena. Menos es más rápido, más es más nítido. DLSS, FSR y XeSS devuelven una escena más pequeña al tamaño completo. Los menús siempre son nítidos.",
         "O tamanho em que a cena é desenhada. Menos é mais rápido, mais é mais nítido. DLSS, FSR e XeSS trazem uma cena menor de volta ao tamanho completo. Os menus são sempre nítidos.",
     ]),
-    ("display.hdr", [
-        "The game's own HDR, on a screen that is set to HDR: lamps, neon and the sky as bright as the screen can show them.\n\nOn any other screen it changes nothing.",
-        "Le HDR du jeu lui-même, sur un écran réglé en HDR : lampes, néons et ciel aussi lumineux que l'écran peut les montrer.\n\nSur tout autre écran, rien ne change.",
-        "El HDR propio del juego, en una pantalla configurada en HDR: lámparas, neones y cielo tan brillantes como la pantalla pueda mostrarlos.\n\nEn cualquier otra pantalla no cambia nada.",
-        "O HDR do próprio jogo, em uma tela ajustada para HDR: lâmpadas, néons e céu tão brilhantes quanto a tela puder mostrar.\n\nEm qualquer outra tela nada muda.",
-    ]),
     ("display.overlay", [
         "Shows in the upper left corner how many pictures a second there are.\n\nEverything: also the slowest hundredth of them, and how busy the graphics card and the processor are.",
         "Affiche en haut à gauche le nombre d'images par seconde.\n\nTout : aussi le centième le plus lent, et la charge de la carte graphique et du processeur.",
@@ -132,10 +126,10 @@ const HELP: [(&str, [&str; 4]); 44] = [
         "Quão nítidos ficam o chão e as paredes vistos de lado (filtragem anisotrópica). Custa pouco na maioria das placas de vídeo.",
     ]),
     ("graphics.texture_detail", [
-        "Whether the city has its finest textures. Reduced is for graphics cards with little memory.",
-        "Si la ville a ses textures les plus fines. Réduit : pour les cartes graphiques avec peu de mémoire.",
-        "Si la ciudad tiene sus texturas más finas. Reducido es para tarjetas gráficas con poca memoria.",
-        "Se a cidade tem suas texturas mais finas. Reduzido é para placas de vídeo com pouca memória.",
+        "How fine the pictures on surfaces are: as on the PS4, or the large ones half as fine. Reduced is for graphics cards with little memory.",
+        "La finesse des images sur les surfaces : comme sur PS4, ou les grandes deux fois moins fines. Réduit : pour les cartes graphiques avec peu de mémoire.",
+        "Qué tan finas son las imágenes de las superficies: como en la PS4, o las grandes con la mitad de detalle. Reducido es para tarjetas gráficas con poca memoria.",
+        "Quão finas são as imagens das superfícies: como no PS4, ou as grandes com metade do detalhe. Reduzido é para placas de vídeo com pouca memória.",
     ]),
     ("graphics.shadows", [
         "How fine shadows are: half as fine as on the PS4, as there, twice as fine, or four times as fine for the sun's.",
@@ -295,7 +289,6 @@ const WORDS: &[[&str; 4]] = &[
     ["V-Sync", "V-Sync", "V-Sync", "V-Sync"],
     ["Low latency", "Faible latence", "Baja latencia", "Baixa latência"],
     ["Pictures between frames", "Images intermédiaires", "Imágenes intermedias", "Imagens intermediárias"],
-    ["HDR", "HDR", "HDR", "HDR"],
     ["Performance overlay", "Affichage des performances", "Indicador de rendimiento", "Indicador de desempenho"],
     ["Everything", "Tout", "Todo", "Tudo"],
     ["Field of view", "Champ de vision", "Campo de visión", "Campo de visão"],
@@ -463,6 +456,8 @@ const WORDS: &[[&str; 4]] = &[
     ["There is not enough room on the disk for the save.", "Il n'y a pas assez de place sur le disque pour la sauvegarde.", "No hay suficiente espacio en el disco para la partida.", "Não há espaço suficiente no disco para o jogo salvo."],
     ["This save is broken and can't be read.", "Cette sauvegarde est endommagée et ne peut pas être lue.", "Esta partida está dañada y no se puede leer.", "Este jogo salvo está danificado e não pode ser lido."],
     ["Something went wrong with the saves.", "Un problème est survenu avec les sauvegardes.", "Hubo un problema con las partidas guardadas.", "Houve um problema com os jogos salvos."],
+    ["Trophy earned", "Trophée obtenu", "Trofeo obtenido", "Troféu obtido"],
+    ["{} of {}", "{} sur {}", "{} de {}", "{} de {}"],
     // How the game's program ended, and the player's copy of it.
     ["The game was closed.", "Le jeu a été fermé.", "El juego se cerró.", "O jogo foi fechado."],
     ["The game was started with a launch option it doesn't know.", "Le jeu a été lancé avec une option qu'il ne connaît pas.", "El juego se inició con una opción que no conoce.", "O jogo foi iniciado com uma opção que não conhece."],

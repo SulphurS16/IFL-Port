@@ -22,11 +22,16 @@ out="local/video/$system"
 mkdir -p "$out/build" "$out/tmp"
 export TMPDIR="$here/$out/tmp"   # (the system's own has a name FFmpeg's scripts can't read)
 cd "$out/build"
+# (Its messages name the files they are in: not by where this PC has them.)
+short="-ffile-prefix-map=$(cygpath -m "$src" 2>/dev/null || echo "$src")=ffmpeg -ffile-prefix-map=$src=ffmpeg -ffile-prefix-map=../../../ffmpeg/ffmpeg-9.1=ffmpeg"
 if [ ! -f config.h ]; then
   # shellcheck disable=SC2086
   bash ../../../ffmpeg/ffmpeg-9.1/configure $cross --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-debug --disable-network \
-    --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample --enable-decoder=h264 --enable-static --disable-shared --enable-pic > configure.txt 2>&1 || { tail -20 configure.txt; exit 1; }
+    --disable-avdevice --disable-avformat --disable-avfilter --disable-swscale --disable-swresample --enable-decoder=h264 --enable-static --disable-shared --enable-pic --extra-cflags="$short" > configure.txt 2>&1 || { tail -20 configure.txt; exit 1; }
 fi
+# (What it says of its own making holds the line above, paths and all.)
+sed -i 's/^#define FFMPEG_CONFIGURATION .*/#define FFMPEG_CONFIGURATION "the H.264 decoder alone (tools\/video.sh)"/' config.h
 make -j 8 libavcodec/libavcodec.a libavutil/libavutil.a > make.txt 2>&1 || { tail -30 make.txt; exit 1; }
-x86_64-w64-mingw32-clang -O2 -shared -s -o ../video.dll "$here/crates/video/c/video.c" -I . -I ../../../ffmpeg/ffmpeg-9.1 libavcodec/libavcodec.a libavutil/libavutil.a -lbcrypt -lole32 -Wl,--no-insert-timestamp
+# shellcheck disable=SC2086
+x86_64-w64-mingw32-clang -O2 $short -shared -s -o ../video.dll "$here/crates/video/c/video.c" -I . -I ../../../ffmpeg/ffmpeg-9.1 libavcodec/libavcodec.a libavutil/libavutil.a -lbcrypt -lole32 -Wl,--no-insert-timestamp
 ls -la ../video.dll

@@ -74,6 +74,7 @@ mod targets;
 mod tiles;
 mod threads;
 mod ticks;
+mod trophies;
 mod upgrades;
 mod warp;
 mod watching;
@@ -314,7 +315,7 @@ fn main() {
     let paths = match &w.own {
         Some(own) => Paths::in_one(own),
         // (Whatever a test forgets, it stays away from the player's things.)
-        None if test && std::env::var_os("IFL_HOME").is_none() => Paths::in_one(&std::env::current_exe().unwrap_or_default().with_file_name("data")),
+        None if test && Paths::here().how == config::paths::How::Installed => Paths::in_one(&std::env::current_exe().unwrap_or_default().with_file_name("data")),
         None => Paths::here(),
     };
     log::start(&paths.log(std::time::SystemTime::now()), w.console);
@@ -396,7 +397,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());
