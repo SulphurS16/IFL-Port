@@ -4,7 +4,7 @@
 //! locked), the game goes on and none are shown until it does again.
 
 use crate::line::{Line, Place};
-use crate::{Look, Screen, place};
+use crate::{Hdr, Look, Screen, place};
 use gpu::{Access, Gpu, Image, Present, Refusal, Surface, Swapchain, View};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
@@ -22,6 +22,9 @@ pub struct Window {
     size: fn() -> (u32, u32),
     mode: Present,
     hdr: bool,
+    takes_hdr: bool,
+    /// When it was last asked whether the display is set to HDR.
+    asked_hdr: Instant,
     more: u32,
     /// The images are of another size than the window, or wrong otherwise.
     stale: bool,
@@ -209,7 +212,11 @@ impl Window {
             let of = shared.clone();
             std::thread::Builder::new().name("on the screen".into()).spawn(move || of.ask()).map_err(|e| e.to_string())?;
         }
-        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, more: 0, stale: false, rests: false })
+        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, asked_hdr: Instant::now(), more: 0, stale: false, rests: false })
+    }
+    /// Whether the last picture went to a display that is set to HDR.
+    pub fn takes_hdr(&self) -> bool {
+        self.takes_hdr
     }
     /// How frames wait for the display from now on, whether an HDR display gets HDR, how many pictures between two frames there may be.
     pub fn set(&mut self, mode: Present, hdr: bool, more: u32) {
@@ -240,6 +247,11 @@ impl Window {
         let (images, next) = loop {
             let Some(mut images) = shared.images(until) else { return self.nothing(between) };
             self.stale |= size != (images.width, images.height);
+            // (HDR is wished for, but the display wasn't set to it, or isn't any more: looked at again every two seconds.)
+            if self.hdr && self.asked_hdr.elapsed() > Duration::from_secs(2) {
+                self.asked_hdr = Instant::now();
+                self.stale |= images.offers_hdr() != images.hdr.is_some();
+            }
             if self.stale {
                 // (What was drawn into the old images goes with them.)
                 shared.drawn.lock().unwrap().clear();
@@ -272,7 +284,11 @@ impl Window {
         c.image(p.image, Access::All, Access::Read);
         c.image(to, Access::Nothing, Access::Color);
         c.barriers();
-        self.screen.draw(&mut c, p.number, p.size, view, window, place(p.size, window, true), look)?;
+        // (What the display takes is known here.)
+        let usual = Hdr { linear: false, paper: 200.0, peak: 200.0 };
+        let look = Look { hdr: images.hdr.map(|linear| Hdr { linear, ..look.hdr.unwrap_or(usual) }), ..*look };
+        self.takes_hdr = images.hdr.is_some();
+        self.screen.draw(&mut c, p.number, p.size, view, window, place(p.size, window, true), &look)?;
         c.image(to, Access::Color, Access::Present);
         c.barriers();
         self.g.submit(vec![c.finish()], &[], Some(images.signal(next)))?;

@@ -5,6 +5,10 @@ use gpu::{Access, Buffer, Commands, Gpu, Region};
 use parking_lot::{Condvar, Mutex};
 use std::path::Path;
 
+/// In a brightness's place: a picture for the screen, which is in HDR10's terms if it has ten bits a colour. It is written as an ordinary display would show
+/// it, white at 200 nits.
+pub const CODED: f32 = -1.0;
+
 /// An image on its way back to the processor.
 pub struct Picture {
     b: Buffer,
@@ -111,8 +115,12 @@ impl Picture {
         // SAFETY: mapped, and the card is done with it.
         numbers(self.format, unsafe { std::slice::from_raw_parts(self.b.ptr().add((y * self.width + x) as usize * size), size) })
     }
-    /// The pixels, red to blue; numbers from 0 to 1 as they are (`bright`: what they are multiplied by).
+    /// The pixels, red to blue; numbers from 0 to 1 as they are (`bright`: what they are multiplied by, or `CODED`).
     pub fn pixels(&self, bright: f32) -> Vec<u8> {
+        if bright == CODED && self.format.family().0 == 23 {
+            return self.of_hdr();
+        }
+        let bright = bright.abs();
         let n = (self.width * self.height) as usize;
         let size = self.format.bytes() as usize;
         // SAFETY: mapped, and the card is done with it.
@@ -146,6 +154,31 @@ impl Picture {
     }
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+    fn of_hdr(&self) -> Vec<u8> {
+        const WHITE: f32 = 200.0;
+        // (Its curve, from 1024 steps to nits.)
+        let light: Vec<f32> = (0..1024).map(|i| {
+            let p = (i as f32 / 1023.0).powf(1.0 / 78.84375);
+            10_000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.159_301_76)
+        }).collect();
+        let shown: Vec<u8> = (0..4096).map(|i| ((i as f32 / 4095.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8).collect();
+        let n = (self.width * self.height) as usize;
+        // SAFETY: mapped, and the card is done with it.
+        let all = unsafe { std::slice::from_raw_parts(self.b.ptr() as *const u32, n) };
+        let mut out = Vec::with_capacity(n * 3);
+        let mut above = [0usize; 1024];
+        for w in all {
+            let c = [0, 10, 20].map(|s| light[(w >> s & 1023) as usize]);
+            above[[0, 10, 20].map(|s| (w >> s & 1023) as usize).into_iter().max().unwrap_or(0)] += 1;
+            // (From its wide colours to an ordinary display's.)
+            let to = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]];
+            out.extend(to.map(|k: [f32; 3]| shown[((k[0] * c[0] + k[1] * c[1] + k[2] * c[2]) / WHITE).clamp(0.0, 1.0).mul_add(4095.0, 0.5) as usize]));
+        }
+        let share = |nits: f32| (0..1024).filter(|i| light[*i] > nits).map(|i| above[i]).sum::<usize>() as f64 * 100.0 / n as f64;
+        let most = (0..1024).rev().find(|i| above[*i] > 0).map_or(0.0, |i| light[i]);
+        gpu::say(0, &format!("a picture in HDR: the brightest point {most:.0} nits; {:.2} % above 100, {:.2} % above 200, {:.3} % above 500, {:.3} % above 1000", share(100.0), share(200.0), share(500.0), share(1000.0)));
+        out
     }
     /// Into a PNG file; `shrink` pixels each way become one (their mean), for films.
     pub fn write(&self, to: &Path, bright: f32, shrink: u32) -> std::io::Result<()> {

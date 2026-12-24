@@ -124,6 +124,8 @@ fn question(s: &mut State, input: &Input) -> Option<Vec<Draw>> {
     {
         s.hid = Some((page, strength));
     }
+    // (It may go while the question stands, with the whole menu: then it is nobody's memory any more.)
+    s.hid = s.hid.filter(|h| menus::thing(menus::OPTIONS) == Some(h.0));
     if let Some((page, _)) = s.hid {
         menus::set_strength(page, 0.0);
     }
@@ -362,7 +364,7 @@ fn page(name: &'static str) -> Page {
             "Display and Graphics",
             [
                 vec![heading("Display")],
-                of(&["display.window", "display.monitor", "display.resolution", "display.refresh_rate", "display.frame_limit", "display.v_sync", "display.low_latency", "display.pictures_between", "display.overlay"]),
+                of(&["display.window", "display.monitor", "display.resolution", "display.refresh_rate", "display.frame_limit", "display.v_sync", "display.low_latency", "display.hdr", "display.pictures_between", "display.overlay"]),
                 vec![heading("Graphics")],
                 of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening"]),
                 vec![quality()],

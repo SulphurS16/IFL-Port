@@ -26,7 +26,7 @@ pub fn help(key: &str) -> Option<&'static str> {
     HELP.iter().find(|h| h.0 == key).map(|h| h.1[language()])
 }
 
-const HELP: [(&str, [&str; 4]); 41] = [
+const HELP: [(&str, [&str; 4]); 42] = [
     ("display.window", [
         "Borderless: over the whole screen, and quick to leave.\n\nWindowed: in a frame.\n\nExclusive: the screen is the game's alone, with the resolution and refresh rate chosen here.\n\nAlt+Enter and F11 change between a window and the whole screen.",
         "Sans bordure : sur tout l'écran, et facile à quitter.\n\nFenêtre : dans un cadre.\n\nExclusif : l'écran n'est qu'au jeu, avec la résolution et la fréquence choisies ici.\n\nAlt+Entrée et F11 passent de la fenêtre au plein écran.",
@@ -75,6 +75,12 @@ const HELP: [(&str, [&str; 4]); 41] = [
         "La taille à laquelle la scène est dessinée. Moins, c'est plus rapide ; plus, c'est plus net. DLSS, FSR et XeSS ramènent une scène plus petite à la taille complète. Les menus sont toujours nets.",
         "El tamaño con que se dibuja la escena. Menos es más rápido, más es más nítido. DLSS, FSR y XeSS devuelven una escena más pequeña al tamaño completo. Los menús siempre son nítidos.",
         "O tamanho em que a cena é desenhada. Menos é mais rápido, mais é mais nítido. DLSS, FSR e XeSS trazem uma cena menor de volta ao tamanho completo. Os menus são sempre nítidos.",
+    ]),
+    ("display.hdr", [
+        "The game's own HDR, on a screen that is set to HDR: lamps, neon and the sky as bright as the screen can show them.\n\nOn any other screen it changes nothing.",
+        "Le HDR du jeu lui-même, sur un écran réglé en HDR : lampes, néons et ciel aussi lumineux que l'écran peut les montrer.\n\nSur tout autre écran, rien ne change.",
+        "El HDR propio del juego, en una pantalla configurada en HDR: lámparas, neones y cielo tan brillantes como la pantalla pueda mostrarlos.\n\nEn cualquier otra pantalla no cambia nada.",
+        "O HDR do próprio jogo, em uma tela ajustada para HDR: lâmpadas, néons e céu tão brilhantes quanto a tela puder mostrar.\n\nEm qualquer outra tela nada muda.",
     ]),
     ("display.overlay", [
         "Shows in the upper left corner how many pictures a second there are.\n\nEverything: also the slowest hundredth of them, and how busy the graphics card and the processor are.",
@@ -265,6 +271,7 @@ const WORDS: &[[&str; 4]] = &[
     ["V-Sync", "V-Sync", "V-Sync", "V-Sync"],
     ["Low latency", "Faible latence", "Baja latencia", "Baixa latência"],
     ["Pictures between frames", "Images intermédiaires", "Imágenes intermedias", "Imagens intermediárias"],
+    ["HDR", "HDR", "HDR", "HDR"],
     ["Performance overlay", "Affichage des performances", "Indicador de rendimiento", "Indicador de desempenho"],
     ["Everything", "Tout", "Todo", "Tudo"],
     ["Field of view", "Champ de vision", "Campo de visión", "Campo de visão"],

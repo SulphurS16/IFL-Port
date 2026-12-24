@@ -21,14 +21,149 @@ pub fn given_out() -> usize {
     OUT.load(Relaxed)
 }
 
+/// For finding who writes where it shouldn't (development): behind each piece stands a mark that must stay, and what is given back is held for a while, filled
+/// with a pattern that must stay too.
+pub mod checked {
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Who asks, by the places in the game's code on the way there; where to tell what is found.
+    pub type Way = [u32; 6];
+    pub struct Ways {
+        pub now: fn() -> Way,
+        pub tell: fn(&str),
+    }
+    static ON: OnceLock<Ways> = OnceLock::new();
+    /// From now on: before the program takes its first piece.
+    pub fn on(w: Ways) {
+        let _ = ON.set(w);
+    }
+    pub(super) fn is_on() -> bool {
+        ON.get().is_some()
+    }
+    pub(super) const MARK: usize = 16;
+    const BEHIND: u64 = 0xA5C3_96E1_5AFE_7E57;
+    const GONE: u64 = 0xDEAD_BEE5_DEAD_BEE5;
+    /// Held back at most: bytes and pieces.
+    const HELD: (usize, usize) = (384 << 20, 600_000);
+
+    struct Gone {
+        at: usize,
+        size: usize,
+        align: usize,
+        taken: Way,
+        given: Way,
+    }
+    #[derive(Default)]
+    struct All {
+        /// Those in use: size, who took it.
+        now: HashMap<usize, (usize, Way)>,
+        held: VecDeque<Gone>,
+        bytes: usize,
+        told: u32,
+    }
+    static ALL: Mutex<Option<All>> = Mutex::new(None);
+    fn way(w: &Way) -> String {
+        w.iter().take_while(|a| **a != 0).map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")
+    }
+    fn tell(a: &mut All, t: String) {
+        a.told += 1;
+        if a.told <= 40
+            && let Some(w) = ON.get()
+        {
+            (w.tell)(&t);
+        }
+    }
+    pub(super) fn taken(piece: *mut u8, size: usize) {
+        let w = (ON.get().unwrap().now)();
+        // SAFETY: `take` made room for the mark.
+        unsafe { [0, 8].iter().for_each(|i| piece.add(size + i).cast::<u64>().write_unaligned(BEHIND)) };
+        ALL.lock().unwrap().get_or_insert_default().now.insert(piece as usize, (size, w));
+    }
+    fn whole(at: usize, size: usize) -> bool {
+        // SAFETY: a piece in use, or held back, with its mark.
+        unsafe { [0, 8].iter().all(|i| ((at + size + i) as *const u64).read_unaligned() == BEHIND) }
+    }
+    /// The first place of a piece that was given back where something else stands now.
+    fn written(g: &Gone) -> Option<(usize, u64)> {
+        // SAFETY: held back, so still there.
+        (0..g.size / 8).map(|i| (i * 8, unsafe { ((g.at + i * 8) as *const u64).read_unaligned() })).find(|x| x.1 != GONE)
+    }
+    /// Gives a piece back: held for now. (What is to be given to the system instead is what was held longest.)
+    pub(super) fn given(piece: *mut u8, size: usize, align: usize) -> Vec<(usize, usize, usize)> {
+        let given = (ON.get().unwrap().now)();
+        let mut l = ALL.lock().unwrap();
+        let a = l.get_or_insert_default();
+        let at = piece as usize;
+        let taken = a.now.remove(&at).map_or(Way::default(), |x| x.1);
+        if !whole(at, size) {
+            tell(a, format!("heap: a piece of {size} bytes at {at:#x} was written over at its end; taken by {}, given back by {}", way(&taken), way(&given)));
+        }
+        // SAFETY: nobody's any more.
+        unsafe { (0..size / 8).for_each(|i| piece.add(i * 8).cast::<u64>().write_unaligned(GONE)) };
+        a.held.push_back(Gone { at, size, align, taken, given });
+        a.bytes += size;
+        let mut out = Vec::new();
+        while a.bytes > HELD.0 || a.held.len() > HELD.1 {
+            let g = a.held.pop_front().unwrap();
+            a.bytes -= g.size;
+            look(a, &g);
+            out.push((g.at, g.size, g.align));
+        }
+        out
+    }
+    fn look(a: &mut All, g: &Gone) {
+        if let Some((at, w)) = written(g) {
+            tell(a, format!("heap: a piece of {} bytes at {:#x} was written to after it was given back: {w:#x} at +{at:#x}; taken by {}, given back by {}", g.size, g.at, way(&g.taken), way(&g.given)));
+            // (Told once.)
+            // SAFETY: held back.
+            unsafe { (0..g.size / 8).for_each(|i| ((g.at + i * 8) as *mut u64).write_unaligned(GONE)) };
+        }
+    }
+    /// Goes through all pieces there are and all held back. The first word (of 4 bytes) that was written where nobody should write any more, if there is one.
+    pub fn check() -> Option<usize> {
+        let mut l = ALL.lock().unwrap();
+        let a = l.as_mut()?;
+        let wrong: Vec<(usize, (usize, Way))> = a.now.iter().filter(|(at, x)| !whole(**at, x.0)).map(|(at, x)| (*at, *x)).collect();
+        for (at, (size, w)) in wrong {
+            // SAFETY: as in `whole`.
+            let s: Vec<String> = unsafe { (0..2).map(|i| format!("{:x}", ((at + size + i * 8) as *const u64).read_unaligned())).collect() };
+            tell(a, format!("heap: a piece of {size} bytes at {at:#x} was written over at its end ({}); taken by {}", s.join(" "), way(&w)));
+            unsafe { [0, 8].iter().for_each(|i| ((at + size + i) as *mut u64).write_unaligned(BEHIND)) };
+        }
+        let held = std::mem::take(&mut a.held);
+        let first = held.iter().find_map(|g| written(g).map(|(at, w)| g.at + at + if w as u32 == GONE as u32 { 4 } else { 0 }));
+        held.iter().for_each(|g| look(a, g));
+        a.held = held;
+        first
+    }
+    /// How many pieces there are, how many are held back, and their bytes.
+    pub fn counts() -> [usize; 3] {
+        ALL.lock().unwrap().as_ref().map_or([0; 3], |a| [a.now.len(), a.held.len(), a.bytes])
+    }
+    /// Which piece an address lies in: where it begins, its size, who took it, and who gave it back.
+    pub fn whose(at: usize) -> String {
+        let l = ALL.lock().unwrap();
+        let Some(a) = l.as_ref() else { return "not known".into() };
+        if let Some((p, x)) = a.now.iter().find(|(p, x)| (**p..**p + x.0 + MARK).contains(&at)) {
+            return format!("+{:#x} of a piece of {} bytes taken by {}", at - p, x.0, way(&x.1));
+        }
+        match a.held.iter().find(|g| (g.at..g.at + g.size).contains(&at)) {
+            Some(g) => format!("+{:#x} of a piece of {} bytes given back by {}, taken by {}", at - g.at, g.size, way(&g.given), way(&g.taken)),
+            None => "no piece of the heap's".into(),
+        }
+    }
+}
+
 /// A piece of zeroes; null when there is no memory.
 pub fn take(size: usize, align: usize) -> *mut u8 {
     let align = align.max(16);
+    let behind = if checked::is_on() { checked::MARK } else { 0 };
     if !align.is_power_of_two() || align > 1 << 20 || size > 1 << 40 {
         return std::ptr::null_mut();
     }
     // (The first place behind `Before` that is aligned: a whole step of the alignment.)
-    let Ok(l) = Layout::from_size_align(size + align, align) else { return std::ptr::null_mut() };
+    let Ok(l) = Layout::from_size_align(size + align + behind, align) else { return std::ptr::null_mut() };
     // SAFETY: never of size zero; `Before` lies within the first step.
     unsafe {
         let p = alloc_zeroed(l);
@@ -38,6 +173,9 @@ pub fn take(size: usize, align: usize) -> *mut u8 {
         let piece = p.add(align);
         piece.sub(BEFORE).cast::<Before>().write(Before { size: size as u64, back: align as u32, align: align as u32 });
         OUT.fetch_add(size, Relaxed);
+        if behind != 0 {
+            checked::taken(piece, size);
+        }
         piece
     }
 }
@@ -56,6 +194,12 @@ pub unsafe fn give(piece: *mut u8) {
         assert!(back == align && align.is_power_of_two(), "memory given back that wasn't given out, or written over in front ({piece:p})");
         (*b).back = 0;
         OUT.fetch_sub(size, Relaxed);
+        if checked::is_on() {
+            for (at, size, align) in checked::given(piece, size, align) {
+                dealloc((at as *mut u8).sub(align), Layout::from_size_align_unchecked(size + align + checked::MARK, align));
+            }
+            return;
+        }
         dealloc(piece.sub(back), Layout::from_size_align_unchecked(size + align, align));
     }
 }

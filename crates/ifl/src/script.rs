@@ -142,6 +142,11 @@ enum Step {
     Film(String, u32, u32, u32),
     Watch(bool),
     Slice(f64),
+    Pool(String),
+    /// The scripts' collector: often, or as the game has it.
+    Collect(String),
+    /// The game's HDR, whatever the display takes.
+    Hdr(bool),
     Lost,
     Mouse(f64, f64),
     More,
@@ -275,6 +280,9 @@ fn step(line: &str) -> Result<Step, String> {
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
         "lost" => Step::Lost,
         "slice" => Step::Slice(number(1, None)?),
+        "pool" => Step::Pool(word(1)?.into()),
+        "collect" => Step::Collect(word(1)?.into()),
+        "hdr" => Step::Hdr(word(1)? == "on"),
         "watch" => Step::Watch(matches!(word(1)?, "on")),
         "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
         "more" => Step::More,
@@ -566,6 +574,13 @@ fn play(line: &str, s: Step) {
             }
         }
         Step::Lost => drop(draw::card().map(|k| k.g.as_if_lost())),
+        Step::Hdr(on) => display::HDR_ANYWAY.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Collect(how) => crate::probe::collect(&how),
+        Step::Pool(at) => {
+            if let Err(e) = crate::probe::pool(&at) {
+                say!("pool: {e}");
+            }
+        }
         Step::Slice(ms) => crate::packages::SLICE.store((ms * 1e3) as u32, std::sync::atomic::Ordering::Relaxed),
         Step::Watch(on) => crate::watching::set(on),
         Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),

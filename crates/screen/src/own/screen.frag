@@ -22,7 +22,7 @@ layout(push_constant) uniform Constants {
     float ratio;      // the display's brightest over that
     float knee;       // light above this is brought up
 };
-const uint BICUBIC = 1, GAMMA = 2, OVER = 4, PQ = 8, LINEAR = 16, BEFORE = 32, ONLY_MENUS = 64;
+const uint BICUBIC = 1, GAMMA = 2, OVER = 4, PQ = 8, LINEAR = 16, BEFORE = 32, ONLY_MENUS = 64, CODED = 128;
 layout(location = 0) in vec2 at;
 layout(location = 0) out vec4 color;
 
@@ -73,10 +73,27 @@ vec3 to_pq(vec3 nits) {
     vec3 p = pow(clamp(nits / 10000.0, 0.0, 1.0), vec3(m1));
     return pow((c1 + c2 * p) / (1.0 + c3 * p), vec3(m2));
 }
+vec3 from_pq(vec3 v) {
+    const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+    vec3 p = pow(clamp(v, 0.0, 1.0), vec3(1.0 / m2));
+    return 10000.0 * pow(max(p - c1, 0.0) / (c2 - c3 * p), vec3(1.0 / m1));
+}
 void main() {
     vec2 p = at * vec2(size);
     vec3 c = (flags & BICUBIC) != 0 ? bicubic(p) : smoothly(at);
     if (sharpen > 0.0) c = sharper(c, at);
+    // (The game's own HDR: in HDR10's terms already. As it is for a window that takes those, as light for one that takes that, and for any other display with
+    // everything above the paper white cut off.)
+    if ((flags & CODED) != 0) {
+        if ((flags & PQ) != 0) {
+            color = vec4(c, 1.0);
+            return;
+        }
+        const mat3 NARROWER = mat3(1.6605, -0.1246, -0.0182, -0.5876, 1.1329, -0.1006, -0.0728, -0.0083, 1.1187);
+        vec3 light = NARROWER * from_pq(c);
+        color = vec4((flags & LINEAR) != 0 ? light / 80.0 : pow(clamp(light / paper, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+        return;
+    }
     bool dither = false;
     if ((flags & GAMMA) != 0) {
         c = vec3(curve(c.r, 0), curve(c.g, 1), curve(c.b, 2));

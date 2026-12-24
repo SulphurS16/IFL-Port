@@ -74,5 +74,21 @@ pub fn fault(f: &Fault) {
     let l = callers(f.registers[4], 24);
     say!("  called from: {}", l.iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "));
     say!("  on the stack: {}", others(f.registers[4], 60).join(" "));
+    // (What the registers point at: for whoever looks for the cause of a rare one afterwards. In test runs alone.)
+    if crate::window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        for (n, v) in NAMES.iter().zip(&f.registers) {
+            let mut b = [0u8; 128];
+            if *v > 1 << 16 && sys::memory::peek((*v & !7) as usize, &mut b) {
+                let l: Vec<String> = b.chunks_exact(8).map(|w| format!("{:x}", u64::from_le_bytes(w.try_into().unwrap()))).collect();
+                say!("  at {n}: {}", l.join(" "));
+            }
+        }
+        let mut b = vec![0u8; 1024];
+        if sys::memory::peek((f.registers[4] & !7) as usize, &mut b) {
+            for (i, c) in b.chunks_exact(128).enumerate() {
+                say!("  at rsp+{:#x}: {}", i * 128, c.chunks_exact(8).map(|w| format!("{:x}", u64::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
     std::process::exit(3);
 }

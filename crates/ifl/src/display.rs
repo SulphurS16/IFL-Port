@@ -46,7 +46,8 @@ mod at {
     pub const OPENED: usize = 0xdf0f00;
     pub const CHANGED: usize = 0xdf0f04;
     pub const LARGER: usize = 0xdf0f05;
-    pub const HDR: usize = 0xdf0f07;
+    /// HDR is wished for, and is there: the engine asks for both.
+    pub const HDR: [usize; 2] = [0xdf0f07, 0xdf0f08];
     /// The sizes targets can have: now, and at most.
     pub const SIZES: usize = 0xdf0f14;
     pub const LARGEST: usize = 0xdf0f7c;
@@ -110,6 +111,13 @@ static NEXT: Mutex<Option<([u32; 2], [u32; 2])>> = Mutex::new(None);
 pub fn wished() -> ([u32; 2], [u32; 2]) {
     *WISHED.lock().unwrap()
 }
+/// The game's own HDR: the player wants it; the window's display takes it now; a test wants it on any display.
+pub static HDR_WANTED: AtomicBool = AtomicBool::new(false);
+pub static HDR_TAKEN: AtomicBool = AtomicBool::new(false);
+pub static HDR_ANYWAY: AtomicBool = AtomicBool::new(false);
+fn hdr_wished() -> bool {
+    HDR_ANYWAY.load(Relaxed) || HDR_WANTED.load(Relaxed) && HDR_TAKEN.load(Relaxed)
+}
 /// Another size of the picture, or of the scene drawn for it. Before the engine has opened its display they are what it begins with.
 pub fn resize(out: [u32; 2], render: [u32; 2]) -> Result<(), String> {
     let room = |s: [u32; 2]| s[0] as u64 * s[1] as u64 <= MOST[0] as u64 * MOST[1] as u64 && s.iter().all(|n| (64..=16384).contains(n));
@@ -158,10 +166,13 @@ const VIEWS: u32 = 0x81a4208;
 const NEXT_VIEW: usize = 0x5f8;
 const SHAPE: usize = 0x59c;
 /// Between two frames: the sizes wished for meanwhile, the engine's own way (0x237670, where a PS4 Pro goes from one screen to another).
+///
+/// The same way goes over to HDR and back (0x237670 does both): what is drawn for the screen lies in ten bits a colour then, in HDR10's terms.
 fn change_sizes(d: usize) {
-    let Some((out, render)) = NEXT.lock().unwrap().take() else { return };
     let was = sizes();
-    if was == ((out[0], out[1]), (render[0], render[1])) {
+    let (is, hdr) = (get::<u8>(d + at::HDR[0]) != 0, hdr_wished());
+    let (out, render) = NEXT.lock().unwrap().take().unwrap_or(([was.0.0, was.0.1], [was.1.0, was.1.1]));
+    if was == ((out[0], out[1]), (render[0], render[1])) && is == hdr {
         return;
     }
     let t = Instant::now();
@@ -181,12 +192,16 @@ fn change_sizes(d: usize) {
             set => theirs::make_again()(set as *mut Targets),
         }
     };
-    targets::again(each, || set_sizes(d, out, render));
+    targets::again(each, || {
+        at::HDR.iter().for_each(|h| put(d + h, hdr as u8));
+        set_sizes(d, out, render)
+    });
     larger_or_not(d);
     crate::tiles::room_for(render[0], render[1]);
     put(d + at::CHANGED, 1u8);
     crate::upscaler::sized();
-    say!("the picture: {}x{}, the scene {}x{} (before {}x{}, {}x{}), changed in {:.0} ms", out[0], out[1], render[0], render[1], was.0.0, was.0.1, was.1.0, was.1.1, t.elapsed().as_secs_f64() * 1e3);
+    let how = match (is, hdr) { (false, true) => ", in HDR from now on", (true, false) => ", no longer in HDR", _ => "" };
+    say!("the picture: {}x{}, the scene {}x{} (before {}x{}, {}x{}){how}, changed in {:.0} ms", out[0], out[1], render[0], render[1], was.0.0, was.0.1, was.1.0, was.1.1, t.elapsed().as_secs_f64() * 1e3);
 }
 /// The size of what is shown, and of the picture the scene is drawn as: noughts until the engine has opened its display.
 pub fn sizes() -> ((u32, u32), (u32, u32)) {
@@ -307,7 +322,7 @@ fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
         crate::look::end(name);
     }
     for (name, all) in names {
-        l.push(((shown.all[0].color.address() as usize) << 8, 0, file(format!("{name}.png")), 1.0, 1));
+        l.push(((shown.all[0].color.address() as usize) << 8, 0, file(format!("{name}.png")), draw::picture::CODED, 1));
         if let Some(k) = draw::card().filter(|_| all) {
             l.extend(k.images.drawn().into_iter().map(|(at, n, what)| (at, 0, file(format!("{name}-{n:03}-{what}.png")), 1.0, 1)));
         }
@@ -355,7 +370,7 @@ fn exposure_counts() {
     }
 }
 fn gamma(d: usize) {
-    put(d + at::GAMMA, if get::<u8>(d + at::HDR) != 0 { 1.0 } else { get::<f32>(host::at(0x1113498)) * 0.916_666_6 });
+    put(d + at::GAMMA, if get::<u8>(d + at::HDR[0]) != 0 { 1.0 } else { get::<f32>(host::at(0x1113498)) * 0.916_666_6 });
 }
 
 // SAFETY, for all of these: `d` is the engine's one display, `c` one of its contexts.

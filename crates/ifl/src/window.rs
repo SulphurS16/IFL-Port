@@ -122,14 +122,17 @@ impl Frames {
 impl Show for Frames {
     fn show(&mut self, k: &'static Card, h: &'static Held, of: (u64, u32), after: Duration) {
         let d = h.image.desc;
-        self.window.set(*MODE.lock().unwrap(), false, if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 });
+        self.window.set(*MODE.lock().unwrap(), crate::display::HDR_WANTED.load(Relaxed), if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 });
         // (A picture between two frames has its moment after the frame's.)
         if of.1 == 0 {
             self.last = Instant::now();
         }
         let when = self.last + after;
         crate::meter::picture(when);
-        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &screen::Look::default(), when, of));
+        // (Ten bits a colour: the game's HDR, in HDR10's terms.)
+        let look = screen::Look { coded: d.format.family().0 == 23, ..Default::default() };
+        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &look, when, of));
+        crate::display::HDR_TAKEN.store(self.window.takes_hdr(), Relaxed);
         if let Err(e) = r && !std::mem::replace(&mut self.told, true) {
             say!("the window: {e}");
         }

@@ -208,8 +208,142 @@ pub fn log(every: u32, at: &str, kind: &str, n: u32) {
     }
 }
 
+/// The heap's checked way (`IFL_HEAP=check`): all of it is gone through every thirty frames.
+static HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn check_heap() {
+    if std::env::var("IFL_HEAP").is_ok_and(|v| v == "check") {
+        HEAP.store(true, std::sync::atomic::Ordering::Relaxed);
+        fn now() -> clib::heap::checked::Way {
+            let here = 0u64;
+            let mut w = [0; 6];
+            for (to, a) in w.iter_mut().zip(crate::report::callers(&raw const here as u64, 6)) {
+                *to = a as u32;
+            }
+            w
+        }
+        clib::heap::checked::on(clib::heap::checked::Ways { now, tell: |t| say!("{t}") });
+        say!("heap: checked");
+    }
+}
+/// Of the scripts' pieces (the pool at 0xf18878) the engine clears away those nobody reaches any more when all are taken: its collector (0x22cea0, on the
+/// object at 0x1133a88, not while the byte before it says that it is at it) goes from the scripts' threads and the things in the world. For finding faults it
+/// can be made to run whenever an object gets its first script piece (0x584ed0), one of the places it is called from (`collect often`).
+static OFTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COLLECTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn collect(how: &str) {
+    OFTEN.store(how == "often", std::sync::atomic::Ordering::Relaxed);
+    say!("the scripts' collector: {how}, run {} times so far", COLLECTED.load(std::sync::atomic::Ordering::Relaxed));
+}
+host::for_game! {
+    fn collects(o: usize) {
+        let n = COLLECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        own::collects()(o);
+        if POOL.lock().unwrap().0 != 0 {
+            let (all, used): (Result<u64, _>, Result<u64, _>) = (word(host::at(0xf188d4) & !7), word(host::at(0xf188d8)));
+            if n < 40 || n.is_multiple_of(500) {
+                say!("the scripts' pieces were collected: {} of {} in use afterwards (frame {})", used.unwrap_or(0) as u32, all.unwrap_or(0) >> 32, crate::display::frames());
+            }
+            let _ = look_at_pool();
+        }
+    }
+    fn begins(out: usize, of: usize, who: usize, how: usize) -> usize {
+        // SAFETY: the engine's own words; its collector on the thread that runs it.
+        if OFTEN.load(std::sync::atomic::Ordering::Relaxed) && unsafe { *(host::at(0x1133a84) as *const u8) } == 0 {
+            theirs::collect()(host::at(0x1133a88));
+        }
+        own::begins()(out, of, who, how)
+    }
+}
+host::ours! {
+    collects (also): 0x22cea0, fn(usize), collects;
+    begins (also): 0x584ed0, fn(usize, usize, usize, usize) -> usize, begins;
+}
+/// One of the engine's pools of equal pieces that is looked at (`pool <place>`), and its free pieces at the last frame's end.
+static POOL: Mutex<(usize, Vec<usize>)> = Mutex::new((0, Vec::new()));
+/// Goes through a pool's free pieces at each frame's end from now on, and says when one of them is no longer what a free one is.
+pub fn pool(at: &str) -> Result<(), String> {
+    *POOL.lock().unwrap() = (if at == "off" { 0 } else { place(at)? }, Vec::new());
+    Ok(())
+}
+fn look_at_pool() -> Result<(), String> {
+    let mut l = POOL.lock().unwrap();
+    let p = l.0;
+    if p == 0 {
+        return Ok(());
+    }
+    let half = |at: usize| word(at).map(|w| w as u32 as usize);
+    // (So many pieces in the first block, if it is of another size, and in each other; how large one is; the first free one; the blocks; all, those in use.)
+    let (first, each, size) = (half(p + 4)?, half(p + 0x10)?, word(p + 0x28)? as usize);
+    let (blocks, count, all, used) = (word(p + 0x40)? as usize, half(p + 0x48)?, half(p + 0x5c)?, half(p + 0x60)?);
+    let blocks: Vec<(usize, usize)> = (0..count).map(|i| Ok((word(blocks + i * 8)? as usize, if i == 0 && first != 0 { first } else { each }))).collect::<Result<_, String>>()?;
+    let is_one = |a: usize| blocks.iter().any(|(b, n)| (*b..b + n * size).contains(&a) && (a - b).is_multiple_of(size));
+    let mut now = Vec::new();
+    let mut next = word(p + 0x38)? as usize;
+    while next != 0 {
+        if !is_one(next) || now.len() > all {
+            let from = now.last().copied().unwrap_or(0);
+            let was = l.1.iter().position(|a| *a == from).map(|i| (i, l.1.get(i + 1).copied().unwrap_or(0)));
+            let words: Vec<String> = (0..size / 8).map(|i| word(from + i * 8).map_or("?".into(), |w| format!("{w:x}"))).collect();
+            say!("pool {p:#x}: broken at frame {}: free piece {} of {} ({from:#x}) says that {next:#x} is next; a frame ago it was the {was:x?}; it holds {}", crate::display::frames(), now.len(), all - used, words.join(" "));
+            l.0 = 0;
+            return Ok(());
+        }
+        now.push(next);
+        next = word(next)? as usize;
+    }
+    if now.len() + used != all {
+        say!("pool {p:#x}: {} free and {used} used pieces of {all} at frame {}", now.len(), crate::display::frames());
+        l.0 = 0;
+        return Ok(());
+    }
+    // (The scripts' threads: each in use names the one before it and the one behind it, by numbers.)
+    if p == host::at(0xf18878) {
+        let base = half(p + 0x58)?;
+        let place = |n: usize| -> usize {
+            let Some(i) = n.checked_sub(base).filter(|_| n != 0) else { return 0 };
+            if i < first { return blocks[0].0 + i * size }
+            blocks.get((first != 0) as usize + (i - first) / each).map_or(0, |b| b.0 + (i - first) % each * size)
+        };
+        let free: std::collections::HashSet<usize> = now.iter().copied().collect();
+        for a in blocks.iter().flat_map(|(b, n)| (0..*n).map(move |i| b + i * size)).filter(|a| !free.contains(a)) {
+            let link = |a: usize, at: usize| half(a + at).map(|n| place(n & 0x3fff_ffff));
+            let (before, behind) = (link(a, 4)?, link(a, 8)?);
+            let wrong = if before != 0 && (free.contains(&before) || link(before, 8)? != a) { Some(("before", before)) } else if behind != 0 && (free.contains(&behind) || link(behind, 4)? != a) { Some(("behind", behind)) } else { None };
+            if let Some((which, b)) = wrong {
+                let words = |a: usize| (0..size / 8).map(|i| word(a + i * 8).map_or("?".into(), |w| format!("{w:x}"))).collect::<Vec<_>>().join(" ");
+                say!("pool {p:#x}: at frame {} the piece {a:#x} names {b:#x} as the one {which} it, which {}; it holds {}; that one {}", crate::display::frames(), if free.contains(&b) { "is free" } else { "doesn't name it" }, words(a), words(b));
+                l.0 = 0;
+                return Ok(());
+            }
+        }
+    }
+    l.1 = now;
+    Ok(())
+}
+
 /// The end of a frame, on the game's main thread: the numbers asked for.
 pub fn frame() {
+    if HEAP.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::display::frames().is_multiple_of(30)
+        && let Some(at) = clib::heap::checked::check()
+    {
+        // (Who writes there again, by the processor's own watch over one word: some of them told.)
+        static WATCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if WATCHED.swap(at, std::sync::atomic::Ordering::Relaxed) != at {
+            TOLD.store(0, std::sync::atomic::Ordering::Relaxed);
+            sys::fault::each_write(at, |code, word, way| {
+                if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    let way: Vec<String> = way.iter().take(12).map(|a| crate::report::place(*a)).collect();
+                    say!("heap: {word:#x} is written by the code before {}, called from {}", crate::report::place(code), way.join(" "));
+                }
+            });
+        }
+    }
+    if let Err(e) = look_at_pool() {
+        say!("pool: {e}");
+        POOL.lock().unwrap().0 = 0;
+    }
     if let Err(e) = far_particles() {
         say!("particles: {e}");
         WATCHED.lock().unwrap().0 = 0;
@@ -345,6 +479,7 @@ pub fn menus() -> Result<(), String> {
 // (A text by its number, the hash of its name: of the entry, at 8 its name and, behind that one's end, the words.)
 // (And where a thing without a place of its own stands in the world, or on the screen.)
 theirs! {
+    collect: 0x22cea0, fn(usize);
     look_up: 0x6057d0, fn(usize, u64, usize) -> usize;
     stands: 0x68d7f0, fn(*mut [[f32; 4]; 4], usize) -> usize;
     strong: 0x637f50, fn(usize, i32) -> f32;

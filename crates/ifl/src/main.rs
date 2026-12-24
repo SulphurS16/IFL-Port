@@ -214,6 +214,7 @@ fn main() {
     say!("the game's files: {} folders", game.len());
     places::set(places::Places { game, own });
     settings::open(places::own());
+    probe::check_heap();
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) && settings::get().first() {
         // (Tests are alike whatever the screen, but where they bring settings of their own.)
         for (key, to) in [("display.resolution", "1920x1080"), ("display.frame_limit", "60")] {
@@ -254,6 +255,9 @@ fn main() {
     let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), upscaler::table(), weather::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
+    }
+    if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        table.extend(probe::table());
     }
     let calls = moves::calls();
     let swaps = ticks::swaps();
