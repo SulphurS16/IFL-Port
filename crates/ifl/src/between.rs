@@ -860,10 +860,12 @@ host::for_game! {
     }
     fn record_one_(to: usize, a: u32, b: u32, flags: u32, pass: usize, object: usize, part: usize) {
         own::record_one()(to, a, b, flags, pass, object, part);
+        crate::look::gave();
         note(to);
     }
     fn record_two_(to: usize, pass: usize, view: usize, object: usize, part: usize) {
         own::record_two()(to, pass, view, object, part);
+        crate::look::gave();
         note(to);
     }
     fn record_three_(to: usize, order: usize, pass: usize, object: usize, part: usize) {
@@ -887,6 +889,11 @@ host::for_game! {
         let were = count();
         own::object_lamp()(to, pass, object, lamp);
         let n = count();
+        // SAFETY: as above.
+        let part = |i: usize| unsafe { *((to + 0x90 + 8 * i) as *const usize) } + (n - 1) as usize * LAMP[i];
+        let entry = || part(0);
+        let there = n != were && n > 0;
+        crate::look::lamp(object, lamp, if there { entry() } else { 0 }, if there { part(1) } else { 0 });
         if share() > 1 && n != were && n > 0 {
             unsafe {
                 let of = Joint::of(object, lamp);
@@ -898,8 +905,7 @@ host::for_game! {
                     (j, was) => *((*((was + 8) as *const usize) + 64 * (j as usize - 1)) as *const [f32; 16]),
                 };
                 {
-                    let entry = *((to + 0x90) as *const usize) + (n - 1) as usize * LAMP[0];
-                    LAMPS.lock().unwrap().push(LampOf { at: *(entry as *const [u32; 3]), of, before });
+                    LAMPS.lock().unwrap().push(LampOf { at: *(entry() as *const [u32; 3]), of, before });
                 }
             }
         }

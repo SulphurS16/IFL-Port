@@ -27,6 +27,25 @@ const ITS_ROWS: usize = 0xdc0;
 const ITS_SIZE: u64 = 0x15d0;
 const ITS_MOST: [usize; 2] = [201, 129];
 
+/// In the engine's object of the lamps: where the block of the step under way lies. In the block: how many lamps, and how many groups of 256.
+const LAMPS: u32 = 0xf2eaa0 + 0x110;
+const COUNT: usize = 0x18;
+/// The block the step was given in this frame.
+static GIVEN: AtomicUsize = AtomicUsize::new(0);
+/// A frame's lamps are all there, so many: whether the step hears of them. (Says it if not: such a picture looks well enough by itself, only darker.)
+pub fn told_of(lamps: usize) {
+    let block = GIVEN.swap(0, Relaxed);
+    if block == 0 {
+        return;
+    }
+    // SAFETY: a block of this frame's memory, `SIZE` long.
+    let hears = unsafe { *((block + COUNT) as *const u32) } as usize;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if hears != lamps {
+        SAID.call_once(|| crate::say!("frame {}: FAULT: there are {lamps} lamps, and the step that lights the scene hears of {hears}", crate::display::frames()));
+    }
+}
+
 /// The one place where the program says where the rows begin.
 pub static NUMBERS: [draw::Number; 1] = [draw::Number { program: STEP, word: 0x15c / 4, was: ITS_ROWS as u32, is: ROWS as u32 }];
 
@@ -92,6 +111,17 @@ pub fn run(c: &mut List, groups: [u32; 3]) {
                 std::ptr::copy_nonoverlapping(planes.as_ptr() as *const u8, its.add(at), n.min(MOST) * 16);
             }
         }
+        // How many lamps there are the engine writes into its block only at the frame's end, when all are known (0x1927c0), and goes by its own note of where that
+        // block lies: from now on it is this one. (Until 2026-12-24, 19:40 it wasn't: since that night the step had been told of no lamps at all, and nothing solid,
+        // no hair and no glass had their light.)
+        // SAFETY: the engine's object of the lamps, which the thread that records this step alone uses until the frame's end.
+        unsafe {
+            let note = host::at(LAMPS) as *mut usize;
+            if *note == was.address() as usize {
+                *note = its as usize;
+            }
+        }
+        GIVEN.store(its as usize, Relaxed);
         c.stage(Stage::Compute).constants[0] = Buffer::constants(its as u64, SIZE as u32);
         c.run(groups);
         c.stage(Stage::Compute).constants[0] = was;

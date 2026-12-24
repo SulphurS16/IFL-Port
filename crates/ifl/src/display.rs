@@ -360,7 +360,10 @@ fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
     for (name, all) in names {
         l.push(((shown.all[0].color.address() as usize) << 8, 0, file(format!("{name}.png")), draw::picture::CODED, 1));
         if let Some(k) = draw::card().filter(|_| all) {
-            l.extend(k.images.drawn().into_iter().map(|(at, n, what)| (at, 0, file(format!("{name}-{n:03}-{what}.png")), 1.0, 1)));
+            // (Each layer of those that have some: a lamp's shadows lie in one of four.)
+            let layers = |what: &str| what.split('-').nth(1).and_then(|s| s.split('x').nth(2)?.parse::<u32>().ok()).unwrap_or(1);
+            let layer = |i: u32| if i == 0 { String::new() } else { format!("-layer{i}") };
+            l.extend(k.images.drawn().into_iter().flat_map(|(at, n, what)| (0..layers(&what)).map(move |i| (at, n, what.clone(), i))).map(|(at, n, what, i)| (at, i, file(format!("{name}-{n:03}-{what}{}.png", layer(i))), 1.0, 1)));
         }
     }
     l

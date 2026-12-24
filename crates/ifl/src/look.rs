@@ -50,6 +50,33 @@ fn class(o: usize) -> u32 {
     }
 }
 
+/// Words as the numbers they look like.
+fn shown(l: &[u32]) -> String {
+    let one = |w: &u32| {
+        let f = f32::from_bits(*w);
+        if *w == 0 { "0".into() } else if f.is_finite() && (1e-7..1e8).contains(&f.abs()) { format!("{f:.6}") } else { format!("{w:x}") }
+    };
+    l.iter().map(one).collect::<Vec<String>>().join(" ")
+}
+/// A thing gave a shape to draw (`between.rs`, which stands in the engine's functions for that).
+pub fn gave() {
+    if NOW.load(Relaxed) {
+        GIVEN.set(GIVEN.get() + 1);
+    }
+}
+/// A lamp on an object was offered for this frame's lists; `entry` and `place`: what they hold of it now, 0 when it was left out.
+pub fn lamp(object: usize, lamp: usize, entry: usize, place: usize) {
+    if !NOW.load(Relaxed) {
+        return;
+    }
+    let (owner, of): (usize, usize) = (get(object + 0x88), get(lamp));
+    let c = class(owner);
+    let own = if c == 0x4b { format!("its own light {:.4?} {:02x?}, ", get::<[f32; 4]>(owner + 0x350), get::<[u8; 4]>(owner + 0x324)) } else { String::new() };
+    let model = format!("the model's {:.3?} / {:.3?} by {:.3}, reach {:.3?}, mask {:x}", get::<[f32; 3]>(of + 0x7c), get::<[f32; 3]>(of + 0x88), get::<f32>(of + 0x94), get::<[f32; 2]>(of + 0xc4), get::<u32>(of + 0xcc));
+    let is = if entry == 0 { "left out".to_string() } else { format!("kind {}, at {:.1?}, light {:.5?}, [{}], where [{}]", get::<u32>(entry + 0x2c), get::<[f32; 3]>(entry), get::<[f32; 3]>(entry + 0x10), shown(&get::<[u32; 44]>(entry)), shown(&get::<[u32; 20]>(place))) };
+    LINES.lock().unwrap().push(format!("lamp of class {c:3x} owner {owner:x}: {is}; {own}{model}"));
+}
+
 /// The engine has a list for each class: in what is loaded of the world.
 fn all_there() -> Vec<String> {
     let lists = host::at(0x8187ec0) + 0x18178;
@@ -64,6 +91,16 @@ fn all_there() -> Vec<String> {
                 let t: usize = get(o + 0x328);
                 let drawn = if t > 0x1_0000 { format!("thing {t:x} flags {:02x} {:02x} model {:x}", get::<u8>(t + 0x50), get::<u8>(t + 0x99), get::<usize>(t + 0x60)) } else { "nothing to draw".into() };
                 l.push(format!("  class {c:x} {o:x}: kind {:x}, in {:x}, {:?}, {drawn}, at {:.1?}", get::<u64>(get::<usize>(o + 0x28) + 0x18), get::<usize>(o + 0x38), get::<[u8; 4]>(o + 0xe4), get::<[f32; 3]>(o + 0x190)));
+            }
+            // (Lights of their own, and lamps with a glare: colour and switches.)
+            if c == 0x4b || c == 0x74 {
+                let of: usize = get(o + 0x28);
+                l.push(format!(
+                    "  class {c:x} {o:x}: in {:x}, {:02x?}, {:.4?}, at {:.1?}; colour {:.3?}, by 2 to the power {:.3}, times {:.4}, on for {:.3?}; as made {:.3?}, power {:.3}, kind {}",
+                    get::<usize>(o + 0x38), get::<[u8; 4]>(o + 0x324), get::<[f32; 4]>(o + 0x350), get::<[f32; 3]>(o + 0x190),
+                    get::<[f32; 3]>(o + 0x310), get::<f32>(o + 0x320), get::<f32>(o + 0x334), get::<[f32; 3]>(o + 0x328),
+                    get::<[f32; 3]>(of + 0xa0), get::<f32>(of + 0xd0), get::<u32>(of + 0x124)
+                ));
             }
             o = get(o + 0x88);
         }
@@ -120,14 +157,6 @@ for_game! {
         (0..9).for_each(|i| crate::say!("    +{:02x} {:12.5?}  {:08x?}", i * 16, get::<[f32; 4]>(b + i * 16), get::<[u32; 4]>(b + i * 16)));
         own::outside()(world, event)
     }
-    fn solid(a: usize, b: u32, c: u32, d: u32, e: usize, f: usize, g: usize) {
-        GIVEN.set(GIVEN.get() + 1);
-        own::solid()(a, b, c, d, e, f, g)
-    }
-    fn moving(a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
-        GIVEN.set(GIVEN.get() + 1);
-        own::moving()(a, b, c, d, e)
-    }
 }
 ours! {
     outside (also): 0x435b90, fn(*const usize, usize), outside;
@@ -135,6 +164,4 @@ ours! {
     comes (also): 0x5ab970, fn(usize), comes;
     leaves (also): 0x5abd50, fn(usize), leaves;
     thing (also): 0x230320, fn(usize, usize, i32), thing;
-    solid (also): 0x1c92f0, fn(usize, u32, u32, u32, usize, usize, usize), solid;
-    moving (also): 0x1c9810, fn(usize, usize, usize, usize, usize) -> usize, moving;
 }
