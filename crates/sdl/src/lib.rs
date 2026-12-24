@@ -33,6 +33,14 @@ functions! {
     show = "SDL_ShowWindow", fn(Thing) -> bool;
     pixels = "SDL_GetWindowSizeInPixels", fn(Thing, *mut i32, *mut i32) -> bool;
     fullscreen = "SDL_SetWindowFullscreen", fn(Thing, bool) -> bool;
+    fullscreen_mode = "SDL_SetWindowFullscreenMode", fn(Thing, *const DisplayMode) -> bool;
+    size_is = "SDL_SetWindowSize", fn(Thing, i32, i32) -> bool;
+    place_is = "SDL_SetWindowPosition", fn(Thing, i32, i32) -> bool;
+    settled = "SDL_SyncWindow", fn(Thing) -> bool;
+    displays = "SDL_GetDisplays", fn(*mut i32) -> *mut u32;
+    display_name = "SDL_GetDisplayName", fn(u32) -> *const c_char;
+    display_room = "SDL_GetDisplayUsableBounds", fn(u32, *mut [i32; 4]) -> bool;
+    display_modes = "SDL_GetFullscreenDisplayModes", fn(u32, *mut i32) -> *mut *const DisplayMode;
     display = "SDL_GetDisplayForWindow", fn(Thing) -> u32;
     display_mode = "SDL_GetCurrentDisplayMode", fn(u32) -> *const DisplayMode;
     first_display = "SDL_GetPrimaryDisplay", fn() -> u32;
@@ -66,6 +74,7 @@ functions! {
     sound_list = "SDL_GetAudioPlaybackDevices", fn(*mut i32) -> *mut u32;
     sound_name = "SDL_GetAudioDeviceName", fn(u32) -> *const c_char;
     free = "SDL_free", fn(Thing);
+    locales = "SDL_GetPreferredLocales", fn(*mut i32) -> *mut *const [*const c_char; 2];
 }
 static DOORS: OnceLock<Result<Doors, String>> = OnceLock::new();
 fn sdl() -> &'static Doors {
@@ -124,6 +133,10 @@ pub struct Window(Thing);
 unsafe impl Send for Window {}
 unsafe impl Sync for Window {}
 
+/// SDL_DisplayMode whole: what is read here, the rate as a fraction, and a pointer of SDL's own.
+const MODE_SIZE: usize = 40;
+#[repr(C, align(8))]
+struct ModeRaw([u8; MODE_SIZE]);
 /// SDL_DisplayMode, as far as it is read here.
 #[repr(C)]
 struct DisplayMode {
@@ -134,12 +147,79 @@ struct DisplayMode {
     rate: f32,
 }
 
-/// How many points the system's first screen has, as the desktop has it set. By the program's first thread.
-pub fn desktop() -> Option<[u32; 2]> {
-    // SAFETY: SDL's own memory, read at once.
-    let m = unsafe { (sdl().desktop_mode)((sdl().first_display)()).as_ref()? };
-    let n = m.size.map(|n| (n.max(0) as f32 * m.density.max(1.0)).round() as u32);
-    (n[0] >= 320 && n[1] >= 200).then_some(n)
+impl DisplayMode {
+    fn points(&self) -> [u32; 2] {
+        self.size.map(|n| (n.max(0) as f32 * self.density.max(1.0)).round() as u32)
+    }
+}
+/// A size and rate a screen can be set to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Mode {
+    pub size: [u32; 2],
+    /// Pictures a second.
+    pub rate: f32,
+}
+/// A screen, as it is connected and set now.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Screen {
+    id: u32,
+    pub name: String,
+    /// The system's main one.
+    pub first: bool,
+    /// How the desktop has it.
+    pub desktop: Mode,
+}
+/// The screens, the system's main one first. By the program's first thread (here and below).
+pub fn screens() -> Vec<Screen> {
+    let mut n = 0;
+    // SAFETY: SDL's lists, copied and given back; its texts are copied at once.
+    unsafe {
+        let l = (sdl().displays)(&mut n);
+        if l.is_null() {
+            return Vec::new();
+        }
+        let main = (sdl().first_display)();
+        let one = |id: u32| {
+            let m = (sdl().desktop_mode)(id).as_ref()?;
+            let name = (sdl().display_name)(id);
+            let name = if name.is_null() { String::new() } else { CStr::from_ptr(name).to_string_lossy().trim().to_string() };
+            let desktop = Mode { size: m.points(), rate: m.rate };
+            (desktop.size[0] >= 320 && desktop.size[1] >= 200).then_some(Screen { id, name, first: id == main, desktop })
+        };
+        let mut out: Vec<Screen> = (0..n.max(0) as usize).filter_map(|i| one(*l.add(i))).collect();
+        (sdl().free)(l.cast());
+        out.sort_by_key(|s| !s.first);
+        out
+    }
+}
+impl Screen {
+    /// What it can be set to, the largest and quickest first.
+    pub fn modes(&self) -> Vec<Mode> {
+        self.each_mode(|m| Some(Mode { size: m.points(), rate: m.rate }))
+    }
+    fn each_mode<T>(&self, mut f: impl FnMut(&DisplayMode) -> Option<T>) -> Vec<T> {
+        let mut n = 0;
+        // SAFETY: as above.
+        unsafe {
+            let l = (sdl().display_modes)(self.id, &mut n);
+            if l.is_null() {
+                return Vec::new();
+            }
+            let out = (0..n.max(0) as usize).filter_map(|i| (*l.add(i)).as_ref().and_then(&mut f)).collect();
+            (sdl().free)(l.cast());
+            out
+        }
+    }
+}
+/// How a window lies on a screen.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum How {
+    /// In a frame of the system's, with so many points inside; smaller where the screen hasn't the room.
+    Framed([u32; 2]),
+    /// Over the whole screen, which stays as the desktop has it.
+    Over,
+    /// The screen is the window's alone and set to this, until the window is left.
+    Alone(Mode),
 }
 impl Window {
     /// How many pictures a second the display it is on shows (0: not known). By the program's first thread.
@@ -170,9 +250,51 @@ impl Window {
         unsafe { (sdl().pixels)(self.0, &mut w, &mut h) };
         (w.max(0) as u32, h.max(0) as u32)
     }
-    /// Over the whole screen, without changing how the screen is set.
-    pub fn fullscreen(self, on: bool) {
-        unsafe { (sdl().fullscreen)(self.0, on) };
+    /// Puts it on a screen in one of the three ways. By the program's first thread.
+    pub fn put(self, on: &Screen, how: How) -> Result<(), String> {
+        // SDL's word for "in the middle of that screen".
+        let middle = (0x2FFF_0000 | on.id) as i32;
+        let ok = |r: bool| if r { Ok(()) } else { Err(why()) };
+        // SAFETY: the window lives; SDL copies what it is handed.
+        unsafe {
+            let s = sdl();
+            let mode = match how {
+                How::Alone(m) => {
+                    let mut raw = [0u8; MODE_SIZE];
+                    let found = on.each_mode(|o| {
+                        (o.points() == m.size && (o.rate - m.rate).abs() < 0.01).then(|| std::ptr::copy_nonoverlapping(o as *const DisplayMode as *const u8, raw.as_mut_ptr(), MODE_SIZE))
+                    });
+                    if found.is_empty() {
+                        return Err(format!("{} has no {}x{} at {:.2}", on.name, m.size[0], m.size[1], m.rate));
+                    }
+                    Some(ModeRaw(raw))
+                }
+                _ => None,
+            };
+            if let How::Framed(size) = how {
+                ok((s.fullscreen)(self.0, false))?;
+                (s.settled)(self.0);
+                // (With the frame's own height and the bars of the desktop left out.)
+                let mut room = [0i32; 4];
+                let density = (s.desktop_mode)(on.id).as_ref().map_or(1.0, |m| m.density.max(1.0));
+                let wants = size.map(|n| n as f32 / density);
+                let mut by = 1f32;
+                if (s.display_room)(on.id, &mut room) {
+                    by = by.min(room[2] as f32 * 0.98 / wants[0]).min(room[3] as f32 * 0.94 / wants[1]);
+                }
+                ok((s.size_is)(self.0, (wants[0] * by).round() as i32, (wants[1] * by).round() as i32))?;
+                return ok((s.place_is)(self.0, middle, middle));
+            }
+            // (It goes over the screen it is on.)
+            if (s.display)(self.0) != on.id {
+                (s.fullscreen)(self.0, false);
+                (s.settled)(self.0);
+                ok((s.place_is)(self.0, middle, middle))?;
+                (s.settled)(self.0);
+            }
+            ok((s.fullscreen_mode)(self.0, mode.as_ref().map_or(std::ptr::null(), |m| m.0.as_ptr() as *const DisplayMode)))?;
+            ok((s.fullscreen)(self.0, true))
+        }
     }
     /// The mouse kept to the window, its pointer hidden, and its moves told as they come from the device (for looking round).
     pub fn relative_mouse(self, on: bool) {
@@ -192,6 +314,20 @@ impl Window {
         let mut s = 0;
         // SAFETY: the caller's instance.
         if unsafe { (sdl().surface)(self.0, instance as Thing, std::ptr::null(), &mut s) } { Ok(s) } else { Err(why()) }
+    }
+}
+/// The languages the player's system is set to, the first one first, as `en`, `fr`, `pt`.
+pub fn languages() -> Vec<String> {
+    let mut n = 0;
+    // SAFETY: SDL's list, copied and given back.
+    unsafe {
+        let l = (sdl().locales)(&mut n);
+        if l.is_null() {
+            return Vec::new();
+        }
+        let out = (0..n.max(0) as usize).map(|i| (**l.add(i))[0]).filter(|t| !t.is_null()).map(|t| CStr::from_ptr(t).to_string_lossy().to_lowercase()).collect();
+        (sdl().free)(l.cast());
+        out
     }
 }
 pub fn cursor(shows: bool) {

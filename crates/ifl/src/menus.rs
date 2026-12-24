@@ -52,7 +52,7 @@ fn width() -> f32 {
     get::<i32>(host::at(at::SCREEN)) as f32
 }
 /// Whether an object is one of the menus' and the HUD's: their classes, and only they, are placed by the engine's function for pegs.
-fn is_theirs(o: usize) -> bool {
+pub fn is_theirs(o: usize) -> bool {
     get::<usize>(get::<usize>(o) + 0x100) == host::at(0x63a3f0)
 }
 
@@ -126,13 +126,17 @@ pub fn texts_of(o: usize) -> Vec<usize> {
 }
 /// Every text on the things of the menus and the HUD (all classes made from the menus' plainest one), with its thing. For the game's main thread.
 pub fn each_text(mut f: impl FnMut(usize, usize)) {
+    each(|o| texts_of(o).into_iter().for_each(|t| f(o, t)));
+}
+/// Every thing of the menus and the HUD. For the game's main thread.
+pub fn each(mut f: impl FnMut(usize)) {
     for class in 0x2a..0x3c {
         let mut o: usize = get(host::at(0x8187ec0) + 0x18178 + class * 16);
         for _ in 0..20_000 {
             if o == 0 {
                 break;
             }
-            texts_of(o).into_iter().for_each(|t| f(o, t));
+            f(o);
             o = get(o + 0x88);
         }
     }
@@ -168,21 +172,28 @@ pub fn set_strength(o: usize, to: f32) {
         put(o + 0x50c, to);
     }
 }
-fn at_title() -> bool {
+fn world(is: impl Fn(&[u8]) -> bool) -> bool {
     let name: usize = get(host::at(at::WORLD));
     // SAFETY: a text of the engine's, with its end.
-    name != 0 && unsafe { std::ffi::CStr::from_ptr((name + 2) as *const std::ffi::c_char) }.to_bytes().eq_ignore_ascii_case(b"world_title")
+    name != 0 && is(unsafe { std::ffi::CStr::from_ptr((name + 2) as *const std::ffi::c_char) }.to_bytes())
+}
+fn at_title() -> bool {
+    world(|n| n.eq_ignore_ascii_case(b"world_title"))
+}
+/// Whether any world is on yet, the title's counted.
+pub fn in_a_world() -> bool {
+    world(|n| !n.is_empty())
 }
 /// The angle from top to bottom at which a picture `shape` times as wide as high shows as much from side to side as the PS4's does at `angle`.
 fn as_wide(angle: f32, shape: f32) -> f32 {
     if shape <= 1.78 { angle } else { 2.0 * ((angle * 0.5).tan() * (16.0 / 9.0 / shape)).atan() }
 }
+/// The angle a camera gets (`lens.rs`): on the title the one that shows no more from side to side than there is.
+pub fn title_angle(angle: f32, camera: usize) -> f32 {
+    if at_title() { as_wide(angle, get(camera + at::SHAPE)) } else { angle }
+}
 
 for_game! {
-    /// A camera gets its angle of view, from top to bottom (0x65af10: all of them get it here).
-    fn angle(a: f32, camera: usize) {
-        own::angle()(if at_title() { as_wide(a, get(camera + at::SHAPE)) } else { a }, camera)
-    }
     /// The end of an object's update for a frame (0x526cf0): its joints are in their places in the world, or on the screen. Its animation's
     /// job has put them there, or this function does if only the object itself has moved. What hangs on a joint of a menu goes with it: the
     /// pause menu's pages do.
@@ -380,7 +391,6 @@ ours! {
     work (also): 0x2e89d0, fn(usize), work;
     shapes (also): 0x636e70, fn(usize, *const [usize; 4]), shapes;
     map_begins: 0x6877e0, fn(usize), map_begins;
-    angle (also): 0x65af10, fn(f32, usize), angle;
 }
 
 #[cfg(test)]

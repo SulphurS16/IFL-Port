@@ -42,6 +42,15 @@ pub fn empty(at: usize, size: usize) -> bool {
     // SAFETY: as above.
     unsafe { VirtualFree(at as *mut c_void, size, MEM_DECOMMIT) != 0 }
 }
+pub fn installed() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: filled by the system, which goes by the length in it.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) != 0 { m.ullTotalPhys } else { 0 }
+    }
+}
 pub fn give_back(at: usize, _size: usize) -> bool {
     // SAFETY: as above.
     unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) != 0 }

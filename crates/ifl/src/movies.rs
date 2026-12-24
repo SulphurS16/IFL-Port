@@ -47,6 +47,8 @@ pub fn playing() -> bool {
 
 /// For tests (`--no-movies`): every movie ends before it begins, as if it couldn't be read.
 pub static NONE: AtomicBool = AtomicBool::new(false);
+/// The makers' logo before the title is left out (a setting).
+pub static NO_LOGOS: AtomicBool = AtomicBool::new(false);
 
 theirs! {
     fill: 0x4f8060, fn(usize, usize, u32);
@@ -301,7 +303,8 @@ for_game! {
         let number: u32 = get(movie + at::SIZE);
         let (width, height) = if number < 5 && 0x17 >> number & 1 != 0 { (get(host::at(0xa8aec0) + number as usize * 4), get(host::at(0xa8aee0) + number as usize * 4)) } else { (1920, 1080) };
         put(thread + at::MOVIE, movie);
-        if NONE.load(Relaxed) {
+        // (The logo is the only movie that plays before there is a world.)
+        if NONE.load(Relaxed) || NO_LOGOS.load(Relaxed) && !crate::menus::in_a_world() {
             say!("movie {number} ({width}x{height}) left out");
             return 0;
         }

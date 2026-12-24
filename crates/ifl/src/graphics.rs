@@ -418,7 +418,7 @@ for_game! {
     fn draw_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, false) }
     fn draw_indexed_indirect(c: usize, offset: u32) { of(c).draw_indirect(offset, true) }
     fn arguments(c: usize, compute: u32, at: usize) { of(c).state().arguments[compute as usize & 1] = at & !7 }
-    fn run(c: usize, x: u32, y: u32, z: u32) { of(c).run([x, y, z]) }
+    fn run(c: usize, x: u32, y: u32, z: u32) { crate::tiles::run(of(c), [x, y, z]) }
 
     fn frame_memory(c: usize, size: u32, align: u32) -> *mut u8 { of(c).memory(size as usize, 1 << (align & 31)) }
 

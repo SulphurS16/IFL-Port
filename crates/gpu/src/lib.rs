@@ -31,6 +31,8 @@ pub struct Caps {
     pub custom_border: bool,
     /// Reads outside buffers give zero, and an index may point to nothing.
     pub robust: bool,
+    /// How many points an image can have each way.
+    pub max_image: u32,
     pub uniform_align: u64,
     pub storage_align: u64,
     /// Bytes of video memory the processor can write directly.

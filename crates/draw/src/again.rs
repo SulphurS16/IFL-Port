@@ -434,6 +434,10 @@ impl Card {
     /// The same within a recording: `put`: the images as they are go into picture `i`'s copies; else those come back.
     fn histories_copied(&'static self, c: &mut gpu::Commands, h: &mut Histories, carried: &[&'static Held], i: usize, frame: u64, put: bool) -> Result<(), String> {
         c.buffers(Access::All, Access::All);
+        // (Of images that are gone, since the pictures got another size.)
+        if put && h.copies.len() > 64 {
+            h.copies.retain(|_, y| y.1 + 600 > frame);
+        }
         for x in carried {
             if put && h.copies.get(&(x.number, i)).is_none_or(|y| y.0.desc != x.image.desc) {
                 let new = self.g.image(&x.image.desc)?;

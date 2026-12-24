@@ -3,7 +3,8 @@
 
 use crate::pads::{Stand, button};
 use crate::paper::Theirs;
-use crate::{menus, say, settings};
+use crate::texts::say;
+use crate::{menus, settings};
 use ::pages::{Book, Done, Draw, Input, Letters, Look, Page, Rect, Row, Style, What};
 use ::settings::{Kind, Setting};
 use std::sync::{Condvar, Mutex};
@@ -80,7 +81,7 @@ pub fn ask(q: Question) -> Option<usize> {
             *l = None;
             ANSWERED.notify_all();
             if answer.is_none() {
-                say!("a question that can't be shown: answered with the first there is");
+                crate::say!("a question that can't be shown: answered with the first there is");
             }
             return answer.unwrap_or(Some(0));
         }
@@ -349,52 +350,92 @@ pub fn wheel(by: f32) {
     }
 }
 
-const NAMES: [&str; 8] = ["pc", "display", "mouse", "keys", "controller", "sound", "game", "quit"];
-/// A page as it is now.
+const NAMES: [&str; 13] = ["pc", "display", "mouse", "keys", "controller", "sound", "game", "saves", "backups", "bring", "import", "told", "quit"];
+/// A page as it is now, in the player's language.
 fn page(name: &'static str) -> Page {
-    let to = |id: &str, label: &str, help: &str| Row::new(&format!("page {id}"), label, help, What::Press(String::new()));
+    let heading = |t: &str| Row::heading(&say(t).to_uppercase());
+    let to = |id: &str, label: &str, help: &str| Row::new(&format!("page {id}"), say(label), say(help), What::Press(String::new()));
     let of = |keys: &[&str]| keys.iter().filter_map(|k| settings::get().about(k)).map(row).collect::<Vec<_>>();
     let section = |s: &str| settings::get().list().iter().filter(|x| x.key.split_once('.').is_some_and(|k| k.0 == s)).map(row).collect::<Vec<_>>();
     let (title, rows) = match name {
         "display" => (
             "Display and Graphics",
             [
-                vec![Row::heading("DISPLAY")],
-                of(&["display.resolution", "display.frame_limit", "display.v_sync", "display.low_latency", "display.pictures_between"]),
-                vec![Row::heading("GRAPHICS")],
-                of(&["graphics.render_scale", "graphics.smoothing", "graphics.sharpening"]),
+                vec![heading("Display")],
+                of(&["display.window", "display.monitor", "display.resolution", "display.refresh_rate", "display.frame_limit", "display.v_sync", "display.low_latency", "display.pictures_between", "display.overlay"]),
+                vec![heading("Graphics")],
+                of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening", "graphics.texture_filtering", "graphics.shadows", "graphics.detail_distance"]),
+                vec![heading("Effects")],
+                of(&["graphics.motion_blur", "graphics.depth_of_field", "graphics.bloom", "graphics.lens_flares", "graphics.vignette", "graphics.film_grain"]),
             ]
             .concat(),
         ),
-        "mouse" => ("Mouse", [vec![Row::heading("MOUSE")], section("controls")].concat()),
-        "keys" => ("Keyboard and Mouse Buttons", [vec![Row::heading("KEYBOARD AND MOUSE BUTTONS")], section("keys")].concat()),
-        "controller" => ("Controller", [vec![Row::heading("CONTROLLER")], section("controller")].concat()),
+        "mouse" => ("Mouse", [vec![heading("Mouse")], section("controls")].concat()),
+        "keys" => ("Keyboard and Mouse Buttons", [vec![heading("Keyboard and Mouse Buttons")], section("keys")].concat()),
+        "controller" => ("Controller", [vec![heading("Controller")], section("controller")].concat()),
+        "sound" => ("Sound", [vec![heading("Sound")], section("sound")].concat()),
+        "game" => ("Interface", [vec![heading("Interface")], section("game")].concat()),
+        "saves" => (
+            "Saves",
+            [
+                vec![heading("Saves")],
+                section("saves"),
+                vec![
+                    to("backups", "Bring back a backup", "Copies of all your saves, made at each start and while you play."),
+                    to("import", "Import a save", "Saves from a PS4 or elsewhere, once they are decrypted: put their folders into saves-import, beside the port's settings."),
+                ],
+            ]
+            .concat(),
+        ),
+        "backups" => ("Bring back a backup", listed("Bring back a backup", "bring", crate::keeping::backups(), "There are no backups yet.")),
+        "import" => ("Import a save", listed("Import a save", "take", crate::keeping::others(), "There is no save in the folder saves-import, beside the port's settings.")),
+        "bring" => {
+            let c = crate::keeping::chosen();
+            let press = |id: &str, label: &str, help: &str| Row::new(id, say(label), help, What::Press(String::new()));
+            let help = format!("{}\n\n{}\n{}", say("Your saves of now are backed up first, then these take their place:"), c.label, c.help);
+            ("Bring back a backup", vec![heading("Bring back these saves?"), press("back", "No", ""), press("restore", "Yes", &help)])
+        }
+        "told" => ("Saves", vec![heading("Saves"), Row::new("back", say("OK"), &crate::keeping::said(), What::Press(String::new()))]),
         "quit" => (
             "Quit Game",
             vec![
-                Row::heading("QUIT GAME"),
-                Row::new("back", "Go on playing", "", What::Press(String::new())),
-                Row::new("quit", "Quit to the desktop", "What was not saved is lost. The game saves by itself at every checkpoint, and you can save on the page of options.", What::Press(String::new())),
+                heading("Quit Game"),
+                Row::new("back", say("Go on playing"), "", What::Press(String::new())),
+                Row::new(
+                    "quit",
+                    say("Quit to the desktop"),
+                    say("What was not saved is lost. The game saves by itself at every checkpoint, and you can save on the page of options."),
+                    What::Press(String::new()),
+                ),
             ],
         ),
-        "game" => ("Interface", [vec![Row::heading("INTERFACE")], section("game")].concat()),
-        "sound" => ("Sound", [vec![Row::heading("SOUND")], section("sound")].concat()),
         _ => (
             "PC Settings",
             vec![
-                Row::heading("PC SETTINGS"),
+                heading("PC Settings"),
                 to("display", "Display and Graphics", "Resolution, frame rate, V-Sync, pictures between frames, DLSS, FSR and XeSS."),
                 to("mouse", "Mouse", "How the mouse turns the camera."),
                 to("keys", "Keyboard and Mouse Buttons", "Which key does what."),
                 to("controller", "Controller", "Which of the controller's buttons does what."),
                 to("sound", "Sound", "The device that plays, speakers, and volume."),
+                to("saves", "Saves", "Where they lie, backups made by themselves, and saves from elsewhere."),
                 to("game", "Interface", "Button prompts, and what happens while another program is in front."),
-                Row::heading("GAME"),
+                heading("Game"),
                 to("quit", "Quit Game", "Ends the game and goes back to the desktop."),
             ],
         ),
     };
-    Page { name: name.into(), title: title.into(), rows }
+    Page { name: name.into(), title: say(title).into(), rows }
+}
+
+/// A list of saves or backups: each row with what pressing it does.
+fn listed(title: &str, id: &str, l: Vec<crate::keeping::Shown>, none: &str) -> Vec<Row> {
+    let mut rows = vec![Row::heading(&say(title).to_uppercase())];
+    if l.is_empty() {
+        rows.push(Row::new("back", say("OK"), say(none), What::Press(String::new())));
+    }
+    rows.extend(l.into_iter().enumerate().map(|(i, s)| Row::new(&format!("{id} {i}"), &s.label, &s.help, What::Press(s.right))));
+    rows
 }
 
 /// The values the page offers for a setting that may be many things, in their order: the player's own always among them.
@@ -406,11 +447,19 @@ fn offered(s: &Setting, now: &str) -> Vec<String> {
             words.iter().map(|w| w.to_string()).chain([30, 60, 90, 120, 144, 165, 240].map(|n| n.to_string())).collect()
         }
         (Kind::Size(words), _) => {
+            // (What the screen can show, but for the smallest, and the usual ones: a picture may be larger than its screen, or of another shape.)
             const SIZES: [[u32; 2]; 14] = [
                 [1280, 720], [1280, 800], [1600, 900], [1920, 1080], [1920, 1200], [2560, 1080], [2560, 1440], [2560, 1600], [3440, 1440], [3840, 1080], [3840, 1600], [3840, 2160], [5120, 1440], [5120, 2160],
             ];
-            words.iter().map(|w| w.to_string()).chain(SIZES.iter().map(|[w, h]| format!("{w}x{h}"))).collect()
+            let mut l: Vec<[u32; 2]> = crate::window::screen_sizes().into_iter().filter(|s| s[0] >= 1280 && s[1] >= 720 && s[0] % 2 == 0 && s[1] % 2 == 0).chain(SIZES).collect();
+            l.sort_by_key(|s| (s[0] * s[1], s[0]));
+            l.dedup();
+            words.iter().map(|w| w.to_string()).chain(l.iter().map(|[w, h]| format!("{w}x{h}"))).collect()
         }
+        (Kind::Number(words, ..), "display.refresh_rate") => words.iter().map(|w| w.to_string()).chain(crate::window::screen_rates().iter().map(|n| n.to_string())).collect(),
+        (Kind::Text, "saves.folder") => std::iter::once(String::new()).chain(crate::keeping::systems().map(|p| p.display().to_string())).collect(),
+        (Kind::Number(words, ..), "saves.backups") => words.iter().map(|w| w.to_string()).chain([5, 10, 20, 50, 100].map(|n| n.to_string())).collect(),
+        (Kind::Text, "display.monitor") => std::iter::once(String::new()).chain(crate::window::screen_names()).collect(),
         (Kind::Text, "sound.device") => std::iter::once(String::new()).chain(sdl::sounds().into_iter().map(|d| d.1)).collect(),
         _ => Vec::new(),
     };
@@ -424,36 +473,57 @@ fn offered(s: &Setting, now: &str) -> Vec<String> {
 }
 /// What a value is called on the page.
 fn called(s: &Setting, value: &str) -> String {
+    let own = say("The screen's");
     match (s.key, value) {
-        ("display.resolution", "display") => crate::window::screen_size().map_or("The screen's".into(), |[w, h]| format!("The screen's ({w} x {h})")),
+        ("display.resolution", "display") => {
+            let own = if crate::window::framed() { say("The window's") } else { own };
+            crate::window::own_size().map_or(own.into(), |[w, h]| format!("{own} ({w} x {h})"))
+        }
         ("display.resolution", v) => v.replace('x', " x "),
         ("display.frame_limit", "display") => match crate::window::display_rate() {
-            0 => "The screen's".into(),
-            n => format!("The screen's ({})", (n as f64 / 1e3).round()),
+            0 => own.into(),
+            n => format!("{own} ({})", (n as f64 / 1e3).round()),
         },
-        ("display.v_sync", "fast") => "Fast".into(),
-        ("display.pictures_between", "1") => "One".into(),
-        ("display.pictures_between", "2") => "Two".into(),
-        ("display.pictures_between", "3") => "Three".into(),
-        ("game.prompts", "keyboard") => "Keyboard and mouse".into(),
+        ("display.v_sync", "fast") => say("Fast").into(),
+        ("display.overlay", "rate") => "FPS".into(),
+        ("display.overlay", "all") => say("Everything").into(),
+        ("display.pictures_between", "1") => say("One").into(),
+        ("display.pictures_between", "2") => say("Two").into(),
+        ("display.pictures_between", "3") => say("Three").into(),
+        ("game.prompts", "keyboard") => say("Keyboard and mouse").into(),
         ("game.prompts", "xbox") => "Xbox".into(),
+        // (Each in its own words.)
+        ("game.language", "english") => "English".into(),
+        ("game.language", "french") => "Français".into(),
+        ("game.language", "spanish") => "Español".into(),
+        ("game.language", "portuguese") => "Português".into(),
         ("game.prompts", "playstation") => "PlayStation".into(),
-        ("graphics.smoothing", "game") => "The game's own".into(),
+        ("graphics.smoothing" | "graphics.texture_filtering" | "graphics.shadows", "game") => say("The game's own").into(),
+        ("graphics.texture_filtering", v) => v.into(),
+        ("graphics.shadows", v) => say(if v == "high" { "High" } else { "Highest" }).into(),
         ("graphics.smoothing", "dlss") => "NVIDIA DLSS".into(),
         ("graphics.smoothing", "fsr") => "AMD FSR".into(),
         ("graphics.smoothing", "xess") => "Intel XeSS".into(),
-        ("sound.device", "") => "The system's choice".into(),
-        (_, "same") => "As sideways".into(),
-        (_, "none") => "None".into(),
+        ("sound.device", "") => say("The system's choice").into(),
+        ("display.monitor", "") => say("The main one").into(),
+        ("saves.folder", "") => say("The port's").into(),
+        ("saves.folder", v) if crate::keeping::systems().is_some_and(|p| p.display().to_string() == v) => say("The system's folder for saves").into(),
+        ("saves.folder", v) => v.into(),
+        ("saves.backups", v) if v != "none" => v.into(),
+        ("display.refresh_rate", "display") => say("As on the desktop").into(),
+        ("display.refresh_rate", v) => format!("{v} Hz"),
+        ("graphics.field_of_view", v) => format!("{v}\u{b0}"),
+        (_, "same") => say("As sideways").into(),
+        (_, "none") => say("None").into(),
         (_, v) if is_bar(s) => format!("{v} %"),
         (_, v) => {
             let mut c = v.chars();
-            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+            say(&c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect::<String>())).into()
         }
     }
 }
 fn is_bar(s: &Setting) -> bool {
-    matches!(s.kind, Kind::Number(..)) && s.key != "display.frame_limit"
+    matches!(s.kind, Kind::Number(..)) && !["display.frame_limit", "display.refresh_rate", "saves.backups"].contains(&s.key)
 }
 fn row(s: &Setting) -> Row {
     let now = settings::get().get(s.key);
@@ -469,8 +539,9 @@ fn row(s: &Setting) -> Row {
             What::Choice { text: called(s, &now), before: at > 0, after: at + 1 < l.len() }
         }
     };
-    let help = if s.next_start { format!("{}\n\nTakes effect at the next start.", s.help) } else { s.help.to_string() };
-    Row::new(s.key, s.label, &help, what)
+    let help = crate::texts::help(s.key).unwrap_or(say(s.help));
+    let help = if s.next_start { format!("{help}\n\n{}", say("Takes effect at the next start.")) } else { help.to_string() };
+    Row::new(s.key, say(s.label), &help, what)
 }
 /// The value so many further than now (at the end the first one again, if only one step is asked for and there is no more).
 fn turned(s: &Setting, by: i32) -> String {
@@ -500,6 +571,7 @@ fn prompts(list: &[(u32, &str)], right: f32, y: f32, strength: f32, out: &mut Ve
     let colour = [0.88, 0.88, 0.88, strength];
     let mut x = right;
     for (b, text) in list.iter().rev() {
+        let text = say(text);
         x -= Theirs.width(style, text);
         out.push(Draw::Text { x, y, style, colour, text: text.to_string(), clip: WHOLE });
         // (The game's own letters for them; with a keyboard or another controller in hand something else stands there: `signs`.)
@@ -573,7 +645,7 @@ pub fn draw() -> Vec<Draw> {
     let input = s.input(time);
     let set = |id: &str, v: String| {
         if let Err(e) = settings::set(id, &v) {
-            say!("pages: {e}");
+            crate::say!("pages: {e}");
         }
     };
     let look = look();
@@ -622,9 +694,29 @@ pub fn draw() -> Vec<Draw> {
             }
             Done::Press(id) if id == "quit" => crate::window::quit(),
             Done::Press(id) if id == "back" => drop(s.open.pop()),
+            Done::Press(id) if id == "restore" => {
+                crate::keeping::bring_back();
+                // (Back to the page of saves, with what came of it over that.)
+                let left = s.open.len().saturating_sub(2).max(1);
+                s.open.truncate(left);
+                let place = s.place;
+                s.go("told", place);
+            }
             Done::Press(id) => {
-                if let Some(n) = id.strip_prefix("page ").and_then(|n| NAMES.iter().find(|x| **x == n)) {
-                    let place = s.place;
+                let place = s.place;
+                let which = |id: &str, of: &str| id.strip_prefix(of).and_then(|n| n.parse::<usize>().ok());
+                if let Some(i) = which(id, "bring ") {
+                    if crate::keeping::choose(i) {
+                        s.go("bring", place);
+                    }
+                } else if let Some(i) = which(id, "take ") {
+                    crate::keeping::take_over(i);
+                    s.open.pop();
+                    s.go("told", place);
+                } else if let Some(n) = id.strip_prefix("page ").and_then(|n| NAMES.iter().find(|x| **x == n)) {
+                    if ["backups", "import"].contains(n) {
+                        crate::keeping::look();
+                    }
                     s.go(n, place);
                 }
             }
@@ -632,7 +724,7 @@ pub fn draw() -> Vec<Draw> {
                 let pad = id.starts_with("controller.");
                 crate::pads::catch(Some(pad));
                 s.asked = Some(id.clone());
-                s.open.last_mut().unwrap().1.ask(Some(if pad { "Press a button" } else { "Press a key" }));
+                s.open.last_mut().unwrap().1.ask(Some(say(if pad { "Press a button" } else { "Press a key" })));
             }
             Done::Back => drop(s.open.pop()),
             Done::Chose | Done::Refuse => {}
@@ -682,7 +774,7 @@ fn only_there(id: &str, name: &str) {
         }
     }
     if let Err(e) = settings::set(id, name) {
-        say!("pages: {e}");
+        crate::say!("pages: {e}");
     }
 }
 

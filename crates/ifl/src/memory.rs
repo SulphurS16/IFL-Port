@@ -19,18 +19,25 @@ const NEAR: usize = 512 << 20;
 const FRAMES: usize = 1 << 30;
 /// (The engine takes 3,391 MB.)
 const CARD: usize = 3456 << 20;
-const PLACES: [[usize; 3]; 3] = [[0x20_0000_0000, 0x28_0000_0000, 0x30_0000_0000], [0x40_0000_0000, 0x48_0000_0000, 0x50_0000_0000], [0x80_0000_0000, 0x88_0000_0000, 0x90_0000_0000]];
+/// Addresses for the targets of the engine's own sizes, each with room for the largest picture (`display::MOST`), so that the sizes can change while the game
+/// runs. The card has these to itself; what the processor clears when the game starts gets memory (`target_memory`), all else is addresses alone.
+const TARGETS: usize = 128 << 30;
+const PLACES: [[usize; 4]; 3] = [
+    [0x20_0000_0000, 0x28_0000_0000, 0x30_0000_0000, 0x38_0000_0000],
+    [0x40_0000_0000, 0x48_0000_0000, 0x50_0000_0000, 0xC0_0000_0000],
+    [0x80_0000_0000, 0x88_0000_0000, 0x90_0000_0000, 0xA0_0000_0000],
+];
 
 /// What the processor and the card's programs write in turn: part of each frame's memory (twice what one takes), the particles' pool.
 pub const FRAME_PART: usize = 2 * 0xF0_0000;
 const PARTICLES: usize = 0x3C0_0000;
 const BOTH: usize = FRAME_PART + PARTICLES;
 
-/// Where the three lie: near, frames, the card's.
-static ROOM: OnceLock<[usize; 3]> = OnceLock::new();
-fn room() -> [usize; 3] {
+/// Where they lie: near, frames, the card's, the targets'.
+static ROOM: OnceLock<[usize; 4]> = OnceLock::new();
+fn room() -> [usize; 4] {
     *ROOM.get_or_init(|| {
-        let sizes = [NEAR, FRAMES, CARD];
+        let sizes = [NEAR, FRAMES, CARD, TARGETS];
         for p in PLACES {
             let got: Vec<_> = p.iter().zip(sizes).map(|(at, n)| (memory::take(*at, n), *at, n)).collect();
             if got.iter().all(|g| g.0 == Some(g.1)) {
@@ -45,7 +52,7 @@ fn room() -> [usize; 3] {
 }
 /// The game's two blocks and the frames' memory: where, how long (test runs leave them out when they look through the game's memory).
 pub fn blocks() -> [(usize, usize); 3] {
-    let [near, frames, card] = room();
+    let [near, frames, card, _] = room();
     [(near, NEAR), (frames, FRAMES), (card, CARD)]
 }
 /// What the card needs to know of it.
@@ -54,8 +61,8 @@ pub fn blocks() -> [(usize, usize); 3] {
 const MOVES: draw::Moves = draw::Moves { before: 1, now: 1, into: 2 };
 
 pub fn layout() -> draw::Layout {
-    let [near, frames, card] = room();
-    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), both: BOTH, taken, frames: for_frames, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf(), programs: crate::places::own().join("programs"), moves: Some(MOVES) }
+    let [near, frames, card, targets] = room();
+    draw::Layout { shared: vec![(near, near + NEAR), (frames, frames + FRAMES)], own: (card, card + CARD), targets: (targets, targets + TARGETS), both: BOTH, taken, frames: for_frames, time: crate::display::card_time, lost: || crate::end(Err("the graphics card doesn't answer any more")), folder: crate::places::own().to_path_buf(), programs: crate::places::own().join("programs"), moves: Some(MOVES), numbers: &crate::tiles::NUMBERS }
 }
 fn share(at: usize, size: usize) {
     if let Some(k) = draw::card() {
@@ -75,6 +82,28 @@ pub fn for_frames(size: usize) -> Option<usize> {
     }
     let at = room()[1] + at;
     memory::fill(at, size, Access::Write).then(|| share(at, size)).map(|_| at)
+}
+
+/// Addresses for a target the card has to itself, with room for so much; for good.
+pub fn for_target(size: usize) -> Option<usize> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let at = NEXT.fetch_add(size.next_multiple_of(PAGE), Relaxed);
+    (at + size <= TARGETS).then(|| room()[3] + at)
+}
+/// What is at a target's place now: so much of it gets memory. (The engine clears four of them itself as the game starts.)
+pub fn target_memory(at: usize, size: usize) {
+    static HAVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+    let from = room()[3];
+    if !(from..from + TARGETS).contains(&at) {
+        return;
+    }
+    let mut l = HAVE.lock().unwrap();
+    let have = l.entry(at).or_default();
+    // (It clears whole tiles: up to seven rows more than there are.)
+    let size = memory::pages(size + size / 16 + (64 << 10));
+    if size > *have && memory::fill(at, size, Access::Write) {
+        *have = size;
+    }
 }
 
 // --- What the game takes of its two blocks ----------------------------------------------------------------------------------------
@@ -191,6 +220,7 @@ for_game! {
         if at == 0 {
             return;
         }
+        // (A target's place of the largest size stays with it.)
         let size = PIECES[which(divider)].lock().unwrap().give(at);
         if let (Some(n), Some(k)) = (size, draw::card()) {
             k.forget(at, at + n);

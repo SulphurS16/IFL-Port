@@ -5,8 +5,8 @@ use draw::images::Held;
 use draw::{Card, Show};
 use gpu::{IDENTITY, Present, Slots, View, ViewDesc, ViewKind, usage};
 use screen::window::Shown;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// For tests: behind all other windows, without a sound, and no device of the player's is looked at.
@@ -69,6 +69,7 @@ pub fn open() -> Result<(), String> {
     if none {
         return Ok(());
     }
+    look_at_screens();
     let w = sdl::Window::new("inFAMOUS First Light", 1920, 1080, test)?;
     let _ = WINDOW.set(w);
     let Some(k) = draw::card() else { return Ok(()) };
@@ -78,6 +79,8 @@ pub fn open() -> Result<(), String> {
     *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now() }));
     if test {
         sys::window_behind(w.handle());
+    } else {
+        place(w);
     }
     w.show();
     if test {
@@ -96,9 +99,9 @@ struct Frames {
     last: Instant,
 }
 /// When pictures are on the screen. None: there is no window.
-pub static SHOWS: std::sync::OnceLock<screen::Shows> = std::sync::OnceLock::new();
+pub static SHOWS: OnceLock<screen::Shows> = OnceLock::new();
 /// How frames wait for the display (`shows` in a list of steps, to compare).
-pub static MODE: std::sync::Mutex<Present> = std::sync::Mutex::new(Present::Wait);
+pub static MODE: Mutex<Present> = Mutex::new(Present::Wait);
 impl Frames {
     fn number(&mut self, k: &'static Card, h: &'static Held) -> Result<u32, String> {
         if let Some(s) = self.seen.iter().find(|s| s.0 == h.number) {
@@ -125,6 +128,7 @@ impl Show for Frames {
             self.last = Instant::now();
         }
         let when = self.last + after;
+        crate::meter::picture(when);
         let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &screen::Look::default(), when, of));
         if let Err(e) = r && !std::mem::replace(&mut self.told, true) {
             say!("the window: {e}");
@@ -135,12 +139,127 @@ impl Show for Frames {
     }
 }
 
-/// The first screen's size, as the desktop has it (nought: not known).
-static SCREEN: AtomicU64 = AtomicU64::new(0);
-pub fn screen_size() -> Option<[u32; 2]> {
-    let s = SCREEN.load(Relaxed);
-    (s != 0).then_some([(s >> 32) as u32, s as u32])
+// --- Where the window lies ------------------------------------------------------------------------------------------------------
+
+/// The screens there are, each with what it can be set to, the system's main one first. (Only the first thread may ask: it looks once a second.)
+static SCREENS: Mutex<Vec<(sdl::Screen, Vec<sdl::Mode>)>> = Mutex::new(Vec::new());
+/// The window is to lie as the settings have it now.
+pub static PLACE: AtomicBool = AtomicBool::new(false);
+fn look_at_screens() {
+    let now = sdl::screens();
+    let mut l = SCREENS.lock().unwrap();
+    if !now.iter().eq(l.iter().map(|s| &s.0)) {
+        *l = now.into_iter().map(|s| (s.modes(), s)).map(|(m, s)| (s, m)).collect();
+        for ((s, modes), name) in l.iter().zip(names(&l)) {
+            let d = s.desktop;
+            say!("a screen: {name}, {}x{} at {:.2}{}, {} modes", d.size[0], d.size[1], d.rate, if s.first { ", the main one" } else { "" }, modes.len());
+        }
+        // (One came or went: the window may have to go to another.)
+        PLACE.store(true, Relaxed);
+    }
 }
+/// What they are called, each otherwise.
+fn names(l: &[(sdl::Screen, Vec<sdl::Mode>)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, (s, _)) in l.iter().enumerate() {
+        let name = if s.name.is_empty() { format!("{}", i + 1) } else { s.name.clone() };
+        let same = l[..i].iter().filter(|o| o.0.name == s.name).count();
+        out.push(if same > 0 { format!("{name} ({})", same + 1) } else { name });
+    }
+    out
+}
+/// Which of them a name means, or a part of one; the main one if none.
+fn chosen(names: &[String], wanted: &str) -> usize {
+    let w = wanted.trim().to_lowercase();
+    let by = |f: &dyn Fn(&str) -> bool| names.iter().position(|n| f(&n.to_lowercase()));
+    if w.is_empty() { 0 } else { by(&|n| n == w).or_else(|| by(&|n| n.contains(&w))).unwrap_or(0) }
+}
+/// The screen the settings choose.
+fn screen() -> Option<(sdl::Screen, Vec<sdl::Mode>)> {
+    let l = SCREENS.lock().unwrap();
+    if l.is_empty() {
+        return None;
+    }
+    l.get(chosen(&names(&l), &crate::settings::get().get("display.monitor"))).cloned()
+}
+/// Whether the window has a frame of the system's round it.
+pub fn framed() -> bool {
+    crate::settings::get().get("display.window") == "windowed"
+}
+/// How large the picture is where the player leaves it to the port: as the screen, or as the window in its frame.
+pub fn own_size() -> Option<[u32; 2]> {
+    let s = screen()?.0.desktop.size;
+    let w = WINDOW.get().filter(|_| framed() && !TEST.load(Relaxed)).map(|w| w.size()).filter(|w| w.0 >= 320 && w.1 >= 200);
+    Some(w.map_or(s, |w| [w.0 / 2 * 2, w.1 / 2 * 2]))
+}
+/// For the settings' page: the screens by name, and the sizes and rates the chosen one can be set to.
+pub fn screen_names() -> Vec<String> {
+    names(&SCREENS.lock().unwrap())
+}
+pub fn screen_sizes() -> Vec<[u32; 2]> {
+    let mut l: Vec<_> = screen().map_or(Vec::new(), |s| s.1.iter().map(|m| m.size).collect());
+    l.sort_by_key(|s| (s[0] * s[1], s[0]));
+    l.dedup();
+    l
+}
+pub fn screen_rates() -> Vec<u32> {
+    let mut l: Vec<_> = screen().map_or(Vec::new(), |s| s.1.iter().map(|m| m.rate.round() as u32).collect());
+    l.sort();
+    l.dedup();
+    l
+}
+/// How the window is to lie. A screen of its own gets the picture's size if it can show that, else keeps the desktop's; at the rate that is wished for, or the
+/// desktop's, or in another size the quickest.
+fn way(how: &str, size: [u32; 2], rate: Option<u32>, desktop: sdl::Mode, modes: &[sdl::Mode]) -> sdl::How {
+    match how {
+        "windowed" => sdl::How::Framed(size),
+        "exclusive" => {
+            let size = if modes.iter().any(|m| m.size == size) { size } else { desktop.size };
+            let there = modes.iter().filter(|m| m.size == size);
+            let near = |to: f32| move |a: &&sdl::Mode, b: &&sdl::Mode| (a.rate - to).abs().total_cmp(&(b.rate - to).abs());
+            let m = match rate {
+                Some(r) => there.min_by(near(r as f32)),
+                None if size == desktop.size => there.min_by(near(desktop.rate)),
+                None => there.max_by(|a, b| a.rate.total_cmp(&b.rate)),
+            };
+            m.map_or(sdl::How::Over, |m| sdl::How::Alone(*m))
+        }
+        _ => sdl::How::Over,
+    }
+}
+/// Puts it there. (Never in a test run, which says where it would lie.)
+fn place(w: sdl::Window) {
+    PLACE.store(false, Relaxed);
+    let Some((s, modes)) = screen() else { return };
+    let set = crate::settings::get();
+    crate::settings::sizes_again();
+    let how = way(&set.get("display.window"), crate::settings::sizes(Some(s.desktop.size)).0, set.number("display.refresh_rate").map(|n| n as u32), s.desktop, &modes);
+    static LAST: Mutex<Option<(sdl::Screen, sdl::How)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if last.as_ref().is_some_and(|l| l.0 == s && l.1 == how) {
+        return;
+    }
+    let test = TEST.load(Relaxed);
+    let r = if test { Ok(()) } else { w.put(&s, how) };
+    say!("the window{}: {how:?} on {}{}", if test { " would lie" } else { "" }, s.name, r.as_ref().err().map_or(String::new(), |e| format!(" can't be: {e}")));
+    if r.is_err() && how != sdl::How::Over && !test {
+        let _ = w.put(&s, sdl::How::Over);
+    }
+    *last = Some((s, how));
+}
+/// Alt and Enter, F11: out of the whole screen, and back to it the way it was.
+fn full_or_framed() {
+    static FULL: Mutex<Option<String>> = Mutex::new(None);
+    let now = crate::settings::get().get("display.window");
+    let to = if now == "windowed" { FULL.lock().unwrap().clone().unwrap_or("borderless".into()) } else { "windowed".into() };
+    if now != "windowed" {
+        *FULL.lock().unwrap() = Some(now);
+    }
+    if let Err(e) = crate::settings::set("display.window", &to) {
+        say!("the window: {e}");
+    }
+}
+
 /// In menus the mouse is a pointer, in play it looks round.
 fn points() -> bool {
     crate::pages::open() || crate::menus::open()
@@ -174,11 +293,9 @@ pub fn run(until: impl Fn() -> bool) {
         return;
     };
     let test = TEST.load(Relaxed);
-    if let Some([x, y]) = sdl::desktop() {
-        SCREEN.store((x as u64) << 32 | y as u64, Relaxed);
-    }
-    let mut full = false;
     let mut looks = false;
+    // (The window's size, while it is being pulled: the picture follows when it rests.)
+    let mut pulled: Option<Instant> = None;
     let (mut moved, mut shows) = (Instant::now(), true);
     let mut asked: Option<Instant> = None;
     while !until() && !QUIT.load(Relaxed) {
@@ -192,6 +309,16 @@ pub fn run(until: impl Fn() -> bool) {
                 crate::settings::limit();
             }
             crate::settings::look();
+            look_at_screens();
+        }
+        if PLACE.load(Relaxed) {
+            place(w);
+        }
+        if e == Some(sdl::Event::Size) {
+            pulled = Some(Instant::now());
+        } else if pulled.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
+            pulled = None;
+            crate::settings::sizes_again();
         }
         match e {
             Some(sdl::Event::Quit) => {
@@ -207,8 +334,7 @@ pub fn run(until: impl Fn() -> bool) {
             }
             // Alt and Enter, or F11. (USB's numbers for keys.)
             Some(sdl::Event::Key { code, mods, down: true, again: false }) if !test && (code == 68 || code == 40 && mods & 0x300 != 0) => {
-                full = !full;
-                w.fullscreen(full);
+                full_or_framed();
             }
             Some(sdl::Event::Mouse { at, by }) => {
                 moved = Instant::now();
@@ -258,5 +384,35 @@ pub fn run(until: impl Fn() -> bool) {
             shows = show;
             sdl::cursor(show);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdl::{How, Mode};
+    const fn mode(w: u32, h: u32, rate: f32) -> Mode {
+        Mode { size: [w, h], rate }
+    }
+    const DESKTOP: Mode = mode(2560, 1440, 164.96);
+    const MODES: [Mode; 6] = [DESKTOP, mode(2560, 1440, 120.0), mode(2560, 1440, 59.95), mode(1920, 1080, 119.88), mode(1920, 1080, 60.0), mode(1920, 1080, 59.94)];
+    #[test]
+    fn a_window_lies_as_it_is_wished() {
+        let way = |how, size, rate| way(how, size, rate, DESKTOP, &MODES);
+        assert_eq!(way("windowed", [1920, 1080], None), How::Framed([1920, 1080]));
+        assert_eq!(way("borderless", [1920, 1080], Some(60)), How::Over);
+        // The desktop's own size: its rate. Another one: the quickest. A rate: the nearest there is.
+        assert_eq!(way("exclusive", [2560, 1440], None), How::Alone(DESKTOP));
+        assert_eq!(way("exclusive", [1920, 1080], None), How::Alone(MODES[3]));
+        assert_eq!(way("exclusive", [1920, 1080], Some(60)), How::Alone(MODES[4]));
+        assert_eq!(way("exclusive", [2560, 1440], Some(144)), How::Alone(DESKTOP));
+        // A size the screen hasn't got keeps the desktop's.
+        assert_eq!(way("exclusive", [3840, 1600], Some(120)), How::Alone(MODES[1]));
+        assert_eq!(super::way("exclusive", [1920, 1080], None, DESKTOP, &[]), How::Over);
+    }
+    #[test]
+    fn a_screen_is_found_by_its_name() {
+        let n = ["DELL S2721DGF", "LG TV", "LG TV (2)"].map(String::from);
+        assert_eq!([chosen(&n, ""), chosen(&n, "lg tv"), chosen(&n, "LG TV (2)"), chosen(&n, "dell"), chosen(&n, "gone")], [0, 1, 2, 0, 0]);
     }
 }

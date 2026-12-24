@@ -114,6 +114,7 @@ pub fn choose(name: &str) -> Result<(), String> {
         while sizes().0.0 == 0 {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        // (Sizes that change now are followed by another choice.)
         let t = Instant::now();
         let (out, render) = sizes();
         let step = match method {
@@ -162,6 +163,26 @@ fn places(kept: bool) -> Places {
     Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger() }
 }
 
+/// The pictures are about to get another size, and all frames before are through: what was made for the size before goes at once.
+pub fn leaves() {
+    if let Some(k) = draw::card() {
+        drop(k.put_instead_now(places(true), None));
+        (ON.store(false, Relaxed), STANDS.store(false, Relaxed));
+    }
+}
+/// They have it: what was chosen is made for it, and until that is ready the scene is brought to the size shown plainly.
+pub fn sized() {
+    let Some(k) = draw::card() else { return };
+    let own = Crisper::behind(k, Plain::new(k));
+    STANDS.store(own.is_some(), Relaxed);
+    drop(k.put_instead_now(places(true), own));
+    let now = CHOSEN.lock().unwrap().1;
+    if now != Method::Off
+        && let Err(e) = choose(["off", "dlss", "fsr", "xess"][now as usize])
+    {
+        say!("{e}");
+    }
+}
 /// The scene is drawn in another size than what is shown: until an upscaler is chosen, the finished picture is scaled plainly.
 pub fn scaled() {
     if let Some(k) = draw::card() {
@@ -259,7 +280,11 @@ impl Instead for InPlace {
     fn record(&mut self, _k: &'static Card, c: &mut gpu::Commands, s: &Found, place: usize, f: &Frame) -> Result<(), String> {
         let view = View::read(&f.notes).ok_or("the frame says nothing of its camera")?;
         let word = |at: usize| f.notes[at..at + 4].try_into().map(f32::from_le_bytes).unwrap();
-        let size = s.color.image.desc;
+        let (size, to) = (s.color.image.desc, s.to.image.desc);
+        if (size.width, size.height) != self.step.key.render || (to.width, to.height) != self.step.key.output {
+            // (The picture got another size while this one was being made: the one for that is on its way.)
+            return Err("made for a picture of another size".into());
+        }
         if place == 0 {
             let now = Instant::now();
             self.dt = self.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0);

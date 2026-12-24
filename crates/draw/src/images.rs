@@ -116,6 +116,8 @@ struct All {
 
 pub struct Images {
     g: &'static Gpu,
+    /// Addresses of targets, where there is nothing to read: what lies there is only ever drawn.
+    targets: (usize, usize),
     all: RwLock<All>,
     looks: Box<[AtomicPtr<Look>]>,
     by_words: RwLock<crate::quick::QuickMap<[u32; 7], u32>>,
@@ -140,12 +142,12 @@ fn words7(w: &[u32; 8]) -> [u32; 7] {
 }
 
 impl Images {
-    pub fn new(g: &'static Gpu) -> Images {
+    pub fn new(g: &'static Gpu, targets: (usize, usize)) -> Images {
         g.empty_slots(0, g.table_size());
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0), changes: AtomicU64::new(0) }
+        Images { g, targets, all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0), changes: AtomicU64::new(0) }
     }
 
     /// The number of a T#, for its last word. Nothing is made of it yet.
@@ -337,6 +339,10 @@ impl Images {
             cube: t.kind() == kind::CUBE,
         };
         let (bytes, _) = layout::size(t).ok_or("no such layout")?;
+        if (self.targets.0..self.targets.1).contains(&at) {
+            // (A look from before the picture got another size, or one that comes before the target itself.)
+            return self.add(d, at, at + bytes as usize, 0, Some(PLAIN), biased, &mut all, k);
+        }
         let x = self.add(d, at, at + bytes as usize, 0, None, biased, &mut all, k)?;
         // (Unpacking takes its time: others find their images meanwhile.)
         drop(all);

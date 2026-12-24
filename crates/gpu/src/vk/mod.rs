@@ -422,6 +422,7 @@ impl Gpu {
                 flush_denormals: p_float.shader_denorm_flush_to_zero_float32 != 0,
                 custom_border: f_border.custom_border_color_without_format != 0 && f_border.custom_border_colors != 0 && !without("border"),
                 robust,
+                max_image: limits.max_image_dimension2_d,
                 uniform_align: limits.min_uniform_buffer_offset_alignment.max(16),
                 storage_align: limits.min_storage_buffer_offset_alignment.max(16),
                 direct_memory: if without("direct") { 0 } else { direct },

@@ -27,12 +27,18 @@ mod upscaler;
 mod compute;
 mod display;
 mod film;
+mod effects;
 mod files;
+mod first;
 mod graphics;
+mod hud;
+mod keeping;
+mod lens;
 mod log;
 mod look;
 mod memory;
 mod menus;
+mod meter;
 mod mouse;
 mod moves;
 mod movies;
@@ -54,6 +60,8 @@ mod sounds;
 mod steps;
 mod system;
 mod targets;
+mod texts;
+mod tiles;
 mod threads;
 mod ticks;
 mod upgrades;
@@ -219,14 +227,12 @@ fn main() {
         open_card(&w).unwrap_or_else(|e| cant_start(&e));
     }
     window::open().unwrap_or_else(|e| cant_start(&e));
-    let (out, render) = settings::sizes(sdl::loaded().then(sdl::desktop).flatten());
+    settings::first_start();
+    let (out, render) = settings::sizes(window::own_size());
     say!("the picture: {}x{}, the scene {}x{}", out[0], out[1], render[0], render[1]);
-    *display::WISHED.lock().unwrap() = (out, render);
-    if let Some(k) = draw::card() {
-        // (A smaller scene keeps the textures' detail.)
-        k.lod_bias.store((render[1] as f32 / out[1] as f32).log2().min(0.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
-    }
+    display::resize(out, render).unwrap_or_else(|e| cant_start(&e));
     settings::begin();
+    keeping::at_the_start();
     if let Some(n) = &w.between {
         between::step(&[n]).unwrap_or_else(|e| cant_start(&e));
     }
@@ -245,7 +251,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), files::table(), graphics::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), upscaler::table(), weather::table()].concat();
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }

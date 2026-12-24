@@ -14,6 +14,17 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, OnceLock};
 
+/// A number in the code of one of the game's programs that is another one here: where the port hands the program something in another shape than the game did.
+#[derive(Clone, Copy, Debug)]
+pub struct Number {
+    /// By its hash, as the tools name it.
+    pub program: &'static str,
+    /// Which word of its code, and what stands there.
+    pub word: usize,
+    pub was: u32,
+    pub is: u32,
+}
+
 /// What its images turned out to be, where that isn't what their use in the program suggests.
 pub type Images = Vec<(u32, Shape, Class)>;
 
@@ -179,6 +190,7 @@ enum Task {
 pub struct Programs {
     g: &'static Gpu,
     options: Options,
+    numbers: &'static [Number],
     by_hash: Mutex<HashMap<u64, &'static Program>>,
     /// By where the game keeps its record of them.
     by_place: RwLock<QuickMap<usize, &'static Program>>,
@@ -261,8 +273,8 @@ fn hash(p: &shaders::Program, images: &Images, cut: bool) -> u64 {
 
 impl Programs {
     /// `helpers`: threads that make programs and pipelines ahead. `folder`: where what the driver makes of them is kept. `moves`: which
-    /// move things.
-    pub fn new(g: &'static Gpu, helpers: usize, folder: Option<&std::path::Path>, moves: Option<shaders::Moves>) -> &'static Programs {
+    /// move things. `numbers`: which have numbers that are others here.
+    pub fn new(g: &'static Gpu, helpers: usize, folder: Option<&std::path::Path>, moves: Option<shaders::Moves>, numbers: &'static [Number]) -> &'static Programs {
         let c = &g.caps;
         let options = Options {
             barycentric: c.barycentric,
@@ -302,6 +314,7 @@ impl Programs {
         let p: &'static Programs = Box::leak(Box::new(Programs {
             g,
             options,
+            numbers,
             by_hash: Mutex::default(),
             by_place: RwLock::default(),
             places: Mutex::default(),
@@ -479,18 +492,26 @@ impl Programs {
         (self.by_hash.lock().len(), self.pipelines.read().len(), self.better_made.load(Relaxed))
     }
 
-    fn new_one(&self, source: Arc<shaders::Program>, images: Images, cut: bool) -> &'static Program {
+    fn new_one(&self, name: String, source: Arc<shaders::Program>, images: Images, cut: bool) -> &'static Program {
         let h = hash(&source, &images, cut);
         let mut l = self.by_hash.lock();
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name: format!("{:016x}", shaders::program::hash(&source.code)), source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name, source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
         l.insert(h, p);
         p
     }
-    pub fn add(&self, source: shaders::Program) -> &'static Program {
-        self.new_one(Arc::new(source), Vec::new(), false)
+    pub fn add(&self, mut source: shaders::Program) -> &'static Program {
+        // (Named by the code as the game has it; what is kept of it goes by the code as it is made.)
+        let name = format!("{:016x}", shaders::program::hash(&source.code));
+        for n in self.numbers.iter().filter(|n| n.program == name) {
+            match source.code.get_mut(n.word) {
+                Some(w) if *w == n.was => *w = n.is,
+                _ => gpu::say(2, &format!("the program {name} has no {:#x} at its word {}", n.was, n.word)),
+            }
+        }
+        self.new_one(name, Arc::new(source), Vec::new(), false)
     }
     /// The program whose record the game keeps at `place`. None: there is none this can read.
     ///
@@ -566,7 +587,7 @@ impl Programs {
         if let Some(o) = p.others.read().iter().find(|o| o.images == images && o.cut == p.cut) {
             return o;
         }
-        let o = self.new_one(p.source.clone(), images.to_vec(), p.cut);
+        let o = self.new_one(p.name.clone(), p.source.clone(), images.to_vec(), p.cut);
         p.others.write().push(o);
         let words = images.iter().map(|i| format!("{:x} {:x} {:x}", i.0, i.1 as u32, i.2 as u32)).collect::<Vec<_>>().join(" ");
         self.seen.lock().sees([format!("{} images {words}", p.name)]);
@@ -580,7 +601,7 @@ impl Programs {
         if let Some(o) = p.others.read().iter().find(|o| o.cut && o.images == p.images) {
             return o;
         }
-        let o = self.new_one(p.source.clone(), p.images.clone(), true);
+        let o = self.new_one(p.name.clone(), p.source.clone(), p.images.clone(), true);
         p.others.write().push(o);
         self.seen.lock().sees([format!("{} cut 1", p.name)]);
         o

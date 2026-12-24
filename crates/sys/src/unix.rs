@@ -40,6 +40,11 @@ pub fn empty(at: usize, size: usize) -> bool {
     // SAFETY: as above; a fresh mapping in its place, so that what was there is gone on every system.
     unsafe { libc::mmap(at as *mut c_void, size, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | NOTHING_IN_IT, -1, 0) != libc::MAP_FAILED }
 }
+pub fn installed() -> u64 {
+    // SAFETY: plain questions.
+    let [pages, size] = unsafe { [libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)] };
+    pages.max(0) as u64 * size.max(0) as u64
+}
 pub fn give_back(at: usize, size: usize) -> bool {
     // SAFETY: as above.
     unsafe { libc::munmap(at as *mut c_void, size) == 0 }

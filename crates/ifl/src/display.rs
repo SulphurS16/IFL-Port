@@ -54,18 +54,139 @@ mod at {
 const OTHERS: usize = 0xfe;
 /// The sizes to begin with: of what is shown, and of the picture the scene is drawn as. (All else the engine works out from these two.)
 pub static WISHED: Mutex<([u32; 2], [u32; 2])> = Mutex::new(([1920, 1080], [1920, 1080]));
-/// Where a frame goes on from the anti-aliasing on, where the scene is drawn in another size than what is shown.
-static LARGER: std::sync::OnceLock<draw::instead::Larger> = std::sync::OnceLock::new();
-pub fn larger() -> Option<draw::instead::Larger> {
-    LARGER.get().copied()
+/// The largest picture there can be, of what is shown as of the scene (of any shape with as many points): the engine's targets have places with room for that,
+/// so any size up to it can be switched to while the game runs. (Addresses only: `memory::for_target`. As many points as 15360 by 8640 have, but numbers no real
+/// size has, nor its half, its quarter and so on: by them the engine's first making of each set is told from the second, `is_largest`.)
+const MOST: [u32; 2] = [16368, 8110];
+/// The sizes its targets come in, as the engine works them out from those two: of what is shown, of the scene (twice), a half, a quarter and so on.
+fn all_sizes(out: [u32; 2], render: [u32; 2]) -> [[u32; 2]; 13] {
+    let half = |s: [u32; 2], by: u32| [s[0] >> by, s[1] >> by];
+    let quarter = [(render[0] >> 2).max(480), (render[1] >> 2).max(270)];
+    let tiles = half(render, 1).map(|v| v.div_ceil(20));
+    [out, render, render, half(render, 1), quarter, half(quarter, 1), half(quarter, 2), half(quarter, 3), half(quarter, 4), tiles, render, render, half(render, 1)]
 }
-fn larger_is(t: &'static Targets) {
+/// Whether a set of targets is asked for as large as its kind can become: the engine makes each so first, for its place, then as large as it is now.
+pub fn is_largest(size: [u32; 2]) -> bool {
+    all_sizes(MOST, MOST).contains(&size)
+}
+/// Where a frame goes on from the anti-aliasing on, where the scene is drawn in another size than what is shown.
+static LARGER: Mutex<Option<draw::instead::Larger>> = Mutex::new(None);
+pub fn larger() -> Option<draw::instead::Larger> {
+    *LARGER.lock().unwrap()
+}
+/// Its targets (0: none were needed yet), a set of the engine's like the others: as large as what is shown, as the main one is, with a depth of its own.
+static LARGER_SET: AtomicUsize = AtomicUsize::new(0);
+/// The scene is drawn in another size than what is shown, or not any more. With the sizes set, and the sets made anew if that is a change.
+fn larger_or_not(d: usize) {
+    let set = LARGER_SET.load(Relaxed);
+    *LARGER.lock().unwrap() = None;
+    if get::<[u32; 2]>(d + at::OUT) == get::<[u32; 2]>(d + at::RENDER) {
+        return;
+    }
+    let t = if set != 0 {
+        set as *mut Targets
+    } else {
+        // SAFETY: the engine's own form of targets, empty as it begins with them; kept for good.
+        let t = Box::leak(Box::new(unsafe { std::mem::zeroed::<Targets>() })) as *mut Targets;
+        let wishes = [0x1000_0001, DEPTH_WISH];
+        theirs::targets_of_kind()(t, 0, 2, wishes.as_ptr(), 0x2f, 0, 0, 1, 1);
+        LARGER_SET.store(t as usize, Relaxed);
+        t
+    };
+    // SAFETY: made just now, or by an earlier change; only this thread changes it.
+    let t = unsafe { &*t };
     let Some(k) = draw::card() else { return };
     let (c, z) = (&t.all[0], &t.all[t.depth.max(0) as usize]);
     match (k.images.color(&c.color, &k.work), k.images.depth(&z.depth, &k.work)) {
-        (Ok(color), Ok(depth)) => drop(LARGER.set(draw::instead::Larger { color, depth, entry: k.images.look(&c.read.0, &k.work).entry })),
+        (Ok(color), Ok(depth)) => *LARGER.lock().unwrap() = Some(draw::instead::Larger { color, depth, entry: k.images.look(&c.read.0, &k.work).entry }),
         (a, b) => say!("no target as large as what is shown: {}", a.err().or(b.err()).unwrap_or_default()),
     }
+}
+/// A depth target's flags, as the engine wants its own.
+const DEPTH_WISH: u32 = 0x500_0002;
+
+/// Other sizes wished for while the game runs: they are there from the next frame on.
+static NEXT: Mutex<Option<([u32; 2], [u32; 2])>> = Mutex::new(None);
+pub fn wished() -> ([u32; 2], [u32; 2]) {
+    *WISHED.lock().unwrap()
+}
+/// Another size of the picture, or of the scene drawn for it. Before the engine has opened its display they are what it begins with.
+pub fn resize(out: [u32; 2], render: [u32; 2]) -> Result<(), String> {
+    let room = |s: [u32; 2]| s[0] as u64 * s[1] as u64 <= MOST[0] as u64 * MOST[1] as u64 && s.iter().all(|n| (64..=16384).contains(n));
+    let most = draw::card().map_or(16384, |k| k.g.caps.max_image);
+    if !room(out) || !room(render) || out.iter().chain(&render).any(|n| *n > most) || all_sizes(out, render).into_iter().any(is_largest) {
+        return Err(format!("a picture of {}x{} with a scene of {}x{} is larger than there can be", out[0], out[1], render[0], render[1]));
+    }
+    *WISHED.lock().unwrap() = (out, render);
+    if sizes().0.0 != 0 {
+        *NEXT.lock().unwrap() = Some((out, render));
+    }
+    Ok(())
+}
+/// The sizes everything else goes by.
+fn set_sizes(d: usize, out: [u32; 2], render: [u32; 2]) {
+    put(d + at::OUT, out);
+    put(d + at::RENDER, render);
+    put(d + at::SIZES, all_sizes(out, render));
+    // The space the interface is laid out in, by which every camera's width goes too (its height stays: a wider screen shows more at the sides), and how far it
+    // stays away from the edges.
+    let was: [i32; 2] = get(host::at(SPACE));
+    let now = [(1080.0 * out[0] as f64 / out[1] as f64).round() as i32, 1080];
+    put(host::at(SPACE), [now[0], now[1], 16, 16]);
+    crate::hud::again();
+    // (Cameras get their shape once, when they are made.)
+    let shape = |s: [i32; 2]| s[0] as f32 / s[1] as f32;
+    let mut view: usize = if was[1] > 0 && now != was { get(host::at(VIEWS)) } else { 0 };
+    while view != 0 {
+        if (get::<f32>(view + SHAPE) - shape(was)).abs() < 1e-4 {
+            theirs::shape()(shape(now), view);
+        }
+        view = get(view + NEXT_VIEW);
+    }
+    if let Some(k) = draw::card() {
+        // (A smaller scene keeps the textures' detail.)
+        k.read_surfaces(Some((render[1] as f32 / out[1] as f32).log2().min(0.0)), None);
+    }
+}
+/// The width of the space the interface is laid out in (1080 units are its height).
+pub fn wide() -> i32 {
+    get(host::at(SPACE))
+}
+/// The interface's space; the first of the cameras, of one the next, its picture's width by its height.
+const SPACE: u32 = 0x1f272c0;
+const VIEWS: u32 = 0x81a4208;
+const NEXT_VIEW: usize = 0x5f8;
+const SHAPE: usize = 0x59c;
+/// Between two frames: the sizes wished for meanwhile, the engine's own way (0x237670, where a PS4 Pro goes from one screen to another).
+fn change_sizes(d: usize) {
+    let Some((out, render)) = NEXT.lock().unwrap().take() else { return };
+    let was = sizes();
+    if was == ((out[0], out[1]), (render[0], render[1])) {
+        return;
+    }
+    let t = Instant::now();
+    // (Nothing on its way may meet targets of another size.)
+    if draw::card().is_some_and(|k| !k.all_through()) {
+        say!("the picture keeps its size: the card doesn't come to rest");
+        return;
+    }
+    crate::upscaler::leaves();
+    let each = || {
+        for o in [at::DEPTH, at::SHOWN[0], at::SHOWN[1], at::MAIN] {
+            theirs::make_again()((d + o) as *mut Targets);
+        }
+        theirs::all_again()(host::at(0xf84740));
+        match LARGER_SET.load(Relaxed) {
+            0 => (),
+            set => theirs::make_again()(set as *mut Targets),
+        }
+    };
+    targets::again(each, || set_sizes(d, out, render));
+    larger_or_not(d);
+    crate::tiles::room_for(render[0], render[1]);
+    put(d + at::CHANGED, 1u8);
+    crate::upscaler::sized();
+    say!("the picture: {}x{}, the scene {}x{} (before {}x{}, {}x{}), changed in {:.0} ms", out[0], out[1], render[0], render[1], was.0.0, was.0.1, was.1.0, was.1.1, t.elapsed().as_secs_f64() * 1e3);
 }
 /// The size of what is shown, and of the picture the scene is drawn as: noughts until the engine has opened its display.
 pub fn sizes() -> ((u32, u32), (u32, u32)) {
@@ -93,6 +214,9 @@ theirs! {
     lamps_end: 0x1927c0, fn(usize);
     reflections_begin: 0x6877e0, fn(usize);
     movies_before_frame: 0x2faee0, fn(usize);
+    make_again: 0x382420, fn(*mut Targets);
+    all_again: 0x1bc1d0, fn(usize);
+    shape: 0x65c350, fn(f32, usize);
 }
 fn put<T>(at: usize, v: T) {
     // SAFETY: a field of the engine's object.
@@ -106,8 +230,13 @@ fn get<T: Copy>(at: usize) -> T {
 /// Frames a second, at most (0: as many as there can be), in thousandths.
 pub static LIMIT: AtomicU32 = AtomicU32::new(60_000);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// Microseconds the game waited for frames before.
+/// Microseconds the game waited for frames before (counted anew for each of the log's lines), and in all.
 static WAITED: AtomicU64 = AtomicU64::new(0);
+static WAITED_ALL: AtomicU64 = AtomicU64::new(0);
+/// Microseconds the game waited in all for the card, the frame limit and the display, and how many frames there were.
+pub fn waited() -> (u64, u64) {
+    (WAITED_ALL.load(Relaxed), FRAME.load(Relaxed))
+}
 pub fn frames() -> u64 {
     FRAME.load(Relaxed)
 }
@@ -214,6 +343,17 @@ fn full(what: &str) {
         say!("a frame needs more memory than it has: {what}");
     }
 }
+/// The exposure goes by a running sum of measured brightnesses (0x1c1090): a single one that is no number stays in it until the next cut, and the picture is
+/// far too dark until then. That only comes of a fault elsewhere, so the log says it.
+fn exposure_counts() {
+    static WAS: AtomicBool = AtomicBool::new(false);
+    let lost = !get::<f32>(host::at(0xfa3a2c)).is_finite();
+    if lost && !WAS.swap(lost, Relaxed) {
+        say!("frame {}: FAULT: the brightness measured is no number, the picture stays dark until the next cut", frames());
+    } else if !lost {
+        WAS.store(false, Relaxed);
+    }
+}
 fn gamma(d: usize) {
     put(d + at::GAMMA, if get::<u8>(d + at::HDR) != 0 { 1.0 } else { get::<f32>(host::at(0x1113498)) * 0.916_666_6 });
 }
@@ -223,19 +363,22 @@ for_game! {
     /// The sizes everything else goes by.
     fn open(d: usize) {
         let (out, render) = *WISHED.lock().unwrap();
-        put(d + at::OUT, out);
-        put(d + at::RENDER, render);
         put(d + at::LARGER, 0u8);
-        let half = |s: [u32; 2], by: u32| [s[0] >> by, s[1] >> by];
-        let quarter = [(render[0] >> 2).max(480), (render[1] >> 2).max(270)];
-        let tiles = half(render, 1).map(|v| v.div_ceil(20));
-        let sizes = [out, render, render, half(render, 1), quarter, half(quarter, 1), half(quarter, 2), half(quarter, 3), half(quarter, 4), tiles, render, render, half(render, 1)];
-        put(d + at::SIZES, sizes);
-        put(d + at::LARGEST, sizes);
-        // The space the interface is laid out in, by which every camera's width goes too (its height stays: a wider screen shows more at the
-        // sides), and how far it stays away from the edges.
-        put(host::at(0x1f272c0), [(1080.0 * out[0] as f64 / out[1] as f64).round() as i32, 1080, 16, 16]);
+        put(d + at::LARGEST, all_sizes(MOST, MOST));
+        set_sizes(d, out, render);
         put(d + at::SAFE_AREA_FIXED, 0u8);
+    }
+    /// Brightness is measured by a program on the card in fields of 128 by 72 points (0x197960 adds them up): the engine has room for a PS4 Pro's, 625. Here for
+    /// those of the largest picture there can be; without it the fields of a picture above 3200 by 1800 were written over what lies behind them, for good.
+    /// (0x197660 does the same and is never called.)
+    fn brightness_fields(o: usize) {
+        own::brightness_fields()(o);
+        const FIELDS: u32 = 1 << 14;
+        for b in [o + 0x244, o + 0x258] {
+            let at = targets::take(true, FIELDS as u64 * 4, 0xe);
+            let w: [u32; 4] = get(b);
+            put(b, [at as u32, w[1] & !0xfff | (at >> 32) as u32 & 0xfff, FIELDS, w[3]]);
+        }
     }
     /// What the processor writes for the card; then what both write, if it isn't enough. (None: the engine leaves the thing out.)
     fn frame_memory(d: usize, size: u32, align: u32) -> usize {
@@ -261,6 +404,7 @@ for_game! {
         unsafe { to.write_unaligned(b) };
     }
     fn create(d: usize) {
+        crate::effects::before_the_maps();
         put(d + at::OPENED, get::<i32>(d + at::OPENED) + 1);
         open(d);
         put(d + at::MARK, compute::new_mark());
@@ -275,7 +419,7 @@ for_game! {
             put(d + p + 0x20, size as u32);
         }
         turn_parts(d, 0);
-        const DEPTH: u32 = 0x500_0002;
+        const DEPTH: u32 = DEPTH_WISH;
         let make = |o: usize, kind: i32, wishes: &[u32], depth: usize| theirs::targets_of_kind()((d + o) as *mut Targets, kind, wishes.len() as i32, wishes.as_ptr(), 0x2f, 0, depth, 1, 1);
         make(at::DEPTH, 1, &[DEPTH], 0);
         let depth = unsafe { &*((d + at::DEPTH) as *const Targets) };
@@ -283,13 +427,8 @@ for_game! {
         // (Of the main one only the first three channels are drawn.)
         put(d + at::MAIN + 0x24, 7u32);
         at::SHOWN.iter().for_each(|o| make(*o, 0, &[0x2040_0001], 0));
-        if get::<[u32; 2]>(d + at::OUT) != get::<[u32; 2]>(d + at::RENDER) {
-            // (The scene is drawn smaller than what is shown: the interface goes into one as large as that. As the main one, with a depth of its own.)
-            // SAFETY: the engine's own form of targets, empty as it begins with them; kept for good.
-            let t: &'static mut Targets = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
-            let wishes = [0x1000_0001, DEPTH];
-            theirs::targets_of_kind()(t, 0, 2, wishes.as_ptr(), 0x2f, 0, 0, 1, 1);
-            larger_is(t);
+        larger_or_not(d);
+        if larger().is_some() {
             crate::upscaler::scaled();
         }
         for i in 0..OTHERS {
@@ -355,6 +494,9 @@ for_game! {
         draw::RECORDS.next();
         crate::look::begin(!WANTED.lock().unwrap().is_empty());
         put(d + at::IN_FRAME, 1u8);
+        put(d + at::CHANGED, 0u8);
+        change_sizes(d);
+        crate::hud::look();
         let (first, last) = (d + at::FIRST, d + at::LAST);
         theirs::context_reset()(first);
         theirs::context_reset()(last);
@@ -363,7 +505,6 @@ for_game! {
         theirs::bind()(first, d + at::MAIN, std::ptr::null());
         theirs::bind()(last, d + at::MAIN, std::ptr::null());
         put(d + at::CURRENT, first);
-        put(d + at::CHANGED, 0u8);
         gamma(d);
         theirs::light_begin()(host::at(0xf2f750), flags);
         theirs::reflections_begin()(host::at(0x821e910));
@@ -416,10 +557,12 @@ for_game! {
                     crate::end(Err("the graphics card doesn't answer any more"));
                 }
                 WAITED.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                WAITED_ALL.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
             }
             None => all.iter().for_each(|c| alone(of(c + 8))),
         }
         put(d + at::HANDED_OVER, count);
+        exposure_counts();
         if flags & 4 != 0 {
             put(d + at::WHICH, 1 - get::<u32>(d + at::WHICH));
         }
@@ -431,7 +574,9 @@ for_game! {
         put(d + at::OTHERS_USED, 0u32);
         put(d + at::IN_FRAME, 0u8);
         pace(d);
+        let t = Instant::now();
         crate::begins::begin(count + 1);
+        WAITED_ALL.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
     }
 
     /// The game's own wish for 30 frames a second: its option, and while a movie plays.
@@ -557,6 +702,7 @@ fn pace(_d: usize) {
         let step = Duration::from_secs_f64(crate::between::share() as f64 * 1e3 / limit as f64);
         p.next = (p.next + step).max(now - step);
         sys::time::sleep_until(p.next);
+        WAITED_ALL.fetch_add(now.elapsed().as_micros() as u64, Relaxed);
     }
     p.last = Instant::now();
 }
@@ -564,6 +710,7 @@ fn pace(_d: usize) {
 ours! {
     create: 0x236410, fn(usize), create;
     open: 0x236990, fn(usize), open;
+    brightness_fields (also): 0x198660, fn(usize), brightness_fields;
     gone: 0x237020, fn(usize), gone;
     frame_memory: 0x237300, fn(usize, u32, u32) -> usize, frame_memory;
     card_memory: 0x237380, fn(usize, u32, u32) -> usize, card_memory;
@@ -585,4 +732,22 @@ ours! {
     programs: 0x13fa50, fn(usize, usize), programs;
     go_on_as (also): 0x140670, fn(usize, *const u32), go_on_as;
     light_used: 0x196160, fn(usize, i32) -> bool, light_used;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_real_size_is_taken_for_the_largest() {
+        for w in (320..=8192).step_by(2) {
+            for by in [[16, 9], [16, 10], [21, 9], [32, 9], [4, 3], [5, 4]] {
+                let s = [w, w * by[1] / by[0] / 2 * 2];
+                if s[1] >= 200 {
+                    assert!(!all_sizes(s, s).into_iter().any(is_largest), "{s:?}");
+                }
+            }
+        }
+        // The engine's own for the PS4's picture.
+        assert_eq!(all_sizes([1920, 1080], [1920, 1080])[3..10], [[960, 540], [480, 270], [240, 135], [120, 67], [60, 33], [30, 16], [48, 27]]);
+    }
 }

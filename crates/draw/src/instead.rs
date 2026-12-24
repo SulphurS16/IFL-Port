@@ -142,6 +142,13 @@ impl Card {
             was.try_recv().ok().flatten()
         })
     }
+    /// The same at once, between two frames: for when the pictures get another size. Whoever calls it has waited for all before (`Card::all_through`).
+    pub fn put_instead_now(&self, places: Places, step: Option<Box<dyn Instead>>) -> Option<Box<dyn Instead>> {
+        let (back, was) = std::sync::mpsc::channel();
+        *self.instead_next.lock() = Some(Next { new: step.map(|s| (places, s)), back, left: false });
+        self.instead_changes(true);
+        was.try_recv().ok().flatten()
+    }
     /// A frame is over, the pictures after it too: a change that waits takes effect. Back to the frame's own steps only once a frame has left them its
     /// picture: with the pictures after it a frame is long on its way, and a change that came while it was knew nothing of that yet. (The frame's own
     /// smoothing then went on from what it had kept last, minutes ago and in another street, for one frame.) `at_once`: whatever is missing.

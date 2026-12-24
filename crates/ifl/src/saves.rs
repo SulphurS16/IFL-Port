@@ -1,7 +1,7 @@
 //! Saves: a folder for each of the game's, in the port's own folder, named as the PS4 names them. Data is written beside the old one
 //! and takes its place only when it is whole; the one before is kept.
 
-use crate::{places, say};
+use crate::say;
 use host::{for_game, ours};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -17,7 +17,7 @@ const BEFORE: &str = ".before";
 /// The save that is open, if one is.
 static OPEN: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn all() -> PathBuf {
-    places::get().own.join("saves")
+    crate::keeping::folder()
 }
 /// A file of the open save, to read or to write.
 pub fn file(rest: &Path, write: bool) -> Option<PathBuf> {
@@ -126,7 +126,8 @@ impl Asked {
     /// Asks the player, and hands the answer on as the window did: 1 for yes or a choice, 0 for no, less for going back.
     fn answered(self, chosen: *mut [u8; 32]) -> u64 {
         use crate::pages::{Answer, Question, ask};
-        let one = |label: &str, help: &str| Answer { label: label.into(), right: String::new(), help: help.into() };
+        use crate::texts::say;
+        let one = |label: &str, help: &str| Answer { label: say(label).into(), right: String::new(), help: say(help).into() };
         const BACK: u64 = 0xffff_ffff;
         match self {
             Asked::Which { what, names, new } => {
@@ -136,7 +137,7 @@ impl Asked {
                     l.push(one("New save", "Keeps the saves that are there."));
                 }
                 l.extend(names.iter().map(|n| kept(n)));
-                match ask(Question { title: title.into(), text: String::new(), answers: l }) {
+                match ask(Question { title: say(title).into(), text: String::new(), answers: l }) {
                     None => BACK,
                     Some(i) => {
                         if let Some(n) = i.checked_sub(new as usize).and_then(|i| names.get(i)).filter(|_| !chosen.is_null()) {
@@ -151,7 +152,7 @@ impl Asked {
             }
             Asked::Text { text, two } => {
                 let l = if two { vec![one("Yes", ""), one("No", "")] } else { vec![one("OK", "")] };
-                (ask(Question { title: "Saves".into(), text, answers: l }) == Some(0)) as u64
+                (ask(Question { title: String::new(), text, answers: l }) == Some(0)) as u64
             }
             Asked::Told(n) => {
                 let (text, two) = match n {
@@ -163,11 +164,11 @@ impl Asked {
                     _ => ("Something went wrong with the saves.", false),
                 };
                 let l = if two { vec![one("Yes", ""), one("No", "")] } else { vec![one("OK", "")] };
-                (ask(Question { title: "Saves".into(), text: text.into(), answers: l }) == Some(0)) as u64
+                (ask(Question { title: String::new(), text: say(text).into(), answers: l }) == Some(0)) as u64
             }
             Asked::Error(n) => {
-                let text = format!("Something went wrong with the saves (0x{n:08x}).");
-                (ask(Question { title: "Saves".into(), text, answers: vec![one("OK", "")] }) == Some(0)) as u64
+                let text = format!("{} (0x{n:08x})", say("Something went wrong with the saves."));
+                (ask(Question { title: String::new(), text, answers: vec![one("OK", "")] }) == Some(0)) as u64
             }
         }
     }
@@ -180,7 +181,7 @@ fn kept(name: &str) -> crate::pages::Answer {
     let label = lines.next().unwrap_or(name).to_string();
     let time = std::fs::metadata(folder.join("dis.dat")).and_then(|m| m.modified()).ok().and_then(sys::time::on_the_wall);
     let right = time.map_or(String::new(), |[y, m, d, h, min]| format!("{y}-{m:02}-{d:02}  {h:02}:{min:02}"));
-    let kind = if name.contains("Auto") { "Written by the game itself at a checkpoint." } else { "Written by you." };
+    let kind = crate::texts::say(if name.contains("Auto") { "Written by the game itself at a checkpoint." } else { "Written by you." });
     let more: Vec<&str> = lines.collect();
     crate::pages::Answer { label, right, help: [more.join("\n"), kind.into()].join("\n").trim().into() }
 }
@@ -211,9 +212,13 @@ for_game! {
         say!("the save {name} is opened to {}", if title.is_empty() { "read" } else { "write" });
     }
     fn sceSaveDataUmount(_at: *const u8) -> i32 {
-        if let Some(f) = OPEN.lock().unwrap().take()
-            && let Err(e) = settle(&f)
-        {
+        let Some(f) = OPEN.lock().unwrap().take() else { return 0 };
+        // (Read only: nothing changes.)
+        let written = std::fs::read_dir(&f).into_iter().flatten().flatten().any(|f| f.file_name().to_str().is_some_and(|n| n.ends_with(NEW)));
+        if written {
+            crate::keeping::before_a_change();
+        }
+        if let Err(e) = settle(&f) {
             say!("a save can't be finished: {e}");
             return FAILED as i32;
         }

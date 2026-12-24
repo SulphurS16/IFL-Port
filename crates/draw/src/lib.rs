@@ -27,6 +27,7 @@ use crate::space::{Piece, Space};
 use crate::work::Work;
 use gpu::{Buffer, Gpu};
 pub use list::{List, Made};
+pub use programs::Number;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -80,7 +81,8 @@ pub struct Card {
     own: Own,
     samplers: RwLock<quick::QuickMap<[u32; 4], u32>>,
     /// How much finer levels of surfaces' textures are taken than their size asks for (a float, 0 or less), set before anything is drawn.
-    pub lod_bias: std::sync::atomic::AtomicU32,
+    lod_bias: std::sync::atomic::AtomicU32,
+    anisotropy: std::sync::atomic::AtomicU32,
     strange: Mutex<HashSet<(usize, String)>>,
     jobs: Mutex<VecDeque<Job>>,
     more: Condvar,
@@ -310,6 +312,8 @@ pub struct Layout {
     pub shared: Vec<(usize, usize)>,
     /// Addresses of what was the card's own.
     pub own: (usize, usize),
+    /// Addresses of targets, without memory: nothing is read there.
+    pub targets: (usize, usize),
     /// Bytes of memory that both write all the time: the card's own where the processor can write it (`Card::both`).
     pub both: usize,
     /// What the game took memory in: whole pages of `space::PAGE`.
@@ -326,6 +330,8 @@ pub struct Layout {
     pub programs: PathBuf,
     /// The game's programs that move things (its particles), by their slots.
     pub moves: Option<shaders::Moves>,
+    /// Numbers in the game's programs that are others here.
+    pub numbers: &'static [Number],
 }
 
 /// Frames with at least so many ops are made on several threads.
@@ -374,7 +380,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     c.copy_buffer(&from, 0, quads, 0, quads.size);
     c.buffers(gpu::Access::CopyTo, gpu::Access::All);
     let opening = g.submit(vec![c.finish()], &[], None)?;
-    let images = Images::new(g);
+    let images = Images::new(g, l.targets);
     let both: &'static Piece = {
         let b = g.upload_buffer(l.both as u64)?;
         let at = b.ptr() as usize;
@@ -394,7 +400,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     let a = zeros.buffer.address;
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
-        programs: Programs::new(g, helpers, Some(&l.programs), l.moves),
+        programs: Programs::new(g, helpers, Some(&l.programs), l.moves, l.numbers),
         beside: Mutex::default(),
         space: Space::new(g, &shared, l.own, l.taken)?,
         images,
@@ -418,6 +424,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         own: Own::new(g)?,
         samplers: RwLock::default(),
         lod_bias: std::sync::atomic::AtomicU32::new(0),
+        anisotropy: std::sync::atomic::AtomicU32::new(1),
         strange: Mutex::default(),
         jobs: Mutex::default(),
         more: Condvar::new(),
@@ -544,12 +551,27 @@ impl Card {
             gpu::say(1, &format!("{what} at {at:#x} isn't known to the card"));
         }
     }
+    /// How surfaces are read from now on: by how many levels' share finer (for a scene drawn smaller than shown), with how many looks along their slant at least.
+    pub fn read_surfaces(&self, bias: Option<f32>, anisotropy: Option<u32>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (In sixteenths: a window pulled to all sizes doesn't ask for new samplers each time.)
+        bias.into_iter().for_each(|b| self.lod_bias.store(((b * 16.0).round() / 16.0).to_bits(), Relaxed));
+        anisotropy.into_iter().for_each(|a| self.anisotropy.store(a, Relaxed));
+        // (Found again by what they are then; the device keeps those it has made.)
+        self.samplers.write().clear();
+    }
     /// The number of a sampler, with its wish to have sRGB's curve taken off.
     pub fn sampler(&self, w: &[u32; 4]) -> u32 {
         if let Some(n) = self.samplers.read().get(w) {
             return *n;
         }
         let mut d = formats::sampler(w);
+        // (The player may want surfaces sharper that are seen at a slant: what repeats and has levels to go through smoothly.)
+        let linear = gpu::Filter::Linear;
+        if d.compare.is_none() && (d.min, d.mip) == (linear, linear) && d.wrap[..2].iter().all(|w| matches!(w, gpu::Wrap::Repeat | gpu::Wrap::Mirror)) {
+            let least = (self.anisotropy.load(std::sync::atomic::Ordering::Relaxed) as u8).min(self.g.caps.anisotropy as u8);
+            d.anisotropy = d.anisotropy.max(least);
+        }
         // (Where the scene is drawn smaller than shown, surfaces keep the detail they have at the size shown: those are the ones read with several
         // looks along their slant.)
         if d.anisotropy > 1 {
@@ -678,6 +700,20 @@ impl Card {
         true
     }
 
+    /// Waits until all that was handed over is through, the pictures after a frame too: for changes nothing on its way may see. False: it takes too long.
+    pub fn all_through(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (until, handed) = (std::time::Instant::now() + std::time::Duration::from_secs(5), self.main_handed.load(Relaxed));
+        while self.main_done.load(Relaxed) < handed {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // (The pictures after a frame are the same job's, which holds this until it is at its end.)
+        drop(self.going.lock());
+        true
+    }
     /// The bytes there are others now: nothing found there before holds.
     pub fn forget(&self, from: usize, to: usize) {
         self.programs.changed(from, to);

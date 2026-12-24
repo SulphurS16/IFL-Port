@@ -5,6 +5,7 @@ use crate::graphics::number;
 use gnm::words::{self, Color, Depth};
 use gnm::{Format, Texture};
 use host::{for_game, ours, theirs};
+use std::sync::Mutex;
 
 /// One target, or the depth buffer, of an object.
 #[repr(C)]
@@ -53,6 +54,24 @@ mod flag {
     pub const CUBE: u32 = 0x800_0000;
 }
 
+/// While the sets of the engine's sizes are gone through before a change: where their targets lie.
+static LISTED: Mutex<Option<Vec<usize>>> = Mutex::new(None);
+/// All sets of the engine's sizes are made anew: `each` goes through them, twice. First the images there are go, then `change` sets the new sizes, then others
+/// come in their places.
+pub fn again(each: impl Fn(), change: impl FnOnce()) {
+    *LISTED.lock().unwrap() = Some(Vec::new());
+    each();
+    let mut l = LISTED.lock().unwrap().take().unwrap_or_default();
+    l.sort();
+    l.dedup();
+    if let Some(k) = draw::card() {
+        // (Several can share a place.)
+        l.iter().for_each(|at| k.images.forget(*at, *at + 1, &k.work));
+    }
+    change();
+    each();
+}
+
 theirs! {
     format_of_flags: 0x382200, fn(u32) -> Format;
     heap_take: 0x61ee0, fn(usize, usize, usize, u32) -> usize;
@@ -76,6 +95,8 @@ for_game! {
     fn make_targets(o: *mut Targets, width: u32, height: u32, count: i32, wishes: *const u32, tag: u32, others: *const *const Target, others_depth: *const Depth, layers: u32, depth_layers: u32) {
         let o = unsafe { &mut *o };
         (o.width, o.height, o.layers, o.depth_layers, o.tag) = (width, height, layers, depth_layers, tag);
+        // (The engine makes its sets as large as they can become, for their places, and at once again as large as they are now: `make_again`.)
+        let largest = crate::display::is_largest([width, height]);
         for i in 0..count.max(0) as usize {
             let f = unsafe { *wishes.add(i) };
             let n = o.count;
@@ -99,12 +120,17 @@ for_game! {
             let (near, cube) = (f & flag::NEAR != 0, f & flag::CUBE != 0);
             let shares = matches!(f & 0x1c, flag::THE_DISPLAYS | flag::ANOTHERS);
             let place = |shared: u32, bits: u32, layers: u32, size: &mut u32| {
+                let n = gnm::layout::rows(width, height, bits).slice * layers as u64;
                 if shares {
+                    if !largest {
+                        crate::memory::target_memory((shared as usize) << 8, n as usize);
+                    }
                     return shared;
                 }
-                let n = gnm::layout::rows(width, height, bits).slice * layers as u64;
                 *size = n as u32;
-                (take(near, n, tag) >> 8) as u32
+                // (Finer shadow maps than the PS4's go there too: the engine's own memory has no room for them.)
+                let own = if (largest || n > 64 << 20) && !near { crate::memory::for_target(n as usize) } else { None };
+                (own.unwrap_or_else(|| take(near, n, tag)) >> 8) as u32
             };
             if f & flag::DEPTH == 0 {
                 let format = theirs::format_of_flags()(f);
@@ -116,6 +142,9 @@ for_game! {
                 let at = place(shared, format.bits(), layers, &mut t.color_sizes[0]);
                 t.color = Color::new(width, height, layers, format, at);
                 t.read = words::of_target(width, height, layers, plain(format), at, cube);
+                if largest {
+                    continue;
+                }
                 if let Some(Err(e)) = draw::card().map(|k| k.images.color(&t.color, &k.work)) {
                     crate::say!("a target can't be made: {e}");
                 }
@@ -135,6 +164,9 @@ for_game! {
                 }
                 t.depth = Depth::new(width, height, depth_layers, z, stencil.then_some(s));
                 t.read = words::of_target(width, height, depth_layers, Format::of_depth(3), z, cube);
+                if largest {
+                    continue;
+                }
                 if let Some(Err(e)) = draw::card().map(|k| k.images.depth(&t.depth, &k.work)) {
                     crate::say!("a depth target can't be made: {e}");
                 }
@@ -147,6 +179,20 @@ for_game! {
         }
         o.mask = (1u32 << ((o.colors & 7) << 2)).wrapping_sub(1);
         o.kind = -1;
+    }
+    /// A set of one of the engine's sizes is made anew in the memory it has, as large as that size is now.
+    fn make_again(o: *mut Targets) {
+        if let Some(l) = &mut *LISTED.lock().unwrap() {
+            let o = unsafe { &*o };
+            if o.kind >= 0 {
+                for t in &o.all[..o.count.clamp(0, 9) as usize] {
+                    let at = if t.flags & flag::DEPTH == 0 { [t.color.address(), 0] } else { [t.depth.address(), if t.flags & flag::STENCIL != 0 { t.depth.stencil_address() } else { 0 }] };
+                    l.extend(at.iter().filter(|a| **a != 0).map(|a| (*a as usize) << 8));
+                }
+            }
+            return;
+        }
+        own::make_again()(o)
     }
     /// A level of a texture, to be drawn into.
     fn target_of_texture(o: *mut Targets, t: *const Texture, level: u32, slice: u32) {
@@ -169,5 +215,6 @@ for_game! {
 }
 ours! {
     make_targets: 0x3817d0, fn(*mut Targets, u32, u32, i32, *const u32, u32, *const *const Target, *const Depth, u32, u32), make_targets;
+    make_again (also): 0x382420, fn(*mut Targets), make_again;
     target_of_texture: 0x382800, fn(*mut Targets, *const Texture, u32, u32), target_of_texture;
 }

@@ -16,8 +16,23 @@ const fn now(key: &'static str, label: &'static str, kind: Kind, default: &'stat
 const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'static str, help: &'static str) -> Setting {
     Setting { next_start: true, ..now(key, label, kind, default, help) }
 }
-static ALL: [Setting; 18] = [
-    later("display.resolution", "Resolution", Kind::Size(&["display"]), "display", "How large the picture is: as large as the screen (display), or any size and shape."),
+static ALL: [Setting; 40] = [
+    now(
+        "display.window",
+        "Window",
+        Kind::Choice(&["borderless", "windowed", "exclusive"]),
+        "borderless",
+        "Borderless: over the whole screen, and quick to leave. Windowed: in a frame. Exclusive: the screen is the game's alone and set to the size and rate chosen here. (Alt+Enter and F11 change between a window and the whole screen.)",
+    ),
+    now("display.monitor", "Monitor", Kind::Text, "", "Which screen the game is on: the system's main one (nothing here), or one by its name or a part of it. The log lists them."),
+    now("display.resolution", "Resolution", Kind::Size(&["display"]), "display", "How large the picture is: as large as the screen (display), or any size and shape."),
+    now(
+        "display.refresh_rate",
+        "Refresh rate",
+        Kind::Number(&["display"], 24, 1000),
+        "display",
+        "How often the screen shows a new picture while it is the game's alone (exclusive): as on the desktop (display), or the nearest it can to a number.",
+    ),
     now(
         "display.frame_limit",
         "Frame rate limit",
@@ -47,13 +62,28 @@ static ALL: [Setting; 18] = [
         "off",
         "Between two of the game's frames the scene is drawn again for where the camera is by then, so that movement is smoother. Auto: as many as the graphics card has time for.",
     ),
-    later(
+    now(
+        "display.overlay",
+        "Performance overlay",
+        Kind::Choice(&["off", "rate", "all"]),
+        "off",
+        "In the picture's upper left corner: pictures a second (rate), or besides the slowest hundredth of them and what the graphics card and the processor do (all).",
+    ),
+    now(
         "graphics.render_scale",
         "Render scale",
         Kind::Number(&[], 25, 200),
         "100",
         "How large the scene is drawn, in percent of the resolution. Less is faster; DLSS, FSR or XeSS bring it back to the full size. The menus keep their size.",
     ),
+    now(
+        "graphics.field_of_view",
+        "Field of view",
+        Kind::Number(&[], 60, 110),
+        "70",
+        "How wide you see while playing, in degrees from side to side on a 16:9 screen (a wider screen sees more at its sides). 70 is the game's own.",
+    ),
+    now("graphics.camera_distance", "Camera distance", Kind::Number(&[], 50, 200), "100", "How far the camera stays away while playing, in percent of the game's own distance."),
     now(
         "graphics.smoothing",
         "Edge smoothing",
@@ -62,6 +92,27 @@ static ALL: [Setting; 18] = [
         "What smooths edges, and enlarges a smaller scene: the game's own way, NVIDIA's DLSS (GeForce RTX cards), AMD's FSR or Intel's XeSS (all cards).",
     ),
     now("graphics.sharpening", "Sharpening", Kind::Number(&[], 0, 100), "0", "How much fine detail is brought out. 0 is off."),
+    now(
+        "graphics.texture_filtering",
+        "Texture filtering",
+        Kind::Choice(&["game", "4x", "8x", "16x"]),
+        "game",
+        "How sharp the ground and walls stay where you see them at a slant: as in the game, or with anisotropic filtering of at least so much.",
+    ),
+    later(
+        "graphics.shadows",
+        "Shadow detail",
+        Kind::Choice(&["game", "high", "highest"]),
+        "game",
+        "How fine shadows are: as on the PS4, with maps twice as fine, or four times as fine for the sun's.",
+    ),
+    now("graphics.detail_distance", "Detail distance", Kind::Number(&[], 50, 300), "100", "How far off things keep their detail, and are drawn at all, in percent of the game's own distance."),
+    now("graphics.motion_blur", "Motion blur", Kind::Number(&[], 0, 100), "100", "How much of the game's motion blur there is, in percent. 0 is off; so for the five below."),
+    now("graphics.depth_of_field", "Depth of field", Kind::Number(&[], 0, 100), "100", "How much what the game's camera isn't focused on is blurred: in scenes, and while aiming."),
+    now("graphics.bloom", "Bloom", Kind::Number(&[], 0, 150), "100", "How far bright things glow into what is round them."),
+    now("graphics.lens_flares", "Lens flares", Kind::Number(&[], 0, 100), "100", "Reflections of bright lights in the camera's lens."),
+    now("graphics.vignette", "Vignette", Kind::Number(&[], 0, 100), "100", "How much darker the picture is towards its corners."),
+    now("graphics.film_grain", "Film grain", Kind::Number(&[], 0, 100), "100", "Fine noise over the picture."),
     now("controls.mouse_sensitivity", "Mouse sensitivity", Kind::Number(&[], 1, 500), "100", "How far the mouse turns the camera. It turns it directly: no acceleration, no smoothing, no dead zone."),
     now("controls.mouse_sensitivity_up_down", "Mouse sensitivity, up and down", Kind::Number(&["same"], 1, 500), "same", "The same for looking up and down: as sideways (same), or a number of its own."),
     now("controls.mouse_invert_sideways", "Invert the mouse, sideways", Kind::Switch, "off", "The mouse to the right turns the camera to the left."),
@@ -76,6 +127,13 @@ static ALL: [Setting; 18] = [
     ),
     now("sound.volume", "Volume", Kind::Number(&[], 0, 100), "100", "How loud everything is, in percent. The game's own options have music, voices and effects one by one."),
     now("sound.mute_behind", "Mute in the background", Kind::Switch, "on", "Nothing is heard while another program is in front."),
+    later(
+        "game.language",
+        "Language",
+        Kind::Choice(&["auto", "english", "french", "spanish", "portuguese"]),
+        "auto",
+        "The language of voices and texts. Auto: the system's, if the game has it, else English.",
+    ),
     now(
         "game.prompts",
         "Button prompts",
@@ -83,7 +141,19 @@ static ALL: [Setting; 18] = [
         "auto",
         "Which buttons the game's texts show. Auto: those of what you have in hand, changing as you change it, with your own keys. Or always the same.",
     ),
+    now("game.hud_size", "HUD size", Kind::Number(&[], 50, 150), "100", "How large the HUD is, in percent: health, map, tasks. The reticle and the menus keep their size."),
+    now("game.hud_edges", "HUD distance from the edges", Kind::Number(&[], 0, 20), "0", "How far the HUD stays away from the screen's edges, in percent of the picture's height, besides the game's own margin."),
+    now(
+        "game.hud_width",
+        "HUD width on wide screens",
+        Kind::Number(&[], 0, 100),
+        "100",
+        "On screens wider than 16:9, how far out the HUD lies: 0 is as on a 16:9 screen, 100 at the screen's own edges.",
+    ),
+    now("game.skip_logos", "Skip the logos", Kind::Switch, "off", "The makers' logo before the title is left out."),
     now("game.hold_behind", "Pause in the background", Kind::Switch, "off", "The game stands still while another program is in front."),
+    now("saves.folder", "Folder", Kind::Text, "", "Where the saves lie: beside this file (nothing here), or a whole path. Those there are go along if the new folder has none."),
+    now("saves.backups", "Backups kept", Kind::Number(&["none"], 1, 200), "20", "All saves are copied into saves-backups by themselves, at a start and while playing; so many of these copies are kept."),
 ];
 
 /// What stands at the beginning of a section.
@@ -92,7 +162,9 @@ const NOTES: [(&str, &str); 2] = [
         "keys",
         "Keys and mouse buttons for what the game does, several between commas. Keys by their place, as they are called on an American keyboard: W, 1, Space, Enter,
 Shift, LeftShift, Up, F1, Numpad0, Minus ... The mouse: Mouse1 (left), Mouse2 (right), Mouse3 (the middle one), Mouse4 and Mouse5 (at the side), WheelUp,
-WheelDown. Shift+, Ctrl+ or Alt+ before one: only with that key held. In menus Enter always confirms, Escape and Backspace go back, the arrow keys go about.",
+WheelDown. Shift+, Ctrl+ or Alt+ before one: only with that key held. In menus these are fixed: Enter and Space
+confirm, Escape and Backspace go back, the arrow keys go about, Q and E turn the pages, F1 is triangle and R square; the mouse points, its left button
+confirms and its right one goes back.",
     ),
     (
         "controller",
@@ -124,6 +196,23 @@ pub fn open(own: &Path) {
     wrong.iter().for_each(|w| say!("settings: {w}"));
     let _ = SETTINGS.set(s);
 }
+/// The very first start here: what suits the device, for the player to go on from. (Not in test runs, which are alike everywhere; there it is only said.)
+pub fn first_start() {
+    let s = get();
+    if !s.first() {
+        return;
+    }
+    let Some(d) = crate::first::here(sizes(crate::window::own_size()).0) else { return };
+    let l = crate::first::choose(&d);
+    say!("the first start on {}; to suit it: {}", crate::first::said(&d), l.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "));
+    if !crate::window::TEST.load(Relaxed) {
+        for (k, v) in l {
+            if let Err(e) = s.set(k, &v) {
+                say!("settings: {e}");
+            }
+        }
+    }
+}
 /// Everything into use, after the card and the window are there and the wishes for this run are known (`Settings::only_now`).
 pub fn begin() {
     let s = get();
@@ -140,12 +229,21 @@ pub fn begin() {
     let as_it_comes = |s: &Setting| (s.key.starts_with("graphics.") || s.key == "display.pictures_between") && get().get(s.key) == s.default;
     s.list().iter().filter(|s| !as_it_comes(s)).for_each(|s| put(s.key));
 }
-/// How large the picture is, and how large the scene is drawn: from the next start of the display (`screen`: the screen's size, if it is known).
+/// How large the picture is to be, and how large the scene is drawn (`screen`: the screen's size, if it is known).
 pub fn sizes(screen: Option<[u32; 2]>) -> ([u32; 2], [u32; 2]) {
     let s = get();
     let out = s.size("display.resolution").or(screen.map(|n| n.map(|n| n / 2 * 2))).unwrap_or([1920, 1080]);
     let by = scale(s.number("graphics.render_scale").unwrap_or(100));
     (out, out.map(|n| (n as f64 * by / 2.0).round() as u32 * 2))
+}
+/// The screen or the window may be another one now: the picture goes along, where it is as large as that.
+pub fn sizes_again() {
+    let (out, render) = sizes(crate::window::own_size());
+    if (out, render) != crate::display::wished()
+        && let Err(e) = crate::display::resize(out, render)
+    {
+        say!("settings: {e}");
+    }
 }
 /// A render scale's share. (The makers' own ratios for 67, 58 and 33.)
 pub fn scale(percent: i32) -> f64 {
@@ -176,8 +274,16 @@ fn put(key: &str) {
             limit();
             Ok(())
         }
+        "display.window" | "display.monitor" | "display.refresh_rate" => {
+            crate::window::PLACE.store(true, Relaxed);
+            Ok(())
+        }
         "display.low_latency" => {
             crate::begins::ON.store(s.on(key), Relaxed);
+            Ok(())
+        }
+        "display.overlay" => {
+            crate::meter::set(&s.get(key));
             Ok(())
         }
         "display.v_sync" => {
@@ -189,8 +295,31 @@ fn put(key: &str) {
             Ok(())
         }
         // (`--no-card`: nothing is drawn.)
-        k if (k == "display.pictures_between" || k.starts_with("graphics.")) && draw::card().is_none() => Ok(()),
+        k if (["display.pictures_between", "display.resolution"].contains(&k) || k.starts_with("graphics.")) && draw::card().is_none() => Ok(()),
         "display.pictures_between" => crate::between::step(&[s.get(key).as_str()]),
+        "display.resolution" | "graphics.render_scale" => {
+            let (out, render) = sizes(crate::window::own_size());
+            crate::window::PLACE.store(true, Relaxed);
+            crate::display::resize(out, render)
+        }
+        k if k.starts_with("graphics.") && crate::effects::set(k, number(k) as u32) => Ok(()),
+        "graphics.shadows" => {
+            crate::effects::shadows(match s.get(key).as_str() { "high" => 2, "highest" => 4, _ => 1 });
+            Ok(())
+        }
+        "graphics.texture_filtering" => {
+            let least = s.get(key).trim_end_matches('x').parse().unwrap_or(1);
+            draw::card().into_iter().for_each(|k| k.read_surfaces(None, Some(least)));
+            Ok(())
+        }
+        "graphics.field_of_view" => {
+            crate::lens::set(number(key) as f32);
+            Ok(())
+        }
+        "graphics.camera_distance" => {
+            crate::lens::distance(number(key) as u32);
+            Ok(())
+        }
         "graphics.smoothing" => crate::upscaler::choose(match s.get(key).as_str() { "game" => "off", m => m }),
         "graphics.sharpening" => crate::upscaler::sharpen(number(key) as u32),
         k if k.starts_with("controls.mouse_") => {
@@ -208,15 +337,41 @@ fn put(key: &str) {
             crate::audio::MUTE_BEHIND.store(s.on(key), Relaxed);
             Ok(())
         }
+        "game.language" => {
+            // (The console's numbers for them.)
+            let one = |w: &str| match w {
+                "english" | "en" => Some(1),
+                "french" | "fr" => Some(2),
+                "spanish" | "es" => Some(20),
+                "portuguese" | "pt" => Some(17),
+                _ => None,
+            };
+            let n = one(&s.get(key)).or_else(|| if sdl::loaded() && !crate::window::TEST.load(Relaxed) { sdl::languages().iter().find_map(|l| one(l)) } else { None });
+            crate::system::LANGUAGE.store(n.unwrap_or(1), Relaxed);
+            Ok(())
+        }
         "game.prompts" => {
             crate::pads::show_always(&s.get(key));
+            Ok(())
+        }
+        k if k.starts_with("game.hud_") && crate::hud::set(k, number(k) as u32) => Ok(()),
+        "saves.folder" => {
+            crate::keeping::lie_in(&s.get(key));
+            Ok(())
+        }
+        "saves.backups" => {
+            crate::keeping::most(s.number(key).unwrap_or(0).max(0) as u32);
+            Ok(())
+        }
+        "game.skip_logos" => {
+            crate::movies::NO_LOGOS.store(s.on(key), Relaxed);
             Ok(())
         }
         "game.hold_behind" => {
             crate::window::HOLD_BEHIND.store(s.on(key), Relaxed);
             Ok(())
         }
-        // (`audio.rs` sees itself that the device is to be another; sizes count from the next start.)
+        // (`audio.rs` sees itself that the device is to be another.)
         _ => Ok(()),
     };
     if let Err(e) = r {

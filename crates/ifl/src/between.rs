@@ -247,7 +247,7 @@ const fn of(program: &'static str, slot: u8, size: u64, at: usize, how: How) -> 
     Rule { program: Some(program), slot, size, at, how }
 }
 /// The step that lights everything solid, tile by tile, and the slots it has the lamps' two lists in.
-const LIGHTS: &str = "0f91cbadbd07d886";
+const LIGHTS: &str = crate::tiles::STEP;
 const LIGHTS_LAMPS: [u8; 2] = [9, 10];
 /// (The engine's own blocks by slot and size, whatever program reads them; full-screen steps by their program.)
 const RULES: &[Rule] = &[
@@ -265,9 +265,11 @@ const RULES: &[Rule] = &[
     of("38e3bf42b07080b6", 12, 128, 0, How::To),
     all(12, 128, 80, How::Back3),
     // The light of the frame in tiles: the way the camera looks, places from the eye, the tiles' sides (planes through the eye).
-    of(LIGHTS, 0, 5584, 0, How::Ahead),
-    of(LIGHTS, 0, 5584, 32, How::FromEye),
-    of(LIGHTS, 0, 5584, 304, How::Directions(330)),
+    // (The port's own block: `tiles.rs`.)
+    of(LIGHTS, 0, crate::tiles::SIZE as u64, 0, How::Ahead),
+    of(LIGHTS, 0, crate::tiles::SIZE as u64, 32, How::FromEye),
+    of(LIGHTS, 0, crate::tiles::SIZE as u64, crate::tiles::COLUMNS, How::Directions(crate::tiles::MOST)),
+    of(LIGHTS, 0, crate::tiles::SIZE as u64, crate::tiles::ROWS, How::Directions(crate::tiles::MOST)),
     // Lamps, for how much of them is seen (0x233df0).
     of("8b673dd9373b4d62", 12, 64, 0, How::Lamp),
     // The fog against its last picture, the motion of all that stands still.
@@ -479,6 +481,8 @@ struct Part {
     /// Two lots of bones one draw reads (from where in the game's memory, how many bytes); one that a draw reads alone.
     pairs: Vec<(usize, usize, usize)>,
     singles: Vec<usize>,
+    /// Every lot of bones a draw reads, with whatever else.
+    lots: Vec<usize>,
     lamps: Vec<Lamp>,
     glares: Vec<Glare>,
     /// The plane that cuts a draw's triangles, in the picture's space, and where the card reads it.
@@ -499,6 +503,7 @@ impl Part {
         self.maps.clear();
         self.pairs.clear();
         self.singles.clear();
+        self.lots.clear();
         self.lamps.clear();
         self.glares.clear();
         self.planes.clear();
@@ -645,6 +650,8 @@ struct Joint {
     joints: usize,
     owner: usize,
     count: u32,
+    /// Where the game has those bones for this frame, as the card reads them.
+    bones: usize,
 }
 impl Joint {
     /// The joint a part of an object hangs on (or a lamp on it).
@@ -656,7 +663,7 @@ impl Joint {
         unsafe {
             let word = |at: usize| *((object + at) as *const usize);
             let (number, joints) = (*((part + 0x1a) as *const u16) as u32, word(0x30));
-            Joint { object, number, now: *((joints + 64 * number as usize) as *const [f32; 16]), joints, owner: word(0x88), count: *((object + 0x54) as *const u16) as u32 }
+            Joint { object, number, now: *((joints + 64 * number as usize) as *const [f32; 16]), joints, owner: word(0x88), count: *((object + 0x54) as *const u16) as u32, bones: word(8) }
         }
     }
     /// Where it is by now, wherever that is.
@@ -1264,6 +1271,8 @@ struct Between {
     /// Where the lamps were in a frame, in the world.
     lamps_were: (u64, Vec<V3>),
     bones: Vec<Bones>,
+    /// People whose bones the frame doesn't say twice.
+    others: Vec<Person>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
     room: Room,
     /// How far each thing went in the last frame, by where it was then; and how far those that are known ahead were to go in this one (for `forecast`).
@@ -1339,7 +1348,8 @@ fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Par
                     How::View => 15,
                     How::Rays | How::Axes | How::Before { .. } | How::Back3 => 3,
                     How::Ahead => 1,
-                    How::Directions(n) => n,
+                    // (As many as there are: noughts follow.)
+                    How::Directions(n) => (0..n).find(|d| words[r.at / 4 + 4 * d..][..3] == [0.0; 3]).unwrap_or(n),
                     _ => 4,
                 };
                 let was = &words[r.at / 4..r.at / 4 + 4 * rows];
@@ -1439,6 +1449,9 @@ fn bones(k: &'static Card, m: &Made, s: &Set, p: &mut Part) {
         if n < 3 {
             found[n] = (from, (b.to - b.from) as usize);
         }
+        if p.lots.last() != Some(&from) {
+            p.lots.push(from);
+        }
         n += 1;
     }
     match found[..n.min(3)] {
@@ -1486,7 +1499,7 @@ impl Between {
         let runs = joints.len().div_ceil(AT_ONCE);
         // (Each of the people once: they are noted with every piece of clothing.)
         let mut people: Vec<&Person> = Vec::new();
-        for p in &notes.people {
+        for p in notes.people.iter().chain(&self.others) {
             if !people.iter().any(|x| x.bones == p.bones) {
                 people.push(p);
             }
@@ -1982,17 +1995,26 @@ impl Between {
     fn collect_bones(&mut self, k: &'static Card, lists: &[Made]) {
         self.bones.clear();
         let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
-        let mut singles: std::collections::HashSet<usize> = Default::default();
+        let (mut singles, mut lots): (std::collections::HashSet<usize>, std::collections::HashSet<usize>) = Default::default();
         for p in &self.parts {
             let p = p.lock().unwrap();
             p.pairs.iter().for_each(|x| if !pairs.contains(x) { pairs.push(*x) });
             singles.extend(&p.singles);
+            lots.extend(&p.lots);
         }
-        if pairs.is_empty() {
+        // The others: the step that has both lots is left out in some scenes, after cuts and while the card is slow (0x51c840), and has not everybody. They are
+        // known by what they are drawn with; how they were the frame before nobody says, so they go on only where the next frame has them.
+        self.others.clear();
+        for j in self.joints.iter().filter(|j| j.count > 1 && lots.contains(&j.bones)) {
+            if !pairs.iter().any(|p| p.0 == j.bones || p.1 == j.bones) && !self.others.iter().any(|p| p.bones.0 == j.bones) {
+                self.others.push(Person { bones: (j.bones, 0), of: *j });
+            }
+        }
+        if pairs.is_empty() && self.others.is_empty() {
             return;
         }
         let mut places: QuickMap<usize, Vec<u64>> = Default::default();
-        places.extend(pairs.iter().flat_map(|p| [p.0, p.1]).map(|a| (a, Vec::new())));
+        places.extend(pairs.iter().flat_map(|p| [p.0, p.1]).chain(self.others.iter().map(|p| p.bones.0)).map(|a| (a, Vec::new())));
         for c in lists.iter().flat_map(|m| &m.carried) {
             if let Some(l) = places.get_mut(&c.0) && let Some(to) = k.address(c.1) {
                 l.push(to);
@@ -2006,6 +2028,14 @@ impl Between {
             let read = |at: usize| unsafe { std::slice::from_raw_parts(at as *const [f32; 4], n / 16) }.to_vec();
             let to = |at: usize, was: bool| places.get(&at).into_iter().flatten().map(move |t| (*t, was));
             self.bones.push(Bones { now: read(now), before: read(before), next: Vec::new(), at: (now, before), to: to(now, false).chain(to(before, true)).collect() });
+        }
+        for p in &self.others {
+            let to: Vec<(u64, bool)> = places.get(&p.bones.0).into_iter().flatten().map(|t| (*t, false)).collect();
+            if !to.is_empty() {
+                // SAFETY: as above; the engine has taken as much for them (0x4b23d0).
+                let now = unsafe { std::slice::from_raw_parts(p.bones.0 as *const [f32; 4], p.of.count as usize * 3) }.to_vec();
+                self.bones.push(Bones { before: now.clone(), now, next: Vec::new(), at: p.bones, to });
+            }
         }
     }
     /// Where they go. Who stood and goes on standing needs nothing.
@@ -2249,8 +2279,8 @@ impl Follow for Between {
                     let v: V3 = std::array::from_fn(|c| b.was[c] as f64);
                     (0..3).for_each(|c| w[c] = (0..3).map(|k| v[k] * turn[k][c]).sum::<f64>() as f32);
                 }
-                How::Directions(n) => {
-                    for r in 0..n {
+                How::Directions(_) => {
+                    for r in 0..b.was.len() / 4 {
                         let v: V3 = std::array::from_fn(|c| b.was[4 * r + c] as f64);
                         let new: V3 = std::array::from_fn(|c| (0..3).map(|k| v[k] * rays[k][c]).sum());
                         let long = |v: &V3| v.iter().map(|x| x * x).sum::<f64>().sqrt();

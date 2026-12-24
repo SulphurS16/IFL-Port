@@ -57,6 +57,10 @@ pub mod memory {
     pub fn peek(at: usize, to: &mut [u8]) -> bool {
         own::peek(at, to)
     }
+    /// How much memory the PC has (0: not known).
+    pub fn installed() -> u64 {
+        own::installed()
+    }
     /// All of this process's memory that is there and may be read and written as ordinary memory, as it is now: where, how long.
     /// For looking through the game's memory in test runs.
     pub fn writable() -> Vec<(usize, usize)> {
