@@ -20,7 +20,8 @@ use sys::{Access, memory};
 
 /// A program this port knows, to the byte.
 pub struct Known {
-    pub sha256: &'static str,
+    /// `Module::identity`: SHA-256 over what it loads, whatever its file is wrapped in.
+    pub identity: &'static str,
     /// Places where it reads its thread's data, all `mov <register>, fs:[0]`.
     pub thread_reads: usize,
     /// Functions with instructions only AMD's processors have (SSE4a): where from, where to.
@@ -100,9 +101,9 @@ const NEAR: usize = 1 << 20;
 /// `missing` is called with the name of a function nobody has, should the program call it. An object nobody has is an error at once: the
 /// program would read whatever stands in its place, and nothing would say so.
 pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], table: &[Replace], calls: &[Call], swaps: &[Swap], missing: fn(&str) -> !) -> Result<&'static Program> {
-    let sum = sha256(&file);
     let m = Module::parse(file).map_err(|e| Error::Unreadable(e.0))?;
-    if sum != known.sha256 {
+    let sum = m.identity().ok_or_else(|| Error::Unreadable("a part of it is missing".into()))?;
+    if sum != known.identity {
         return Err(Error::Unknown(sum));
     }
     let dynamic = m.dynamic().map_err(|e| Error::Broken(e.0))?;

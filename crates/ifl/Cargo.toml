@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 atrac9 = { path = "../atrac9" }
 clib = { path = "../clib" }
+config = { path = "../config" }
 draw = { path = "../draw" }
 gnm = { path = "../gnm" }
 gpu = { path = "../gpu" }
@@ -16,6 +17,7 @@ host = { path = "../host" }
 keys = { path = "../keys" }
 latency = { path = "../latency" }
 pages = { path = "../pages" }
+shaders = { path = "../shaders" }
 sys = { path = "../sys" }
 video = { path = "../video" }
 screen = { path = "../screen" }

@@ -51,6 +51,29 @@ pub fn installed() -> u64 {
         if GlobalMemoryStatusEx(&mut m) != 0 { m.ullTotalPhys } else { 0 }
     }
 }
+/// "Windows 10.0.26300", as it calls itself.
+pub fn system() -> String {
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    // SAFETY: as the system's headers declare it; filled by the system.
+    unsafe {
+        let mut v: OSVERSIONINFOW = std::mem::zeroed();
+        v.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+        if windows_sys::Wdk::System::SystemServices::RtlGetVersion(&mut v) != 0 {
+            return "Windows".into();
+        }
+        format!("Windows {}.{}.{}", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber)
+    }
+}
+pub fn console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+    // SAFETY: plain calls; without a console they do nothing.
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
 pub fn give_back(at: usize, _size: usize) -> bool {
     // SAFETY: as above.
     unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) != 0 }
@@ -402,5 +425,69 @@ pub fn on_the_wall(seconds: u64) -> Option<[u32; 5]> {
             return None;
         }
         Some([here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute].map(|n| n as u32))
+    }
+}
+
+/// The folder of the player's the system keeps for that.
+pub fn shortcuts(w: crate::shortcut::Where) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, SHGetKnownFolderPath};
+    let id = if w == crate::shortcut::Where::Desktop { FOLDERID_Desktop } else { FOLDERID_Programs };
+    // SAFETY: the system's own text, copied and given back.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        let ok = SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut p) >= 0;
+        let r = (ok && !p.is_null()).then(|| {
+            let n = (0..).take_while(|i| *p.add(*i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n)).into()
+        });
+        CoTaskMemFree(p as *const c_void);
+        r
+    }
+}
+/// Windows makes its shortcuts by objects of its own ("IShellLinkW", "IPersistFile"): their functions by their places in the tables the system's headers give.
+pub fn shortcut(at: &std::path::Path, name: &str, program: &std::path::Path, _icon: Option<&std::path::Path>) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
+    use windows_sys::core::GUID;
+    const fn id(first: u32) -> GUID {
+        GUID { data1: first, data2: 0, data3: 0, data4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+    }
+    const LINK: GUID = id(0x0002_1401);
+    const LINK_FUNCTIONS: GUID = id(0x0002_14F9);
+    const FILE_FUNCTIONS: GUID = id(0x0000_010B);
+    const ASK: usize = 0;
+    const LET_GO: usize = 2;
+    const SET_ABOUT: usize = 7;
+    const SET_FOLDER: usize = 9;
+    const SET_PATH: usize = 20;
+    const SAVE: usize = 6;
+    type Text = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+    let wide = |t: &std::ffi::OsStr| t.encode_wide().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: the objects are used on this thread alone and let go; every function is called as the headers declare it.
+    unsafe {
+        let function = |o: *mut c_void, n: usize| *(*(o as *const *const usize)).add(n);
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut link = std::ptr::null_mut();
+        let r = CoCreateInstance(&LINK, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &LINK_FUNCTIONS, &mut link);
+        if r < 0 || link.is_null() {
+            return Err(format!("Windows can't make one ({r:#x})"));
+        }
+        let set = |n: usize, t: &std::ffi::OsStr| std::mem::transmute::<usize, Text>(function(link, n))(link, wide(t).as_ptr());
+        let mut r = set(SET_PATH, program.as_os_str());
+        if let Some(d) = program.parent() {
+            r = r.min(set(SET_FOLDER, d.as_os_str()));
+        }
+        r = r.min(set(SET_ABOUT, name.as_ref()));
+        let mut file = std::ptr::null_mut();
+        r = r.min(std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32>(function(link, ASK))(link, &FILE_FUNCTIONS, &mut file));
+        let let_go = |o: *mut c_void| std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void) -> u32>(function(o, LET_GO))(o);
+        if !file.is_null() {
+            r = r.min(std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32>(function(file, SAVE))(file, wide(at.as_os_str()).as_ptr(), 1));
+            let_go(file);
+        }
+        let_go(link);
+        if r < 0 { Err(format!("Windows can't make one ({r:#x})")) } else { Ok(()) }
     }
 }

@@ -1,22 +1,31 @@
 //! A native PC port of inFAMOUS First Light: starts the player's own copy.
 //!
-//!   ifl --game <folder> [--own <folder>] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window] [--no-watch]
-//!       [--size <width>x<height>] [--render <percent>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess] [--sharpen <0 to 100>]
+//!   ifl [--game <folder>] [--own <folder>] [--safe-mode] [--launcher] [--console] [--seconds <n>] [--limit <frames a second, 0: none>] [--test] [--no-window] [--no-watch]
+//!       [--size <width>x<height>] [--render <percent>] [--between auto|off|1|2|3] [--upscale off|dlss|fsr|xess] [--sharpen <0 to 100>] [--set <setting>=<value>]
 //!       [--tell-files] [--no-card] [--check-card] [--check-memory] [--trail] [--pictures <frame>,... [--targets]]
 //!       [--play <list of steps>] [--skip <program>,...] [--tell-things] [--no-movies] [--helpers <n>] [--programs <folder>]
+//!   ifl --check-game <folder> [--whole]    whether the game in that folder can be played: a line for each part of it, the first one for the whole; ends with the code
+//!       that says the same (0: it can). `--whole` reads every byte.
+//!   ifl --probe-hardware [<width>x<height>]    this device in a line, then the settings that suit it, a line each (`setting = value`).
+//!   ifl --prepare [<threads>]    has the graphics driver make what the game will need of it and keeps that (`prepare.rs`); once for each card and driver.
+//!   ifl --version
 //!
-//! `--size`: of the picture, 1920x1080 as on the PS4 if not given; `--render`: how large the scene is drawn for it, each way (100; 67, 58, 50
-//! and 33 are the upscalers' quality, balanced, performance and ultra performance); `--between`: pictures between the game's frames, as many as there is room for, or so many; `--upscale`: in the place of the game's
-//! anti-aliasing (its library lies in the folder `upscalers` beside the program). `--sharpen`: the picture made crisper behind that, the interface not. All until there are pages for them in the game's menus.
+//! `--game`: where the player's copy lies, if not where the settings say. `--own`: everything of the player's in that folder (`config::paths` has where it lies
+//! else). `--safe-mode`: this once with settings as on a PS4, in a window; the player's own stay as they are. `--launcher`: whoever started it tells the player how it
+//! ended; else the port's launcher is opened for that.
+//! `--size`: of the picture; `--render`: how large the scene is drawn for it, each way (100; 67, 58, 50 and 33 are the upscalers' quality, balanced, performance and
+//! ultra performance); `--between`: pictures between the game's frames, as many as there is room for, or so many; `--upscale`: in the place of the game's
+//! anti-aliasing (its library lies in the folder `upscalers` beside the program). `--sharpen`: the picture made crisper behind that, the interface not. All for this run alone.
 //! `--test`: the window stays behind all others, nothing is heard, and no device of the player's is looked at; every picture shown is put
 //! against those around it, and what is wrong with it is kept (`watching.rs`; `--no-watch`: not, for measuring speed).
 //! The lines from the third on are for development: what files are opened; nothing drawn; the graphics interface's own checks; what the
 //! processor writes into memory the card has copies of; where the card was when it stopped; pictures of frames in the port's folder, with one of each target; buttons pressed from a list (`script.rs`);
 //! programs on the card left out; what the engine draws and leaves out in pictured frames; movies that end at once; how many threads make programs ahead; where those made are kept.
 //!
-//! Codes it ends with: 0 as wished, 1 the game ended by itself with an error, 2 it can't start (a message says why), 3 a fault
-//! (the log says where).
+//! What the codes mean that it ends with stands in `config::exit`.
 
+// (No console window for a player; what it says goes where whoever started it wants it.)
+#![cfg_attr(windows, windows_subsystem = "windows")]
 // (What the program asks its system for has the system's names.)
 #![allow(non_snake_case)]
 
@@ -47,7 +56,9 @@ mod pads;
 mod pages;
 mod paper;
 mod pointer;
+mod pools;
 mod places;
+mod prepare;
 mod probe;
 mod psarc;
 mod report;
@@ -60,7 +71,6 @@ mod sounds;
 mod steps;
 mod system;
 mod targets;
-mod texts;
 mod tiles;
 mod threads;
 mod ticks;
@@ -70,12 +80,14 @@ mod watching;
 mod weather;
 mod window;
 
-use std::path::PathBuf;
+use config::{exit, game, paths::Paths};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// The game's program: American version, update 1.04.
 const PROGRAM: host::Known = host::Known {
-    sha256: "693dc18504f30ae106bcd33cbb0c1d29a3dbbdb330754ee9dc2194ca6b56e240",
+    identity: config::game::PROGRAM,
     thread_reads: 3674,
     sse4a: &[(0x9748b0, 0x9769d0), (0x9775c0, 0x9793d0)],
 };
@@ -85,6 +97,7 @@ const PLACES: [usize; 4] = [0x10_0000_0000, 0x18_0000_0000, 0x60_0000_0000, 0x70
 struct Wishes {
     game: Option<PathBuf>,
     own: Option<PathBuf>,
+    safe: bool,
     console: bool,
     seconds: Option<u64>,
     no_card: bool,
@@ -102,13 +115,15 @@ struct Wishes {
     only_now: Vec<(&'static str, String)>,
 }
 fn wishes() -> Result<Wishes, String> {
-    let mut w = Wishes { game: None, own: None, console: false, seconds: None, no_card: false, no_watch: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, limit: None, only_now: Vec::new() };
+    let mut w = Wishes { game: None, own: None, safe: false, console: false, seconds: None, no_card: false, no_watch: false, check_card: false, trail: false, check_memory: false, play: None, skip: Vec::new(), helpers: None, programs: None, between: None, limit: None, only_now: Vec::new() };
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let mut value = || a.next().ok_or(format!("{k} needs something behind it"));
         match k.as_str() {
             "--game" => w.game = Some(value()?.into()),
             "--own" => w.own = Some(value()?.into()),
+            "--safe-mode" => w.safe = true,
+            "--launcher" => TOLD_BY_OTHERS.store(true, std::sync::atomic::Ordering::Relaxed),
             "--console" => w.console = true,
             "--tell-files" => files::TELL.store(true, std::sync::atomic::Ordering::Relaxed),
             "--test" => window::TEST.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -148,6 +163,10 @@ fn wishes() -> Result<Wishes, String> {
 
 /// Ends the program by the game's wish, or because it can't go on.
 pub fn end(why: Result<i32, &str>) -> ! {
+    stop(if why == Ok(0) { exit::FINE } else { exit::GAVE_UP }, why)
+}
+/// The same, with what the player is to know.
+pub fn stop(code: u8, why: Result<i32, &str>) -> ! {
     match why {
         Ok(0) => say!("the game ends"),
         Ok(n) => say!("the game ends with {n}"),
@@ -155,35 +174,70 @@ pub fn end(why: Result<i32, &str>) -> ! {
     }
     let here = 0u64;
     say!("  called from: {}", report::callers(&raw const here as u64, 16).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" "));
-    leave(if why == Ok(0) { 0 } else { 1 })
+    leave(code)
 }
 /// Ends the program in order, whoever asks for it first.
-pub fn leave(code: i32) -> ! {
+pub fn leave(code: u8) -> ! {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     std::mem::forget(ONE.lock());
     if let Some(k) = draw::card() {
         k.close();
         watching::finish();
     }
-    std::process::exit(code)
+    tell_the_player(code);
+    std::process::exit(code as i32)
 }
 fn missing(name: &str) -> ! {
     end(Err(&format!("it calls {name}, which nobody answers")))
 }
-fn cant_start(why: &str) -> ! {
+fn cant_start(code: u8, why: &str) -> ! {
     say!("can't start: {why}");
     eprintln!("{why}");
-    std::process::exit(2)
+    tell_the_player(code);
+    std::process::exit(code as i32)
+}
+
+/// Whoever started the program tells the player how it ended (`--launcher`).
+static TOLD_BY_OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// It ended other than the player wished: the port's launcher says what happened and what to do, unless somebody else does. (Also from a fault: nothing of this
+/// program's state is needed.)
+pub fn tell_the_player(code: u8) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if code == exit::FINE || TOLD_BY_OTHERS.load(Relaxed) || window::TEST.load(Relaxed) || window::NONE.load(Relaxed) {
+        return;
+    }
+    let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let mut c = std::process::Command::new(beside.join(format!("ifl-launcher{}", std::env::consts::EXE_SUFFIX)));
+    if c.current_dir(&beside).args(["--ended", &code.to_string()]).spawn().is_err() {
+        // (Without the launcher a box of the system's, if there is as much as that.)
+        let (what, todo) = exit::says(code as u32);
+        let text = format!("{}\n\n{}", config::texts::say(what), config::texts::say(todo));
+        if sdl::loaded() || sdl::load(&[beside]).is_ok() {
+            sdl::message(config::NAME, &text);
+        }
+    }
+}
+/// Which of the four languages the port's own words are in: the one the engine has for its texts, before there is an engine the player's choice or the system's.
+fn language() -> usize {
+    // (The console's numbers.)
+    let n = match host::base() {
+        0 => system::LANGUAGE.load(std::sync::atomic::Ordering::Relaxed) as i32,
+        // SAFETY: the engine's word for it.
+        _ => unsafe { *(host::at(0xf2d4c8) as *const i32) },
+    };
+    match n {
+        2 | 22 => 1,
+        3 | 20 => 2,
+        7 | 17 => 3,
+        _ => 0,
+    }
 }
 
 /// The graphics card, for all that is drawn.
 fn open_card(w: &Wishes) -> Result<(), String> {
     gpu::set_log(|level, text| say!("card: {}{text}", ["", "", "FAULT: "][level.min(2) as usize]));
     // (The upscalers' libraries want some things of the device from the start; without them, or where they can't be, nothing changes.)
-    let libraries = upscaler::folders();
-    let extras = (!libraries.is_empty()).then_some(&upscale::Wishes as &dyn gpu::Extras);
-    upscale::set_folders(libraries, places::own().join("ngx"));
-    let g = gpu::Gpu::new(&[], w.check_card, extras)?;
+    let g = gpu::Gpu::new(&[], w.check_card, if w.safe { None } else { upscaler::extras(places::made()) })?;
     let helpers = w.helpers.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 8));
     let mut l = memory::layout();
     if let Some(p) = &w.programs {
@@ -196,10 +250,79 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     Ok(())
 }
 
+/// One at a time in a folder of settings and saves: whoever is at it holds a file there for as long as it lives. None: the disk knows no such thing, and it goes
+/// without. Else why it can't be.
+fn one_at_a_time(paths: &Paths) -> Result<Option<std::fs::File>, (u8, String)> {
+    let cant = |e: std::io::Error| (exit::FOLDER, format!("The port's own folder can't be written: {e}"));
+    std::fs::create_dir_all(&paths.user).and_then(|_| std::fs::create_dir_all(&paths.made)).map_err(cant)?;
+    let f = std::fs::File::create(paths.user.join("running.lock")).map_err(cant)?;
+    match f.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err((exit::RUNNING, "The game is running already.".into())),
+        Err(_) => Ok(None),
+        Ok(()) => Ok(Some(f)),
+    }
+}
+/// What is asked on the command line instead of playing: answered, and the code to end with.
+fn asked() -> Option<u8> {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    match a[..] {
+        ["--version"] => println!("{}", config::VERSION),
+        ["--check-game", folder] | ["--check-game", folder, "--whole"] => {
+            let l = game::check(Path::new(folder), (a.len() == 3).then_some(&|_, _| true)).unwrap_or_default();
+            println!("{}", game::line(&l));
+            l.iter().for_each(|p| println!("{}: {}", p.name, p.word));
+            return Some(game::code(&l));
+        }
+        ["--probe-hardware"] | ["--probe-hardware", _] => {
+            let size = a.get(1).and_then(|s| s.split_once('x')).and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])).unwrap_or([1920, 1080]);
+            let g = match gpu::Gpu::new(&[], false, upscaler::extras(&Paths::here().made)) {
+                Ok(g) => g,
+                Err(e) => {
+                    println!("{e}");
+                    return Some(exit::GRAPHICS);
+                }
+            };
+            let d = first::of(&g.caps, size);
+            println!("{}", first::said(&d));
+            first::choose(&d).iter().for_each(|(k, v)| println!("{k} = {v}"));
+        }
+        // (`--prepare [<threads>]`)
+        ["--prepare"] | ["--prepare", _] => {
+            let paths = Paths::here();
+            let folder = PathBuf::from(config::list::open(&paths.settings()).0.get("game.folder"));
+            // (Not while the game is played: it does the same itself.)
+            let _held = match one_at_a_time(&paths) {
+                Ok(f) => f,
+                Err((code, _)) => return Some(code),
+            };
+            return Some(prepare::run(&paths, &folder, a.get(1).and_then(|n| n.parse().ok())));
+        }
+        _ => return None,
+    }
+    Some(exit::FINE)
+}
+
 fn main() {
-    let w = wishes().unwrap_or_else(|e| cant_start(&e));
-    let own = w.own.clone().unwrap_or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("data"))).unwrap_or_else(|| "data".into()));
-    log::start(&own, w.console);
+    sys::console();
+    if let Some(code) = asked() {
+        std::process::exit(code as i32);
+    }
+    config::texts::read_in(language);
+    let test = std::env::args().any(|a| a == "--test");
+    let w = wishes().unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));
+    let paths = match &w.own {
+        Some(own) => Paths::in_one(own),
+        // (Whatever a test forgets, it stays away from the player's things.)
+        None if test && std::env::var_os("IFL_HOME").is_none() => Paths::in_one(&std::env::current_exe().unwrap_or_default().with_file_name("data")),
+        None => Paths::here(),
+    };
+    log::start(&paths.log(std::time::SystemTime::now()), w.console);
+    say!("version {} for {}, {}", config::VERSION, std::env::consts::OS, sys::about());
+    let lacks = sys::lacks();
+    if !lacks.is_empty() {
+        cant_start(exit::PROCESSOR, &format!("the processor has no {}", lacks.join(", ")));
+    }
     sys::fault::tell(report::fault);
     // (Before anything of other makers' is loaded: there are few places for the game threads' word, and drivers take some.)
     sys::thread::word_place();
@@ -207,35 +330,56 @@ fn main() {
     clib::run::end_with(end);
     clib::stdio::places(places::any);
 
-    let Some(folder) = w.game.clone() else { cant_start("Where is the game? (--game <folder>)") };
-    let game = places::find_game(&folder);
-    let Some(newest) = game.first() else { cant_start("There is no game in that folder: a folder with eboot.bin in it is needed.") };
-    let program = std::fs::read(newest.join("eboot.bin")).unwrap_or_else(|e| cant_start(&format!("The game's program can't be read: {e}")));
-    say!("the game's files: {} folders", game.len());
-    places::set(places::Places { game, own });
-    settings::open(places::own());
+    static HELD: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    let _ = HELD.set(one_at_a_time(&paths).unwrap_or_else(|(code, e)| cant_start(code, &e)));
+    settings::open(&paths, w.safe);
+    if std::env::var_os("IFL_HEAP").is_some_and(|v| v == "far") {
+        say!("heap: middling pieces lie 4 GB apart");
+        clib::heap::far::on();
+    }
     probe::check_heap();
+    let folder = w.game.clone().unwrap_or_else(|| PathBuf::from(settings::get().get("game.folder")));
+    let folders = if folder.as_os_str().is_empty() { Vec::new() } else { game::find(&folder) };
+    if folders.is_empty() {
+        cant_start(exit::NO_GAME, "There is no game where the settings say: the folder is needed that has eboot.bin in it, or the two with the game and its update.");
+    }
+    let t = Instant::now();
+    let parts = game::check(&folder, None).unwrap_or_default();
+    say!("the game's files: {} folders; {} ({:.0} ms)", folders.len(), parts.iter().map(|p| format!("{}: {}", p.name, p.word)).collect::<Vec<_>>().join(", "), t.elapsed().as_secs_f64() * 1e3);
+    if game::state(&parts) == game::State::Wrong {
+        cant_start(game::code(&parts), &game::line(&parts));
+    }
+    let program = std::fs::read(folders[0].join("eboot.bin")).unwrap_or_else(|e| cant_start(exit::GAME_UNUSABLE, &format!("The game's program can't be read: {e}")));
+    places::set(places::Places { game: folders, own: paths.user, made: paths.made });
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) && settings::get().first() {
         // (Tests are alike whatever the screen, but where they bring settings of their own.)
         for (key, to) in [("display.resolution", "1920x1080"), ("display.frame_limit", "60")] {
-            settings::get().only_now(key, to).unwrap_or_else(|e| cant_start(&e));
+            settings::get().only_now(key, to).unwrap_or_else(|e| cant_start(exit::START, &e));
         }
     }
     for (key, to) in &w.only_now {
-        settings::get().only_now(key, to).unwrap_or_else(|e| cant_start(&e));
+        settings::get().only_now(key, to).unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));
     }
     if !w.no_card {
-        open_card(&w).unwrap_or_else(|e| cant_start(&e));
+        open_card(&w).unwrap_or_else(|e| cant_start(exit::GRAPHICS, &e));
+        // (Whoever starts the game past the launcher gets it with the first time's work done all the same.)
+        let alone = !test && !w.safe && w.own.is_none() && !TOLD_BY_OTHERS.load(std::sync::atomic::Ordering::Relaxed);
+        if alone && draw::card().is_some_and(|k| !k.programs.is_prepared()) && prepare::by_the_launcher() {
+            say!("the game isn't prepared for this graphics card yet: the launcher does that and starts it then");
+            std::process::exit(exit::FINE as i32);
+        }
     }
-    window::open().unwrap_or_else(|e| cant_start(&e));
-    settings::first_start();
+    window::open().unwrap_or_else(|e| cant_start(exit::START, &e));
+    if !w.safe {
+        settings::first_start();
+    }
     let (out, render) = settings::sizes(window::own_size());
     say!("the picture: {}x{}, the scene {}x{}", out[0], out[1], render[0], render[1]);
-    display::resize(out, render).unwrap_or_else(|e| cant_start(&e));
+    display::resize(out, render).unwrap_or_else(|e| cant_start(exit::GRAPHICS, &e));
     settings::begin();
     keeping::at_the_start();
     if let Some(n) = &w.between {
-        between::step(&[n]).unwrap_or_else(|e| cant_start(&e));
+        between::step(&[n]).unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));
     }
     if let Some(n) = w.limit {
         settings::LIMIT_SET.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -247,21 +391,36 @@ fn main() {
     say!("{}", sys::cores::settle(std::env::var("IFL_CORES").ok().and_then(|c| script::cores(&c).ok()).unwrap_or(sys::cores::Plan::All)));
 
     if let Some(p) = &w.play {
-        script::start(p).unwrap_or_else(|e| cant_start(&e));
+        script::start(p).unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));
     }
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
     let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), pointer::table(), saves::table(), scenes::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), upscaler::table(), weather::table()].concat();
+    // (`IFL_POOLS=0`: the game's own, for comparing.)
+    if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
+        table.extend(pools::table());
+    }
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(probe::table());
     }
-    let calls = moves::calls();
+    let mut calls = moves::calls();
+    if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        calls.extend(warp::calls());
+        calls.extend(probe::calls());
+    }
     let swaps = ticks::swaps();
-    let p = host::load(program, &PROGRAM, &PLACES, &imports, &table, &calls, &swaps, missing).unwrap_or_else(|e| cant_start(&e.to_string()));
+    let p = host::load(program, &PROGRAM, &PLACES, &imports, &table, &calls, &swaps, missing).unwrap_or_else(|e| {
+        let code = match &e {
+            host::Error::Unreadable(_) => exit::GAME_UNUSABLE,
+            host::Error::Unknown(_) => exit::GAME_VERSION,
+            host::Error::Broken(_) => exit::ADDRESSES,
+        };
+        cant_start(code, &e.to_string())
+    });
     say!("the program lies at {:#x}; {} functions of ours in it, {} calls and {} swaps, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), calls.len(), swaps.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
 
     // What the program gets to start with: how many words, and the words.
@@ -269,7 +428,7 @@ fn main() {
     static NAME: &[u8] = b"/app0/eboot.bin\0";
     let words = Box::leak(Box::new(WORDS));
     words[1] = NAME.as_ptr() as usize;
-    let main = clib::threads::start("Main", 4 << 20, sys::thread::Rank::First, p.base + p.entry, words.as_ptr() as usize).unwrap_or_else(|e| cant_start(&format!("A thread can't be started: {e}")));
+    let main = clib::threads::start("Main", 4 << 20, sys::thread::Rank::First, p.base + p.entry, words.as_ptr() as usize).unwrap_or_else(|e| cant_start(exit::START, &format!("A thread can't be started: {e}")));
     // (The program's first thread has the window; the game ends the program by itself.)
     std::thread::spawn(move || {
         clib::threads::join(main);
@@ -278,5 +437,5 @@ fn main() {
     let t = Instant::now();
     window::run(|| w.seconds.is_some_and(|n| t.elapsed() >= Duration::from_secs(n)));
     say!("the end: {}", if w.seconds.is_some() { "the time is up" } else { "the player's wish" });
-    leave(0)
+    leave(exit::FINE)
 }

@@ -225,6 +225,94 @@ pub fn check_heap() {
         say!("heap: checked");
     }
 }
+/// The scripts' pieces are given out and taken back without any lock: the engine counts on one thread doing it. Each place that does goes through these in test runs,
+/// which tell of any other thread, and of two at once.
+mod pieces {
+    use crate::say;
+    use host::theirs;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+
+    theirs! {
+        // (Where the new one goes, the things it is made of): takes a piece from the pool; a piece's end; its beginning.
+        takes: 0x584ed0, fn(usize, usize, usize, usize) -> usize;
+        ends: 0x53f050, fn(usize);
+        begins: 0x53ef70, fn(usize);
+    }
+    /// The thread that is inside, how deep, and how many times each kind of trouble was told.
+    static INSIDE: AtomicUsize = AtomicUsize::new(0);
+    static DEEP: AtomicU32 = AtomicU32::new(0);
+    static OTHERS: Mutex<Vec<(String, u64, u32)>> = Mutex::new(Vec::new());
+    static AT_ONCE: AtomicU32 = AtomicU32::new(0);
+    static ALL: AtomicUsize = AtomicUsize::new(0);
+
+    struct In(bool);
+    fn enter(what: &str) -> In {
+        let me = sys::thread::word();
+        ALL.fetch_add(1, Relaxed);
+        let who = INSIDE.load(Acquire);
+        if who != me && who != 0 && AT_ONCE.fetch_add(1, Relaxed) < 20 {
+            say!("FAULT: two threads at the scripts' pieces at once: {what} here, by way of {}", way());
+        }
+        let first = who != me && INSIDE.compare_exchange(0, me, AcqRel, Relaxed).is_ok();
+        if who == me || first {
+            DEEP.fetch_add(1, Relaxed);
+        }
+        let name = clib::threads::name().unwrap_or("?");
+        if name != "Main" {
+            let from = crate::report::callers(&raw const me as u64, 3).get(1).copied().unwrap_or(0);
+            let mut l = OTHERS.lock().unwrap();
+            match l.iter_mut().find(|o| o.0 == name && o.1 == from) {
+                Some(o) => o.2 += 1,
+                None => {
+                    l.push((name.into(), from, 1));
+                    if l.len() < 60 {
+                        say!("the scripts' pieces on another thread: {what}, by way of {}", way());
+                    }
+                }
+            }
+        }
+        In(who == me || first)
+    }
+    impl Drop for In {
+        fn drop(&mut self) {
+            if self.0 && DEEP.fetch_sub(1, Relaxed) == 1 {
+                INSIDE.store(0, Release);
+            }
+        }
+    }
+    fn way() -> String {
+        let here = 0u64;
+        crate::report::callers(&raw const here as u64, 14).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")
+    }
+    pub fn told() {
+        say!("the scripts' pieces: {} times given out, begun or ended, {} times two at once; other threads: {:x?}", ALL.load(Relaxed), AT_ONCE.load(Relaxed), OTHERS.lock().unwrap());
+    }
+    host::for_game! {
+        fn a_piece(out: usize, a: usize, b: usize, c: usize) -> usize {
+            let _in = enter("taken");
+            theirs::takes()(out, a, b, c)
+        }
+        fn an_end(p: usize) {
+            let _in = enter("ended");
+            theirs::ends()(p)
+        }
+        fn a_beginning(p: usize) {
+            let _in = enter("begun");
+            theirs::begins()(p)
+        }
+    }
+    pub fn calls() -> Vec<host::Call> {
+        const TAKEN: [u32; 2] = [0x2ddb39, 0x584eb7];
+        #[rustfmt::skip]
+        const ENDED: [u32; 48] = [0x7a38c, 0x7a3bc, 0xbc757, 0xbcb0f, 0xbcb46, 0xbcb78, 0xbcbdc, 0xbe3c1, 0xbe3f1, 0x1e8c9a, 0x1e8e39, 0x1e9bfb, 0x1ea2d4, 0x1eab48, 0x1ead8b, 0x1ecaa3, 0x1ecbeb, 0x1ecc28, 0x1ecf9e, 0x1ed208, 0x1ed932, 0x1ed9c6, 0x1ee625, 0x1eea59, 0x206c67, 0x22d272, 0x2ddb62, 0x2ddb91, 0x475fbd, 0x487542, 0x487571, 0x53e596, 0x53e5d6, 0x53e62c, 0x53e68b, 0x53f0b2, 0x53f711, 0x53f96b, 0x53f9bb, 0x53fb0e, 0x53fb66, 0x53fbd5, 0x53fc6e, 0x53fcf1, 0x53fd61, 0x585103, 0x5b2821, 0x5b29c5];
+        const BEGUN: [u32; 4] = [0x1ea78f, 0x1eca7d, 0x584f61, 0x584f85];
+        let l = |at: &[u32], from: u32, ours: usize| at.iter().map(|at| host::Call { at: *at, from, ours, hand: &[] }).collect::<Vec<_>>();
+        [l(&TAKEN, 0x584ed0, a_piece as *const () as usize), l(&ENDED, 0x53f050, an_end as *const () as usize), l(&BEGUN, 0x53ef70, a_beginning as *const () as usize)].concat()
+    }
+}
+pub use pieces::{calls, told as pieces_told};
+
 /// Of the scripts' pieces (the pool at 0xf18878) the engine clears away those nobody reaches any more when all are taken: its collector (0x22cea0, on the
 /// object at 0x1133a88, not while the byte before it says that it is at it) goes from the scripts' threads and the things in the world. For finding faults it
 /// can be made to run whenever an object gets its first script piece (0x584ed0), one of the places it is called from (`collect often`).

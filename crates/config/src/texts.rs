@@ -2,31 +2,49 @@
 //!
 //! Whoever writes something writes it in English and passes it through `say`; what has no entry stays English. (The settings' file has its own notes, in English.)
 
-/// Which column of the tables the player reads.
+use std::sync::OnceLock;
+
+/// Which column of the tables the player reads: whoever knows says so (`read_in`).
+static LANGUAGE: OnceLock<fn() -> usize> = OnceLock::new();
 fn language() -> usize {
-    // SAFETY: the engine's word for the language of its texts (the console's numbers).
-    let n = if host::base() == 0 { 1 } else { unsafe { *(host::at(0xf2d4c8) as *const i32) } };
-    match n {
-        2 | 22 => 1,
-        3 | 20 => 2,
-        7 | 17 => 3,
-        _ => 0,
-    }
+    LANGUAGE.get().map_or(0, |f| f())
+}
+/// Which language the player reads: 0 English, 1 French, 2 the Spanish of Latin America, 3 the Portuguese of Brazil.
+pub fn read_in(which: fn() -> usize) {
+    let _ = LANGUAGE.set(which);
 }
 /// A text of the port's in the player's language.
 pub fn say(english: &str) -> &str {
+    of(WORDS, english)
+}
+/// The same from a table of the caller's own.
+pub fn of<'a>(words: &'static [[&'static str; 4]], english: &'a str) -> &'a str {
     let l = language();
     if l == 0 {
         return english;
     }
-    WORDS.iter().find(|w| w[0] == english).map_or(english, |w| w[l])
+    words.iter().find(|w| w[0] == english).map_or(english, |w| w[l])
+}
+/// The same with something put in for each `{}`, one after the other.
+pub fn fill(english: &str, with: &[&str]) -> String {
+    put(say(english), with)
+}
+pub fn put(text: &str, with: &[&str]) -> String {
+    let mut parts = text.split("{}");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for (i, p) in parts.enumerate() {
+        out += with.get(i).copied().unwrap_or_default();
+        out += p;
+    }
+    out
 }
 /// What a setting does, for beside the list.
 pub fn help(key: &str) -> Option<&'static str> {
     HELP.iter().find(|h| h.0 == key).map(|h| h.1[language()])
 }
 
-const HELP: [(&str, [&str; 4]); 42] = [
+const HELP: [(&str, [&str; 4]); 44] = [
+    ("game.folder", ["The folder your copy of the game lies in.", "Le dossier où se trouve votre copie du jeu.", "La carpeta donde está tu copia del juego.", "A pasta onde está a sua cópia do jogo."]),
     ("display.window", [
         "Borderless: over the whole screen, and quick to leave.\n\nWindowed: in a frame.\n\nExclusive: the screen is the game's alone, with the resolution and refresh rate chosen here.\n\nAlt+Enter and F11 change between a window and the whole screen.",
         "Sans bordure : sur tout l'écran, et facile à quitter.\n\nFenêtre : dans un cadre.\n\nExclusif : l'écran n'est qu'au jeu, avec la résolution et la fréquence choisies ici.\n\nAlt+Entrée et F11 passent de la fenêtre au plein écran.",
@@ -112,6 +130,12 @@ const HELP: [(&str, [&str; 4]); 42] = [
         "La netteté du sol et des murs vus de biais (filtrage anisotrope). Cela coûte peu sur la plupart des cartes graphiques.",
         "Qué tan nítidos se ven el suelo y las paredes en ángulo (filtrado anisotrópico). Cuesta poco en la mayoría de las tarjetas gráficas.",
         "Quão nítidos ficam o chão e as paredes vistos de lado (filtragem anisotrópica). Custa pouco na maioria das placas de vídeo.",
+    ]),
+    ("graphics.texture_detail", [
+        "Whether the city has its finest textures. Reduced is for graphics cards with little memory.",
+        "Si la ville a ses textures les plus fines. Réduit : pour les cartes graphiques avec peu de mémoire.",
+        "Si la ciudad tiene sus texturas más finas. Reducido es para tarjetas gráficas con poca memoria.",
+        "Se a cidade tem suas texturas mais finas. Reduzido é para placas de vídeo com pouca memória.",
     ]),
     ("graphics.shadows", [
         "How fine shadows are: half as fine as on the PS4, as there, twice as fine, or four times as fine for the sun's.",
@@ -280,6 +304,8 @@ const WORDS: &[[&str; 4]] = &[
     ["Edge smoothing", "Lissage des contours", "Suavizado de bordes", "Suavização de bordas"],
     ["Sharpening", "Netteté", "Nitidez", "Nitidez"],
     ["Texture filtering", "Filtrage des textures", "Filtrado de texturas", "Filtragem de texturas"],
+    ["Texture detail", "Détail des textures", "Detalle de texturas", "Detalhe das texturas"],
+    ["Reduced", "Réduit", "Reducido", "Reduzido"],
     ["Shadow detail", "Détail des ombres", "Detalle de sombras", "Detalhe das sombras"],
     ["Shadow distance", "Distance des ombres", "Distancia de las sombras", "Distância das sombras"],
     ["Quality", "Qualité", "Calidad", "Qualidade"],
@@ -309,6 +335,7 @@ const WORDS: &[[&str; 4]] = &[
     ["HUD size", "Taille de l'interface", "Tamaño de la interfaz", "Tamanho da interface"],
     ["HUD distance from the edges", "Distance des bords", "Distancia a los bordes", "Distância das bordas"],
     ["HUD width on wide screens", "Largeur sur écrans larges", "Ancho en pantallas anchas", "Largura em telas largas"],
+    ["Your copy of the game", "Votre copie du jeu", "Tu copia del juego", "Sua cópia do jogo"],
     ["Skip the logos", "Passer les logos", "Omitir los logos", "Pular os logotipos"],
     ["Pause in the background", "Pause en arrière-plan", "Pausar en segundo plano", "Pausar em segundo plano"],
     // The controls. (The actions as the game itself names them in its options.)
@@ -436,6 +463,75 @@ const WORDS: &[[&str; 4]] = &[
     ["There is not enough room on the disk for the save.", "Il n'y a pas assez de place sur le disque pour la sauvegarde.", "No hay suficiente espacio en el disco para la partida.", "Não há espaço suficiente no disco para o jogo salvo."],
     ["This save is broken and can't be read.", "Cette sauvegarde est endommagée et ne peut pas être lue.", "Esta partida está dañada y no se puede leer.", "Este jogo salvo está danificado e não pode ser lido."],
     ["Something went wrong with the saves.", "Un problème est survenu avec les sauvegardes.", "Hubo un problema con las partidas guardadas.", "Houve um problema com os jogos salvos."],
+    // How the game's program ended, and the player's copy of it.
+    ["The game was closed.", "Le jeu a été fermé.", "El juego se cerró.", "O jogo foi fechado."],
+    ["The game was started with a launch option it doesn't know.", "Le jeu a été lancé avec une option qu'il ne connaît pas.", "El juego se inició con una opción que no conoce.", "O jogo foi iniciado com uma opção que não conhece."],
+    ["Take your own launch options out and start it again.", "Retirez vos propres options de lancement et relancez-le.", "Quita tus propias opciones de inicio e inícialo de nuevo.", "Tire suas próprias opções de início e inicie de novo."],
+    ["The graphics card stopped working for the game.", "La carte graphique a cessé de travailler pour le jeu.", "La tarjeta gráfica dejó de funcionar para el juego.", "A placa de vídeo parou de funcionar para o jogo."],
+    ["Usually its driver was reset, or an overclock is too much. Update the graphics driver, undo any overclock, and try lower settings.", "En général son pilote a été réinitialisé, ou un overclocking est excessif. Mettez à jour le pilote graphique, annulez tout overclocking et essayez des réglages plus bas.", "Por lo general se reinició su controlador, o hay demasiado overclock. Actualiza el controlador gráfico, quita cualquier overclock y prueba ajustes más bajos.", "Em geral o driver foi reiniciado, ou há overclock demais. Atualize o driver de vídeo, desfaça qualquer overclock e tente ajustes mais baixos."],
+    ["The game is running already.", "Le jeu est déjà lancé.", "El juego ya está en marcha.", "O jogo já está aberto."],
+    ["Look for its window on the taskbar. If there is none, end it in the task manager.", "Cherchez sa fenêtre dans la barre des tâches. S'il n'y en a pas, arrêtez-le dans le gestionnaire des tâches.", "Busca su ventana en la barra de tareas. Si no hay ninguna, termínalo en el administrador de tareas.", "Procure a janela na barra de tarefas. Se não houver, encerre-o no gerenciador de tarefas."],
+    ["The game's files weren't found.", "Les fichiers du jeu n'ont pas été trouvés.", "No se encontraron los archivos del juego.", "Os arquivos do jogo não foram encontrados."],
+    ["Choose the folder of your game again.", "Choisissez à nouveau le dossier de votre jeu.", "Elige de nuevo la carpeta de tu juego.", "Escolha de novo a pasta do seu jogo."],
+    ["The game's files can't be used.", "Les fichiers du jeu sont inutilisables.", "Los archivos del juego no se pueden usar.", "Os arquivos do jogo não podem ser usados."],
+    ["Some may be missing, damaged or still encrypted. Check the game's files to see which.", "Certains manquent peut-être, sont endommagés ou encore chiffrés. Vérifiez les fichiers du jeu pour voir lesquels.", "Puede que falten algunos, estén dañados o sigan cifrados. Revisa los archivos del juego para ver cuáles.", "Alguns podem faltar, estar danificados ou ainda criptografados. Verifique os arquivos do jogo para ver quais."],
+    ["This is another version of the game than the port is for.", "C'est une autre version du jeu que celle de ce portage.", "Esta es otra versión del juego, no la de este port.", "Esta é outra versão do jogo, não a deste port."],
+    ["It needs the American version, CUSA00575, with its update 1.04.", "Il faut la version américaine, CUSA00575, avec sa mise à jour 1.04.", "Necesita la versión estadounidense, CUSA00575, con su actualización 1.04.", "É preciso a versão americana, CUSA00575, com a atualização 1.04."],
+    ["No graphics card here can do what the game needs.", "Aucune carte graphique ici ne peut faire ce que le jeu demande.", "Ninguna tarjeta gráfica aquí puede hacer lo que el juego necesita.", "Nenhuma placa de vídeo aqui consegue fazer o que o jogo precisa."],
+    ["It needs Vulkan 1.3. Update the graphics driver; a card from about 2016 on should do.", "Il faut Vulkan 1.3. Mettez à jour le pilote graphique ; une carte d'environ 2016 ou plus récente devrait suffire.", "Necesita Vulkan 1.3. Actualiza el controlador gráfico; una tarjeta de más o menos 2016 en adelante debería servir.", "É preciso Vulkan 1.3. Atualize o driver de vídeo; uma placa de mais ou menos 2016 em diante deve servir."],
+    ["The game can't write its own folder.", "Le jeu ne peut pas écrire dans son propre dossier.", "El juego no puede escribir en su propia carpeta.", "O jogo não consegue gravar na própria pasta."],
+    ["The disk may be full, or the folder write-protected.", "Le disque est peut-être plein, ou le dossier protégé en écriture.", "Puede que el disco esté lleno o la carpeta protegida contra escritura.", "O disco pode estar cheio, ou a pasta protegida contra gravação."],
+    ["There is no room for the game in this PC's memory, or another program is in the way.", "Il n'y a pas de place pour le jeu dans la mémoire de ce PC, ou un autre programme gêne.", "No hay lugar para el juego en la memoria de esta PC, u otro programa estorba.", "Não há espaço para o jogo na memória deste PC, ou outro programa está atrapalhando."],
+    ["Close other programs, overlays and recording tools and start it again.", "Fermez les autres programmes, superpositions et outils d'enregistrement et relancez-le.", "Cierra otros programas, superposiciones y herramientas de grabación e inícialo de nuevo.", "Feche outros programas, sobreposições e ferramentas de gravação e inicie de novo."],
+    ["This PC's processor is too old for the game.", "Le processeur de ce PC est trop ancien pour le jeu.", "El procesador de esta PC es demasiado antiguo para el juego.", "O processador deste PC é antigo demais para o jogo."],
+    ["It needs AVX, which processors have had since about 2011.", "Il faut AVX, que les processeurs ont depuis 2011 environ.", "Necesita AVX, que los procesadores tienen desde más o menos 2011.", "É preciso AVX, que os processadores têm desde mais ou menos 2011."],
+    ["The game crashed.", "Le jeu a planté.", "El juego falló.", "O jogo travou."],
+    ["Start it again. If it happens again at the same place, try safe mode; the log says more.", "Relancez-le. Si cela se reproduit au même endroit, essayez le mode sans échec ; le journal en dit plus.", "Inícialo de nuevo. Si vuelve a pasar en el mismo lugar, prueba el modo seguro; el registro dice más.", "Inicie de novo. Se acontecer outra vez no mesmo lugar, tente o modo de segurança; o registro diz mais."],
+    ["The game stopped because of a fault it noticed itself.", "Le jeu s'est arrêté à cause d'une erreur qu'il a remarquée lui-même.", "El juego se detuvo por un error que notó él mismo.", "O jogo parou por causa de um erro que ele mesmo notou."],
+    ["Start it again. If it happens again, the log says more.", "Relancez-le. Si cela se reproduit, le journal en dit plus.", "Inícialo de nuevo. Si vuelve a pasar, el registro dice más.", "Inicie de novo. Se acontecer outra vez, o registro diz mais."],
+    ["The game didn't start.", "Le jeu n'a pas démarré.", "El juego no inició.", "O jogo não iniciou."],
+    ["The log says why.", "Le journal dit pourquoi.", "El registro dice por qué.", "O registro diz por quê."],
+    ["The game was ended from outside.", "Le jeu a été arrêté de l'extérieur.", "El juego se terminó desde afuera.", "O jogo foi encerrado de fora."],
+    ["If it had stopped answering, try safe mode; the log says more.", "S'il ne répondait plus, essayez le mode sans échec ; le journal en dit plus.", "Si había dejado de responder, prueba el modo seguro; el registro dice más.", "Se ele tinha parado de responder, tente o modo de segurança; o registro diz mais."],
+    ["The game ended unexpectedly.", "Le jeu s'est arrêté de façon inattendue.", "El juego terminó de forma inesperada.", "O jogo terminou de forma inesperada."],
+    ["right", "bon", "bien", "certo"],
+    ["bytes", "octets", "bytes", "bytes"],
+    ["MB", "Mo", "MB", "MB"],
+    ["GB", "Go", "GB", "GB"],
+    ["all there", "tout est là", "está todo", "tudo lá"],
+    ["undamaged", "intact", "sin daños", "intacto"],
+    ["incomplete", "incomplet", "incompleto", "incompleto"],
+    ["damaged", "endommagé", "dañado", "danificado"],
+    ["not found", "introuvable", "no encontrado", "não encontrado"],
+    ["another game", "un autre jeu", "otro juego", "outro jogo"],
+    ["without its update", "sans sa mise à jour", "sin su actualización", "sem a atualização"],
+    ["other version", "autre version", "otra versión", "outra versão"],
+    ["not known", "inconnu", "desconocido", "desconhecido"],
+    ["can't be used", "inutilisable", "no se puede usar", "não pode ser usado"],
+    ["The game", "Le jeu", "El juego", "O jogo"],
+    ["Its program", "Son programme", "Su programa", "Seu programa"],
+    ["City, people and sound", "Ville, personnages et son", "Ciudad, personajes y sonido", "Cidade, personagens e som"],
+    ["Movies", "Vidéos", "Videos", "Vídeos"],
+    ["Voices, texts and the rest", "Voix, textes et le reste", "Voces, textos y el resto", "Vozes, textos e o resto"],
+    ["No folder is chosen yet.", "Aucun dossier n'est encore choisi.", "Todavía no se eligió ninguna carpeta.", "Nenhuma pasta foi escolhida ainda."],
+    ["There is no game in this folder: neither in it nor in a folder in it is an eboot.bin.", "Il n'y a pas de jeu dans ce dossier : ni lui ni un dossier à l'intérieur n'a d'eboot.bin.", "No hay ningún juego en esta carpeta: ni en ella ni en una carpeta dentro hay un eboot.bin.", "Não há jogo nesta pasta: nem nela nem em uma pasta dentro dela há um eboot.bin."],
+    ["It can't be read ({}).", "Impossible de le lire ({}).", "No se puede leer ({}).", "Não pode ser lido ({})."],
+    ["This isn't a PS4 program.", "Ce n'est pas un programme PS4.", "Esto no es un programa de PS4.", "Isto não é um programa de PS4."],
+    ["It is still encrypted. Decrypt your dump with your own tools first.", "Il est encore chiffré. Déchiffrez d'abord votre copie avec vos propres outils.", "Todavía está cifrado. Primero descifra tu copia con tus propias herramientas.", "Ainda está criptografado. Primeiro descriptografe sua cópia com as suas próprias ferramentas."],
+    ["It isn't whole. Copy it again.", "Il n'est pas entier. Copiez-le à nouveau.", "No está entero. Cópialo de nuevo.", "Não está inteiro. Copie de novo."],
+    ["inFAMOUS First Light, {}, version {}: the one this port is for.", "inFAMOUS First Light, {}, version {} : celle de ce portage.", "inFAMOUS First Light, {}, versión {}: la de este port.", "inFAMOUS First Light, {}, versão {}: a deste port."],
+    ["This is {} ({}). The port needs the American version of inFAMOUS First Light, {}.", "C'est {} ({}). Il faut la version américaine d'inFAMOUS First Light, {}.", "Este es {} ({}). El port necesita la versión estadounidense de inFAMOUS First Light, {}.", "Este é {} ({}). O port precisa da versão americana de inFAMOUS First Light, {}."],
+    ["This is the game without its update. The port needs both: put the update's folder ({}) beside the game's.", "C'est le jeu sans sa mise à jour. Il faut les deux : mettez le dossier de la mise à jour ({}) à côté de celui du jeu.", "Este es el juego sin su actualización. El port necesita ambos: pon la carpeta de la actualización ({}) junto a la del juego.", "Este é o jogo sem a atualização. O port precisa dos dois: ponha a pasta da atualização ({}) ao lado da do jogo."],
+    ["This is version {}. The port needs the game with its update {}.", "C'est la version {}. Il faut le jeu avec sa mise à jour {}.", "Esta es la versión {}. El port necesita el juego con su actualización {}.", "Esta é a versão {}. O port precisa do jogo com a atualização {}."],
+    ["What this is can't be told by its folder; the program below tells.", "Son dossier ne dit pas ce que c'est ; le programme ci-dessous le dit.", "Su carpeta no dice qué es; el programa de abajo lo dice.", "A pasta não diz o que é; o programa abaixo diz."],
+    ["Decrypted, and the version this port is for.", "Déchiffré, et de la version de ce portage.", "Descifrado, y de la versión de este port.", "Descriptografado, e da versão deste port."],
+    ["It is decrypted, but not the program of version {}, or it was changed (a cheat or a patch).", "Il est déchiffré, mais ce n'est pas le programme de la version {}, ou il a été modifié (triche ou correctif).", "Está descifrado, pero no es el programa de la versión {}, o fue modificado (un truco o un parche).", "Está descriptografado, mas não é o programa da versão {}, ou foi modificado (uma trapaça ou um patch)."],
+    ["and {} more", "et {} autres", "y {} más", "e mais {}"],
+    ["Your dump isn't complete. {} of {} files are missing:", "Votre copie n'est pas complète. Il manque {} fichiers sur {} :", "Tu copia no está completa. Faltan {} de {} archivos:", "Sua cópia não está completa. Faltam {} de {} arquivos:"],
+    ["These aren't as long as they should be. Copy them again:", "Ceux-ci n'ont pas la bonne taille. Copiez-les à nouveau :", "Estos no tienen el tamaño que deberían. Cópialos de nuevo:", "Estes não têm o tamanho que deveriam. Copie-os de novo:"],
+    ["These are as long as they should be, but not the same. Copy them again:", "Ceux-ci ont la bonne taille, mais un autre contenu. Copiez-les à nouveau :", "Estos tienen el tamaño correcto, pero no son iguales. Cópialos de nuevo:", "Estes têm o tamanho certo, mas não são iguais. Copie-os de novo:"],
+    ["{} files, {}, read whole: every byte is right.", "{} fichiers, {}, lus en entier : chaque octet est bon.", "{} archivos, {}, leídos enteros: cada byte está bien.", "{} arquivos, {}, lidos por inteiro: cada byte está certo."],
+    ["{} files, {}, each as long as it should be.", "{} fichiers, {}, chacun de la bonne taille.", "{} archivos, {}, cada uno del tamaño correcto.", "{} arquivos, {}, cada um do tamanho certo."],
 ];
 
 #[cfg(test)]
@@ -449,7 +545,7 @@ mod tests {
             assert!(w.iter().all(|t| t.ends_with(['.', '?', '!']) == w[0].ends_with(['.', '?', '!'])), "{}", w[0]);
         }
         let has = |t: &str| WORDS.iter().any(|w| w[0] == t);
-        for s in crate::settings::all() {
+        for s in crate::list::all() {
             assert!(has(s.label), "{}", s.label);
             let control = s.key.starts_with("keys.") || s.key.starts_with("controller.");
             assert!(if control { has(s.help) } else { HELP.iter().any(|h| h.0 == s.key && h.1.iter().all(|t| !t.is_empty())) }, "{}: {}", s.key, s.help);

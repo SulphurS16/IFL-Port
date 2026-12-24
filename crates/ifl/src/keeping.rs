@@ -4,16 +4,13 @@
 //! ten minutes have gone by, as many as the player wants kept. Saves from elsewhere (decrypted ones: the port decrypts nothing) are put into `saves-import` and
 //! chosen in the game; each goes to a place that is free, nothing is written over.
 
-use crate::texts::say as words;
 use crate::{places, say};
+use config::keeping::{BACKUPS, FILE, IMPORT, called, describe, taken};
+use config::texts::say as words;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
-
-/// The file each of the game's saves is made of, and how one begins (a sealed one of the console's wouldn't).
-const FILE: &str = "dis.dat";
-const BEGINS: [u8; 4] = [0x8a, 0, 0, 0];
 
 /// How many copies are kept (0: none are made).
 static MOST: AtomicU32 = AtomicU32::new(20);
@@ -28,18 +25,6 @@ fn own(name: &str) -> PathBuf {
 /// Where the saves lie.
 pub fn folder() -> PathBuf {
     FOLDER.lock().unwrap().clone().unwrap_or_else(|| own("saves"))
-}
-/// Where the system has its players' saves, if it has such a place.
-pub fn systems() -> Option<PathBuf> {
-    const GAME: &str = "inFAMOUS First Light";
-    let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if cfg!(windows) {
-        Some(var("USERPROFILE")?.join("Saved Games").join(GAME))
-    } else if cfg!(target_os = "macos") {
-        Some(var("HOME")?.join("Library/Application Support").join(GAME))
-    } else {
-        Some(var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))?.join(GAME))
-    }
 }
 /// Another folder from now on. The saves there are go along if it has none of its own; those that were stay where they are.
 pub fn lie_in(at: &str) {
@@ -81,7 +66,7 @@ fn copied(why: &str) {
         return;
     }
     *LAST.lock().unwrap() = Some(Instant::now());
-    match saves::copy(&folder(), &own("saves-backups"), SystemTime::now(), most as usize) {
+    match saves::copy(&folder(), &own(BACKUPS), SystemTime::now(), most as usize) {
         Ok(Some(to)) => say!("saves: a backup {why}, {}", to.file_name().unwrap_or_default().to_string_lossy()),
         Ok(None) => (),
         Err(e) => say!("saves: no backup {why}: {e}"),
@@ -119,29 +104,18 @@ static LISTS: Mutex<Lists> = Mutex::new(Lists { backups: Vec::new(), others: Vec
 fn when(t: SystemTime) -> String {
     sys::time::on_the_wall(t).map_or(String::new(), |[y, m, d, h, min]| format!("{y}-{m:02}-{d:02}  {h:02}:{min:02}"))
 }
-/// What the game called a save: the first line of its `about.txt`, or what the console's record says.
-fn called(save: &Path) -> Vec<String> {
-    if let Ok(t) = std::fs::read_to_string(save.join("about.txt")) {
-        return t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
-    }
-    let sfo = ["sce_sys/param.sfo", "param.sfo", "../param.sfo"].iter().find_map(|f| std::fs::read(save.join(f)).ok()).unwrap_or_default();
-    let about = saves::about(&sfo);
-    ["SUBTITLE", "DETAIL"].iter().filter_map(|k| about.iter().find(|a| a.0 == *k)).map(|a| a.1.trim().to_string()).filter(|t| !t.is_empty()).collect()
-}
 /// What there is, looked at anew: as one of the pages opens.
 pub fn look() {
-    let backups = saves::copies(&own("saves-backups")).into_iter().map(|c| {
+    let backups = saves::copies(&own(BACKUPS)).into_iter().map(|c| {
         let mut names: Vec<String> = c.saves.iter().filter_map(|s| called(s).into_iter().next()).collect();
         names.sort();
         names.dedup();
         Shown { label: when(c.when), right: format!("{}", c.saves.len()), help: names.join("\n"), at: c.folder }
     }).collect();
-    let _ = std::fs::create_dir_all(own("saves-import"));
-    let others = saves::found(&own("saves-import"), FILE).into_iter().map(|s| {
-        let l = called(&s);
-        let time = std::fs::metadata(s.join(FILE)).and_then(|m| m.modified()).ok().map_or(String::new(), when);
-        let folder = s.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        Shown { label: l.first().cloned().unwrap_or_else(|| folder.clone()), right: time, help: l.into_iter().skip(1).chain([folder]).collect::<Vec<_>>().join("\n"), at: s }
+    let _ = std::fs::create_dir_all(own(IMPORT));
+    let others = saves::found(&own(IMPORT), FILE).iter().map(|s| describe(s)).map(|s| {
+        let folder = s.at.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        Shown { label: s.label, right: s.time.map_or(String::new(), when), help: s.more.into_iter().chain([folder]).collect::<Vec<_>>().join("\n"), at: s.at }
     }).collect();
     let mut l = LISTS.lock().unwrap();
     (l.backups, l.others) = (backups, others);
@@ -172,54 +146,12 @@ fn tell(what: Result<String, String>) {
 pub fn bring_back() {
     let c = chosen();
     // (Not in the middle of what the game writes.)
-    let r = crate::saves::at_rest(|| saves::restore(&c.at, &folder(), &own("saves-backups"), SystemTime::now(), MOST.load(Relaxed).max(1) as usize));
+    let r = crate::saves::at_rest(|| saves::restore(&c.at, &folder(), &own(BACKUPS), SystemTime::now(), MOST.load(Relaxed).max(1) as usize));
     let r = r.unwrap_or_else(|| Err(std::io::Error::other("the game is saving")));
     tell(r.map(|()| format!("{}  {}", words("These saves are back:"), c.label)).map_err(|e| e.to_string()));
 }
 /// A save from elsewhere goes to the first place of the player's own that is free.
 pub fn take_over(i: usize) {
     let Some(s) = others().into_iter().nth(i) else { return };
-    tell(taken(&s.at, &folder()).map(|()| format!("{}  {}", words("This save can be loaded now:"), s.label)));
-}
-fn taken(from: &Path, to: &Path) -> Result<(), String> {
-    let data = std::fs::read(from.join(FILE)).map_err(|e| e.to_string())?;
-    if !data.starts_with(&BEGINS) {
-        return Err(words("It isn't a save of this game, or it is still encrypted.").into());
-    }
-    // (Ten places are the player's: `infamousssUser0` to `9`.)
-    let free = (0..10).map(|n| to.join(format!("infamousssUser{n}"))).find(|p| !p.join(FILE).is_file()).ok_or_else(|| words("All ten places for saves are taken.").to_string())?;
-    let mut about = called(from);
-    if about.is_empty() {
-        about.push(from.file_name().unwrap_or_default().to_string_lossy().into_owned());
-    }
-    // (The game's own data last: with that the save is there.)
-    let write = || {
-        std::fs::create_dir_all(&free)?;
-        std::fs::write(free.join("about.txt"), about.join("\n") + "\n")?;
-        std::fs::write(free.join(FILE), &data)
-    };
-    write().map_err(|e: std::io::Error| e.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_save_from_elsewhere_gets_a_place_of_its_own() {
-        let t = std::env::temp_dir().join(format!("ifl-taken-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&t);
-        let (from, to) = (t.join("import/CUSA00575/infamousssAuto0"), t.join("saves"));
-        std::fs::create_dir_all(&from).unwrap();
-        std::fs::write(from.join(FILE), [0x8a, 0, 0, 0, 7]).unwrap();
-        std::fs::create_dir_all(to.join("infamousssUser0")).unwrap();
-        std::fs::write(to.join("infamousssUser0").join(FILE), "the player's").unwrap();
-        assert_eq!(taken(&from, &to), Ok(()));
-        assert_eq!(std::fs::read(to.join("infamousssUser1").join(FILE)).unwrap(), [0x8a, 0, 0, 0, 7]);
-        assert_eq!(called(&to.join("infamousssUser1")), ["infamousssAuto0"]);
-        assert_eq!(std::fs::read(to.join("infamousssUser0").join(FILE)).unwrap(), b"the player's");
-        // A sealed one isn't taken.
-        std::fs::write(from.join(FILE), "sealed").unwrap();
-        assert!(taken(&from, &to).is_err() && !to.join("infamousssUser2").exists());
-        std::fs::remove_dir_all(&t).unwrap();
-    }
+    tell(taken(&s.at, &folder()).map(|()| format!("{}  {}", words("This save can be loaded now:"), s.label)).map_err(|e| words(&e).into()));
 }

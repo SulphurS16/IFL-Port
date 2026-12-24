@@ -3,10 +3,10 @@
 
 use crate::pads::{Stand, button};
 use crate::paper::Theirs;
-use crate::texts::say;
+use config::texts::say;
 use crate::{menus, settings};
 use ::pages::{Book, Done, Draw, Input, Letters, Look, Page, Rect, Row, Style, What};
-use ::settings::{Kind, Setting};
+use ::settings::Setting;
 use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
@@ -358,7 +358,8 @@ fn page(name: &'static str) -> Page {
     let heading = |t: &str| Row::heading(&say(t).to_uppercase());
     let to = |id: &str, label: &str, help: &str| Row::new(&format!("page {id}"), say(label), say(help), What::Press(String::new()));
     let of = |keys: &[&str]| keys.iter().filter_map(|k| settings::get().about(k)).map(row).collect::<Vec<_>>();
-    let section = |s: &str| settings::get().list().iter().filter(|x| x.key.split_once('.').is_some_and(|k| k.0 == s)).map(row).collect::<Vec<_>>();
+    // (Where the game lies is the launcher's to ask.)
+    let section = |s: &str| settings::get().list().iter().filter(|x| x.key.split_once('.').is_some_and(|k| k.0 == s) && x.key != "game.folder").map(row).collect::<Vec<_>>();
     let (title, rows) = match name {
         "display" => (
             "Display and Graphics",
@@ -367,8 +368,8 @@ fn page(name: &'static str) -> Page {
                 of(&["display.window", "display.monitor", "display.resolution", "display.refresh_rate", "display.frame_limit", "display.v_sync", "display.low_latency", "display.hdr", "display.pictures_between", "display.overlay"]),
                 vec![heading("Graphics")],
                 of(&["graphics.field_of_view", "graphics.camera_distance", "graphics.render_scale", "graphics.smoothing", "graphics.sharpening"]),
-                vec![quality()],
-                of(&["graphics.texture_filtering", "graphics.shadows", "graphics.shadow_distance", "graphics.detail_distance"]),
+                vec![config::shown::quality_row(settings::get())],
+                of(&["graphics.texture_filtering", "graphics.texture_detail", "graphics.shadows", "graphics.shadow_distance", "graphics.detail_distance"]),
                 vec![heading("Effects")],
                 of(&["graphics.motion_blur", "graphics.depth_of_field", "graphics.bloom", "graphics.lens_flares", "graphics.vignette", "graphics.film_grain"]),
             ]
@@ -432,30 +433,9 @@ fn page(name: &'static str) -> Page {
     Page { name: name.into(), title: say(title).into(), rows }
 }
 
-/// The graphics' quality at one stroke: a row that stands for several settings.
-fn quality() -> Row {
-    let now = settings::quality();
-    let text = match now.map(|i| settings::QUALITY[i].0) {
-        Some("low") => "Low",
-        Some("game") => "As on the PS4",
-        Some("high") => "High",
-        Some(_) => "Highest",
-        None => "Custom",
-    };
-    let what = What::Choice { text: say(text).into(), before: now.is_none_or(|i| i > 0), after: now.is_none_or(|i| i + 1 < settings::QUALITY.len()) };
-    Row::new(QUALITY, say("Quality"), say("Sets texture filtering, shadows and detail distance at one stroke: for a modest PC, as on the PS4, or beyond it. Each can be changed on its own, too."), what)
-}
-const QUALITY: &str = "quality";
-/// So many steps further (none by those names now: from the one as on the PS4 on), or back to that one.
+/// The graphics' quality at one stroke, so many steps further, or as on the PS4.
 fn turn_quality(by: Option<i32>) {
-    let l = &settings::QUALITY;
-    let to = match (by, settings::quality()) {
-        (Some(by), Some(i)) => (i as i32 + by).clamp(0, l.len() as i32 - 1) as usize,
-        (Some(by), None) if by > 0 => 2,
-        (Some(_), None) => 0,
-        (None, _) => 1,
-    };
-    for (key, value) in l[to].1 {
+    for (key, value) in config::shown::quality_turned(settings::get(), by) {
         if let Err(e) = settings::set(key, value) {
             crate::say!("pages: {e}");
         }
@@ -472,131 +452,36 @@ fn listed(title: &str, id: &str, l: Vec<crate::keeping::Shown>, none: &str) -> V
     rows
 }
 
-/// The values the page offers for a setting that may be many things, in their order: the player's own always among them.
-fn offered(s: &Setting, now: &str) -> Vec<String> {
-    let mut l: Vec<String> = match (s.kind, s.key) {
-        (Kind::Switch, _) => vec!["off".into(), "on".into()],
-        (Kind::Choice(l), _) => l.iter().map(|w| w.to_string()).collect(),
-        (Kind::Number(words, ..), "display.frame_limit") => {
-            words.iter().map(|w| w.to_string()).chain([30, 60, 90, 120, 144, 165, 240].map(|n| n.to_string())).collect()
-        }
-        (Kind::Size(words), _) => {
-            // (What the screen can show, but for the smallest, and the usual ones: a picture may be larger than its screen, or of another shape.)
-            const SIZES: [[u32; 2]; 14] = [
-                [1280, 720], [1280, 800], [1600, 900], [1920, 1080], [1920, 1200], [2560, 1080], [2560, 1440], [2560, 1600], [3440, 1440], [3840, 1080], [3840, 1600], [3840, 2160], [5120, 1440], [5120, 2160],
-            ];
-            let mut l: Vec<[u32; 2]> = crate::window::screen_sizes().into_iter().filter(|s| s[0] >= 1280 && s[1] >= 720 && s[0] % 2 == 0 && s[1] % 2 == 0).chain(SIZES).collect();
-            l.sort_by_key(|s| (s[0] * s[1], s[0]));
-            l.dedup();
-            words.iter().map(|w| w.to_string()).chain(l.iter().map(|[w, h]| format!("{w}x{h}"))).collect()
-        }
-        (Kind::Number(words, ..), "display.refresh_rate") => words.iter().map(|w| w.to_string()).chain(crate::window::screen_rates().iter().map(|n| n.to_string())).collect(),
-        (Kind::Text, "saves.folder") => std::iter::once(String::new()).chain(crate::keeping::systems().map(|p| p.display().to_string())).collect(),
-        (Kind::Number(words, ..), "saves.backups") => words.iter().map(|w| w.to_string()).chain([5, 10, 20, 50, 100].map(|n| n.to_string())).collect(),
-        (Kind::Text, "display.monitor") => std::iter::once(String::new()).chain(crate::window::screen_names()).collect(),
-        (Kind::Text, "sound.device") => std::iter::once(String::new()).chain(sdl::sounds().into_iter().map(|d| d.1)).collect(),
-        _ => Vec::new(),
-    };
-    if !l.iter().any(|v| v == now) {
-        // (Among numbers and sizes at its place, else last.)
-        let size = |v: &str| v.split('x').filter_map(|n| n.parse::<u64>().ok()).product::<u64>();
-        let at = l.iter().position(|v| size(v) > size(now) && size(now) > 1).unwrap_or(l.len());
-        l.insert(at, now.into());
+/// What the pages need to know of this device.
+struct Device;
+impl config::shown::Here for Device {
+    fn sizes(&self) -> Vec<[u32; 2]> {
+        crate::window::screen_sizes()
     }
-    l
-}
-/// What a value is called on the page.
-fn called(s: &Setting, value: &str) -> String {
-    let own = say("The screen's");
-    match (s.key, value) {
-        ("display.resolution", "display") => {
-            let own = if crate::window::framed() { say("The window's") } else { own };
-            crate::window::own_size().map_or(own.into(), |[w, h]| format!("{own} ({w} x {h})"))
-        }
-        ("display.resolution", v) => v.replace('x', " x "),
-        ("display.frame_limit", "display") => match crate::window::display_rate() {
-            0 => own.into(),
-            n => format!("{own} ({})", (n as f64 / 1e3).round()),
-        },
-        ("display.v_sync", "fast") => say("Fast").into(),
-        ("display.overlay", "rate") => "FPS".into(),
-        ("display.overlay", "all") => say("Everything").into(),
-        ("display.pictures_between", "1") => say("One").into(),
-        ("display.pictures_between", "2") => say("Two").into(),
-        ("display.pictures_between", "3") => say("Three").into(),
-        ("game.prompts", "keyboard") => say("Keyboard and mouse").into(),
-        ("game.prompts", "xbox") => "Xbox".into(),
-        // (Each in its own words.)
-        ("game.language", "english") => "English".into(),
-        ("game.language", "french") => "Français".into(),
-        ("game.language", "spanish") => "Español".into(),
-        ("game.language", "portuguese") => "Português".into(),
-        ("game.prompts", "playstation") => "PlayStation".into(),
-        ("graphics.smoothing" | "graphics.texture_filtering" | "graphics.shadows", "game") => say("The game's own").into(),
-        ("graphics.texture_filtering", v) => v.into(),
-        ("graphics.shadows", "highest") => say("Highest").into(),
-        ("graphics.smoothing", "dlss") => "NVIDIA DLSS".into(),
-        ("graphics.smoothing", "fsr") => "AMD FSR".into(),
-        ("graphics.smoothing", "xess") => "Intel XeSS".into(),
-        ("sound.device", "") => say("The system's choice").into(),
-        ("display.monitor", "") => say("The main one").into(),
-        ("saves.folder", "") => say("The port's").into(),
-        ("saves.folder", v) if crate::keeping::systems().is_some_and(|p| p.display().to_string() == v) => say("The system's folder for saves").into(),
-        ("saves.folder", v) => v.into(),
-        ("saves.backups", v) if v != "none" => v.into(),
-        ("display.refresh_rate", "display") => say("As on the desktop").into(),
-        ("display.refresh_rate", v) => format!("{v} Hz"),
-        ("graphics.field_of_view", v) => format!("{v}\u{b0}"),
-        (_, "same") => say("As sideways").into(),
-        (_, "none") => say("None").into(),
-        (_, v) if is_bar(s) => format!("{v} %"),
-        (_, v) => {
-            let mut c = v.chars();
-            say(&c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect::<String>())).into()
-        }
+    fn rates(&self) -> Vec<u32> {
+        crate::window::screen_rates()
     }
-}
-fn is_bar(s: &Setting) -> bool {
-    matches!(s.kind, Kind::Number(..)) && !["display.frame_limit", "display.refresh_rate", "saves.backups"].contains(&s.key)
+    fn screens(&self) -> Vec<String> {
+        crate::window::screen_names()
+    }
+    fn sounds(&self) -> Vec<String> {
+        sdl::sounds().into_iter().map(|d| d.1).collect()
+    }
+    fn own_size(&self) -> Option<[u32; 2]> {
+        crate::window::own_size()
+    }
+    fn framed(&self) -> bool {
+        crate::window::framed()
+    }
+    fn rate(&self) -> u32 {
+        crate::window::display_rate()
+    }
 }
 fn row(s: &Setting) -> Row {
-    let now = settings::get().get(s.key);
-    let what = match s.kind {
-        Kind::Checked(_) => What::Keys(if now.is_empty() { "-".into() } else { now }),
-        Kind::Number(_, from, to) if is_bar(s) => {
-            let full = now.parse::<i32>().map_or(0.0, |n| (n - from) as f32 / (to - from) as f32);
-            What::Bar { full, text: called(s, &now) }
-        }
-        _ => {
-            let l = offered(s, &now);
-            let at = l.iter().position(|v| *v == now).unwrap_or(0);
-            What::Choice { text: called(s, &now), before: at > 0, after: at + 1 < l.len() }
-        }
-    };
-    let help = crate::texts::help(s.key).unwrap_or(say(s.help));
-    let help = if s.next_start { format!("{help}\n\n{}", say("Takes effect at the next start.")) } else { help.to_string() };
-    Row::new(s.key, say(s.label), &help, what)
+    config::shown::row(s, settings::get().get(s.key), &Device)
 }
-/// The value so many further than now (at the end the first one again, if only one step is asked for and there is no more).
 fn turned(s: &Setting, by: i32) -> String {
-    let now = settings::get().get(s.key);
-    match s.kind {
-        Kind::Number(words, from, to) if is_bar(s) => match now.parse::<i32>() {
-            Ok(n) if n == from && by < 0 && !words.is_empty() => words[0].into(),
-            Ok(n) => (n + by).clamp(from, to).to_string(),
-            Err(_) if by > 0 => from.to_string(),
-            Err(_) => now,
-        },
-        _ => {
-            let l = offered(s, &now);
-            let at = l.iter().position(|v| *v == now).unwrap_or(0) as i32 + by;
-            l[if at >= l.len() as i32 { 0 } else { at.max(0) as usize }].clone()
-        }
-    }
-}
-fn pulled(s: &Setting, full: f32) -> Option<String> {
-    let Kind::Number(_, from, to) = s.kind else { return None };
-    Some((from + ((to - from) as f32 * full).round() as i32).to_string())
+    config::shown::turned(s, settings::get().get(s.key), by, &Device)
 }
 
 /// What buttons do here, one after another to the left of `right`, as the game writes them on its bar at the bottom.
@@ -702,7 +587,7 @@ pub fn draw() -> Vec<Draw> {
         let of = |id: &str| settings::get().about(id);
         sound = match d {
             Done::Chose => crate::sounds::ROW,
-            Done::Turn(id, _) if of(id).is_some_and(is_bar) => crate::sounds::STEP,
+            Done::Turn(id, _) if of(id).is_some_and(config::shown::is_bar) => crate::sounds::STEP,
             Done::Pull(..) => crate::sounds::STEP,
             Done::Turn(..) | Done::Reset(_) | Done::Ask(_) => crate::sounds::VALUE,
             Done::Press(_) => crate::sounds::PAGE,
@@ -711,15 +596,15 @@ pub fn draw() -> Vec<Draw> {
             Done::Refuse => 0,
         };
         match d {
-            Done::Turn(id, by) if id == QUALITY => turn_quality(Some(*by)),
-            Done::Reset(id) if id == QUALITY => turn_quality(None),
+            Done::Turn(id, by) if id == config::shown::AT_ONE_STROKE => turn_quality(Some(*by)),
+            Done::Reset(id) if id == config::shown::AT_ONE_STROKE => turn_quality(None),
             Done::Turn(id, by) => {
                 if let Some(x) = of(id) {
                     set(id, turned(x, *by));
                 }
             }
             Done::Pull(id, full) => {
-                if let Some(v) = of(id).and_then(|x| pulled(x, *full)) {
+                if let Some(v) = of(id).and_then(|x| config::shown::pulled(x, *full)) {
                     set(id, v);
                 }
             }
@@ -811,30 +696,5 @@ fn only_there(id: &str, name: &str) {
     }
     if let Err(e) = settings::set(id, name) {
         crate::say!("pages: {e}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn about(key: &str) -> Setting {
-        *settings::all().iter().find(|s| s.key == key).unwrap()
-    }
-    #[test]
-    fn a_value_of_the_players_own_stands_among_the_others() {
-        let l = offered(&about("display.frame_limit"), "100");
-        assert_eq!(l, ["display", "none", "30", "60", "90", "100", "120", "144", "165", "240"]);
-        let l = offered(&about("display.resolution"), "2048x1152");
-        assert_eq!(l.iter().position(|v| v == "2048x1152"), Some(6), "{l:?}");
-        assert_eq!(offered(&about("display.v_sync"), "on"), ["on", "fast", "off"]);
-    }
-    #[test]
-    fn values_have_names() {
-        assert_eq!(called(&about("graphics.render_scale"), "67"), "67 %");
-        assert_eq!(called(&about("display.frame_limit"), "144"), "144");
-        assert_eq!(called(&about("display.v_sync"), "off"), "Off");
-        assert_eq!(called(&about("display.resolution"), "2560x1440"), "2560 x 1440");
-        assert_eq!(pulled(&about("sound.volume"), 0.5).as_deref(), Some("50"));
     }
 }

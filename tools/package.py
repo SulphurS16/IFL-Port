@@ -1,0 +1,136 @@
+r"""The download for players, put together and looked through: local/package/IFL-Port-<version>/ and the same as a zip, with its SHA-256.
+
+  python tools/package.py [--no-build] [--profile dist|release]
+
+Only what is listed here goes in: launcher, game, SDL, FFmpeg's decoder, AMD's and Intel's upscalers with their licences, README.txt, licences. Nothing of the game, no
+keys, nothing of this PC. It is refused when a program holds a path of this PC or its user's name, needs a library that isn't Windows' own or in the download, or when
+anything else lies in the folder. Nothing is published: a release is prepared in the release folder and only when the author asks for it.
+
+Built with Cargo's `dist` profile (one piece; it takes a while). Beside it `<name>-debug` keeps what turns the addresses of a player's report into places in the code
+(`tools/symbols.py`). (After another port of the author's, `tools/build/package.py`.)"""
+import hashlib, os, re, shutil, struct, subprocess, sys, zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = os.path.join(ROOT, 'local', 'package')
+HOST = 'x86_64-pc-windows-msvc'
+TARGET = os.path.join(ROOT, 'local', 'target-package')
+UPSCALERS = {
+    'amd_fidelityfx_loader_vk.dll': '38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9',
+    'amd_fidelityfx_upscaler_vk.dll': '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7',
+    'libxess.dll': '251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7',
+    'LICENSE-FidelityFX.md': None, 'LICENSE-XeSS.txt': None, 'THIRD-PARTY-XeSS.txt': None}
+PROGRAMS = ('ifl.exe', 'ifl-launcher.exe')
+# Windows' own libraries (and what the makers' upscalers alone may need: the Visual C++ runtime, and Vulkan's loader from the graphics driver, without which there is no picture to begin with).
+SYSTEM = re.compile(r'^(api-ms-win-.*|ext-ms-.*|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|ole32|oleaut32|shell32|shlwapi|setupapi|cfgmgr32|hid|imm32|winmm|psapi|pdh|dbghelp|bcrypt|bcryptprimitives|'
+                    r'ws2_32|version|dwmapi|uxtheme|propsys|mf.*|avrt|dxgi|d3d12|powrprof|userenv|crypt32|combase|rpcrt4|secur32|synchronization)\.dll$', re.I)
+RUNTIME = re.compile(r'^(msvcp140.*|vcruntime140.*)\.dll$', re.I)
+
+TESTED = """Tested on one PC: Windows 11, an AMD Ryzen 9 5900X, 32 GB of memory, an NVIDIA
+GeForce RTX 4090, by scripts that play the game and look at its pictures.
+Not tested by anybody yet: AMD's and Intel's graphics cards (the port uses
+nothing that only NVIDIA has, except as an extra), small graphics cards, real
+HDR displays, V-Sync, G-SYNC and FreeSync, real controllers, and the game
+played through from start to end."""
+
+
+def stop(why):
+    sys.exit('not packaged: ' + why)
+
+
+def build(profile):
+    home = os.path.expanduser('~')
+    cargo = os.environ.setdefault('CARGO_HOME', os.path.join(ROOT, 'local', 'cargo-home'))
+    sysroot = subprocess.run(['rustc', '--print', 'sysroot'], capture_output=True, text=True, check=True).stdout.strip()
+    # (Where this PC keeps the sources must not be in the programs: neither our own paths nor the crates' nor Rust's. Frame pointers as in `.cargo/config.toml`.)
+    flags = [f'--remap-path-prefix={a}={b}' for a, b in ((ROOT, 'ifl'), (os.path.abspath(cargo), 'cargo'), (sysroot, 'rust'), (home, 'home'))]
+    flags += ['-C', 'force-frame-pointers=yes', '-C', 'target-feature=+crt-static', '-C', 'link-arg=/PDBALTPATH:%_PDB%']
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags))
+    subprocess.run(['cargo', 'build', '--locked', '--offline', '--profile', profile, '--target', HOST, '--target-dir', TARGET, '-p', 'ifl', '-p', 'ifl-launcher'], cwd=ROOT, env=env, check=True)
+
+
+def imports(path):
+    """The libraries a program names (its import table and the one for later)."""
+    b = open(path, 'rb').read()
+    pe = struct.unpack_from('<I', b, 60)[0]
+    n, opt = struct.unpack_from('<H', b, pe + 6)[0], pe + 24
+    dirs = opt + 112
+    sec = opt + struct.unpack_from('<H', b, pe + 20)[0]
+    parts = [struct.unpack_from('<IIII', b, sec + 40 * k + 8) for k in range(n)]
+    at = lambda rva: next((rva - v + raw for size, v, rs, raw in parts if v <= rva < v + max(size, rs)), None)
+    text = lambda o: b[o:b.index(b'\0', o)].decode('latin1')
+    out = []
+    for d, step, name in ((1, 20, 12), (13, 32, 4)):
+        rva = struct.unpack_from('<I', b, dirs + 8 * d)[0]
+        o = at(rva) if rva else None
+        while o:
+            r = struct.unpack_from('<I', b, o + name)[0]
+            if not r: break
+            out.append(text(at(r))); o += step
+    return out
+
+
+def main(a):
+    profile, make = 'dist', True
+    while a:
+        k = a.pop(0)
+        if k == '--no-build': make = False
+        elif k == '--profile': profile = a.pop(0)
+        else: sys.exit(__doc__)
+    version = re.search(r'^version = "(.+)"', open(os.path.join(ROOT, 'Cargo.toml'), encoding='utf-8').read(), re.M)[1]
+    if make: build(profile)
+    made = os.path.join(TARGET, HOST, profile)
+    name = f'IFL-Port-{version}'
+    d = os.path.join(OUT, name)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(os.path.join(d, 'upscalers')); os.makedirs(os.path.join(d, 'licenses'))
+    put = lambda src, to: shutil.copy2(src, os.path.join(d, to)) if os.path.isfile(src) else stop(f'{src} is missing')
+    for f in PROGRAMS: put(os.path.join(made, f), f)
+    put(os.path.join(ROOT, 'local', 'sdl', 'windows', 'SDL3.dll'), 'SDL3.dll')
+    put(os.path.join(ROOT, 'local', 'video', 'windows', 'video.dll'), 'video.dll')
+    for f, sha in UPSCALERS.items():
+        src = os.path.join(ROOT, 'local', 'upscalers', f)
+        if sha and hashlib.sha256(open(src, 'rb').read()).hexdigest() != sha: stop(f'{f} is not the recorded version (docs/PROVENANCE.md)')
+        put(src, f'upscalers/{f}')
+    # Licences: the port's own, and those of all it is built with.
+    put(os.path.join(ROOT, 'LICENSE'), 'licenses/LICENSE.txt')
+    put(os.path.join(ROOT, 'THIRD_PARTY.md'), 'licenses/THIRD_PARTY.md')
+    put(os.path.join(ROOT, 'assets', 'fonts', 'Inter-LICENSE.txt'), 'licenses/Inter.txt')
+    for f, to in (('sdl.txt', 'SDL3.txt'), ('ffmpeg-LGPL-2.1.txt', 'FFmpeg-LGPL-2.1.txt'), ('libatrac9.txt', 'LibAtrac9.txt')): put(os.path.join(ROOT, 'licenses', f), f'licenses/{to}')
+    subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools', 'notices.py'), os.path.join(d, 'licenses', 'NOTICES.txt')], cwd=ROOT, check=True)
+    t = open(os.path.join(ROOT, 'docs', 'PLAYER_README.txt'), encoding='utf-8').read().replace('@VERSION@', version).replace('@TESTED@', TESTED)
+    open(os.path.join(d, 'README.txt'), 'w', encoding='utf-8-sig', newline='\r\n').write(t)
+
+    # Looked through.
+    home, user = os.path.expanduser('~'), os.environ.get('USERNAME', '')
+    needles = [ROOT, ROOT.replace('\\', '/'), home, home.replace('\\', '/'), 'the ports' folder', 'the ports' folder'] + ([f'\\{user}\\', f'/{user}/'] if len(user) >= 4 else [])
+    for f in PROGRAMS + ('SDL3.dll', 'video.dll'):
+        b = open(os.path.join(d, f), 'rb').read()
+        low, wide = b.lower(), b.decode('utf-16-le', 'ignore').lower() + b[1:].decode('utf-16-le', 'ignore').lower()
+        for n in needles:
+            if n.lower().encode() in low or n.lower() in wide: stop(f'{f} holds a path of this PC')
+    there = {f.lower() for _, _, l in os.walk(d) for f in l}
+    for base, _, l in os.walk(d):
+        for f in l:
+            if f.lower().endswith(('.exe', '.dll')):
+                for i in imports(os.path.join(base, f)):
+                    if not (SYSTEM.match(i) or i.lower() in there or ('upscalers' in base and (RUNTIME.match(i) or i.lower() == 'vulkan-1.dll'))): stop(f'{f} needs {i}, which Windows does not bring')
+    if any('nvngx' in f or f.endswith(('.pkg', '.psarc', '.prx', '.sprx', '.trp', '.key')) for f in there): stop('something is in it that must not be')
+    z = os.path.join(OUT, name + '.zip')
+    with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as out:
+        for base, _, l in os.walk(d):
+            for f in sorted(l):
+                p = os.path.join(base, f); out.write(p, os.path.relpath(p, d).replace('\\', '/'))
+    sha = hashlib.sha256(open(z, 'rb').read()).hexdigest()
+    open(z + '.sha256', 'w').write(f'{sha}  {name}.zip\n')
+    for base, _, l in os.walk(d):
+        for f in sorted(l): print(f'{os.path.getsize(os.path.join(base, f)):>12,}  {os.path.relpath(os.path.join(base, f), d)}')
+    print(f'{z}: {os.path.getsize(z) / 1e6:.1f} MB, SHA-256 {sha}')
+    # (What reads the addresses in a player's report: stays here.)
+    keep = os.path.join(OUT, name + '-debug')
+    os.makedirs(keep, exist_ok=True)
+    for f in ('ifl.pdb', 'ifl_launcher.pdb'):
+        if os.path.isfile(os.path.join(made, f)): shutil.copy2(os.path.join(made, f), os.path.join(keep, f))
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

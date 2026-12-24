@@ -107,11 +107,24 @@ pub fn list(file: &std::path::Path) {
         Err(e) => say!("no tasks: {e}"),
     }
 }
+host::for_game! {
+    /// The game's own jumps, told in the log of a test run: a list of steps can ask for the same ones.
+    fn told(director: usize, mission: u64, checkpoint: u64, flags: u32, who: u32, a: usize, b: usize) -> u8 {
+        let r = theirs::warp()(director, mission, checkpoint, flags, who, a, b);
+        say!("the game's own warp: {mission:x} {checkpoint:x} {flags:x} ({who:x} {a:x} {b:x}): {r}");
+        r
+    }
+}
+/// The places it asks for them (the seventh is a warp's own second try).
+pub fn calls() -> Vec<host::Call> {
+    [0x100200, 0x2f68b2, 0x2f6929, 0x2f69b9, 0x5bb933, 0x5bc40f].map(|at| host::Call { at, from: 0x5bb970, ours: told as *const () as usize, hand: &[] }).into()
+}
 /// Asks the game for a warp to a mission's checkpoint (None: its first). While a scene or another warp runs the game refuses;
 /// it is asked again for up to two minutes.
-pub fn to(mission: u64, checkpoint: Option<u64>, flags: u32) {
+/// `with`: a description that goes along (0: none), as the arenas' jumps have one.
+pub fn to(mission: u64, checkpoint: Option<u64>, flags: u32, with: usize) {
     for _ in 0..240 {
-        match there(move || theirs::warp()(host::at(DIRECTOR), mission, checkpoint.unwrap_or(u64::MAX), flags, u32::MAX, 0, 0)) {
+        match there(move || theirs::warp()(host::at(DIRECTOR), mission, checkpoint.unwrap_or(u64::MAX), flags, u32::MAX, with, 0)) {
             Ok(0) => std::thread::sleep(Duration::from_millis(500)),
             Ok(_) => return say!("a warp to {mission:016x} {checkpoint:x?} is under way"),
             Err(e) => return say!("no warp: {e}"),

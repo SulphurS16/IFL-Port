@@ -138,7 +138,7 @@ impl Asked {
     /// Asks the player, and hands the answer on as the window did: 1 for yes or a choice, 0 for no, less for going back.
     fn answered(self, chosen: *mut [u8; 32]) -> u64 {
         use crate::pages::{Answer, Question, ask};
-        use crate::texts::say;
+        use config::texts::say;
         let one = |label: &str, help: &str| Answer { label: say(label).into(), right: String::new(), help: say(help).into() };
         const BACK: u64 = 0xffff_ffff;
         match self {
@@ -193,7 +193,7 @@ fn kept(name: &str) -> crate::pages::Answer {
     let label = lines.next().unwrap_or(name).to_string();
     let time = std::fs::metadata(folder.join("dis.dat")).and_then(|m| m.modified()).ok().and_then(sys::time::on_the_wall);
     let right = time.map_or(String::new(), |[y, m, d, h, min]| format!("{y}-{m:02}-{d:02}  {h:02}:{min:02}"));
-    let kind = crate::texts::say(if name.contains("Auto") { "Written by the game itself at a checkpoint." } else { "Written by you." });
+    let kind = config::texts::say(if name.contains("Auto") { "Written by the game itself at a checkpoint." } else { "Written by you." });
     let more: Vec<&str> = lines.collect();
     crate::pages::Answer { label, right, help: [more.join("\n"), kind.into()].join("\n").trim().into() }
 }

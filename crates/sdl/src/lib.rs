@@ -12,6 +12,7 @@ pub const FILE: &str = if cfg!(windows) { "SDL3.dll" } else if cfg!(target_os = 
 
 type Thing = *mut c_void;
 type Wanted = unsafe extern "C" fn(Thing, Thing, i32, i32);
+type Picked = unsafe extern "C" fn(Thing, *const *const c_char, i32);
 
 macro_rules! functions {
     ($($name:ident = $c:literal, fn($($a:ty),*) $(-> $r:ty)?;)*) => {
@@ -49,6 +50,20 @@ functions! {
     pointer = "SDL_GetPointerProperty", fn(u32, *const c_char, Thing) -> Thing;
     surface = "SDL_Vulkan_CreateSurface", fn(Thing, Thing, *const c_void, *mut u64) -> bool;
     event = "SDL_WaitEventTimeout", fn(*mut Raw, i32) -> bool;
+    hide = "SDL_HideWindow", fn(Thing) -> bool;
+    raise = "SDL_RaiseWindow", fn(Thing) -> bool;
+    restore = "SDL_RestoreWindow", fn(Thing) -> bool;
+    least = "SDL_SetWindowMinimumSize", fn(Thing, i32, i32) -> bool;
+    icon = "SDL_SetWindowIcon", fn(Thing, Thing) -> bool;
+    canvas = "SDL_CreateSurfaceFrom", fn(i32, i32, u32, *const c_void, i32) -> Thing;
+    canvas_gone = "SDL_DestroySurface", fn(Thing);
+    canvas_of = "SDL_GetWindowSurface", fn(Thing) -> Thing;
+    canvas_on = "SDL_BlitSurface", fn(Thing, *const c_void, Thing, *const c_void) -> bool;
+    canvas_shows = "SDL_UpdateWindowSurface", fn(Thing) -> bool;
+    folder = "SDL_ShowOpenFolderDialog", fn(Picked, Thing, Thing, *const c_char, bool);
+    url = "SDL_OpenURL", fn(*const c_char) -> bool;
+    push = "SDL_PushEvent", fn(*const Raw) -> bool;
+    message = "SDL_ShowSimpleMessageBox", fn(u32, *const c_char, *const c_char, Thing) -> bool;
     cursor_shows = "SDL_ShowCursor", fn() -> bool;
     cursor_hides = "SDL_HideCursor", fn() -> bool;
     relative_mouse = "SDL_SetWindowRelativeMouseMode", fn(Thing, bool) -> bool;
@@ -240,9 +255,60 @@ impl Window {
         let w = unsafe { (sdl().window)(c(title).as_ptr(), width, height, flags) };
         if w.is_null() { Err(why()) } else { Ok(Window(w)) }
     }
+    /// A window for pictures made by the processor (`picture`): it needs no graphics driver.
+    pub fn plain(title: &str, width: i32, height: i32, quiet: bool) -> Result<Window, String> {
+        // (Hidden, resizable, all pixels; quiet as above.)
+        let flags = 8 | 0x20 | 0x2000 | if quiet { 0x2_0000 | 0x8000_0000 } else { 0 };
+        // SAFETY: the title is copied.
+        let w = unsafe { (sdl().window)(c(title).as_ptr(), width, height, flags) };
+        if w.is_null() { Err(why()) } else { Ok(Window(w)) }
+    }
     pub fn show(self) {
         // SAFETY: the window is never closed before the program ends (here and below).
         unsafe { (sdl().show)(self.0) };
+    }
+    pub fn hide(self) {
+        unsafe { (sdl().hide)(self.0) };
+    }
+    /// Shown again, and in front.
+    pub fn raise(self) {
+        unsafe {
+            (sdl().show)(self.0);
+            (sdl().restore)(self.0);
+            (sdl().raise)(self.0);
+        }
+    }
+    /// It gets no smaller than this (the desktop's units).
+    pub fn at_least(self, width: i32, height: i32) {
+        unsafe { (sdl().least)(self.0, width, height) };
+    }
+    /// Shows a picture as large as the window's own (`size`): 0xFFRRGGBB a point, rows from the top.
+    pub fn picture(self, px: &[u32], w: usize, h: usize) -> bool {
+        with(px, w, h, |s| unsafe {
+            let to = (sdl().canvas_of)(self.0);
+            !to.is_null() && (sdl().canvas_on)(s, std::ptr::null(), to, std::ptr::null()) && (sdl().canvas_shows)(self.0)
+        })
+    }
+    /// The picture on its title bar and the taskbar: 0xAARRGGBB a point.
+    pub fn icon(self, px: &[u32], w: usize, h: usize) {
+        // (SDL copies it.)
+        with(px, w, h, |s| unsafe { (sdl().icon)(self.0, s) });
+    }
+    /// Has the player pick a folder in the system's own dialog, which begins at `from`. The answer (None: none was picked) comes on a thread of the system's.
+    pub fn pick_folder(self, from: Option<&std::path::Path>, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+        type Done = Box<dyn FnOnce(Option<PathBuf>) + Send>;
+        unsafe extern "C" fn picked(done: Thing, l: *const *const c_char, _: i32) {
+            // SAFETY: the box given below, once; a list of texts that ends with nothing, or none at all.
+            unsafe {
+                let done = Box::from_raw(done as *mut Done);
+                let first = if l.is_null() { std::ptr::null() } else { *l };
+                done((!first.is_null()).then(|| PathBuf::from(CStr::from_ptr(first).to_string_lossy().into_owned())));
+            }
+        }
+        let done: Box<Done> = Box::new(Box::new(done));
+        let from = from.and_then(|p| p.to_str()).map(c);
+        // SAFETY: the box is given away.
+        unsafe { (sdl().folder)(picked, Box::into_raw(done) as Thing, self.0, from.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()), false) };
     }
     /// Its size in pixels. (From any thread: SDL only looks it up.)
     pub fn size(self) -> (u32, u32) {
@@ -329,6 +395,39 @@ pub fn languages() -> Vec<String> {
         (sdl().free)(l.cast());
         out
     }
+}
+/// A picture of ours as one of SDL's for the time of `f`.
+fn with(px: &[u32], w: usize, h: usize, f: impl FnOnce(Thing) -> bool) -> bool {
+    assert!(w > 0 && h > 0 && px.len() >= w * h);
+    let kind = if px[..w * h].iter().all(|p| p >> 24 == 255) { 0x1616_1804 } else { 0x1636_2004 };
+    // SAFETY: SDL only reads the points, and only until its picture is given back below.
+    unsafe {
+        let s = (sdl().canvas)(w as i32, h as i32, kind, px.as_ptr() as *const c_void, (w * 4) as i32);
+        if s.is_null() {
+            return false;
+        }
+        let r = f(s);
+        (sdl().canvas_gone)(s);
+        r
+    }
+}
+/// Wakes whoever waits in `next`, from any thread (it gets an `Other`).
+pub fn wake() {
+    let mut e = Raw([0; 128]);
+    // (The first of the numbers SDL leaves to programs.)
+    e.0[..4].copy_from_slice(&0x8000u32.to_ne_bytes());
+    // SAFETY: SDL copies it.
+    unsafe { (sdl().push)(&e) };
+}
+/// Opens a folder or a page of the web with whatever the player has for it.
+pub fn open(what: &str) -> bool {
+    // SAFETY: a text.
+    unsafe { (sdl().url)(c(what).as_ptr()) }
+}
+/// A box of the system's with a text, until the player has read it. (For where there is no picture to show it in.)
+pub fn message(title: &str, text: &str) -> bool {
+    // SAFETY: two texts, no window.
+    unsafe { (sdl().message)(0x10, c(title).as_ptr(), c(text).as_ptr(), std::ptr::null_mut()) }
 }
 pub fn cursor(shows: bool) {
     // SAFETY: plain calls, by the first thread.

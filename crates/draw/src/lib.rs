@@ -340,6 +340,8 @@ pub struct Layout {
     pub moves: Option<shaders::Moves>,
     /// Numbers in the game's programs that are others here.
     pub numbers: &'static [Number],
+    /// What of the game's programs play is known to use.
+    pub known: programs::Known,
 }
 
 /// Frames with at least so many ops are made on several threads.
@@ -408,7 +410,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     let a = zeros.buffer.address;
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
-        programs: Programs::new(g, helpers, Some(&l.programs), l.moves, l.numbers),
+        programs: Programs::new(g, helpers, Some(&l.programs), l.moves, l.numbers, l.known.clone()),
         beside: Mutex::default(),
         space: Space::new(g, &shared, l.own, l.taken)?,
         images,

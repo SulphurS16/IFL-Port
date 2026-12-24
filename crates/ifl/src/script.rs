@@ -4,6 +4,8 @@
 //!   wait <seconds>                 press <button>[+<button>...] [<seconds>]     hold <button>...     let <button>...
 //!   left <x> <y>   right <x> <y>   (sticks, -1 to 1, up is 1)                   until <part of a file's name> [<seconds at most>]
 //!   picture <name>                 targets <name> (a picture of every target)    say <text> (with the frame and clock)   end
+//!   alone <seconds at most>        (for measuring: until nobody else is at work on this PC, which `tools/alone.ps1` tells by the file `alone` in the port's folder)
+//!   still                          (whether it stayed so since then: into the log)
 //!   begins <name> [<frames>] [<draws>]   (every target of the first 3 frames, or so many, that have 100 draws or more, or so many)
 //!   stop   go                      (the game stands still between two frames, and goes on)
 //!   trail on   trail off           (as `--trail`: pictures get a list of all their frame's steps)
@@ -79,6 +81,8 @@ enum Step {
     Hold(u32),
     Let(u32),
     Stick(usize, f64, f64),
+    Alone(f64),
+    StillAlone,
     Until(String, f64),
     Drawn(u32, f64),
     Picture(String, bool),
@@ -104,7 +108,7 @@ enum Step {
     Cores(sys::cores::Plan),
     Look(draw::LookAt),
     Tasks,
-    Warp(u64, Option<u64>, u32),
+    Warp(u64, Option<u64>, u32, Option<String>),
     Pretend(u32),
     Frames(u64),
     Limit(f64),
@@ -185,6 +189,8 @@ fn step(line: &str) -> Result<Step, String> {
         "targets" => Step::Picture(rest(), true),
         "begins" => Step::Begins(word(1)?.into(), number(2, Some(3.0))? as u32, number(3, Some(100.0))? as usize),
         "say" => Step::Say(rest()),
+        "alone" => Step::Alone(number(1, Some(600.0))?),
+        "still" => Step::StillAlone,
         "stop" => Step::Still(true),
         "go" => Step::Still(false),
         "trail" => Step::Trail(word(1)? == "on"),
@@ -228,7 +234,7 @@ fn step(line: &str) -> Result<Step, String> {
                 Some(t) => Some(hex(t)?),
             };
             let flags = w.get(3).map(|t| hex(t)).transpose()?.map_or(crate::warp::DEVELOPERS, |f| f as u32);
-            Step::Warp(hex(word(1)?)?, checkpoint, flags)
+            Step::Warp(hex(word(1)?)?, checkpoint, flags, w.get(4).map(|t| t.to_string()))
         }
         "pretend" => Step::Pretend(number(1, None)? as u32),
         "frames" => Step::Frames(number(1, None)? as u64),
@@ -291,6 +297,13 @@ fn step(line: &str) -> Result<Step, String> {
     })
 }
 
+/// Whether nobody else is at work here now, as `tools/alone.ps1` sees it.
+fn alone() -> bool {
+    crate::places::own().join("alone").is_file()
+}
+/// Others came since the last `alone`; and which of the looks at it is the last.
+static OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ROUND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Reads the list and begins playing it.
 pub fn start(file: &Path) -> Result<(), String> {
     let steps = read(file, 0)?.1;
@@ -415,6 +428,29 @@ fn play(line: &str, s: Step) {
         }
         Step::Begins(name, frames, draws) => *display::BEGINS.lock().unwrap() = Some((name, 0, frames, draws)),
         // (With the frame and the game's clock 0 in 1/1440 s, to line a log or a film up with what the list did.)
+        Step::Alone(most) => {
+            let (t, mut since) = (Instant::now(), None::<Instant>);
+            while since.is_none_or(|s| s.elapsed().as_secs_f64() < 4.0) && t.elapsed().as_secs_f64() < most {
+                since = if alone() { since.or(Some(Instant::now())) } else { None };
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            say!("  {} after {:.0} s", if since.is_some() { "alone" } else { "never alone" }, t.elapsed().as_secs_f64());
+            OTHERS.store(since.is_none(), std::sync::atomic::Ordering::Relaxed);
+            // (Looked at from now on, on a thread of its own, until it is asked.)
+            let round = ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            std::thread::spawn(move || {
+                while ROUND.load(std::sync::atomic::Ordering::Relaxed) == round {
+                    if !alone() {
+                        OTHERS.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            });
+        }
+        Step::StillAlone => {
+            ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            say!("  {}", if OTHERS.load(std::sync::atomic::Ordering::Relaxed) { "others were at work meanwhile: these numbers don't count" } else { "alone all the while" });
+        }
         Step::Say(text) => {
             if text.starts_with("==") {
                 crate::watching::part();
@@ -458,7 +494,10 @@ fn play(line: &str, s: Step) {
         Step::CardMarks(on) => drop(draw::card().map(|k| k.card_marks.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Look(l) => drop(draw::card().map(|k| k.look_at(l))),
         Step::Tasks => crate::warp::list(&crate::places::get().own.join("tasks.txt")),
-        Step::Warp(m, c, f) => crate::warp::to(m, c, f),
+        Step::Warp(m, c, f, with) => match with.map(|p| crate::probe::place(&p)).transpose() {
+            Ok(at) => crate::warp::to(m, c, f, at.unwrap_or(0)),
+            Err(e) => say!("no warp: {e}"),
+        },
         Step::Pretend(rate) => crate::steps::pretend(rate),
         Step::Frames(n) => frames_until(display::frames() + n),
         Step::Limit(rate) => {
@@ -587,6 +626,7 @@ fn play(line: &str, s: Step) {
         Step::Mouse(dx, dy) => crate::mouse::moved(dx, dy),
         Step::More => {}
         Step::End => {
+            crate::probe::pieces_told();
             crate::film::done();
             sleep(1.0);
             say!("the steps are over");

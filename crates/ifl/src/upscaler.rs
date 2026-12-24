@@ -47,6 +47,14 @@ pub fn folders() -> Vec<std::path::PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("upscalers")));
     beside.into_iter().chain(["local/upscalers".into()]).filter(|p: &std::path::PathBuf| p.is_dir()).filter_map(|p| p.canonicalize().ok()).map(plain).collect()
 }
+/// What the upscalers' libraries want of the device from its start, and where they are; None: there are none. (Everybody who opens the card asks for the same: what is
+/// kept of programs goes by what the device was opened with.)
+pub fn extras(made: &std::path::Path) -> Option<&'static dyn gpu::Extras> {
+    let libraries = folders();
+    let there = !libraries.is_empty();
+    upscale::set_folders(libraries, made.join("ngx"));
+    there.then_some(&upscale::Wishes as &dyn gpu::Extras)
+}
 /// (Windows' long form of a path isn't taken by every library.)
 fn plain(p: std::path::PathBuf) -> std::path::PathBuf {
     p.to_str().and_then(|s| s.strip_prefix(r"\\?\")).map(Into::into).unwrap_or(p)

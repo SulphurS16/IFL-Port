@@ -89,49 +89,7 @@ pub fn device(e: sdl::Event) {
         _ => {}
     }
 }
-/// What a hand does in the game: a button of the PS4's controller, or a way of its left stick (right and down are more).
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Does {
-    Button(u32),
-    Stick(i8, i8),
-}
-/// A control: its name in the settings (`keys.<name>`, `controller.<name>`), what the player reads, what it does, and the keys and the controller's
-/// buttons it comes with (`keys`: how they are written). The keys lie as in most PC games of this kind.
-pub struct Control {
-    pub name: &'static str,
-    pub label: &'static str,
-    /// What it is good for.
-    pub help: &'static str,
-    pub does: Does,
-    pub keys: &'static str,
-    pub pad: &'static str,
-}
-const fn control(name: &'static str, label: &'static str, help: &'static str, does: Does, keys: &'static str, pad: &'static str) -> Control {
-    Control { name, label, help, does, keys, pad }
-}
-/// (The game's own words for them, `u_controls_...` in its texts.)
-pub static CONTROLS: [Control; 20] = [
-    control("move_forward", "Move forward", "Walking, running and climbing.", Does::Stick(0, -1), "W", ""),
-    control("move_back", "Move back", "Walking, running and climbing.", Does::Stick(0, 1), "S", ""),
-    control("move_left", "Move left", "Walking, running and climbing.", Does::Stick(-1, 0), "A", ""),
-    control("move_right", "Move right", "Walking, running and climbing.", Does::Stick(1, 0), "D", ""),
-    control("main_attack", "Main attack", "Shoots what is aimed at.", Does::Button(0x200), "Mouse1", "RT"),
-    control("zoom", "Zoom", "Aims closer, for as long as it is held.", Does::Button(0x100), "Mouse2", "LT"),
-    control("heavy_attack", "Heavy attack", "The strong shot.", Does::Button(0x800), "R, Mouse3", "RB"),
-    control("stasis", "Stasis attack", "Holds enemies in the air.", Does::Button(0x400), "Q", "LB"),
-    control("jump", "Jump", "Held in the air, she glides.", Does::Button(0x4000), "Space", "A"),
-    control("dash", "Dash", "A dash through the air or over the ground; held, light speed.", Does::Button(0x2000), "Shift", "B"),
-    control("melee", "Melee", "Strikes who is near.", Does::Button(0x8000), "F", "X"),
-    control("finisher", "Melee finisher", "Ends a fight at close quarters.", Does::Button(0x1000), "T", "Y"),
-    control("interact", "Interact", "Drains neon, and whatever else the game asks for on the touchpad.", Does::Button(0x10_0000), "E", "Back, Touchpad"),
-    control("singularity", "Neon Singularity", "The strongest power, once it is charged. On a controller: down on the directional buttons.", Does::Button(0x40), "X, Down", "Down"),
-    control("ping", "Ping", "Shows what is near and where to go. On a controller: the left stick pressed.", Does::Button(0x2), "Tab", "LS"),
-    control("pause", "Pause menu", "The map, the upgrades, the challenges and the options.", Does::Button(0x8), "Escape", "Start"),
-    control("up", "Directional button up", "Where the game asks for it.", Does::Button(0x10), "Up", "Up"),
-    control("left", "Directional button left", "Where the game asks for it.", Does::Button(0x80), "Left", "Left"),
-    control("right", "Directional button right", "Where the game asks for it.", Does::Button(0x20), "Right", "Right"),
-    control("right_stick", "Right stick pressed", "Where the game asks for it.", Does::Button(0x4), "C", "RS"),
-];
+pub use config::controls::{CONTROLS, Does};
 /// In a menu these do the same whatever is set, so that nobody can lock themselves out: Enter, Space and the left mouse button confirm, Escape, Backspace and
 /// the right one go back, the arrows and the wheel go about, Q and E go to the pages beside, F1 and R do what triangle and square do.
 const IN_MENUS: [(keys::Input, u32); 17] = {

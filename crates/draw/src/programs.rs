@@ -227,11 +227,19 @@ pub struct Programs {
     /// Where what is made is kept, and what all names there begin with: which translator made it, for a card that can what.
     store: Option<Arc<Store>>,
     mark: u64,
+    /// Lies there once everything play is known to use was made ready for this card, its driver and this translator.
+    prepared: Option<std::path::PathBuf>,
     /// Programs translated in this run.
     pub translated_now: AtomicUsize,
     /// What play was seen to use, by the programs' names: with a new driver, or after an update that changes the translator, it is made ahead
     /// (`FORMATS`, `USED`).
     seen: Mutex<Seen>,
+}
+/// What a program's play is known to use: names as in `USED`, lines as in `FORMATS`.
+#[derive(Clone, Default)]
+pub struct Known {
+    pub used: Vec<&'static str>,
+    pub formats: &'static str,
 }
 #[derive(Default)]
 struct Seen {
@@ -273,8 +281,8 @@ fn hash(p: &shaders::Program, images: &Images, cut: bool) -> u64 {
 
 impl Programs {
     /// `helpers`: threads that make programs and pipelines ahead. `folder`: where what the driver makes of them is kept. `moves`: which
-    /// move things. `numbers`: which have numbers that are others here.
-    pub fn new(g: &'static Gpu, helpers: usize, folder: Option<&std::path::Path>, moves: Option<shaders::Moves>, numbers: &'static [Number]) -> &'static Programs {
+    /// move things. `numbers`: which have numbers that are others here. `known`: what play is known to use before it was ever played here.
+    pub fn new(g: &'static Gpu, helpers: usize, folder: Option<&std::path::Path>, moves: Option<shaders::Moves>, numbers: &'static [Number], known: Known) -> &'static Programs {
         let c = &g.caps;
         let options = Options {
             barycentric: c.barycentric,
@@ -288,10 +296,10 @@ impl Programs {
         let folder = folder.filter(|_| std::env::var_os("GPU_COLD").is_none());
         let mut seen = Seen { folder: folder.map(|f| f.to_path_buf()), ..Default::default() };
         let read = |f: &str| folder.and_then(|d| std::fs::read_to_string(d.join(f)).ok()).unwrap_or_default();
-        for l in read(FORMATS).lines() {
+        for l in known.formats.lines().chain(read(FORMATS).lines()) {
             seen.formats_line(l);
         }
-        seen.used = read(USED).lines().map(str::to_string).collect();
+        seen.used = known.used.iter().map(|n| n.to_string()).chain(read(USED).lines().map(str::to_string)).collect();
         let mark = [shaders::TRANSLATOR, gpu::MADE_BY, &format!("{c:?} {options:?}")].iter().flat_map(|s| s.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
         let store = match folder.map(|f| Store::open(g, f, mark)) {
             Some(Ok(Some(s))) => {
@@ -337,6 +345,7 @@ impl Programs {
             formats_on: AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
             store,
             mark,
+            prepared: folder.map(|f| f.join("prepared").join(format!("{:016x}", known.used.iter().copied().chain([known.formats]).flat_map(str::bytes).fold(mark, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))))),
             translated_now: AtomicUsize::new(0),
             seen: Mutex::new(seen),
         }));
@@ -353,6 +362,16 @@ impl Programs {
             std::thread::Builder::new().name(format!("programs {i}")).stack_size(16 << 20).spawn(run).ok();
         }
         p
+    }
+
+    /// Whether everything play is known to use was made ready here once (`set_prepared`); a new driver, another card or a changed translator begins anew.
+    pub fn is_prepared(&self) -> bool {
+        self.prepared.as_ref().is_some_and(|p| p.is_file())
+    }
+    pub fn set_prepared(&self) {
+        if let Some(p) = &self.prepared {
+            let _ = std::fs::create_dir_all(p.parent().unwrap_or(p)).and_then(|_| std::fs::write(p, []));
+        }
     }
 
     fn helper(&self, ahead: bool) {
