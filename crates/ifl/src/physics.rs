@@ -9,7 +9,7 @@
 //!
 //! And the library lets a body sleep by counting steps (0xa57e70, once a step for each that moves): it may once it has stayed within 5 cm for some windows of 4 steps, most of the game's
 //! things after 17 steps in all, some after up to 244. That is 0.6 s at 30 frames a second and 0.3 s at 60, but 0.04 s at 450, where what rolls, slides or tips over then stopped in the
-//! middle of it. It counts the console's 60 steps a second at most here.
+//! middle of it. It counts as many steps a second as the console usually made here (`often.rs`).
 
 use host::ours;
 use std::sync::LazyLock;
@@ -40,17 +40,9 @@ fn stiffness(frame: f32, steps: i32) -> f32 {
     STIFF / (r * r)
 }
 
-/// A step of the console's at its best: as often is looked whether a body rests.
-const LOOKS: f32 = 1.0 / 60.0;
-/// Whether this step is one of those, and how long ago the last was (the bits of a float in seconds).
+/// Whether this step looks whether bodies rest: as often as the console usually does.
 static LOOK: AtomicBool = AtomicBool::new(true);
-static SINCE: AtomicU32 = AtomicU32::new(0);
-/// Whether a step of `frame` seconds looks, so long after the last that did, and how long ago it is then.
-fn looks(frame: f32, since: f32) -> (bool, f32) {
-    let since = since + frame;
-    // (No other step is nearer to the time.)
-    if since >= LOOKS - frame / 2.0 { (true, (since - LOOKS).clamp(-LOOKS, LOOKS / 2.0)) } else { (false, since) }
-}
+static PACE: crate::often::Often = crate::often::Often::new();
 
 host::for_game! {
     /// Whether a body may sleep: all bits set, or none. `state`: 16 bytes for each, its steps at +0xa, the windows it has come through at +0xb (0xff: it never sleeps).
@@ -74,9 +66,7 @@ host::for_game! {
         // SAFETY: the engine's own world and step, as it is about to read them itself.
         unsafe {
             if ((world + AT) as *const i32).read() == 1 && !*THEIRS {
-                let (look, since) = looks(step.read(), f32::from_bits(SINCE.load(Relaxed)));
-                LOOK.store(look, Relaxed);
-                SINCE.store(since.to_bits(), Relaxed);
+                LOOK.store(PACE.now(step.read()), Relaxed);
                 if let Some(n) = steps(step.read()) {
                     theirs::solver()(world + SOLVER, stiffness(step.read(), n), SLOWED);
                     ((world + STEPS) as *mut i32).write(n);
@@ -190,16 +180,5 @@ mod tests {
         // (The console's at 60: a small step of 1/240 s.)
         assert!((stiffness(1.0 / 240.0, 1) - 0.9 / (8.0f32 / 3.0).powi(2)).abs() < 1e-6);
         assert_eq!(steps(0.0), None);
-    }
-    #[test]
-    fn rest_is_looked_for_as_often_as_on_the_console() {
-        for (rate, want) in [(20.0f32, 20.0), (30.0, 30.0), (45.0, 45.0), (60.0, 60.0), (90.0, 60.0), (144.0, 60.0), (240.0, 60.0), (450.0, 60.0), (1000.0, 60.0)] {
-            let (mut since, mut n) = (0.0, 0);
-            for _ in 0..(10.0 * rate) as u32 {
-                let (look, s) = looks(1.0 / rate, since);
-                (since, n) = (s, n + look as u32);
-            }
-            assert!((n as f32 / 10.0 - want).abs() <= want * 0.02, "{rate}: {n} in ten seconds");
-        }
     }
 }

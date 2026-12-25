@@ -138,6 +138,8 @@ enum Step {
     Upscale(String),
     Sharpen(u32),
     Mask(u32),
+    Dice(String),
+    About(bool),
     Sway(f32),
     MaskTell(String),
     World(u32),
@@ -275,6 +277,8 @@ fn step(line: &str) -> Result<Step, String> {
         "sway" => Step::Sway(number(1, None)? as f32),
         "mask" if w.get(1) == Some(&"tell") => Step::MaskTell(word(2)?.into()),
         "mask" => Step::Mask(number(1, None)? as u32),
+        "dice" => Step::Dice(word(1)?.into()),
+        "about" => Step::About(word(1)? == "on"),
         "world" if w.get(1) == Some(&"mark") => Step::World(u32::MAX),
         "world" => Step::World(number(1, None)? as u32),
         "between" => Step::Between(w[1..].iter().map(|x| x.to_string()).collect()),
@@ -615,6 +619,12 @@ fn play(line: &str, s: Step) {
         Step::Sway(at) => {
             if let Err(e) = crate::steps::pictures_clock(at) {
                 say!("sway: {e}");
+            }
+        }
+        Step::About(on) => crate::often::TOLD.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Dice(w) => {
+            if let Err(e) = crate::dice::step(&w) {
+                say!("  dice: {e}");
             }
         }
         Step::Mask(n) => draw::flat::STRONG.store(n, std::sync::atomic::Ordering::Relaxed),
