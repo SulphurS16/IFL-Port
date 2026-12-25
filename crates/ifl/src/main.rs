@@ -48,6 +48,7 @@ mod first;
 mod graphics;
 mod hud;
 mod inhand;
+mod jobs;
 mod keeping;
 mod lens;
 mod log;
@@ -464,6 +465,10 @@ fn main() {
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());
+    }
+    // (`IFL_JOBS=1`: the port's own job queue, not proven yet.)
+    if std::env::var_os("IFL_JOBS").is_some_and(|v| v == "1") {
+        table.extend(jobs::table());
     }
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());

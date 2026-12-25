@@ -193,6 +193,7 @@ dependencies = [
  "sdl",
  "settings",
  "shaders",
+ "sync",
  "sys",
  "upscale",
  "video",

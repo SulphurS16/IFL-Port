@@ -18,6 +18,7 @@ keys = { path = "../keys" }
 latency = { path = "../latency" }
 pages = { path = "../pages" }
 shaders = { path = "../shaders" }
+sync = { path = "../sync" }
 sys = { path = "../sys" }
 video = { path = "../video" }
 screen = { path = "../screen" }

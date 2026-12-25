@@ -806,6 +806,10 @@ fn pace(_d: usize) {
         let ms = |i: usize| w[i] as f64 / 1e3 / of as f64;
         let left = draw::card().map_or(0, |k| k.programs.left_there.load(Relaxed));
         say!("  at most {} of the engine's {OTHERS} contexts in use; {left} programs of packages left on the disk until somebody asks", CONTEXTS.swap(0, Relaxed));
+        let soon = crate::jobs::WRONG.swap(0, Relaxed);
+        if soon != 0 {
+            say!("  {soon} times the draws' end would have been taken too soon, had what was begun been read before what is done");
+        }
         say!("  the main thread waited for the particles {:.2} ms a frame before their results, {:.2} behind them, {:.2} before the next frame; {:.0} of their lights a frame, {} had no place", ms(0), ms(1), ms(2), w[3] as f64 / of as f64, w[4]);
         if crate::files::TELL.load(Relaxed) {
             crate::memory::tell();
