@@ -1,8 +1,14 @@
-//! When each of the game's frames begins (`display::hand_over` is the end of the one before). The game reads the controls right at a frame's beginning,
-//! so the later that is, the sooner a movement is seen:
+//! When each of the game's frames begins (`display::hand_over` is the end of the one before). Three work behind each other: the game on a frame, the thread that makes commands of it, the card.
+//!
+//! **How early it may.** On the PS4 the game waited behind each frame until the card was done with the one before: what the next frame writes over is what that one is drawn from. But a frame
+//! begins with the game's own work (who moves where, two fifths of its time), and writes none of that before it comes to its lists (0x4b31b0; `ahead.rs` looks). So here it waits there, and may
+//! begin sooner (switched off until it is proven: `EARLY`). Waiting at the beginning left the card without work while the next commands were made, wherever the game and they together took longer than the card: a frame took half of what
+//! the three take together, now as long as the longest of them. (What a frame's memory is taken from has three turns for it: `display::turn_parts`.)
+//!
+//! **How late it should.** The game reads the controls right at a frame's beginning, so the later that is, the sooner a movement is seen:
 //!
 //! - with V-Sync, once no more pictures stand in line for the display than have to (`screen::line`),
-//! - and where the graphics card is what holds the game up, so much later that its work comes to the card just in time (`latency`).
+//! - and just so early that its work comes to the card in time (`latency`): before the card is done with the frame before the last, or after it where the card is what holds the game up.
 //!
 //! Both only wait where the frame would have waited later on. (The setting: `display.low_latency`; how long it takes stands in the log's frame lines.)
 
@@ -12,6 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 pub static ON: AtomicBool = AtomicBool::new(false);
+/// Whether a frame may begin before the card is done with the one before the last (`early on|off` in a list of steps; `IFL_EARLY=1`). Off until it is proven in more places than the few of
+/// 2026-12-25: nothing the card still reads may be written over by then.
+pub static EARLY: AtomicBool = AtomicBool::new(false);
 
 struct State {
     learned: latency::Begins,
@@ -21,22 +30,69 @@ struct State {
     screen: (u32, f64, f64),
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Microseconds the frames waited to begin.
-static WAITED: AtomicU64 = AtomicU64::new(0);
+/// Microseconds the frames waited to begin, and on their way.
+static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The last frame that waited at its lists: only behind such a one the next may begin early. (While the game loads, other loops of the engine's draw.)
+static THROUGH: AtomicU64 = AtomicU64::new(0);
+/// The next frame may.
+static MAY: AtomicBool = AtomicBool::new(false);
 
 /// When a frame began, one of the last 64.
 pub fn began(frame: u64) -> Option<Instant> {
     let (n, at) = STATE.lock().unwrap().as_ref()?.begun[frame as usize % 64];
     at.filter(|_| n == frame)
 }
+thread_local! {
+    /// The engine's main thread, once it has handed over a frame.
+    static MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// How often the main thread waited for the card as it was about to give memory back.
+static GIVING: AtomicU64 = AtomicU64::new(0);
+/// Memory goes back to the engine, which may write over it from now on. The main thread gives back what frames before the last needed, once a frame, behind the hand-over (0x1c5bc0) and with the
+/// packages' work (0x38bec0): on the PS4 the card was done with the one before the last there. Where that isn't so yet the thread waits for it.
+pub fn gives_back() {
+    if !MAIN.get() || !MAY.load(Relaxed) {
+        return;
+    }
+    let (Some(k), handed) = (draw::card(), crate::display::handed_over()) else { return };
+    if !k.drawn(handed.saturating_sub(1)) {
+        GIVING.fetch_add(1, Relaxed);
+        hold(k, handed - 1);
+    }
+}
+/// Waits until the card is done with a frame.
+fn hold(k: &'static draw::Card, frame: u64) {
+    let t = Instant::now();
+    if !k.wait_for(frame) {
+        k.tell_where();
+        crate::stop(config::exit::CARD_LOST, Err("the graphics card doesn't answer any more"));
+    }
+    crate::display::waited_for_the_card(t);
+}
+/// A frame was handed over: from here on nothing writes over what the one before the last is drawn from but what waits for it itself.
+pub fn handed(k: &'static draw::Card, frame: u64) {
+    MAIN.set(true);
+    // (Pictures between two frames are made from the frame's own lists, again and again: they keep to one frame ahead.)
+    let may = EARLY.load(Relaxed) && THROUGH.load(Relaxed) == frame && !k.between_on.load(Relaxed);
+    MAY.store(may, Relaxed);
+    if !may {
+        hold(k, frame - 1);
+    }
+}
+impl State {
+    /// What the card has told since.
+    fn learn(&mut self, k: &draw::Card) {
+        for p in std::mem::take(&mut *k.passed.lock()) {
+            self.learned.passed(p);
+        }
+    }
+}
 /// The game is about to begin a frame, any limit's wait behind it.
 pub fn begin(frame: u64) {
     let Some(k) = draw::card() else { return };
     let mut s = STATE.lock().unwrap();
     let s = s.get_or_insert_with(|| State { learned: latency::Begins::new(sys::time::per_second()), begun: [(u64::MAX, None); 64], screen: (0, 0.0, 0.0) });
-    for p in std::mem::take(&mut *k.passed.lock()) {
-        s.learned.passed(p);
-    }
+    s.learn(k);
     let shows = window::SHOWS.get();
     for (n, at) in shows.map(|w| w.came()).unwrap_or_default() {
         if let (f, Some(from)) = s.begun[n as usize % 64]
@@ -52,14 +108,54 @@ pub fn begin(frame: u64) {
         if let (Some(w), Some(rate)) = (shows, window::rate()) {
             w.begin(frame, crate::between::share(), rate);
         }
-        later = s.learned.later();
-        if later > 0.0 {
-            sys::time::sleep_until(Instant::now() + Duration::from_secs_f64(later / 1e3));
+        let tick = 1e3 / sys::time::per_second() as f64;
+        // So much later than now, in milliseconds.
+        let from_now = |at: u64| (at as f64 - sys::time::ticks() as f64) * tick;
+        let before = frame.saturating_sub(2);
+        let early = s.learned.later();
+        let known = s.learned.done(k.given(before)).filter(|_| MAY.load(Relaxed) && early < 0.0 && !k.drawn(before));
+        let wait = if let Some(done) = known {
+            from_now(done) + early
+        } else {
+            if MAY.load(Relaxed) {
+                hold(k, before);
+                s.learn(k);
+            }
+            // (Counted from the card's end of that frame, which the thread hears of a little later.)
+            later = (s.learned.ended(before).map_or(0.0, from_now) + s.learned.later().max(0.0)).max(0.0);
+            later
+        };
+        if wait > 0.0 {
+            sys::time::sleep_until(Instant::now() + Duration::from_secs_f64(wait.min(100.0) / 1e3));
         }
-        WAITED.fetch_add(from.elapsed().as_micros() as u64, Relaxed);
+        WAITED[0].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
     }
     s.begun[frame as usize % 64] = (frame, Some(Instant::now()));
     s.learned.begins(frame, sys::time::ticks(), later);
+}
+
+host::for_game! {
+    /// The game's own work for a frame is done; what it is drawn from comes next. (In the engine's main loop, once a frame.)
+    fn lists_begin(o: usize) {
+        if let Some(k) = draw::card() {
+            let next = crate::display::handed_over() + 1;
+            let before = next.saturating_sub(2);
+            if !k.drawn(before) {
+                let t = Instant::now();
+                hold(k, before);
+                if let Some(s) = &mut *STATE.lock().unwrap() {
+                    s.learned.held(next, t.elapsed().as_secs_f64() * 1e3);
+                }
+                WAITED[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+            }
+            THROUGH.store(next, Relaxed);
+        }
+        crate::ahead::point("before its lists");
+        own::lists_begin()(o);
+    }
+}
+host::ours! {
+    lists_begin (also): 0x4b31b0, fn(usize), lists_begin;
 }
 
 /// For the log: how long frames take since this was last asked.
@@ -70,12 +166,13 @@ pub fn told() -> String {
     let n = c.frames.max(1) as f64;
     let (shown, all, longest) = std::mem::take(&mut s.screen);
     let screen = if shown > 0 { format!(", {:.1} to the screen (at most {longest:.0})", all / shown as f64) } else { String::new() };
+    let [begin, way] = WAITED.each_ref().map(|w| w.swap(0, Relaxed) as f64 / 1e3 / n);
     format!(
-        "; from the controls {:.1} ms to the card's end (at most {:.0}){screen}: {:.2} waited to begin ({:.2} for the card), {:.2} in line, {} too late",
+        "; from the controls {:.1} ms to the card's end (at most {:.0}){screen}: {begin:.2} waited to begin ({:.2} for the card), {way:.2} on its way ({} times to give memory back), {:.2} in line, {} too late",
         c.through / n,
         c.longest,
-        WAITED.swap(0, Relaxed) as f64 / 1e3 / n,
         c.later / n,
+        GIVING.swap(0, Relaxed),
         c.in_line / n,
         c.missed
     )

@@ -33,8 +33,8 @@ const PLACES: [[usize; 4]; 3] = [
     [0x80_0000_0000, 0x88_0000_0000, 0x90_0000_0000, 0xA0_0000_0000],
 ];
 
-/// What the processor and the card's programs write in turn: part of each frame's memory (twice what one takes), the particles' pool.
-pub const FRAME_PART: usize = 2 * 0xF0_0000;
+/// What the processor and the card's programs write in turn: part of each frame's memory (three times what one takes), the particles' pool.
+pub const FRAME_PART: usize = 3 * 0xF0_0000;
 const PARTICLES: usize = 0x3C0_0000;
 const BOTH: usize = FRAME_PART + PARTICLES;
 
@@ -273,6 +273,7 @@ for_game! {
         if at == 0 {
             return;
         }
+        crate::begins::gives_back();
         // (A target's place of the largest size stays with it.)
         let i = which(divider);
         let (size, tag) = {
@@ -303,6 +304,7 @@ for_game! {
     }
     /// Places go back, once the card is through with what lay there.
     fn slot_back(o: usize, what: usize) {
+        crate::begins::gives_back();
         // SAFETY: the engine's own note of a place to give back.
         let (at, kind) = unsafe { (*((what + 0x10) as *const usize), *((what + 0xc) as *const i8)) };
         let slot = if kind & 15 < 3 { unsafe { *((host::at(0xbd8340) + (kind & 15) as usize * 4) as *const i32) as usize } } else { 0 };
@@ -318,10 +320,12 @@ for_game! {
         own::slot_back()(o, what)
     }
     fn heap_back(heap: usize, at: usize) -> u64 {
+        crate::begins::gives_back();
         side::part_gone(at, 0);
         own::heap_back()(heap, at)
     }
     fn clothes_back(o: usize, what: usize) {
+        crate::begins::gives_back();
         // SAFETY: as above.
         side::part_gone(unsafe { *((what + 0x10) as *const usize) }, 0);
         own::clothes_back()(o, what)

@@ -830,6 +830,26 @@ impl Player {
             self.c.label_end();
         }
         self.step_done(|_| format!("run {} {:?}\n      {}", r.program.name, if let Groups::Count(n) = r.groups { Some(n) } else { None }, m.notes.get(r.set as usize).map_or("", |n| n)));
+        if self.k.trail.load(Relaxed) && let Groups::Count([x, y, z]) = r.groups {
+            let leaves = Some(&*self.k.bench.lock()).filter(|b| b.0 == r.program.name).map(|b| b.1.clone());
+            if let Some(leaves) = leaves {
+                // (For development, `bench <program> [<from>:<to>...]` in a list of steps: the same run again and again, whole and with each of those parts of its code left out, in turn, so
+                // that the shortest of each can be held against the others whatever else is on the card: where its time goes. Only for programs that don't read what they write.)
+                let ways: Vec<_> = std::iter::once(("whole".to_string(), Some(r.pipeline))).chain(leaves.iter().map(|&(a, b)| (format!("{a:x}:{b:x}"), self.k.programs.without(r.program, a, b)))).filter_map(|(n, p)| Some((n, p?))).collect();
+                for _ in 0..10 {
+                    for (name, p) in &ways {
+                        self.wait(Access::Compute, Access::Compute);
+                        self.c.barriers();
+                        self.c.pipeline(p);
+                        self.uniforms(m, s, true, 0);
+                        self.c.dispatch(x, y, z);
+                        self.step_done(|_| format!("bench {} {name}\n", r.program.name));
+                    }
+                }
+                self.wait(Access::Compute, Access::Compute);
+                self.told.compute = 0;
+            }
+        }
     }
 
     // --- Draws ------------------------------------------------------------------------------------------------------------------

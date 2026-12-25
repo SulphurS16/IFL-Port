@@ -143,6 +143,8 @@ pub struct Card {
     pub worked: [AtomicU64; 4],
     /// What the main queue's work of the last frames took, for whoever decides when frames begin (who takes it from here).
     pub passed: Mutex<Vec<latency::Passed>>,
+    /// When each of the last frames was given to the card, by its number (on the system's steady clock).
+    given: [AtomicU64; 8],
     time: fn() -> u64,
     /// Programs whose draws and runs are left out, by their names (for development).
     pub skip: Mutex<Vec<String>>,
@@ -176,6 +178,8 @@ pub struct Card {
     /// For tests: lists apart take everything that waits (`work::Work::take_apart`).
     pub take_all: AtomicBool,
     /// (To compare, `switch waits_name_all on|off` in a list of steps: every wait names everything, the numbers draws read from memory too.)
+    /// For development: a program whose runs are timed again and again in a pictured frame, and parts of its code that are left out to see what each costs (`play.rs`).
+    pub bench: Mutex<(String, Vec<(u32, u32)>)>,
     pub names_all: AtomicBool,
     pub follow: Mutex<Option<Box<dyn again::Follow>>>,
     histories: Mutex<again::Histories>,
@@ -514,6 +518,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         counts: Mutex::default(),
         worked: Default::default(),
         passed: Mutex::default(),
+        given: Default::default(),
         time: l.time,
         skip: Mutex::default(),
         bare: std::sync::atomic::AtomicU8::new(0),
@@ -531,6 +536,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         between_on: AtomicBool::new(false),
         late: std::sync::atomic::AtomicU32::new(0),
         take_all: AtomicBool::new(false),
+        bench: Mutex::default(),
         names_all: AtomicBool::new(false),
         follow: Mutex::default(),
         histories: Mutex::default(),
@@ -836,6 +842,14 @@ impl Card {
         *self.look_points.lock() = l.points.clone();
         *self.look.lock() = Some(l);
     }
+    /// Whether a frame is drawn.
+    pub fn drawn(&self, frame: u64) -> bool {
+        *self.frames.lock() >= frame
+    }
+    /// When a frame, one of the last few, was given to the card (0: not yet).
+    pub fn given(&self, frame: u64) -> u64 {
+        self.given[frame as usize % 8].load(std::sync::atomic::Ordering::Relaxed)
+    }
     /// Waits until a frame is drawn. False: the card doesn't answer.
     pub fn wait_for(&self, frame: u64) -> bool {
         let mut f = self.frames.lock();
@@ -1055,6 +1069,9 @@ impl Card {
             }
             match r {
                 Ok(submission) => {
+                    if let Some(f) = &j.frame {
+                        self.given[f.number as usize % 8].store(submitted, std::sync::atomic::Ordering::Relaxed);
+                    }
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
                     self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), number: j.frame.as_ref().map_or(0, |f| f.number), after_apart: if j.frame.is_none() && self.g.has_apart() { j.apart_before } else { 0 }, submitted });

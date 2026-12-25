@@ -654,6 +654,15 @@ impl Programs {
         self.seen.lock().sees([format!("{} images {words}", p.name)]);
         o
     }
+    /// For development: a compute program that leaves out a part of its code (`bench`).
+    pub fn without(&self, p: &'static Program, from: u32, to: u32) -> Option<&'static Pipeline> {
+        let mut source = (*p.source).clone();
+        // (s_branch, so many words behind the next one.)
+        let jump = 0xBF82_0000 | ((to as i32 - from as i32 - 4) / 4) as i16 as u16 as u32;
+        *source.code.get_mut(from as usize / 4)? = jump;
+        *source.image.get_mut(from as usize / 4)? = jump;
+        self.runs(self.new_one(format!("{}-{from:x}-{to:x}", p.name), Arc::new(source), p.images.clone(), p.cut))
+    }
     /// The same vertex program where its triangles are cut by a plane.
     pub fn cut(&self, p: &'static Program) -> &'static Program {
         if p.cut {
@@ -870,7 +879,9 @@ impl Programs {
         let kind = match part {
             "pixel" => PIXEL_PART,
             "lines" => LINES_PART,
-            _ => FRONT_PART,
+            "front" => FRONT_PART,
+            // (Written by another version of the port, which knew more kinds.)
+            _ => return false,
         };
         self.g.caps.parts && self.part(Use::plain(p), kind, self.formats_of(words)).is_some()
     }
@@ -913,7 +924,7 @@ impl Programs {
         let (values, none) = (self.format_values(formats), self.g.no_module());
         let make = || {
             let d = desc(self.module_of(u)?, kind, &values);
-            if kind == PIXEL_PART { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &e)).ok()
+            if kind == PIXEL_PART { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &format!("program {} for formats {values:x?}: {e}", u.program().name))).ok()
         };
         let p = Arc::new(self.known_or(&self.name(&u, kind, &values), |k| self.g.part_known(&desc(&none, kind, &values), k), |x| x.key(), make)?);
         Some(self.parts.write().entry(key).or_insert(p).clone())

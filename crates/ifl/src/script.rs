@@ -125,6 +125,8 @@ enum Step {
     /// Whether programs of packages stay on the disk until they are asked for, where play isn't known to use them.
     Programs(u8),
     /// How many draws one of the engine's jobs writes down at most (0: as the game has it).
+    Early(bool),
+    Ahead(u32),
     Split(u32, bool),
     /// One of the port's own ways of doing something, on or off, to compare (`SWITCHES`).
     Switch(&'static std::sync::atomic::AtomicBool, bool),
@@ -139,6 +141,7 @@ enum Step {
     Sharpen(u32),
     Mask(u32),
     Dice(String),
+    Bench(String, Vec<(u32, u32)>),
     About(bool),
     Sway(f32),
     MaskTell(String),
@@ -257,6 +260,8 @@ fn step(line: &str) -> Result<Step, String> {
                 (n, _) => return Err(format!("no switch {n}: waits_name_all, {}", SWITCHES.map(|s| s.0).join(", "))),
             }
         }
+        "early" => Step::Early(match word(1)? { "on" => true, "off" => false, w => return Err(format!("early on or off, not {w}")) }),
+        "ahead" => Step::Ahead(number(1, None)? as u32),
         "split" => Step::Split(number(1, None)? as u32, w.get(2) == Some(&"each")),
         "programs" => Step::Programs(match word(1)? { "all" => 0, "used" => 1, "asked" => 2, w => return Err(format!("programs all, used or asked, not {w}")) }),
         "settles" => Step::Settles(match word(1)? { "later" => (true, false), "check" => (true, true), "own" => (false, false), w => return Err(format!("settles later, own or check, not {w}")) }),
@@ -278,6 +283,10 @@ fn step(line: &str) -> Result<Step, String> {
         "mask" if w.get(1) == Some(&"tell") => Step::MaskTell(word(2)?.into()),
         "mask" => Step::Mask(number(1, None)? as u32),
         "dice" => Step::Dice(word(1)?.into()),
+        "bench" => {
+            let hex = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok();
+            Step::Bench(word(1)?.into(), w[2..].iter().filter_map(|x| x.split_once(':')).filter_map(|(a, b)| Some((hex(a)?, hex(b)?))).collect())
+        }
         "about" => Step::About(word(1)? == "on"),
         "world" if w.get(1) == Some(&"mark") => Step::World(u32::MAX),
         "world" => Step::World(number(1, None)? as u32),
@@ -622,6 +631,7 @@ fn play(line: &str, s: Step) {
             }
         }
         Step::About(on) => crate::often::TOLD.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Bench(name, parts) => drop(draw::card().map(|k| *k.bench.lock() = (name, parts))),
         Step::Dice(w) => {
             if let Err(e) = crate::dice::step(&w) {
                 say!("  dice: {e}");
@@ -650,6 +660,8 @@ fn play(line: &str, s: Step) {
         Step::Programs(which) => draw::programs::LEAVE.store(which, std::sync::atomic::Ordering::Relaxed),
         Step::Switch(s, on) => s.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::NamesAll(on) => drop(draw::card().map(|k| k.names_all.store(on, std::sync::atomic::Ordering::Relaxed))),
+        Step::Early(on) => crate::begins::EARLY.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Ahead(n) => crate::ahead::LEFT.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::Split(n, each) => {
             display::SPLIT.store(n, std::sync::atomic::Ordering::Relaxed);
             display::SPLIT_EACH.store(each, std::sync::atomic::Ordering::Relaxed);

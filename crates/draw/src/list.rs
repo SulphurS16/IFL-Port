@@ -180,6 +180,9 @@ impl Targets {
         Ok(t)
     }
 }
+/// For development: what lists name that the card reads where the game has it, while this is on: where, how many bytes, what (indices, vertices, buffers, constants; 9: it writes there).
+pub static READ: crate::Mutex<Vec<(usize, usize, u8)>> = crate::Mutex::new(Vec::new());
+pub static READ_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// A bone for the card: three rows of four numbers.
 const BONE: u32 = 48;
 /// What is carried along with draws at most, of one stretch.
@@ -422,6 +425,9 @@ impl List {
             if carried.is_none() && across(x) {
                 m.across[what] += n;
             }
+            if carried.is_none() && !x.twin && !std::ptr::eq(x, k.records) && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                READ.lock().push((a, n as usize, if writes { 9 } else { what as u8 }));
+            }
             let card = carried.unwrap_or_else(|| x.card(a));
             m.buffers.push(BufferUse { from: card, to: card + n, writes, loose, stride: d.stride() as u16 });
             slots::description(d.0, card)
@@ -530,6 +536,9 @@ impl List {
                         None => {
                             if across(x) {
                                 m.across[3] += n;
+                            }
+                            if !x.twin && !std::ptr::eq(x, k.records) && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                                READ.lock().push((a, n as usize, 3));
                             }
                             a
                         }
@@ -670,6 +679,9 @@ impl List {
             Shape::Indices { count, at } => k.space.find_all(at, count as usize * if now.wide_indices { 4 } else { 2 }, &k.work).map(|p| (p, (at - p.from) as u64)).map(|(piece, at)| {
                 if !piece.twin && !std::ptr::eq(piece, k.records) && piece.from != k.both {
                     self.made.across[0] += count as u64 * if now.wide_indices { 4 } else { 2 } * now.instances.max(1) as u64;
+                }
+                if !piece.twin && !std::ptr::eq(piece, k.records) && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                    READ.lock().push((piece.from + at as usize, count as usize * if now.wide_indices { 4 } else { 2 }, 0));
                 }
                 Corners::Indices { piece, at, count, wide: now.wide_indices }
             }),

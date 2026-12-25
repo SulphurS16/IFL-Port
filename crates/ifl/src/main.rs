@@ -30,6 +30,7 @@
 #![allow(non_snake_case)]
 
 mod audio;
+mod ahead;
 mod begins;
 mod between;
 mod upscaler;
@@ -461,10 +462,14 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [begins::table(), between::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());
+    }
+    // (`IFL_EARLY=1`: frames that begin before the card is done with the one before the last, not proven yet.)
+    if std::env::var_os("IFL_EARLY").is_some_and(|v| v == "1") {
+        begins::EARLY.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // (`IFL_JOBS=1`: the port's own job queue, not proven yet.)
     if std::env::var_os("IFL_JOBS").is_some_and(|v| v == "1") {
@@ -476,6 +481,7 @@ fn main() {
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(probe::table());
         table.extend(dice::table());
+        table.extend(ahead::table());
     }
     let mut calls = moves::calls();
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {

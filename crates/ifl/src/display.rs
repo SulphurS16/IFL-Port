@@ -284,9 +284,19 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Microseconds the game waited for frames before (counted anew for each of the log's lines), and in all.
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static WAITED_ALL: AtomicU64 = AtomicU64::new(0);
+/// So long the game waited for the card.
+pub fn waited_for_the_card(from: Instant) {
+    let us = from.elapsed().as_micros() as u64;
+    WAITED.fetch_add(us, Relaxed);
+    WAITED_ALL.fetch_add(us, Relaxed);
+}
 /// Microseconds the game waited in all for the card, the frame limit and the display, and how many frames there were.
 pub fn waited() -> (u64, u64) {
     (WAITED_ALL.load(Relaxed), FRAME.load(Relaxed))
+}
+/// The last frame that was handed over, by the engine's own count.
+pub fn handed_over() -> u64 {
+    get(host::at(0x11362d0) + at::COUNT)
 }
 pub fn frames() -> u64 {
     FRAME.load(Relaxed)
@@ -369,10 +379,19 @@ fn pictures(frame: u64, shown: &Targets) -> Vec<draw::Wanted> {
     l
 }
 
+/// Where the engine's parts of a frame's memory stand in its display, and their sizes.
+pub fn parts() -> [(usize, usize, bool); 3] {
+    at::PARTS
+}
+/// The engine has each of its parts twice, for frames in turn: while the card is at one, it writes for the next. Here a frame may begin while the card is still at the one before the last
+/// (`begins`), so there is a third of each, behind the two the engine's object has room for.
+const TURNS: usize = 3;
+static PART: AtomicU32 = AtomicU32::new(0);
 /// Where the next part of a frame's memory begins and ends.
 fn turn_parts(d: usize, which: u32) {
+    PART.store(which, Relaxed);
     for (p, size, _) in at::PARTS {
-        let here: usize = get(d + p + (which as usize & 1) * 8);
+        let here = get::<usize>(d + p) + which as usize * size;
         put(d + p + 0x10, here);
         put(d + p + 0x18, here + size);
         put(d + p + 0x28, which & 1);
@@ -448,7 +467,7 @@ for_game! {
         get(d + at::PARTS[1].0)
     }
     fn hints_end(d: usize) -> usize {
-        get::<usize>(d + at::PARTS[1].0 + 8) + at::PARTS[1].1
+        get::<usize>(d + at::PARTS[1].0) + TURNS * at::PARTS[1].1
     }
     fn hints_take(count: u32, to: *mut Buffer) {
         let d = host::at(0x11362d0);
@@ -467,7 +486,7 @@ for_game! {
             // (The second is for what the processor and the card's programs write in turn.)
             let here = match draw::card() {
                 Some(k) if !near => k.both,
-                _ => targets::take(near, 2 * size as u64, 0x2e),
+                _ => targets::take(near, (TURNS * size) as u64, 0x2e),
             };
             put(d + p, [here, here + size]);
             put(d + p + 0x20, size as u32);
@@ -644,23 +663,19 @@ for_game! {
                 drop(b);
                 let shown = unsafe { &*((d + at::SHOWN[get::<u32>(d + at::WHICH) as usize & 1]) as *const Targets) };
                 k.hand_over(lists, Some(frame_end(count, shown, flags & 4 != 0)));
-                // (The next frame writes where the one before this did.)
-                let t = Instant::now();
-                if !k.wait_for(count - 1) {
-                    k.tell_where();
-                    crate::stop(config::exit::CARD_LOST, Err("the graphics card doesn't answer any more"));
-                }
-                WAITED.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
-                WAITED_ALL.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                // (What the next frame writes over is what the one before this was drawn from: some of it from its beginning on, most of it once it comes to its lists.)
+                crate::begins::handed(k, count);
             }
             None => all.iter().for_each(|c| alone(of(c + 8))),
         }
         put(d + at::HANDED_OVER, count);
+        crate::ahead::handed(count);
         exposure_counts();
         if flags & 4 != 0 {
             put(d + at::WHICH, 1 - get::<u32>(d + at::WHICH));
         }
-        turn_parts(d, get::<u32>(d + at::PARTS[0].0 + 0x28) ^ 1);
+        let turns = if crate::begins::EARLY.load(Relaxed) { TURNS } else { 2 };
+        turn_parts(d, (PART.load(Relaxed) + 1) % turns as u32);
         for c in jobs {
             theirs::context_reset()(c);
             clean(c);
