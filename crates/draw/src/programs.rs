@@ -140,8 +140,8 @@ impl Planned {
 }
 
 /// Which of the programs that a package names stay on the disk until they are asked for, if they are there: 0 none, 1 those play was never seen to use, 2 all. (What the driver has it keeps,
-/// some 350 KB of the PC's memory each and 85 of the card's: 1 GB in the city, where a third of it is drawn with. From the disk one is there in half a millisecond. So all stay where
-/// memory is short. `programs all|used|asked` in a list of steps, to compare.)
+/// some 350 KB of the PC's memory each and 85 of the card's: 1 GB in the city, where a third of it is drawn with. From the disk one is there in half a millisecond. So all stay
+/// there, on every PC since 2026-12-25. `programs all|used|asked` in a list of steps, to compare.)
 pub static LEAVE: AtomicU8 = AtomicU8::new(1);
 /// A wait for something of the programs this long (in microseconds) goes into the log with what it was.
 const LONG_WAIT: u64 = 20_000;

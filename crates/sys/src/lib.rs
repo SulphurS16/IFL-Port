@@ -20,6 +20,7 @@ pub enum Access {
 
 /// Memory in pieces of `PAGE`: address space is taken first, and filled where it is used.
 pub mod cores;
+pub mod spans;
 
 pub mod memory {
     use super::{Access, own};

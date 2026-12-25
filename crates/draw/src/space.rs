@@ -59,6 +59,11 @@ struct Own {
 /// Once this program uses so much of what the system leaves it of the card (tenths), memory behind what has left goes back. (Until then it stays for what comes next: putting some behind
 /// pages takes the driver a while each time.)
 const TIGHT: u64 = 7;
+/// So much of the card's memory stays behind what has left, for whatever comes to the same places: while the game is played, and at a load, when nobody sees what the driver takes for it.
+/// (Until 2026-12-25 all of it stayed where the card had room: 689 MB of buffers at the beginning of a tour through all missions and arenas were 1.3 GB at its end.)
+const STAYS: [usize; 2] = [256 << 20, 64 << 20];
+/// A load holds the game (told by whoever knows).
+pub static LOADS: AtomicBool = AtomicBool::new(false);
 
 pub struct Space {
     g: &'static Gpu,
@@ -67,12 +72,14 @@ pub struct Space {
     pages: Box<[AtomicPtr<Piece>]>,
     /// Those the card reads where they are, by where they begin.
     pieces: Mutex<BTreeMap<usize, &'static Piece>>,
-    /// Pages the card wrote at some time, by its programs: what lies there is never carried along with draws (`List`).
+    /// Pages the card wrote something of, by its programs, that is there still (`written_exactly`).
     written: Box<[AtomicBool]>,
     /// The card's programs wrote bones (never seen).
     pub writes_bones: AtomicBool,
-    /// The stretches themselves, the first few hundred (to find a copy made of bytes a program writes).
+    /// The stretches themselves, from and to: what lies there is never carried along with draws (`List`), until the processor begins that memory anew (`begun_anew`).
     written_exactly: Mutex<Vec<(usize, usize)>>,
+    /// How many times a stretch was new there.
+    pub written_anew: AtomicU64,
     own: Mutex<Own>,
     /// What is made ready together around an address: from, to, in whole pages. And what of the memory stands on the processor's side.
     taken: fn(usize) -> Option<(usize, usize)>,
@@ -114,32 +121,44 @@ impl Space {
         let piece: &'static Piece = Box::leak(Box::new(Piece { from: own.0, to: own.1, buffer, twin: true }));
         let n = (own.1 - own.0).div_ceil(PAGE);
         let backed = vec![wide.is_none(); n];
-        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), writes_bones: AtomicBool::new(false), written_exactly: Mutex::default(), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed, left: BTreeMap::new(), count: 0 }), taken, side, twins: AtomicU64::new(0), returned: AtomicU64::new(0), readied: Default::default() })
+        Ok(Space { g, regions, pages: (0..page).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(), written: (0..page).map(|_| AtomicBool::new(false)).collect(), writes_bones: AtomicBool::new(false), written_exactly: Mutex::default(), written_anew: AtomicU64::new(0), pieces: Mutex::default(), own: Mutex::new(Own { piece, wide, backed, left: BTreeMap::new(), count: 0 }), taken, side, twins: AtomicU64::new(0), returned: AtomicU64::new(0), readied: Default::default() })
     }
 
     fn region(&self, address: usize) -> Option<&Region> {
         self.regions.iter().find(|r| (r.from..r.to).contains(&address))
     }
-    /// The card's programs write these bytes. True the first time it is so for memory the card reads where it lies.
+    /// The card's programs write these bytes, where the card reads memory across the bus. True the first time it is so since that memory was begun anew.
     pub fn card_writes(&self, from: usize, to: usize) -> bool {
         let Some(r) = self.region(from).filter(|r| !r.own) else { return false };
-        let mut first = false;
-        for i in r.pages(from, to.min(r.to)) {
-            first |= !self.written[i].swap(true, Relaxed);
-        }
         let mut l = self.written_exactly.lock();
-        if l.len() < 512 && !l.contains(&(from, to)) {
-            l.push((from, to));
+        if l.iter().any(|w| w.0 <= from && to <= w.1) {
+            return false;
         }
-        first
+        l.push((from, to));
+        r.pages(from, to.min(r.to)).for_each(|i| self.written[i].store(true, Release));
+        self.written_anew.fetch_add(1, Relaxed);
+        true
     }
-    /// Whether the card's programs were seen writing any of these very bytes.
-    pub fn card_wrote_exactly(&self, from: usize, to: usize) -> bool {
-        self.written_exactly.lock().iter().any(|w| w.0 < to && from < w.1)
-    }
-    /// Whether the card's programs wrote any of these bytes at some time.
+    /// Whether the card's programs wrote any of these bytes since the processor last began that memory anew.
+    #[inline]
     pub fn card_wrote(&self, from: usize, to: usize) -> bool {
-        self.region(from).is_some_and(|r| r.pages(from, to.min(r.to)).any(|i| self.written[i].load(Relaxed)))
+        self.region(from).is_some_and(|r| r.pages(from, to.min(r.to)).any(|i| self.written[i].load(Acquire))) && self.written_exactly.lock().iter().any(|w| w.0 < to && from < w.1)
+    }
+    /// The processor writes this memory from its beginning on, as each frame does with its part of the engine's pools: what the card wrote there is nobody's any more. (Until 2026-12-25 whole
+    /// pages counted as the card's for good once it had written a few bytes there. In a pool where everything lies elsewhere in each frame those pages became more and more: the first place of
+    /// a tour read 609 KB a frame across the bus at its beginning and 1,057 at its end, and in one arena the list of reflection boxes, which every point of the lights' step goes through, was
+    /// among them: 2.2 ms of the card's time instead of 0.8.)
+    pub fn begun_anew(&self, from: usize, to: usize) {
+        let Some(r) = self.region(from).filter(|r| !r.own) else { return };
+        let mut l = self.written_exactly.lock();
+        let gone: Vec<(usize, usize)> = l.extract_if(.., |w| w.0 >= from && w.1 <= to).collect();
+        for g in &gone {
+            r.pages(g.0, g.1.min(r.to)).for_each(|i| self.written[i].store(false, Release));
+        }
+        // (Pages others of them lie on still.)
+        if !gone.is_empty() {
+            l.iter().filter(|w| self.region(w.0).is_some_and(|x| std::ptr::eq(x, r))).for_each(|w| r.pages(w.0, w.1.min(r.to)).for_each(|i| self.written[i].store(true, Release)));
+        }
     }
     /// Whether the card reads there at all (not where targets lie, which have no memory).
     pub fn known(&self, address: usize) -> bool {
@@ -283,7 +302,7 @@ impl Space {
 
     /// What lay there has left for good, and the card is through with it as far as the game knows. Where the card's memory is tight, what stands behind it goes back, once nothing that was
     /// recorded can reach for it any more: pictures between two frames are drawn from a frame's recordings after the game counts it as done. (Until 2026-12-24 it stayed, for whatever came to
-    /// the same place: 478 MB in the city, 1.1 GB after nine missions.)
+    /// the same place: 478 MB in the city, 1.1 GB after nine missions; since 2026-12-25 only `STAYS` does where there is room.)
     pub fn leave(&'static self, from: usize, to: usize) {
         self.forget(from, to);
         if self.region(from).is_none_or(|r| !r.own) {
@@ -296,10 +315,21 @@ impl Space {
         o.count += 1;
         let n = o.count;
         o.left.insert(from, (to, n, false));
-        if self.g.memory_budget().is_some_and(|(most, used)| used * 10 > most * TIGHT) {
-            for (&from, x) in o.left.iter_mut().filter(|x| !x.1.2) {
-                x.2 = true;
-                let n = x.1;
+        let tight = self.g.memory_budget().is_some_and(|(most, used)| used * 10 > most * TIGHT);
+        let stays = if tight { 0 } else { STAYS[LOADS.load(Relaxed) as usize] };
+        // (Those that left first go first.)
+        let mut l: Vec<(u64, usize, usize)> = o.left.iter().filter(|x| !x.1.2).map(|(from, x)| (x.1, *from, x.0 - from)).collect();
+        let mut all: usize = l.iter().map(|x| x.2).sum();
+        if all > stays {
+            l.sort_unstable();
+            for (n, from, size) in l {
+                if all <= stays {
+                    break;
+                }
+                all -= size;
+                if let Some(x) = o.left.get_mut(&from) {
+                    x.2 = true;
+                }
                 self.g.later(Box::new(move || self.give_back(from, n)));
             }
         }

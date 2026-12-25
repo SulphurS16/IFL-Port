@@ -205,12 +205,13 @@ struct Own {
     ways: gpu::Pipeline,
     gather: gpu::Pipeline,
     collect: gpu::Pipeline,
+    strands: gpu::Pipeline,
 }
 impl Own {
     fn new(g: &'static Gpu) -> Result<Own, String> {
         let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
         let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
-        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))?, collect: one(include_bytes!("own/collect.comp.spv"))? })
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))?, collect: one(include_bytes!("own/collect.comp.spv"))?, strands: one(include_bytes!("own/strands.comp.spv"))? })
     }
 }
 
@@ -413,6 +414,8 @@ pub const APART_ALL: u8 = 0;
 pub const APART_ONE: u8 = 1;
 pub const APART_BATCH: u8 = 2;
 pub const APART_HOLD: u8 = 3;
+/// None goes there: all on the main queue.
+pub const APART_NONE: u8 = 4;
 
 /// Opens the card; from now on lists are drawn.
 pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card, String> {
@@ -499,7 +502,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         apart_watched: Mutex::default(),
         apart_watch: Condvar::new(),
         apart_going: RwLock::default(),
-        apart_mode: std::sync::atomic::AtomicU8::new(match std::env::var("IFL_APART").as_deref() { Ok("one") => APART_ONE, Ok("all") => APART_ALL, Ok("hold") => APART_HOLD, _ => APART_BATCH }),
+        apart_mode: std::sync::atomic::AtomicU8::new(match std::env::var("IFL_APART").as_deref() { Ok("one") => APART_ONE, Ok("none") => APART_NONE, Ok("all") => APART_ALL, Ok("hold") => APART_HOLD, _ => APART_BATCH }),
         apart_sent: Mutex::new(0),
         apart_sent_now: Condvar::new(),
         apart_turns: Mutex::new(Turns { next: 1, ready: std::collections::BTreeMap::new(), submitting: false }),
@@ -741,12 +744,22 @@ impl Card {
         /// Bytes for which it pays to wake the helpers, and how many pieces a thread takes at once.
         const BIG: usize = 128 << 10;
         const AT_ONCE: usize = 64;
+        // (The records first: what is carried stands apart from them.)
+        let records: Vec<&list::Stretch> = lists.iter().flat_map(|l| &l.records).collect();
+        // SAFETY: new memory of the frame's records, taken for as many bytes; only written here.
+        let write = |r: &list::Stretch| unsafe { std::ptr::copy_nonoverlapping(r.bytes.as_ptr(), r.to as *mut u8, r.used) };
+        if together && records.iter().map(|r| r.used).sum::<usize>() >= BIG {
+            let parts: Vec<_> = records.chunks(4).collect();
+            self.crew.run(parts.len(), &|i| parts[i].iter().for_each(|r| write(r)));
+        } else {
+            records.iter().for_each(|r| write(r));
+        }
         let all: Vec<&(usize, usize, usize, bool)> = lists.iter().flat_map(|l| &l.carried).collect();
         let one = |l: &[&(usize, usize, usize, bool)]| {
             for &&(from, to, n, sure) in l {
                 // (Bytes a program of the card's writes are never carried once that is known; were a copy made of them before, here it shows. People's bones may lie where a counter lay in some
                 // frame before.)
-                if !sure && self.space.card_wrote(from, from + n) && self.space.card_wrote_exactly(from, from + n) {
+                if !sure && self.space.card_wrote(from, from + n) {
                     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
                         gpu::say(2, &format!("bytes carried along with draws that a program writes: {from:#x}, {n} bytes"));
@@ -780,7 +793,8 @@ impl Card {
         use std::sync::atomic::Ordering::Relaxed;
         let (handed, ticks) = (std::time::Instant::now(), sys::time::ticks());
         let _one_at_a_time = self.handing.lock();
-        if frame.is_none() && self.g.has_apart() {
+        if frame.is_none() && self.g.has_apart() && self.apart_mode.load(Relaxed) != APART_NONE {
+            let _s = sys::spans::span("hands apart over", 0);
             let needs = self.needs(&lists);
             let mut q = self.apart_jobs.lock();
             if let Some(taken) = self.work.take_apart(self.main_done.load(Relaxed), self.g.apart_compute_only(), needs) {
@@ -804,6 +818,18 @@ impl Card {
         if let Some(f) = &frame {
             self.last_draws.store(lists.iter().map(|l| l.draws.len() as u32).sum(), Relaxed);
             self.trace(|| format!("f {} {}", f.number, us(ticks)));
+        }
+        // Pictures that textures are put together from, and into, are settled now, as those of draws are. (Until 2026-12-25 the thread that makes the commands looked them up. While the game loads,
+        // the engine makes such a texture anew twice in quick succession, at the same place: a frame behind, the thread found the newer one, whose first steps come with the next list.)
+        let mut lists = lists;
+        for m in lists.iter_mut().filter(|m| m.layered) {
+            for op in &m.ops {
+                if let gnm::record::Op::Layers { table, n } = *op {
+                    // SAFETY: what `Context::layers` wrote, there until the card has done the frame.
+                    let l = unsafe { std::slice::from_raw_parts(table as *const gnm::record::Piecework, n as usize) };
+                    m.pieces.push((table, l.iter().map(|p| [&p.from, &p.to].map(|w| self.images.look(w, &self.work).held)).collect()));
+                }
+            }
         }
         let mut q = self.jobs.lock();
         let id = self.main_handed.fetch_add(1, Relaxed) + 1;
@@ -980,6 +1006,7 @@ impl Card {
                 }
             };
             let _going = self.going.lock();
+            let _s = sys::spans::span("a frame's commands", j.id);
             self.bring_along(&j.lists, makers() > 1);
             if let Some(to) = j.frame.as_mut().and_then(|f| f.tell.take()) {
                 match tell::frame(self, &j.lists, &to) {
@@ -1022,6 +1049,7 @@ impl Card {
                     if let Some((a, _)) = times {
                         p.commands().note_time(a);
                     }
+                    p.begins();
                     if let Some((w, _)) = j.taken.take() {
                         self.work.record(p.commands(), w);
                     }
@@ -1058,7 +1086,9 @@ impl Card {
                 continue;
             }
             let submitted = sys::time::ticks();
+            let _s = sys::spans::span("submits", j.id);
             let r = self.g.submit_on(gpu::Lane::Main, commands, &[], None, j.apart_before);
+            drop(_s);
             {
                 let mut c = self.counts.lock();
                 c.making += t.elapsed().as_micros() as u32;
@@ -1074,7 +1104,11 @@ impl Card {
                     }
                     self.main_sent.lock().push_back((j.id, submission));
                     self.main_sent_now.notify_all();
-                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps: j.frame.as_ref().and_then(|f| f.steps.clone()), parts: Vec::new(), number: j.frame.as_ref().map_or(0, |f| f.number), after_apart: if j.frame.is_none() && self.g.has_apart() { j.apart_before } else { 0 }, submitted });
+                    let steps = match &j.frame {
+                        Some(f) => f.steps.clone(),
+                        None => (!trail.is_empty()).then(|| self.own_folder.join(format!("main-{submission}-steps.txt"))),
+                    };
+                    self.watched.lock().push_back(Watched { submission, times, job: j.id, handed: j.handed, marks, frame: j.frame.as_ref().map(|f| f.number), between: false, pictures, trail, asked, steps, parts: Vec::new(), number: j.frame.as_ref().map_or(0, |f| f.number), after_apart: if j.frame.is_none() && self.g.has_apart() { j.apart_before } else { 0 }, submitted });
                     self.watch.notify_one();
                 }
                 Err(e) => gpu::say(2, &e),
@@ -1162,7 +1196,8 @@ impl Card {
                     let t = t.unwrap_or(last);
                     let us = t.saturating_sub(last) as f64 * self.g.caps.timestamps_ns / 1e3;
                     last = t.max(last);
-                    format!("{i} ({us:.1} us) {}{}\n", x.1, peek(&x.1))
+                    // (Behind the @: the card's own clock, one for both queues, `tools/cardline.py`.)
+                    format!("{i} ({us:.1} us @{:.1}) {}{}\n", t as f64 * self.g.caps.timestamps_ns / 1e3 % 1e9, x.1, peek(&x.1))
                 })
                 .collect();
             let _ = std::fs::write(to, text);
@@ -1209,6 +1244,7 @@ impl Card {
             };
             let popped = sys::time::ticks();
             let _going = self.apart_going.read();
+            let _s = sys::spans::span("commands apart", j.id);
             let t = std::time::Instant::now();
             self.bring_along(&j.lists, false);
             let (waiting, flying) = j.taken.take().unwrap_or_default();
@@ -1219,6 +1255,7 @@ impl Card {
                 if let Some((a, _)) = times {
                     p.commands().note_time(a);
                 }
+                p.begins();
                 self.work.record(p.commands(), waiting);
                 for l in &j.lists {
                     p.play(l);
@@ -1324,7 +1361,9 @@ impl Card {
         let last = run.last().unwrap().number;
         let after = run.iter().map(|u| u.after).max().unwrap_or(0);
         let commands: Vec<gpu::Submission> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.commands)).collect();
+        let _s = sys::spans::span("submits apart", last);
         let r = self.g.submit_numbered(gpu::Lane::Apart, commands, after, last);
+        drop(_s);
         let submitted = sys::time::ticks();
         let lists = run.len();
         match r {

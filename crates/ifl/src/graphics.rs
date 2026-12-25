@@ -524,7 +524,12 @@ for_game! {
     }
     fn pixel_program(t: usize, p: usize, _places: usize) { use_program(t, 1, p) }
     fn compute_program(t: usize, p: usize, _places: usize) { use_program(t, 0, p) }
-    fn put_constants(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { slots(t, stage, |s| put(&mut s.constants, first, n, d)) }
+    fn put_constants(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) {
+        let (c, s) = (of(t - SLOTS), stage_of(stage));
+        if put(&mut c.stage_as_it_is(s).constants, first, n, d) {
+            c.new_constants_for(s);
+        }
+    }
     fn put_vertices(t: usize, stage: u32, first: u32, n: u32, d: *const Buffer) { slots(t, stage, |s| put(&mut s.vertices, first, n, d)) }
     fn put_buffers_to_read(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { slots(t, stage, |s| put_buffers(&mut s.read, first, n, d)) }
     fn put_buffers_to_write(t: usize, stage: u32, first: u32, n: u32, d: *const [u32; 4]) { slots(t, stage, |s| put_buffers(&mut s.written, first, n, d)) }

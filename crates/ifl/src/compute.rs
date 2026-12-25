@@ -20,16 +20,16 @@ mod at {
     pub const MARK: usize = 0x1b8c;
     pub const PROGRAM: usize = 0x1b90;
 }
-// (`lamps_keep`: so many places in both lists of lamps, from where on, how many there were. `let_go`: what nobody holds any more.
-// The engine's jobs: memory until the frame's end, a list of them, on they go.)
+// (`lamps_keep`: so many places in both lists of lamps, from where on, how many there were.
+// The engine's jobs: memory until the frame's end, a list of them, on they go, until a list is done.)
 theirs! {
     mark_take: 0x18d220, fn(usize, u64) -> u32;
     mark_give: 0x18d240, fn(usize, i32);
     lamps_keep: 0x1925e0, fn(usize, i32, *mut usize, *mut usize) -> i32;
-    let_go: 0xbc930, fn(usize);
     job_memory: 0x29f790, fn(usize, u32, u32) -> usize;
     jobs_add: 0x29f8a0, fn(usize, usize);
     jobs_go: 0x29f6e0, fn(usize);
+    jobs_wait: 0x29f9f0, fn(usize, usize);
     by_chance: 0x6f3e20, fn(usize) -> u32;
 }
 const MARKS: u32 = 0xf2e0b0;
@@ -74,7 +74,9 @@ fn put<T: Copy>(into: Option<&mut T>, from: *const T) {
 //   system by system. These belong to this very frame.
 // So the piece is done in two. Where it was, the systems with results are noted, and places are kept for the lights of all systems together, as many as there were in the frame before and some more, and
 // one step on the card brings them there by its own counts and puts the engine's empty lamp into what is left (`gnm::record::Lot`). The rest is taken in once the frame
-// is handed over, before the next one begins. By then the work is long done. How many live and shine the card writes for each of them into memory the processor reads
+// is handed over, once the next one comes to its own lists (`begins.rs`, 0x4b31b0): these lists reach the card with the frame, so whoever waits for them right behind it waits for the
+// card (until 2026-12-25 the main thread did, 12 % of its time in the city at night). By then the work is long done. What the next frame's own work sees of it, whether an effect still has
+// particles, is a frame older than on the console, where the main thread waited in the middle of the frame. How many live and shine the card writes for each of them into memory the processor reads
 // quickly (`Op::Collect`): the results themselves lie in the card's own, and each number read there took 0.7 microseconds, for some 500 systems. The second wait the card sees to itself: a frame's lists wait on it for the compute
 // lists before them (`draw::Card`).
 
@@ -101,7 +103,7 @@ struct Taking {
     whence: Vec<[usize; 3]>,
     particles: usize,
     until: u32,
-    /// The systems with results (each held while it stands here), where the card has them, and which part of `draw::Card::answers` their numbers go to.
+    /// The systems with results (0: one that is gone meanwhile, `system_gone`), where the card has them, and which part of `draw::Card::answers` their numbers go to.
     waits: Vec<usize>,
     results: Vec<u64>,
     turn: usize,
@@ -141,9 +143,8 @@ const TURNS: usize = draw::ANSWERS / (ANSWERED * 8);
 fn answers(k: &draw::Card, turn: usize) -> usize {
     k.answers.from + turn % TURNS * ANSWERED * 8
 }
-/// Of a system of particles: by how many it is held, what it is made after, how many it has, what the card found out, its lights' two arrays.
+/// Of a system of particles: what it is made after, how many it has, what the card found out, its lights' two arrays.
 mod system {
-    pub const HELD: usize = 8;
     pub const KIND: usize = 0x28;
     pub const COUNTS: usize = 0xe8;
     pub const RESULTS: usize = 0xf0;
@@ -232,8 +233,21 @@ fn check(t: &Taking, counts: usize, systems: usize) {
         }
     }
 }
-/// A frame was handed over, and the next one is about to begin: what the card found out is taken in.
-pub fn settle() {
+/// What the last frame's particles hit is looked through by the engine's jobs by then (`late`): that they are done, and their list gone.
+fn looked_through(particles: usize) {
+    let list: usize = get(particles + 0x2f8);
+    if list != 0 {
+        theirs::jobs_wait()(host::at(JOBS), list);
+        // SAFETY: the engine's own fields, as 0x480f20 leaves them.
+        unsafe {
+            *(list as *mut u64) = 0;
+            *((particles + 0x2f8) as *mut usize) = 0;
+        }
+    }
+}
+/// What the card found out about the last frame's particles is taken in: once the next comes to its lists (`late`; its own work for the particles has begun by then, 0x47ce70, so only what
+/// belongs to the frame before is ended), or, where the game's frames don't come by there, right behind the hand-over.
+pub fn settle(late: bool) {
     let (particles, until) = {
         let mut t = TAKING.lock().unwrap();
         (std::mem::take(&mut t.particles), t.until)
@@ -241,6 +255,7 @@ pub fn settle() {
     if particles == 0 {
         return;
     }
+    let _s = sys::spans::span("takes in the particles", 0);
     let (q, k) = (host::at(QUEUE), draw::card());
     // SAFETY: the engine's mark, which the card writes.
     let reached = || unsafe { (mark(*word(q, at::MARK)) as *const u32).read_volatile() } >= until;
@@ -257,7 +272,7 @@ pub fn settle() {
     let (mut lights, mut hits) = (0, Vec::with_capacity(waits.len()));
     let checked = CHECKED.load(Relaxed);
     let mut wrong = 0;
-    for (i, &s) in waits.iter().enumerate() {
+    for (i, &s) in waits.iter().enumerate().filter(|x| *x.1 != 0) {
         let (counts, results): (usize, usize) = (get(s + system::COUNTS), get(s + system::RESULTS));
         let [live, shine]: [u32; 2] = match k {
             _ if results == 0 => [0, 0],
@@ -275,17 +290,10 @@ pub fn settle() {
         }
     }
     look_through(particles, &hits);
-    own::ends()(particles);
-    for &s in &waits {
-        // SAFETY: the engine's own count of who holds it, on the thread that counts.
-        let left = unsafe {
-            let held = (s + system::HELD) as *mut i32;
-            *held -= 1;
-            *held
-        };
-        if left == 0 {
-            theirs::let_go()(s);
-        }
+    if late {
+        looked_through(particles);
+    } else {
+        own::ends()(particles);
     }
     let mut t = TAKING.lock().unwrap();
     t.at = At::Elsewhere;
@@ -357,8 +365,8 @@ for_game! {
     }
     fn take_in(particles: usize) {
         let Some(k) = draw::card().filter(|_| LATER.load(Relaxed)) else { return own::take_in()(particles) };
-        // (Nothing, unless a frame wasn't handed over.)
-        settle();
+        // (Nothing, unless a frame wasn't handed over, or began early and never came to its lists.)
+        settle(true);
         {
             let mut t = TAKING.lock().unwrap();
             t.lots.clear();
@@ -370,6 +378,14 @@ for_game! {
         go(At::Elsewhere);
         hand_on(k, host::at(QUEUE));
         TAKING.lock().unwrap().particles = particles;
+    }
+    /// A system goes: what the card found out about it is nobody's any more. (They are not held until then: a change of place frees all of them at once, whoever holds them. Until this was
+    /// here, for an hour on 2026-12-25, one run ended right behind a load at an address made of vertices, a test run.)
+    fn system_gone(s: usize) {
+        if let Some(x) = TAKING.lock().unwrap().waits.iter_mut().find(|x| **x == s) {
+            *x = 0;
+        }
+        own::system_gone()(s)
     }
     fn ends(particles: usize) {
         go(At::End);
@@ -389,8 +405,6 @@ for_game! {
                     // SAFETY: the system's own count, as 0x486ff0 writes it.
                     return unsafe { ((get::<usize>(s + system::COUNTS) + 8) as *mut i32).write_unaligned(0) };
                 }
-                // SAFETY: the engine's own count of who holds it, on the thread that counts.
-                unsafe { *((s + system::HELD) as *mut i32) += 1 };
                 t.waits.push(s);
                 t.results.push(there);
                 if let Some((count, most)) = lights_of(s) {
@@ -483,6 +497,7 @@ ours! {
     wait (also): 0x18de50, fn(usize, usize), wait;
     take_in (also): 0x4809a0, fn(usize), take_in;
     take_in_one (also): 0x486ff0, fn(usize), take_in_one;
+    system_gone (also): 0x48b8c0, fn(usize), system_gone;
     ends (also): 0x480f20, fn(usize), ends;
     rest: 0x60bb40, fn(u32), rest;
     create: 0x18d3e0, fn(usize, u32, u32), create;

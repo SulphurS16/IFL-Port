@@ -268,6 +268,8 @@ theirs! {
     make_again: 0x382420, fn(*mut Targets);
     all_again: 0x1bc1d0, fn(usize);
     shape: 0x65c350, fn(f32, usize);
+    job_list: 0x29f790, fn(usize, usize, usize) -> usize;
+    jobs_behind: 0x2a05e0, fn(usize, usize);
 }
 fn put<T>(at: usize, v: T) {
     // SAFETY: a field of the engine's object.
@@ -392,6 +394,9 @@ fn turn_parts(d: usize, which: u32) {
     PART.store(which, Relaxed);
     for (p, size, _) in at::PARTS {
         let here = get::<usize>(d + p) + which as usize * size;
+        if let Some(k) = draw::card() {
+            k.space.begun_anew(here, here + size);
+        }
         put(d + p + 0x10, here);
         put(d + p + 0x18, here + size);
         put(d + p + 0x28, which & 1);
@@ -504,12 +509,10 @@ for_game! {
         if larger().is_some() {
             crate::upscaler::scaled();
         }
-        for i in 0..OTHERS {
-            let c = d + at::OTHERS + i * at::OTHERS_SIZE;
-            theirs::context_new()(c);
-            clean(c);
-            context_open(c, 0);
-        }
+        // (Room for the others too: noughts that take no memory before they are written to.)
+        // SAFETY: a size that isn't nothing; it stays for good.
+        BEYOND_AT.store(unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(BEYOND * at::OTHERS_SIZE, 64).unwrap()) } as usize, Relaxed);
+        (0..OTHERS).for_each(|i| context_new(context(d, i)));
         put(d + at::OTHERS_NUMBER, OTHERS as u32);
         theirs::times_new()(d + at::TIMES);
         let mut b = Buffer::bytes(get(d + at::PARTS[1].0), 0);
@@ -545,18 +548,28 @@ for_game! {
     /// The game takes 1,000 for nearly every pass, for a console's six processors: the largest pass was one or two long jobs, and the main thread waited for them (0x2398d0)
     /// while the other workers had nothing to do.
     fn draws_a_job(pass: i32) -> i32 {
-        let its = own::draws_a_job()(pass);
+        let its = its_most(pass as u32);
         let most = SPLIT.load(Relaxed);
         if most == 0 || contexts_used() > SPLIT_UNTIL || SPLIT_EACH.load(Relaxed) && frames() / 4 % PASSES != pass as u64 { its } else { its.min(most as i32) }
     }
-    /// Where a piece (its first and last draw at +0x18) is cut. The engine doesn't look whether it has a context left for the next one, and past the 254th it writes
-    /// over other memory: once few are left the cut comes at the very end, as the engine itself has it where everything left is of one material.
+    /// Where a piece (its first and last draw at +0x18) is cut. The engine doesn't look whether it has a context left for the next one: once few are left the cut comes at the very end, as the
+    /// engine itself has it where everything left is of one material.
+    /// It cuts between two materials only. In some passes (the depth of what is solid, the pictures' own for motion) nearly all is of one, and up to 1,500 draws stayed one job of 1 to 2.4 ms,
+    /// which everybody waited for: such a run is cut in the middle. Each piece sets its material up anew before it draws, so nothing is lost but that. (Not in the seventh pass, which puts what
+    /// is of one material in order by how near it is.)
     fn cut_at(piece: usize, pass: u32, most: i32, at: *mut i32) {
-        if contexts_used() < CUT_UNTIL {
-            return own::cut_at()(piece, pass, most, at);
+        let [from, to] = get::<[i32; 2]>(piece + 0x18);
+        if contexts_used() >= CUT_UNTIL {
+            // SAFETY: the engine's place for the answer.
+            return unsafe { *at = to };
         }
-        // SAFETY: the engine's place for the answer.
-        unsafe { *at = get::<[i32; 2]>(piece + 0x18)[1] }
+        own::cut_at()(piece, pass, most, at);
+        // SAFETY: as above.
+        let its = unsafe { *at } - from;
+        if pass != 7 && most < its_most(pass) && its > most + most / 2 && CUTS_RUNS.load(Relaxed) {
+            // SAFETY: as above.
+            unsafe { *at = from + most };
+        }
     }
     /// A context that goes on where another was cut: the next piece of a pass's draws (0x1cb2a0) and the like. The engine hands on only what it notes itself (how
     /// corners, depth and stencil are treated, the targets); all else the console's card simply still had from the commands before. Our lists begin as new, so the
@@ -564,12 +577,29 @@ for_game! {
     fn context_from(d: usize, from: usize, state: usize) -> usize {
         // (`state` is the engine's note of how things stand. Where it lies in another context than `from`, which then only gives the order, that one is meant.)
         let whose = state.wrapping_sub(0xde48);
-        let others = whose.wrapping_sub(d + at::OTHERS);
-        let is_one = others < OTHERS * at::OTHERS_SIZE && others % at::OTHERS_SIZE == 0 || [d + at::FIRST, d + at::LAST].contains(&whose);
-        CUT_FROM.set(if is_one { whose } else { from });
-        let c = own::context_from()(d, from, state);
+        CUT_FROM.set(if is_context(d, whose) { whose } else { from });
+        let c = goes_on(d, from, state);
         CUT_FROM.set(0);
         c
+    }
+    /// A new one behind another, which goes on with how things stood when that one began.
+    fn context_after(d: usize, from: usize) -> usize {
+        goes_on(d, from, from + 0xdeb0)
+    }
+    fn context_next_one(d: usize) -> usize {
+        context_next(d)
+    }
+    /// The passes' first jobs: one for each context so far that has something to draw, to begin once the draws are sorted.
+    fn passes_begin(d: usize, behind: usize) {
+        let l: Vec<usize> = (0..contexts_used() as usize).map(|i| context(d, i)).filter(|c| get::<u8>(c + 0xdea8) != 0).collect();
+        if contexts_used() == 0 {
+            return;
+        }
+        // (The list as the engine makes it: its state, how many, its neighbours, then each job's state, what it calls, with what.)
+        let list = theirs::job_list()(host::at(0x1f40f00), l.len() * 0x18 + 0x18, 0x10);
+        put(list, [0u32, l.len() as u32, 0, 0, 0, 0]);
+        l.iter().enumerate().for_each(|(i, c)| put(list + 0x18 + i * 0x18, [0, host::at(0x236050), *c]));
+        theirs::jobs_behind()(behind, list);
     }
     /// A job's context goes on with how things stood for another. (On the PS4 only the engine's note of it was copied: the card was
     /// told at the end of the list before.)
@@ -627,6 +657,7 @@ for_game! {
     }
     /// Everything of the frame is written down; `flags` 4: it is to be shown.
     fn hand_over(d: usize, flags: u32) {
+        let _s = sys::spans::span("hands over", 0);
         let current: usize = get(d + at::CURRENT);
         theirs::times_end()(d + at::TIMES, current);
         theirs::bind()(current, 0, std::ptr::null());
@@ -644,8 +675,9 @@ for_game! {
         // The contexts in the order the engine gives them.
         let light = (0..5).map(|i| host::at(0xf300a0) + i * 0xde90);
         CONTEXTS.fetch_max(get(d + at::OTHERS_USED), Relaxed);
-        let mut jobs: Vec<usize> = (0..get::<u32>(d + at::OTHERS_USED) as usize).map(|i| d + at::OTHERS + i * at::OTHERS_SIZE).collect();
-        jobs.sort_by_key(|c| (get::<i32>(c + 0xde90), get::<u32>(c + 0xde94), *c));
+        let mut jobs: Vec<usize> = (0..contexts_used() as usize).map(|i| context(d, i)).collect();
+        // (Of two alike the one that was taken first.)
+        jobs.sort_by_key(|c| (get::<i32>(c + 0xde90), get::<u32>(c + 0xde94)));
         let all: Vec<usize> = light.chain([d + at::FIRST]).chain(jobs.iter().copied()).chain([d + at::LAST]).collect();
         crate::movies::frame_ends();
         crate::movies::frame_gone();
@@ -715,13 +747,62 @@ pub static SPLIT: AtomicU32 = AtomicU32::new(150);
 /// For development (`split <n> each`): only one pass is cut so in a frame, for four frames each, so that a film shows which one doesn't bear it.
 pub static SPLIT_EACH: AtomicBool = AtomicBool::new(false);
 const PASSES: u64 = 42;
-const SPLIT_UNTIL: u32 = 160;
+const SPLIT_UNTIL: u32 = 400;
 /// With so many in use no pass is cut any further. (As many cuts as there are threads can be under way at that moment; what isn't cut from a pass takes a few more.)
-const CUT_UNTIL: u32 = 190;
+const CUT_UNTIL: u32 = 460;
+
+/// More contexts than the engine has. Its 254 lie in its display's object, and it never looks whether one is left. Cut into small pieces, a crowded street's passes want up to 300: with the
+/// engine's alone the passes that came last stayed whole, and in one place everybody waited 2.5 ms of a 6.7 ms frame for a single job (2026-12-25).
+const BEYOND: usize = 258;
+static BEYOND_AT: AtomicUsize = AtomicUsize::new(0);
+static BEYOND_READY: [AtomicBool; BEYOND] = [const { AtomicBool::new(false) }; BEYOND];
+/// Where the engine's context of a number lies, or the port's.
+fn context(d: usize, i: usize) -> usize {
+    match i.checked_sub(OTHERS) {
+        None => d + at::OTHERS + i * at::OTHERS_SIZE,
+        Some(i) => BEYOND_AT.load(Relaxed) + i * at::OTHERS_SIZE,
+    }
+}
+/// The next one nobody has yet in this frame.
+fn context_next(d: usize) -> usize {
+    // SAFETY: the engine's own count, which its jobs count up together.
+    let i = unsafe { &*((d + at::OTHERS_USED) as *const AtomicU32) }.fetch_add(1, Relaxed) as usize;
+    assert!(i < OTHERS + BEYOND, "more drawing contexts than there are");
+    let c = context(d, i);
+    // (Made when first wanted: each takes memory. Nobody else has this number now.)
+    if i >= OTHERS && !BEYOND_READY[i - OTHERS].swap(true, Relaxed) {
+        context_new(c);
+    }
+    c
+}
+fn context_new(c: usize) {
+    theirs::context_new()(c);
+    clean(c);
+    context_open(c, 0);
+}
+/// A new one that comes in the order where `from` stands and begins with how things stand in the engine's note `state`.
+fn goes_on(d: usize, from: usize, state: usize) -> usize {
+    let c = context_next(d);
+    put(c + 0xde90, get::<u64>(from + 0xde90));
+    put(c + 0xdeb0, get::<[u64; 7]>(state));
+    go_on_as(c, state as *const u32);
+    c
+}
+/// Whether something is one of the contexts passes are drawn with.
+fn is_context(d: usize, c: usize) -> bool {
+    let within = |from: usize, n: usize| c >= from && c < from + n * at::OTHERS_SIZE && (c - from) % at::OTHERS_SIZE == 0;
+    within(d + at::OTHERS, OTHERS) || within(BEYOND_AT.load(Relaxed), BEYOND) || [d + at::FIRST, d + at::LAST].contains(&c)
+}
 fn contexts_used() -> u32 {
     get(host::at(0x11362d0) + at::OTHERS_USED)
 }
 static CONTEXTS: AtomicU32 = AtomicU32::new(0);
+/// How many draws of a pass the engine would let one job write down.
+fn its_most(pass: u32) -> i32 {
+    own::draws_a_job()(pass as i32)
+}
+/// Whether runs of one material are cut too (`switch cuts_runs off` in a list of steps, to compare).
+pub static CUTS_RUNS: AtomicBool = AtomicBool::new(true);
 /// The engine's own fields of a job's context.
 fn clean(c: usize) {
     put(c + 0xde90, -1i32);
@@ -820,7 +901,7 @@ fn pace(_d: usize) {
         let w = crate::compute::waited();
         let ms = |i: usize| w[i] as f64 / 1e3 / of as f64;
         let left = draw::card().map_or(0, |k| k.programs.left_there.load(Relaxed));
-        say!("  at most {} of the engine's {OTHERS} contexts in use; {left} programs of packages left on the disk until somebody asks", CONTEXTS.swap(0, Relaxed));
+        say!("  at most {} of {} contexts in use; {left} programs of packages left on the disk until somebody asks", CONTEXTS.swap(0, Relaxed), OTHERS + BEYOND);
         let soon = crate::jobs::WRONG.swap(0, Relaxed);
         if soon != 0 {
             say!("  {soon} times the draws' end would have been taken too soon, had what was begun been read before what is done");
@@ -847,17 +928,20 @@ fn pace(_d: usize) {
         }
         (p.since, p.draws, p.runs, p.longest) = (now, c.draws, c.runs, Duration::ZERO);
     }
-    if crate::packages::HOLDS.load(Relaxed) && !WAITS_FOR_LOADS.load(Relaxed) {
+    if crate::packages::hurries() && !WAITS_FOR_LOADS.load(Relaxed) {
         // (Nobody plays, and a load goes on by one small step after another, many of them one a frame: with a limit of 60 one of 80 frames took 1.35 s, of which it worked a tenth. So it
         // has no limit; but no frame is shorter than a millisecond, which no part of the game is made for.)
         sys::time::sleep_until(p.last + Duration::from_millis(1));
         p.next = Instant::now();
-    } else if let Some(step) = step_of() {
+    } else if let Some(step) = step_of().or(crate::packages::HOLDS.load(Relaxed).then_some(Duration::from_micros(8_333))) {
+        // (Nor more than 120 a second behind a cover or a movie, where nothing is to be seen of them.)
         p.next = (p.next + step).max(now - step);
         sys::time::sleep_until(p.next);
         WAITED_ALL.fetch_add(now.elapsed().as_micros() as u64, Relaxed);
     }
-    crate::compute::settle();
+    if !crate::begins::goes_through() {
+        crate::compute::settle(false);
+    }
     p.last = Instant::now();
 }
 
@@ -887,7 +971,10 @@ ours! {
     go_on_as (also): 0x140670, fn(usize, *const u32), go_on_as;
     draws_a_job (also): 0x1c6d40, fn(i32) -> i32, draws_a_job;
     cut_at (also): 0x1c6d60, fn(usize, u32, i32, *mut i32), cut_at;
-    context_from (also): 0x2397a0, fn(usize, usize, usize) -> usize, context_from;
+    context_from: 0x2397a0, fn(usize, usize, usize) -> usize, context_from;
+    context_after: 0x239720, fn(usize, usize) -> usize, context_after;
+    context_next: 0x239700, fn(usize) -> usize, context_next_one;
+    passes_begin: 0x239810, fn(usize, usize), passes_begin;
     light_used: 0x196160, fn(usize, i32) -> bool, light_used;
 }
 

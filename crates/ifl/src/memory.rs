@@ -250,11 +250,12 @@ for_game! {
             0 => (size.max(1).next_multiple_of(16), align.max(16)),
             _ => (size.max(1).next_multiple_of(PAGE), align.max(PAGE)),
         };
-        let at = {
+        let take = || {
             let mut p = PIECES[i].lock().unwrap();
             let align = align.next_power_of_two();
             p.take(size, align, tag).or_else(|| (i == 0 && more_near(&mut p, size + align)).then(|| p.take(size, align, tag))?)
         };
+        let at = take().or_else(|| crate::gives::make_room().then(take)?);
         match at {
             Some(at) if i == 1 && only_a_place(size, tag) => {
                 if tag == CUBES {
@@ -273,19 +274,8 @@ for_game! {
         if at == 0 {
             return;
         }
-        crate::begins::gives_back();
-        // (A target's place of the largest size stays with it.)
-        let i = which(divider);
-        let (size, tag) = {
-            let mut p = PIECES[i].lock().unwrap();
-            let tag = p.taken.get(&at).map_or(0, |t| t.1);
-            (p.give(at), tag)
-        };
-        if let (Some(n), Some(k)) = (size, draw::card()) {
-            k.forget(at, at + n);
-        }
-        if let Some(n) = size.filter(|n| i == 1 && !only_a_place(*n, tag)) {
-            side::left(at, at + n);
+        if !crate::begins::gives_later(divider, at) {
+            piece_back(divider, at);
         }
     }
     /// A part of a package gets its place: in a slot, in a heap of the packages' own, among the hero's clothes. (1: it has one.)
@@ -302,32 +292,20 @@ for_game! {
         }
         r
     }
-    /// Places go back, once the card is through with what lay there.
+    /// Places go back, once the card is through with what lay there (`gives.rs` has mostly seen to all that; the engine then only strikes them off).
     fn slot_back(o: usize, what: usize) {
-        crate::begins::gives_back();
         // SAFETY: the engine's own note of a place to give back.
         let (at, kind) = unsafe { (*((what + 0x10) as *const usize), *((what + 0xc) as *const i8)) };
-        let slot = if kind & 15 < 3 { unsafe { *((host::at(0xbd8340) + (kind & 15) as usize * 4) as *const i32) as usize } } else { 0 };
-        side::part_gone(at, slot);
-        // (One in the PC's own memory stays there, for another part some time: until then it needs none. The engine gives it back only when no frame looks there any more.)
-        if in_main(kind) && at != 0 {
-            let (from, to) = (at.next_multiple_of(memory::PAGE), (at + slot) & !(memory::PAGE - 1));
-            if to > from {
-                memory::forget(from, to - from);
-            }
-            IN_MAIN[1].fetch_add(1, Relaxed);
-        }
+        goes_now(Place::Slot(kind), at);
         own::slot_back()(o, what)
     }
     fn heap_back(heap: usize, at: usize) -> u64 {
-        crate::begins::gives_back();
-        side::part_gone(at, 0);
+        goes_now(Place::Heap, at);
         own::heap_back()(heap, at)
     }
     fn clothes_back(o: usize, what: usize) {
-        crate::begins::gives_back();
         // SAFETY: as above.
-        side::part_gone(unsafe { *((what + 0x10) as *const usize) }, 0);
+        goes_now(Place::Clothes, unsafe { *((what + 0x10) as *const usize) });
         own::clothes_back()(o, what)
     }
     fn the_heap() -> usize {
@@ -385,6 +363,48 @@ pub fn tell() {
         let l: Vec<_> = by.iter().map(|(t, (n, b))| format!("{t:#x}: {n} x, {} KB", b >> 10)).collect();
         crate::say!("{name} memory: {} MB free; {}", p.free.values().sum::<usize>() >> 20, l.join("; "));
     }
+}
+/// What a place of a package is: a slot (its kind), of the packages' own heap, among the hero's clothes.
+#[derive(Clone, Copy)]
+pub enum Place {
+    Slot(i8),
+    Heap,
+    Clothes,
+}
+fn goes_now(p: Place, at: usize) {
+    if !crate::gives::is_empty(at) {
+        crate::begins::gives_back();
+        empties(p, at);
+    }
+}
+/// Nobody of ours reads such a place any more, and what it held goes.
+pub fn empties(p: Place, at: usize) {
+    let Place::Slot(kind) = p else { return side::part_gone(at, 0) };
+    // SAFETY: the engine's own sizes.
+    let slot = if kind & 15 < 3 { unsafe { *((host::at(0xbd8340) + (kind & 15) as usize * 4) as *const i32) as usize } } else { 0 };
+    side::part_gone(at, slot);
+    // (One in the PC's own memory stays there, for another part some time: until then it needs none. The engine gives it back only when no frame looks there any more.)
+    if in_main(kind) && at != 0 {
+        let (from, to) = (at.next_multiple_of(memory::PAGE), (at + slot) & !(memory::PAGE - 1));
+        if to > from {
+            memory::forget(from, to - from);
+        }
+        IN_MAIN[1].fetch_add(1, Relaxed);
+    }
+}
+/// A piece goes back to its pool. **Free for others last of all**: this runs on a thread of its own (`gives.rs`), and until what lay there is forgotten and its pages are empty nobody may put
+/// something new there. (The other way round, for half an hour on 2026-12-25, the new things' pages were emptied now and then, and the card wrote to address 0, a test run.)
+pub fn piece_back(divider: usize, at: usize) {
+    // (A target's place of the largest size stays with it.)
+    let i = which(divider);
+    let known = PIECES[i].lock().unwrap().taken.get(&at).copied();
+    if let (Some((n, tag)), Some(k)) = (known, draw::card()) {
+        k.forget(at, at + n);
+        if i == 1 && !only_a_place(n, tag) {
+            side::left(at, at + n);
+        }
+    }
+    PIECES[i].lock().unwrap().give(at);
 }
 ours! {
     take_block: 0x380dd0, fn(*mut Block, u64, u32, u32) -> bool, take_block;

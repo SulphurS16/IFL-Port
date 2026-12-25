@@ -8,10 +8,12 @@
 //! work; and who waits for a list does that list's own jobs, then others' only where no worker comes for them. The lists stay the engine's, their states too (its other code reads them):
 //! +0 state (2 in the row, 3 all taken, 4 done), +4 how many jobs, +8 and +0x10 its neighbours in a chain, then each job 0x18 bytes: state (1 taken, 2 done), +8 what it calls, +0x10 with what.
 //!
-//! **Not in use yet** (`IFL_JOBS=1` puts it in). In its third run, on 2026-12-25, the card stopped at an address made of two numbers (a test run), which no run of that night without
-//! it did. Two things were wrong in it then: `drawn` read its two numbers in the wrong order, and workers with nothing to do took jobs the moment they were put in, where the engine's sleep
-//! until they are called (it puts up to eight people's poses in before it calls, 0x88d10, and may still be at them until then). Both are mended here, but whether either was the cause isn't
-//! proven, nor what the queue gains.
+//! **Further helpers** (`FINE`, 2026-12-25): on the console six threads do the jobs, on its six cores. In a crowded place here all six were at work for two thirds of the frame, while half of a
+//! processor with twelve cores had nothing to do.
+//!
+//! In use since 2026-12-25 (`IFL_JOBS=0`: the engine's own). In the third run with it, that morning, the card stopped at an address made of two numbers (a test run). Two things were
+//! wrong in it then: `drawn` read its two numbers in the wrong order, and workers with nothing to do took jobs the moment they were put in, where the engine's sleep until they are called (it puts
+//! up to eight people's poses in before it calls, 0x88d10, and may still be at them until then). With both mended it didn't come back in some thirty runs that day.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -31,6 +33,50 @@ static LEFT: AtomicU32 = AtomicU32::new(0);
 /// How often the workers were called. Who has nothing to do waits for the next call, not for a job: as with the engine's own.
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static IDLE: sync::Idle = sync::Idle::new();
+/// The jobs that write down a pass's draws, or a piece of them.
+const DRAWS: u64 = 0x236050;
+/// What the further helpers do (`Helpers`): draws written down (0x236050), what is to be seen (0x6679e0, 0x2122b0, 0x6628d0, 0x43b8c0, 0x213a20, 0x1c7b70), people's poses (0x7c010). In a
+/// crowded place these are 25 of the 27 ms of jobs a frame has. None of them comes near the physics, which has memory for eight threads and no more.
+const FINE: [usize; 8] = [DRAWS as usize, 0x6679e0, 0x2122b0, 0x6628d0, 0x43b8c0, 0x213a20, 0x1c7b70, 0x7c010];
+/// Jobs of those kinds left, and who waits for them alone.
+static FINE_LEFT: AtomicU32 = AtomicU32::new(0);
+static HELPERS: sync::Idle = sync::Idle::new();
+/// Those that take nothing now (`helpers` in a list of steps).
+static RESTING: sync::Idle = sync::Idle::new();
+thread_local! {
+    /// The how manieth of the further helpers the calling thread is (None: none of them), and where it was told to run.
+    static HELPS: std::cell::Cell<Option<Option<u32>>> = const { std::cell::Cell::new(None) };
+    static RUNS: std::cell::Cell<sys::cores::Side> = const { std::cell::Cell::new(sys::cores::Side::Home) };
+}
+fn helps() -> Option<u32> {
+    HELPS.get().unwrap_or_else(|| {
+        let is = clib::threads::name().and_then(|n| n.strip_prefix(HELPER)?.parse().ok());
+        HELPS.set(Some(is));
+        is
+    })
+}
+const HELPER: &str = "JobHelper";
+/// So many of them take jobs, with the game's threads and beside them.
+static ACTIVE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// How many: the game has six threads for jobs, so where the processor has more cores, some of those: two where 12 threads run at once, three where 16 do, four from 18 on (more gain nothing:
+/// a frame in the busiest district took 5.17 ms without, 4.50 with four, 4.42 to 4.61 with six or eight, wherever they ran; a test run, 2026-12-25). How many of them stay with the game's
+/// threads, and how many run where the port's own do (`sys::cores`). **Eight at most, both together**: each registers with the physics, whose memory system has room for 16 threads (0x737440, "Too many threads"), and the main thread, the five
+/// workers and up to two others are there already; the 17th falls over an address that isn't there (a test run). (`IFL_HELPERS=<n>+<m>`, and `helpers <n>+<m>` in a list of steps, for
+/// comparing.)
+fn helpers() -> [u32; 2] {
+    std::env::var("IFL_HELPERS").ok().and_then(|v| many(&v)).unwrap_or_else(|| [(sys::cores::count() / 3).saturating_sub(2).min(4) as u32, 0])
+}
+const MOST: usize = 8;
+pub fn many(word: &str) -> Option<[u32; 2]> {
+    let (a, b) = word.split_once('+')?;
+    let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+    (a + b <= MOST as u32).then_some([a, b])
+}
+/// From now on so many help.
+pub fn help(n: [u32; 2]) {
+    ACTIVE.iter().zip(n).for_each(|(a, n)| a.store(n, Relaxed));
+    RESTING.wake(16);
+}
 /// Others' jobs are the workers' to do for so long, for one who waits for something else.
 const THEIRS: Duration = Duration::from_micros(20);
 
@@ -41,6 +87,10 @@ fn state(at: usize) -> &'static AtomicI32 {
 fn count(list: usize) -> u32 {
     unsafe { *((list + 4) as *const i32) }.max(0) as u32
 }
+/// The program is about to end.
+pub fn ends() -> bool {
+    quits()
+}
 fn quits() -> bool {
     unsafe { *(host::at(QUIT) as *const u8) != 0 }
 }
@@ -50,9 +100,15 @@ fn put(list: usize) {
         return state(list).store(4, Release);
     }
     state(list).store(2, Release);
+    let fine = (0..n as usize).filter(|i| is_fine(list + JOBS + i * JOB)).count() as u32;
     let mut r = ROW.lock().unwrap();
     r.push_back((list, 0));
+    FINE_LEFT.fetch_add(fine, SeqCst);
     LEFT.fetch_add(n, SeqCst);
+}
+fn is_fine(job: usize) -> bool {
+    // SAFETY: a job of the engine's, as in `run`.
+    FINE.contains(&unsafe { *((job + 8) as *const usize) }.wrapping_sub(host::base()))
 }
 fn call() {
     CALLS.fetch_add(1, SeqCst);
@@ -61,17 +117,28 @@ fn call() {
 fn more() {
     if LEFT.load(SeqCst) != 0 {
         IDLE.wake(1);
+        if FINE_LEFT.load(SeqCst) != 0 {
+            HELPERS.wake(1);
+        }
     }
 }
-/// The next job: of this list, or of whichever stands in front.
+/// The next job: of this list, or of whichever stands in front; for a helper the first it may do that is next in its list.
 fn take(of: Option<usize>) -> Option<usize> {
-    if LEFT.load(Acquire) == 0 {
+    let helps = of.is_none() && helps().is_some();
+    if LEFT.load(Acquire) == 0 || helps && FINE_LEFT.load(Acquire) == 0 {
         return None;
     }
     let mut r = ROW.lock().unwrap();
-    let i = of.map_or(Some(0), |l| r.iter().position(|x| x.0 == l))?;
+    let i = match of {
+        Some(l) => r.iter().position(|x| x.0 == l)?,
+        None if helps => r.iter().position(|x| is_fine(x.0 + JOBS + x.1 as usize * JOB))?,
+        None => 0,
+    };
     let (list, taken) = r.get_mut(i)?;
     let job = *list + JOBS + *taken as usize * JOB;
+    if is_fine(job) {
+        FINE_LEFT.fetch_sub(1, SeqCst);
+    }
     state(job).store(1, Relaxed);
     *taken += 1;
     if *taken >= count(*list) {
@@ -84,6 +151,7 @@ fn take(of: Option<usize>) -> Option<usize> {
 fn run(job: usize) {
     unsafe {
         let (f, with) = (*((job + 8) as *const usize), *((job + 0x10) as *const usize));
+        let _s = sys::spans::span("job", (f - host::base()) as u64);
         std::mem::transmute::<usize, host::game_fn!(fn(usize))>(f)(with);
     }
     state(job).store(2, Release);
@@ -139,18 +207,42 @@ host::for_game! {
     }
     /// For a worker: its next job. 0: the program ends.
     fn next() -> usize {
+        // (For `spans`: the engine's own loop does the jobs, so one is over when the next is asked for.)
+        thread_local!(static AT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) });
+        let (what, from) = AT.replace((0, 0));
+        sys::spans::over("job", what, from);
         loop {
             let calls = CALLS.load(SeqCst);
             if quits() {
                 return 0;
             }
+            if let Some(i) = helps() {
+                let [near, beside] = [0, 1].map(|k| ACTIVE[k].load(Relaxed));
+                if i > near + beside {
+                    RESTING.wait(Duration::from_millis(50), || i <= ACTIVE[0].load(Relaxed) + ACTIVE[1].load(Relaxed));
+                    continue;
+                }
+                let side = if i <= near { sys::cores::Side::Home } else { sys::cores::Side::Beside };
+                if RUNS.replace(side) != side {
+                    sys::cores::mine(side);
+                }
+            }
             if let Some(j) = take(None) {
                 // (While there is more, one more comes.)
                 more();
+                // SAFETY: the engine's job.
+                let mut what = unsafe { *((j + 8) as *const usize) }.wrapping_sub(host::base()) as u64;
+                if what == DRAWS {
+                    // SAFETY: with the context it draws into: which pass, and which piece of it.
+                    let [pass, piece] = unsafe { *((*((j + 0x10) as *const usize) + 0xde90) as *const [u32; 2]) };
+                    what |= (pass as u64 & 0xFF) << 24 | (piece as u64) << 32;
+                }
+                AT.set((what, sys::spans::now()));
                 return j;
             }
             // (Woken by another worker it looks too: that one was called.)
-            IDLE.wait(Duration::from_millis(50), || CALLS.load(SeqCst) != calls);
+            let there = || CALLS.load(SeqCst) != calls;
+            if helps().is_some() { HELPERS.wait(Duration::from_millis(50), there) } else { IDLE.wait(Duration::from_millis(50), there) }
         }
     }
     /// For one who waits: a job, or 0.
@@ -161,6 +253,7 @@ host::for_game! {
         if state(list).load(Acquire) | 4 == 4 {
             return;
         }
+        let _s = sys::spans::span("waits for a list", 0);
         for i in 0..count(list) as usize {
             until(|| state(list + JOBS + i * JOB).load(Acquire) == 2 || quits(), Some(list));
         }
@@ -171,6 +264,7 @@ host::for_game! {
     /// program read an address made of two numbers, and the card stopped, a test run.)
     fn drawn(o: usize) {
         let (begun, done) = (state(o + 0xdf0ef0), state(o + 0xdf0ef4));
+        let _s = sys::spans::span("waits for the draws", 0);
         let all = || {
             let d = done.load(SeqCst);
             d == begun.load(SeqCst)
@@ -191,6 +285,25 @@ host::for_game! {
         );
     }
 }
+/// The helpers' numbers, behind the five workers' own: the physics takes a thread's from there. (More workers for all of the jobs can't be: with a sixth and a seventh the physics' steps, 0x73e120,
+/// read at an address that isn't there, a test run, 2026-12-25.)
+static NUMBERS: [i32; MOST] = [7, 8, 9, 10, 11, 12, 13, 14];
+host::for_game! {
+    fn make_workers(q: usize) {
+        own::make_workers()(q);
+        let n = helpers();
+        help(n);
+        // (For tests all that can be asked for later are there; those not asked for only sleep.)
+        let all = if crate::window::TEST.load(Relaxed) { MOST } else { (n[0] + n[1]) as usize };
+        for (i, number) in NUMBERS.iter().enumerate().take(all) {
+            // (The workers' own function, with the place of their number.)
+            if let Err(e) = clib::threads::start(&format!("{HELPER}{}", i + 1), 1 << 20, sys::thread::Rank::First, host::at(0x29f420), std::ptr::from_ref(number) as usize) {
+                crate::say!("no further helper: {e}");
+            }
+        }
+        crate::say!("the game's jobs: a queue of ours, five workers, and {} and {} helpers for draws, poses and what is to be seen", n[0], n[1]);
+    }
+}
 /// How often the other order in `drawn` would have let a frame go too soon.
 pub static WRONG: AtomicU32 = AtomicU32::new(0);
 host::ours! {
@@ -202,4 +315,5 @@ host::ours! {
     any: 0x29fb10, fn() -> usize, any;
     wait: 0x29f9f0, fn(usize, usize), wait;
     drawn: 0x2398d0, fn(usize), drawn;
+    make_workers (also): 0x29f200, fn(usize), make_workers;
 }

@@ -4,6 +4,7 @@ use crate::names;
 use host::{for_game, game_fn};
 use std::cell::Cell;
 use std::sync::{Condvar, Mutex};
+use sys::cores::Side;
 use sys::thread::Rank;
 
 /// One of them. Never given back: there are few, and the program may ask after one that has ended.
@@ -48,6 +49,8 @@ pub fn start(name: &str, stack: usize, rank: Rank, run: usize, with: usize) -> s
     let go = move || {
         ME.with(|m| m.set(Some(t)));
         host::enter_thread();
+        // (Where it belongs on the processor: the game's main thread alone, all others together.)
+        sys::cores::mine(if t.name == "Main" { Side::First } else { Side::Home });
         if rank != Rank::Same {
             sys::thread::set_rank(rank);
         }

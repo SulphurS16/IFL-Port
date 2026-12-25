@@ -37,7 +37,9 @@ impl Work {
             if i >= self.count {
                 return last;
             }
+            let _s = sys::spans::span("a piece", i as u64);
             (self.f)(i);
+            drop(_s);
             last = self.left.fetch_sub(1, AcqRel) == 1;
         }
     }

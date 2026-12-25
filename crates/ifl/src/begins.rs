@@ -2,7 +2,7 @@
 //!
 //! **How early it may.** On the PS4 the game waited behind each frame until the card was done with the one before: what the next frame writes over is what that one is drawn from. But a frame
 //! begins with the game's own work (who moves where, two fifths of its time), and writes none of that before it comes to its lists (0x4b31b0; `ahead.rs` looks). So here it waits there, and may
-//! begin sooner (switched off until it is proven: `EARLY`). Waiting at the beginning left the card without work while the next commands were made, wherever the game and they together took longer than the card: a frame took half of what
+//! begin sooner (`EARLY`). Waiting at the beginning left the card without work while the next commands were made, wherever the game and they together took longer than the card: a frame took half of what
 //! the three take together, now as long as the longest of them. (What a frame's memory is taken from has three turns for it: `display::turn_parts`.)
 //!
 //! **How late it should.** The game reads the controls right at a frame's beginning, so the later that is, the sooner a movement is seen:
@@ -18,9 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
 pub static ON: AtomicBool = AtomicBool::new(false);
-/// Whether a frame may begin before the card is done with the one before the last (`early on|off` in a list of steps; `IFL_EARLY=1`). Off until it is proven in more places than the few of
-/// 2026-12-25: nothing the card still reads may be written over by then.
-pub static EARLY: AtomicBool = AtomicBool::new(false);
+/// Whether a frame may begin before the card is done with the one before the last (`early on|off` in a list of steps; `IFL_EARLY=0`). On since 2026-12-25: 5 to 6 % more pictures wherever the
+/// game's thread and the card take about as long (a test run).
+pub static EARLY: AtomicBool = AtomicBool::new(true);
 
 struct State {
     learned: latency::Begins,
@@ -37,6 +37,10 @@ static THROUGH: AtomicU64 = AtomicU64::new(0);
 /// The next frame may.
 static MAY: AtomicBool = AtomicBool::new(false);
 
+/// The frame handed over last came by its lists (`lists_begin`): so will the next, and what waits for that place is done there.
+pub fn goes_through() -> bool {
+    THROUGH.load(Relaxed) == crate::display::handed_over()
+}
 /// When a frame began, one of the last 64.
 pub fn began(frame: u64) -> Option<Instant> {
     let (n, at) = STATE.lock().unwrap().as_ref()?.begun[frame as usize % 64];
@@ -48,20 +52,29 @@ thread_local! {
 }
 /// How often the main thread waited for the card as it was about to give memory back.
 static GIVING: AtomicU64 = AtomicU64::new(0);
-/// Memory goes back to the engine, which may write over it from now on. The main thread gives back what frames before the last needed, once a frame, behind the hand-over (0x1c5bc0) and with the
-/// packages' work (0x38bec0): on the PS4 the card was done with the one before the last there. Where that isn't so yet the thread waits for it.
-pub fn gives_back() {
+/// Whether the card may still be at the frame before the one handed over last, and the calling thread is the one that gives back what frames before the last needed. It does so once a frame, behind
+/// the hand-over (0x1c5bc0) and with the packages' work (0x38bec0): on the PS4 the card was done with that frame there.
+fn too_early() -> Option<(&'static draw::Card, u64)> {
     if !MAIN.get() || !MAY.load(Relaxed) {
-        return;
+        return None;
     }
-    let (Some(k), handed) = (draw::card(), crate::display::handed_over()) else { return };
-    if !k.drawn(handed.saturating_sub(1)) {
+    let before = crate::display::handed_over().saturating_sub(1);
+    draw::card().filter(|k| !k.drawn(before)).map(|k| (k, before))
+}
+/// Memory goes back to the engine, which may write over it from now on: the thread waits for the card if it has to.
+pub fn gives_back() {
+    if let Some((k, before)) = too_early() {
         GIVING.fetch_add(1, Relaxed);
-        hold(k, handed - 1);
+        hold(k, before);
     }
+}
+/// The same for a piece of a pool. True: it goes back by itself once the card is done with that frame (`gives.rs`).
+pub fn gives_later(pool: usize, at: usize) -> bool {
+    too_early().map(|(_, before)| crate::gives::piece(before, pool, at)).is_some()
 }
 /// Waits until the card is done with a frame.
 fn hold(k: &'static draw::Card, frame: u64) {
+    let _s = sys::spans::span("waits for the card", frame);
     let t = Instant::now();
     if !k.wait_for(frame) {
         k.tell_where();
@@ -83,6 +96,7 @@ impl State {
     /// What the card has told since.
     fn learn(&mut self, k: &draw::Card) {
         for p in std::mem::take(&mut *k.passed.lock()) {
+            sys::spans::was(if p.between { "between" } else { "frame" }, p.frame, p.begun, p.ended);
             self.learned.passed(p);
         }
     }
@@ -149,6 +163,7 @@ host::for_game! {
                 WAITED[1].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
             }
             THROUGH.store(next, Relaxed);
+            crate::compute::settle(true);
         }
         crate::ahead::point("before its lists");
         own::lists_begin()(o);
@@ -168,11 +183,13 @@ pub fn told() -> String {
     let screen = if shown > 0 { format!(", {:.1} to the screen (at most {longest:.0})", all / shown as f64) } else { String::new() };
     let [begin, way] = WAITED.each_ref().map(|w| w.swap(0, Relaxed) as f64 / 1e3 / n);
     format!(
-        "; from the controls {:.1} ms to the card's end (at most {:.0}){screen}: {begin:.2} waited to begin ({:.2} for the card), {way:.2} on its way ({} times to give memory back), {:.2} in line, {} too late",
+        "; from the controls {:.1} ms to the card's end (at most {:.0}){screen}: {begin:.2} waited to begin ({:.2} for the card), {way:.2} on its way ({} times to give memory back, {} pieces and {} places by the way), {:.2} in line, {} too late",
         c.through / n,
         c.longest,
         c.later / n,
         GIVING.swap(0, Relaxed),
+        crate::gives::MANY[0].swap(0, Relaxed),
+        crate::gives::MANY[1].swap(0, Relaxed),
         c.in_line / n,
         c.missed
     )

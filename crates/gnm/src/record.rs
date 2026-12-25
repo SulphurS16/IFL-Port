@@ -190,13 +190,25 @@ pub fn lots_at(words: [u32; 2]) -> usize {
     ((words[0] + words[1]) as usize * 4).next_multiple_of(16)
 }
 
+/// What was told anew of a stage, or of the state.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum New {
+    #[default]
+    Nothing,
+    /// Only which constant buffers lie in its slots. (Most draws of a pass differ from the one before by those of the thing drawn alone.)
+    Constants,
+    Anything,
+}
+
 pub struct Context {
     state: State,
     stages: [Slots; 3],
     /// Those not cleared yet since the last `reset`: whoever tells them something first does it, on its own thread (some 11 KB a context).
     stale: [bool; 3],
     /// What was told anew since this was last asked: the state, then each stage.
-    pub told: [bool; 4],
+    pub told: [New; 4],
+    /// Whether textures are put together in this list (`Op::Layers`).
+    pub layered: bool,
     pub ops: Vec<Op>,
     piece: Piece,
     arena: &'static Arena,
@@ -204,13 +216,14 @@ pub struct Context {
 
 impl Context {
     pub fn new(arena: &'static Arena) -> Context {
-        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], stale: [false; 3], told: [true; 4], ops: Vec::new(), piece: Piece::default(), arena }
+        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], stale: [false; 3], told: [New::Anything; 4], layered: false, ops: Vec::new(), piece: Piece::default(), arena }
     }
     /// As if new, with its list empty; the list keeps its memory.
     pub fn reset(&mut self) {
         self.state = State::FRESH;
         self.stale = [true; 3];
-        self.told = [true; 4];
+        self.told = [New::Anything; 4];
+        self.layered = false;
         self.ops.clear();
     }
     /// Memory until the card has done this frame.
@@ -221,7 +234,7 @@ impl Context {
     /// To tell a stage something.
     #[inline]
     pub fn stage(&mut self, s: Stage) -> &mut Slots {
-        self.told[1 + s as usize] = true;
+        self.told[1 + s as usize] = New::Anything;
         self.stage_as_it_is(s)
     }
     /// The same without saying that it is anything new: whoever puts something else into it says so (`new_for`).
@@ -234,7 +247,13 @@ impl Context {
     }
     #[inline]
     pub fn new_for(&mut self, s: Stage) {
-        self.told[1 + s as usize] = true;
+        self.told[1 + s as usize] = New::Anything;
+    }
+    /// Only constant buffers were put there.
+    #[inline]
+    pub fn new_constants_for(&mut self, s: Stage) {
+        let t = &mut self.told[1 + s as usize];
+        *t = (*t).max(New::Constants);
     }
     #[cold]
     #[inline(never)]
@@ -245,7 +264,7 @@ impl Context {
     /// To tell how things stand for draws.
     #[inline]
     pub fn state(&mut self) -> &mut State {
-        self.told[0] = true;
+        self.told[0] = New::Anything;
         &mut self.state
     }
     /// To tell one thing of it that may be what it was: only another one is something new. (Else each draw would have all of it worked out again.)
@@ -254,7 +273,7 @@ impl Context {
         let is = which(&mut self.state);
         if *is != to {
             *is = to;
-            self.told[0] = true;
+            self.told[0] = New::Anything;
         }
     }
     /// A draw's own numbers, by which nothing stands otherwise: instances, indices, where its numbers lie.
@@ -324,6 +343,7 @@ impl Context {
         // SAFETY: memory just taken, of that size.
         unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), table as *mut Piecework, l.len()) };
         self.ops.push(Op::Layers { table: table as usize, n: l.len() as u32 });
+        self.layered = true;
     }
     pub fn fill(&mut self, to: Place, value: u32, size: u32) {
         if size > 0 {
@@ -355,23 +375,28 @@ mod tests {
     #[test]
     fn only_what_is_another_than_before_is_new() {
         let mut c = Context::new(&ARENA);
-        c.told = [false; 4];
+        c.told = [New::Nothing; 4];
         let was = c.now().raster;
         c.tell(|s| &mut s.raster, was);
-        assert_eq!(c.told, [false; 4]);
+        assert_eq!(c.told, [New::Nothing; 4]);
         c.tell(|s| &mut s.raster, was ^ 1);
-        assert_eq!((c.now().raster, c.told), (was ^ 1, [true, false, false, false]));
+        assert_eq!((c.now().raster, c.told), (was ^ 1, [New::Anything, New::Nothing, New::Nothing, New::Nothing]));
         // (A draw's own numbers change nothing of how things stand.)
-        c.told = [false; 4];
+        c.told = [New::Nothing; 4];
         c.numbers().instances = 7;
-        assert_eq!((c.now().instances, c.told), (7, [false; 4]));
+        assert_eq!((c.now().instances, c.told), (7, [New::Nothing; 4]));
         // (Whoever puts something into a stage says whether it is new; `stage` always does.)
         c.stage_as_it_is(Stage::Pixel).program = 5;
-        assert_eq!(c.told, [false; 4]);
+        assert_eq!(c.told, [New::Nothing; 4]);
         c.new_for(Stage::Pixel);
-        assert_eq!(c.told.iter().filter(|t| **t).count(), 1);
+        assert_eq!(c.told.iter().filter(|t| **t != New::Nothing).count(), 1);
+        // (Constants alone are told apart, and never take away what else is new.)
+        c.new_constants_for(Stage::Pixel);
+        c.new_constants_for(Stage::Compute);
+        assert_eq!((c.told[1 + Stage::Pixel as usize], c.told[1 + Stage::Compute as usize]), (New::Anything, New::Constants));
+        c.told[1 + Stage::Compute as usize] = New::Nothing;
         c.stage(Stage::Vertex);
-        assert_eq!(c.told.iter().filter(|t| **t).count(), 2);
+        assert_eq!(c.told.iter().filter(|t| **t != New::Nothing).count(), 2);
     }
 
     #[test]
@@ -385,6 +410,6 @@ mod tests {
         c.stage(Stage::Compute).program = 2;
         assert_eq!((c.slots(Stage::Compute).program, c.slots(Stage::Compute).samplers[3]), (2, [0; 4]));
         assert_eq!(c.slots(Stage::Vertex).program, 0);
-        assert_eq!(c.told, [true; 4]);
+        assert_eq!(c.told, [New::Anything; 4]);
     }
 }

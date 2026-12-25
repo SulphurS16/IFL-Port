@@ -258,6 +258,11 @@ impl Gpu {
         // SAFETY: plain object creation, the memory bound before anything uses the image.
         unsafe {
             let raw = self.dev.create_image(&info, None).map_err(|e| format!("image {d:?}: {e}"))?;
+            // (For what the checks say: which it is.)
+            if let Some(x) = &self.debug_dev {
+                let name = std::ffi::CString::new(format!("{}x{}x{} of {} levels, {}, usage {:#x}, from {}", d.width, d.height, d.layers, d.mips, d.format.name(), d.usage, std::thread::current().name().unwrap_or("?"))).unwrap_or_default();
+                let _ = x.set_debug_utils_object_name(&vk::DebugUtilsObjectNameInfoEXT::default().object_handle(raw).object_name(&name));
+            }
             let req = self.dev.get_image_memory_requirements(raw);
             let spill = d.usage & (usage::STORAGE | usage::COLOR | usage::DEPTH) == 0;
             let memory = match self.memory.alloc(&self.dev, req, Kind::Device, false, spill) {

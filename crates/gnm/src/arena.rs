@@ -7,12 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// So many frames old is what may be used again.
 pub const KEPT: usize = 4;
 const BLOCK: usize = 4 << 20;
-const PIECE: usize = 64 << 10;
+/// What a context cuts up at once. (A frame has some 150 lists: at 64 KB each they took 10 MB for the 2 to 4 they wrote.)
+const PIECE: usize = 16 << 10;
 
 #[derive(Clone, Copy)]
 struct Block {
     at: usize,
     size: usize,
+    /// How many were made before it.
+    order: u32,
 }
 #[derive(Default)]
 struct Inner {
@@ -21,6 +24,7 @@ struct Inner {
     cut: usize,
     free: Vec<Block>,
     all: usize,
+    made: u32,
 }
 pub struct Arena {
     /// Where blocks come from: never given back.
@@ -38,7 +42,7 @@ pub struct Piece {
 
 impl Arena {
     pub const fn new(make: fn(usize) -> Option<usize>) -> Arena {
-        Arena { make, inner: Mutex::new(Inner { frames: [const { Vec::new() }; KEPT], cut: 0, free: Vec::new(), all: 0 }), frame: AtomicU64::new(1) }
+        Arena { make, inner: Mutex::new(Inner { frames: [const { Vec::new() }; KEPT], cut: 0, free: Vec::new(), all: 0, made: 0 }), frame: AtomicU64::new(1) }
     }
     /// `align`: a power of two.
     #[inline]
@@ -57,13 +61,16 @@ impl Arena {
         let now = frame as usize % KEPT;
         let wanted = (size + align).next_multiple_of(256).max(PIECE);
         if i.frames[now].last().is_none_or(|b| i.cut + wanted > b.size) {
-            let b = match i.free.iter().position(|b| b.size >= wanted) {
+            // (Of those that are free the one made first: `make` gives its best memory first, the card's own as long as there is some. Until 2026-12-25 they all took turns, so once a crowded
+            // place had needed more than that, a part of every later frame's records lay across the bus for good, and the card was slower from then on.)
+            let b = match (0..i.free.len()).filter(|&n| i.free[n].size >= wanted).min_by_key(|&n| i.free[n].order) {
                 Some(n) => i.free.swap_remove(n),
                 None => {
                     let size = wanted.next_multiple_of(BLOCK);
                     let at = (self.make)(size).expect("no memory left for a frame's data");
                     i.all += size;
-                    Block { at, size }
+                    i.made += 1;
+                    Block { at, size, order: i.made }
                 }
             };
             i.frames[now].push(b);
@@ -102,6 +109,31 @@ mod tests {
 
     fn make(n: usize) -> Option<usize> {
         Some(Box::leak(vec![0u64; n / 8].into_boxed_slice()).as_ptr() as usize)
+    }
+    /// After a frame that needed much, small ones lie in the memory that was made first again.
+    #[test]
+    fn the_first_memory_is_taken_first() {
+        static A: Arena = Arena::new(make);
+        let mut first = HashSet::new();
+        let mut frame = |blocks: usize, seen: &mut dyn FnMut(usize)| {
+            A.next();
+            let mut p = Piece::default();
+            (0..blocks * BLOCK / PIECE).for_each(|_| seen(A.take(&mut p, PIECE - 256, 256) as usize & !0xFFF));
+        };
+        for _ in 0..KEPT + 1 {
+            frame(1, &mut |a| {
+                first.insert(a);
+            });
+        }
+        frame(12, &mut |_| {});
+        for _ in 0..KEPT {
+            frame(1, &mut |_| {});
+        }
+        for _ in 0..3 * KEPT {
+            let mut far = 0;
+            frame(1, &mut |a| far += !first.contains(&a) as u32);
+            assert_eq!(far, 0, "a small frame in memory made late");
+        }
     }
     #[test]
     fn pieces_never_overlap_and_come_back_after_some_frames() {

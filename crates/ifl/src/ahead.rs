@@ -103,13 +103,28 @@ pub fn handed(frame: u64) {
 host::for_game! {
     fn people_begin(o: usize, a: i32) {
         point("before its people move");
+        let _s = sys::spans::span("people and bodies", a as u64);
         own::people_begin()(o, a);
         point("behind its people");
     }
     fn world_begin(o: usize) {
         point("before its world moves");
+        let _s = sys::spans::span("the world's things", 0);
         own::world_begin()(o);
         point("behind its world");
+    }
+    // (For `spans`: the main loop's other long calls.)
+    fn particles(o: usize, a: usize) {
+        let _s = sys::spans::span("the particles' lists", 0);
+        own::particles()(o, a);
+    }
+    fn passes(o: usize) {
+        let _s = sys::spans::span("the passes", 0);
+        own::passes()(o);
+    }
+    fn finish(o: usize) {
+        let _s = sys::spans::span("the frame's end", 0);
+        own::finish()(o);
     }
 }
 /// The next frame has come so far.
@@ -123,4 +138,7 @@ pub fn point(what: &'static str) {
 host::ours! {
     people_begin (also): 0x52aaa0, fn(usize, i32), people_begin;
     world_begin (also): 0x649ad0, fn(usize), world_begin;
+    particles (also): 0x481280, fn(usize, usize), particles;
+    passes (also): 0x4b3430, fn(usize), passes;
+    finish (also): 0x1c5bc0, fn(usize), finish;
 }

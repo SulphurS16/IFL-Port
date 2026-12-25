@@ -33,6 +33,7 @@
 //!   peek <place> [x|q|d|f|b|s] [<how many>]     poke <place> <kind> <values>...     call <function> <arguments>...
 //!   fight <seconds> [alive]     words on|off     (a test player that aims and fires at who is after the hero, by the game's clock; `alive`: hit points and
 //!                                  neon are kept full. The texts of menus and HUD into the log as they change)
+//!   spans <name> [<frames>]        (who did what when in so many frames, 20 if not said: <own folder>/<name>-spans.txt, `tools/spans.py`)
 //!   bodies [<metres>]     throw <thing> <x> <y> <z>     (what the physics can throw about near the hero, `object0` the nearest; a thing gets a speed, in
 //!                                  centimetres a second, by the engine's own function)
 //!   log <every n frames> <place> [<kind>] [<how many>]   (into the log with the frame and the game's clock; `log 0`: no more)
@@ -87,7 +88,9 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 5] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 7] = [
+    ("strands", &draw::play::STRANDS_ON),
+    ("cuts_runs", &display::CUTS_RUNS),
     ("even_steps", &crate::evenly::ON),
     ("even_shown", &crate::window::EVENLY),
     ("loads_wait", &display::WAITS_FOR_LOADS),
@@ -128,6 +131,8 @@ enum Step {
     Early(bool),
     Ahead(u32),
     Split(u32, bool),
+    /// How many further threads help with the game's jobs, with its own and beside them (`jobs::help`).
+    Helpers([u32; 2]),
     /// One of the port's own ways of doing something, on or off, to compare (`SWITCHES`).
     Switch(&'static std::sync::atomic::AtomicBool, bool),
     NamesAll(bool),
@@ -141,6 +146,7 @@ enum Step {
     Sharpen(u32),
     Mask(u32),
     Dice(String),
+    Spans(String, u32),
     Bench(String, Vec<(u32, u32)>),
     About(bool),
     Sway(f32),
@@ -217,7 +223,8 @@ pub fn cores(word: &str) -> Result<sys::cores::Plan, String> {
         "all" => sys::cores::Plan::All,
         "home" => sys::cores::Plan::Home,
         "split" => sys::cores::Plan::Split,
-        w => return Err(format!("cores all, home or split, not {w}")),
+        "near" => sys::cores::Plan::Near,
+        w => return Err(format!("cores all, home, split or near, not {w}")),
     })
 }
 fn step(line: &str) -> Result<Step, String> {
@@ -251,7 +258,7 @@ fn step(line: &str) -> Result<Step, String> {
         "formats" => Step::Formats(word(1)? == "on"),
         "carry" => Step::Carry(word(1)? == "on"),
         "trace" => Step::Trace(word(1)? == "on"),
-        "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, w => return Err(format!("apart all, one, batch or hold, not {w}")) }),
+        "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, "none" => draw::APART_NONE, w => return Err(format!("apart all, one, batch, hold or none, not {w}")) }),
         "switch" => {
             let on = matches!(word(2)?, "on");
             match (word(1)?, SWITCHES.iter().find(|s| s.0 == w[1])) {
@@ -262,6 +269,7 @@ fn step(line: &str) -> Result<Step, String> {
         }
         "early" => Step::Early(match word(1)? { "on" => true, "off" => false, w => return Err(format!("early on or off, not {w}")) }),
         "ahead" => Step::Ahead(number(1, None)? as u32),
+        "helpers" => Step::Helpers(crate::jobs::many(word(1)?).ok_or("helpers <n>+<m>, 8 of each at most")?),
         "split" => Step::Split(number(1, None)? as u32, w.get(2) == Some(&"each")),
         "programs" => Step::Programs(match word(1)? { "all" => 0, "used" => 1, "asked" => 2, w => return Err(format!("programs all, used or asked, not {w}")) }),
         "settles" => Step::Settles(match word(1)? { "later" => (true, false), "check" => (true, true), "own" => (false, false), w => return Err(format!("settles later, own or check, not {w}")) }),
@@ -283,6 +291,7 @@ fn step(line: &str) -> Result<Step, String> {
         "mask" if w.get(1) == Some(&"tell") => Step::MaskTell(word(2)?.into()),
         "mask" => Step::Mask(number(1, None)? as u32),
         "dice" => Step::Dice(word(1)?.into()),
+        "spans" => Step::Spans(word(1)?.into(), number(2, Some(20.0))? as u32),
         "bench" => {
             let hex = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok();
             Step::Bench(word(1)?.into(), w[2..].iter().filter_map(|x| x.split_once(':')).filter_map(|(a, b)| Some((hex(a)?, hex(b)?))).collect())
@@ -632,6 +641,18 @@ fn play(line: &str, s: Step) {
         }
         Step::About(on) => crate::often::TOLD.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Bench(name, parts) => drop(draw::card().map(|k| *k.bench.lock() = (name, parts))),
+        Step::Spans(name, frames) => {
+            let from = display::frames();
+            sys::spans::set(true);
+            while display::frames() < from + frames as u64 && !crate::jobs::ends() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            sys::spans::set(false);
+            let to = crate::places::own().join(format!("{name}-spans.txt"));
+            if let Err(e) = std::fs::write(&to, sys::spans::told()) {
+                say!("  {}: {e}", to.display());
+            }
+        }
         Step::Dice(w) => {
             if let Err(e) = crate::dice::step(&w) {
                 say!("  dice: {e}");
@@ -662,6 +683,7 @@ fn play(line: &str, s: Step) {
         Step::NamesAll(on) => drop(draw::card().map(|k| k.names_all.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Early(on) => crate::begins::EARLY.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Ahead(n) => crate::ahead::LEFT.store(n, std::sync::atomic::Ordering::Relaxed),
+        Step::Helpers(n) => crate::jobs::help(n),
         Step::Split(n, each) => {
             display::SPLIT.store(n, std::sync::atomic::Ordering::Relaxed);
             display::SPLIT_EACH.store(each, std::sync::atomic::Ordering::Relaxed);

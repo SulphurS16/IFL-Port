@@ -41,8 +41,16 @@ struct Told {
     own: Option<(bool, bool)>,
     index: Option<(usize, u64, bool)>,
     compute: usize,
+    /// What lies in each stage's uniform buffers (runs, vertices, pixels): the buffer, from where on, how many bytes.
+    uniforms: [[(usize, u64, u64); gpu::UNIFORMS as usize]; 3],
 }
 
+impl Told {
+    /// A step of the port's own ran: what runs were told holds no more.
+    fn runs_anew(&mut self) {
+        (self.compute, self.uniforms[0]) = (0, Default::default());
+    }
+}
 /// Those making commands at once: 0 and 2 onwards the main queue's (a frame's lists are made on several threads), 1 the queue
 /// apart.
 pub const SLOTS: usize = 6;
@@ -144,6 +152,11 @@ pub struct Player {
     bare: u8,
     /// `Card::skip` as it was when the list began (mostly none).
     skip: Vec<String>,
+    /// On the queue apart: something was copied or filled that nothing has waited for yet. The next run does, or whatever touches the same memory. (Until 2026-12-25 each copy was waited for by
+    /// itself. The engine copies four bytes for each of some 100 particle systems, one after the other, several times a frame: 530 of a frame's 640 full stops, a millisecond of the card's time.)
+    copied: bool,
+    /// The levels and layers of pictures that were drawn to since the last wait (several layers at once: no level, layer 0).
+    parts: std::collections::HashSet<(usize, u32, u32)>,
     /// Textures whose bytes were copied about in the game's memory: sent anew when the game waits for the copies.
     changed: Vec<(&'static Held, Vec<(usize, usize)>)>,
     /// It sent something from memory that is given back afterwards: these commands can't be run again.
@@ -219,6 +232,27 @@ pub struct Played {
     pub touched_images: Vec<usize>,
 }
 
+/// The game's program that puts particles that hang together in order: each of up to several hundred reads all others from memory, one after the other. It takes few of the card's cores for long,
+/// and the frames' queue, whose full stops wait for such runs too, lost up to half a millisecond a frame by it. The port's own (`own/strands.comp`) does the same in a fifteenth of the time.
+const STRANDS: &str = "b02ecb98737ae7d2";
+/// `switch strands off` in a list of steps: the game's program, to compare.
+pub static STRANDS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Where the program's record and its three sets of constants lie, if this run is one of it.
+fn strands(m: &Made, s: &Set, r: &Run) -> Option<[u32; 8]> {
+    if r.program.name != STRANDS || !STRANDS_ON.load(Relaxed) {
+        return None;
+    }
+    let l = &m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize];
+    // (Particles of 96 bytes: what the port's own counts on.)
+    let known = m.buffers[s.buffers.0 as usize..s.buffers.1 as usize].iter().any(|b| b.writes && b.stride == 96);
+    let l: &[Uniform; 4] = l.try_into().ok().filter(|_| known)?;
+    let mut at = [0; 8];
+    for (to, u) in at.chunks_exact_mut(2).zip(l) {
+        let a = u.piece.buffer.address + u.at;
+        to.copy_from_slice(&[a as u32, (a >> 32) as u32]);
+    }
+    Some(at)
+}
 fn same(a: Option<&'static Target>, b: Option<&'static Target>) -> bool {
     a.map(|x| x as *const Target) == b.map(|x| x as *const Target)
 }
@@ -227,7 +261,11 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+    }
+    /// For the trail: when the card comes to this recording, all it waits for behind it.
+    pub(crate) fn begins(&mut self) {
+        self.step_done(|_| "begins\n".into());
     }
     /// The frame is to be run again: what of it isn't.
     pub(crate) fn again(&mut self, alone: Option<&std::sync::Arc<crate::again::Once>>) {
@@ -419,6 +457,8 @@ impl Player {
         self.now += 1;
         self.read.clear();
         self.written.clear();
+        self.copied = false;
+        self.parts.clear();
         self.counts.waits += 1;
     }
     fn end_pass(&mut self) {
@@ -543,7 +583,7 @@ impl Player {
                 Op::Fill { to, value, size } => self.fill(to, value, size),
                 Op::Gather { table, parts, to, places, words } => self.gather(table, parts, to, places, words),
                 Op::Collect { table, n, to, which } => self.collect(table, n, to, which),
-                Op::Layers { table, n } => self.layers(table, n),
+                Op::Layers { table, n } => self.layers(m, table, n),
                 Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
                 Op::Seen { end: true, .. } => {
                     self.count(false);
@@ -674,23 +714,21 @@ impl Player {
             return;
         };
         let n = size as u64 & !3;
-        // (Copies and fills are done before what follows them, as the console's are, on either queue.)
+        // (Copies and fills are done before what follows them, as the console's are, on either queue; on the queue apart: `copied`.)
         self.step_as(&[BufferUse { from: a.address + f, to: a.address + f + n, writes: false, loose: false, stride: 0 }, BufferUse { from: b.address + at, to: b.address + at + n, writes: true, loose: false, stride: 0 }], true);
         self.c.barriers();
         self.c.copy_buffer(a, f, b, at, n);
-        if self.lane == gpu::Lane::Apart {
-            self.wait(Access::CopyTo, self.work());
-        }
+        self.copied = self.lane == gpu::Lane::Apart;
         self.step_done(|_| format!("copy {n}"));
     }
     /// Pieces of textures become layers of others (`gnm::record::Piecework`), from picture to picture.
-    fn layers(&mut self, table: usize, n: u32) {
+    fn layers(&mut self, m: &Made, table: usize, n: u32) {
         let k = self.k;
         self.once = true;
         // SAFETY: what `Context::layers` wrote, there until the card has done the frame.
         let l = unsafe { std::slice::from_raw_parts(table as *const gnm::record::Piecework, n as usize) };
-        let of = |w: &[u32; 8]| k.images.look(w, &k.work).held;
-        let pairs: Vec<_> = l.iter().filter_map(|p| Some((p, of(&p.from)?, of(&p.to)?))).filter(|(_, a, b)| a.image.desc.format.is_block() == b.image.desc.format.is_block() && a.image.desc.format.bytes() == b.image.desc.format.bytes()).collect();
+        let known = m.pieces.iter().find(|x| x.0 == table).map_or(&[][..], |x| &x.1);
+        let pairs: Vec<_> = l.iter().zip(known).filter_map(|(p, [from, to])| Some((p, (*from)?, (*to)?))).filter(|(_, a, b)| a.image.desc.format.is_block() == b.image.desc.format.is_block() && a.image.desc.format.bytes() == b.image.desc.format.bytes()).collect();
         self.counts.lost += (l.len() - pairs.len()) as u32;
         self.outside();
         if self.lane != gpu::Lane::Main {
@@ -733,7 +771,7 @@ impl Player {
         self.wait(Access::Compute, Access::Compute);
         self.c.barriers();
         self.c.pipeline(&k.own.collect);
-        self.told.compute = 0;
+        self.told.runs_anew();
         let two = |x: u64| [x as u32, (x >> 32) as u32];
         self.c.words(0, &[&two(t)[..], &two(a), &which, &[n]].concat());
         self.c.dispatch(n.div_ceil(64), 1, 1);
@@ -750,7 +788,7 @@ impl Player {
         self.wait(Access::Compute, Access::Compute);
         self.c.barriers();
         self.c.pipeline(&k.own.gather);
-        self.told.compute = 0;
+        self.told.runs_anew();
         let l = t + gnm::record::lots_at(words) as u64;
         let two = |x: u64| [x as u32, (x >> 32) as u32];
         self.c.words(0, &[two(l), two(t), two(a), two(b), words, [parts, places]].concat());
@@ -766,26 +804,52 @@ impl Player {
         self.step_as(&[BufferUse { from: b.address + at, to: b.address + at + size as u64, writes: true, loose: false, stride: 0 }], true);
         self.c.barriers();
         self.c.fill_buffer(b, at, size as u64, value);
-        if self.lane == gpu::Lane::Apart {
-            self.wait(Access::CopyTo, self.work());
-        }
+        self.copied = self.lane == gpu::Lane::Apart;
     }
 
     // --- Compute ----------------------------------------------------------------------------------------------------------------
 
+    /// A stage's uniform buffers. What lies in one already isn't said again: a draw mostly has all but one of those of the draw before, and each costs the driver and the card's front end.
+    /// (Until 2026-12-25 all of both stages were said for every draw.)
     fn uniforms(&mut self, m: &Made, s: &Set, compute: bool, first: u32) {
         let l: &[Uniform] = &m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize];
+        let has = &mut self.told.uniforms[if compute { 0 } else if first == shaders::first_binding(shaders::Stage::Vertex) { 1 } else { 2 }];
         let mut b = [(&self.k.zeros.buffer, 0, 0); gpu::UNIFORMS as usize];
-        l.iter().zip(&mut b).for_each(|(u, b)| *b = (&u.piece.buffer, u.at, u.size.min(u.piece.buffer.size - u.at)));
-        self.c.uniforms(compute, first, &b[..l.len()]);
+        let (mut from, mut n) = (0, 0);
+        for (i, (u, has)) in l.iter().zip(has).enumerate() {
+            let size = u.size.min(u.piece.buffer.size - u.at);
+            let now = (&u.piece.buffer as *const Buffer as usize, u.at, size);
+            if *has == now {
+                if n > 0 {
+                    self.c.uniforms(compute, first + from as u32, &b[..n]);
+                    n = 0;
+                }
+                continue;
+            }
+            *has = now;
+            if n == 0 {
+                from = i;
+            }
+            b[n] = (&u.piece.buffer, u.at, size);
+            n += 1;
+        }
+        if n > 0 {
+            self.c.uniforms(compute, first + from as u32, &b[..n]);
+        }
     }
     fn run(&mut self, m: &Made, r: &Run) {
+        if !self.skip.is_empty() && self.skip.iter().any(|s| r.program.name.contains(s.as_str())) {
+            return;
+        }
         let s = &m.sets[r.set as usize];
         self.counts.runs += 1;
         // (Programs on the card read counts of samples: they have to be there.)
         if self.phase != Phase::Compute || !self.counted.is_empty() {
             self.outside();
             self.phase = Phase::Compute;
+        }
+        if self.copied {
+            self.wait(Access::Compute, Access::Compute);
         }
         let images = &m.images[s.images.0 as usize..s.images.1 as usize];
         if self.lane == gpu::Lane::Main && images.iter().any(|i| self.fresh(i.held) || i.writes && self.seen(i.held)) {
@@ -811,12 +875,19 @@ impl Player {
         apart.iter().for_each(|h| self.c.image(h.image, Access::All, Access::Storage));
         self.c.barriers();
         let p = r.pipeline as *const _ as usize;
-        if self.told.compute != p {
-            self.told.compute = p;
+        if let Some(at) = strands(m, s, r) {
+            self.told.runs_anew();
             self.c.mile(r.program.hash);
-            self.c.pipeline(r.pipeline);
+            self.c.pipeline(&self.k.own.strands);
+            self.c.words(0, &at);
+        } else {
+            if self.told.compute != p {
+                self.told.compute = p;
+                self.c.mile(r.program.hash);
+                self.c.pipeline(r.pipeline);
+            }
+            self.uniforms(m, s, true, 0);
         }
-        self.uniforms(m, s, true, 0);
         let label = self.c.labelled();
         if label {
             self.c.label(&format!("run {}", r.program.name));
@@ -847,7 +918,7 @@ impl Player {
                     }
                 }
                 self.wait(Access::Compute, Access::Compute);
-                self.told.compute = 0;
+                self.told.runs_anew();
             }
         }
     }
@@ -882,9 +953,14 @@ impl Player {
         if self.phase == Phase::Compute {
             self.outside();
         }
-        if colors.iter().flatten().any(|t| self.fresh(t.held) || self.seen(t.held)) || depth.is_some_and(|t| self.fresh(t.held)) {
+        // (Drawn to since the last wait, but only other levels or layers of it: nothing to wait for. Whatever else writes, compute work and pixels' own writes, is waited for before a pass
+        // begins. So the engine's putting together of the particles' pictures, a pass for each level of each layer, became one stretch: before 2026-12-25 it took the card 4 to 6 ms.)
+        let part = |t: &Target| (t.held as *const Held as usize, if t.layers == 1 { t.view.desc.mip } else { u32::MAX }, if t.layers == 1 { t.view.desc.layer } else { 0 });
+        let again = |t: &&'static Target| self.fresh(t.held) && (t.layers != 1 || self.parts.contains(&part(t)) || self.parts.contains(&(part(t).0, u32::MAX, 0)));
+        if colors.iter().flatten().any(|t| again(t) || self.seen(t.held)) || depth.is_some_and(|t| self.fresh(t.held)) {
             self.wait_all();
         }
+        self.parts.extend(colors.iter().flatten().map(|t| part(t)));
         self.depth_seen_before = depth.is_some_and(|t| self.seen(t.held));
         self.flushed.clear();
         let all = colors.iter().flatten().chain(&depth);
@@ -935,7 +1011,7 @@ impl Player {
                     }
                     self.c.barriers();
                     self.c.pipeline(&k.own.quads);
-                    self.told.compute = 0;
+                    self.told.runs_anew();
                 }
                 let to = k.counted_next.fetch_add(32, Relaxed) % k.counted.size;
                 let (a, b) = (piece.buffer.address + at, k.counted.address + to);

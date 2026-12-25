@@ -46,6 +46,7 @@ mod evenly;
 mod fighter;
 mod files;
 mod first;
+mod gives;
 mod graphics;
 mod hud;
 mod inhand;
@@ -261,10 +262,10 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     if let Some(p) = &w.programs {
         l.programs = p.clone();
     }
-    // (With less memory than most, on the PC or the card, programs wait on the disk for the first draw that needs them. `IFL_LEAVE=all|used|asked`: to compare.)
-    let short = sys::memory::installed() < 23 << 30 || g.caps.video_memory < 9 << 30;
+    // (Programs wait on the disk for the first draw that needs them: half a millisecond then, on one of several threads. Those play is known to use were all made ready with their package until
+    // 2026-12-25; that took 0.55 GB more of the PC's memory in the city and made dashes through it no smoother, a test run. `IFL_LEAVE=all|used|asked`: to compare.)
     let which = std::env::var("IFL_LEAVE").ok().and_then(|v| ["all", "used", "asked"].iter().position(|w| *w == v));
-    draw::programs::LEAVE.store(which.map_or(if short { 2 } else { 1 }, |w| w as u8), std::sync::atomic::Ordering::Relaxed);
+    draw::programs::LEAVE.store(which.unwrap_or(2) as u8, std::sync::atomic::Ordering::Relaxed);
     let k = draw::open(g, &l, helpers)?;
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
@@ -371,12 +372,15 @@ fn main() {
         say!("settings and saves were taken over from {from}{}", t.wrong.as_ref().map_or(String::new(), |e| format!(", but not all of them: {}", config::paths::nobodys(e))));
     }
     nomemory::begin();
-    // (`IFL_CORES=4` or `4x1`: as on a processor with so many cores, two threads each or one.)
-    if let Some((cores, threads)) = std::env::var("IFL_CORES").ok().and_then(|c| {
+    // (`IFL_CORES=4` or `4x1`: as on a processor with so many cores, two threads each or one; `4+4`: with two halves of so many.)
+    if let Some((cores, threads, halves)) = std::env::var("IFL_CORES").ok().and_then(|c| {
+        if let Some((n, _)) = c.split_once('+') {
+            return Some((n.parse().ok()?, 2, true));
+        }
         let (cores, threads) = c.split_once('x').unwrap_or((&c, "2"));
-        Some((cores.parse().ok()?, threads.parse().ok()?))
+        Some((cores.parse().ok()?, threads.parse().ok()?, false))
     }) {
-        say!("{}", sys::cores::hold(cores, threads));
+        say!("{}", sys::cores::hold(cores, threads, halves));
     }
     let lacks = sys::lacks();
     if !lacks.is_empty() {
@@ -453,8 +457,8 @@ fn main() {
 
     #[cfg(feature = "counted")]
     counted::large();
-    // (Before any thread of the game's begins; IFL_CORES=all|home|split for comparing, `cores` in a list of steps.)
-    say!("{}", sys::cores::settle(std::env::var("IFL_CORES").ok().and_then(|c| script::cores(&c).ok()).unwrap_or(sys::cores::Plan::All)));
+    // (Before any thread of the game's begins; IFL_CORES=all|home|split|near for comparing, `cores` in a list of steps.)
+    say!("{}", sys::cores::settle(std::env::var("IFL_CORES").ok().and_then(|c| script::cores(&c).ok()).unwrap_or(sys::cores::Plan::Near)));
 
     if let Some(p) = &w.play {
         script::start(p).unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));
@@ -467,14 +471,15 @@ fn main() {
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());
     }
-    // (`IFL_EARLY=1`: frames that begin before the card is done with the one before the last, not proven yet.)
-    if std::env::var_os("IFL_EARLY").is_some_and(|v| v == "1") {
-        begins::EARLY.store(true, std::sync::atomic::Ordering::Relaxed);
+    // (`IFL_EARLY=0`: no frame begins before the card is done with the one before the last, for comparing.)
+    if std::env::var_os("IFL_EARLY").is_some_and(|v| v == "0") {
+        begins::EARLY.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    // (`IFL_JOBS=1`: the port's own job queue, not proven yet.)
-    if std::env::var_os("IFL_JOBS").is_some_and(|v| v == "1") {
+    // (`IFL_JOBS=0`: the engine's own job queue, for comparing.)
+    if std::env::var_os("IFL_JOBS").is_none_or(|v| v != "0") {
         table.extend(jobs::table());
     }
+    let _ = sys::spans::NAME.set(clib::threads::name);
     if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
         table.extend(look::table());
     }

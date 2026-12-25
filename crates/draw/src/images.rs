@@ -596,7 +596,12 @@ impl Images {
         let mip = (0..d.mips).find(|m| ((d.width >> m).max(1), (d.height >> m).max(1)) == (w, h))?;
         // (Its T# isn't kept: how the texture lies follows from what any look at it says.)
         let t = self.described(x.from, d.width, d.height, d.mips)?;
-        (0..d.layers).find(|s| layout::place(&t, mip, *s).is_some_and(|p| x.from + p.0 as usize == at)).map(|s| (mip, s))
+        // (A level's layers lie one behind the other, all alike. Until 2026-12-25 each layer's place was worked out in turn, all levels before it too: where the engine puts the particles' pictures
+        // together anew, thousands of targets one after the other, a frame waited 12 to 15 ms for that.)
+        let (base, one) = layout::place(&t, mip, 0)?;
+        let s = at.checked_sub(x.from + base as usize)? as u64;
+        let layer = (one > 0 && s % one == 0).then(|| (s / one) as u32).filter(|l| *l < d.layers)?;
+        layout::place(&t, mip, layer).map(|_| (mip, layer))
     }
     pub fn depth(&self, t: &Depth, k: &Work) -> Result<&'static Target, String> {
         let [w, h] = t.size();
