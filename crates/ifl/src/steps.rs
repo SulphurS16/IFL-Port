@@ -164,6 +164,17 @@ fn clock_update(clock: *mut u8) {
     crate::ticks::clock_moved(before, clock);
 }
 
+/// The clocks that wind, water and all else swaying in the pictures go by (seconds since these stamps, 0x1c7380) stand at so many seconds now: two films can be held against each other.
+pub fn pictures_clock(seconds: f32) -> Result<(), String> {
+    at_frames(Box::new(move || {
+        for (stamp, clock) in [(0xfa4d40u32, 0xf297a4u32), (0xfa4d44, 0xf297d4)] {
+            // SAFETY: two words of the program's own data, between two of its frames.
+            unsafe { *(host::at(stamp) as *mut i32) = *(host::at(clock) as *const i32) - (seconds * 1440.0) as i32 };
+        }
+        true
+    }))
+}
+
 /// The ways to read eight bytes as numbers.
 const KINDS: [&str; 6] = ["f32", "f32", "f64", "i32", "i32", "i64"];
 const KIND_AT: [u64; 6] = [0, 4, 0, 0, 4, 0];

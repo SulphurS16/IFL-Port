@@ -14,7 +14,7 @@ use crate::list::{Corners, Made, NONE, Stand};
 use crate::programs::Program;
 use crate::{Card, Frame};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// The steps by the names of their pixel programs, and where among what they read the step in their place finds what it needs.
 pub struct Places {
@@ -55,6 +55,9 @@ pub struct Found {
     /// Where flat particles changed the lit picture (`Places::flat`), and whether there were any: else what it says is of a frame before.
     pub flat: Option<(Arc<Flat>, bool)>,
 }
+/// While a step of ours is on: how many frames had all it needs, and how many didn't (the engine smoothed those itself, or they had no scene).
+pub static FRAMES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
 /// The flat particles of a frame: the first and the last draw of them (its list, by where that lies, and its number there), and the lit picture they are drawn into.
 pub(crate) struct Particles {
     pub flat: Arc<Flat>,
@@ -239,6 +242,8 @@ impl Card {
                 break;
             }
         }
+        let all = was.is_some() && color.is_some() && motion.is_some() && depth.is_some();
+        FRAMES[!all as usize].fetch_add(1, Relaxed);
         let was = was?;
         known.moved = p.larger.map(|to| Moved { from: was, to });
         known.particles = p.flat.as_ref().and_then(|f| particles(lists, f));
@@ -277,7 +282,7 @@ impl Card {
         };
         if let Err(e) = r {
             // (The picture as it was before the steps left out, where it is as large.)
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static SAID: AtomicU32 = AtomicU32::new(0);
             if SAID.fetch_add(1, Relaxed) < 8 {
                 gpu::say(1, &format!("a step in the place of the frame's own: {e}"));
             }

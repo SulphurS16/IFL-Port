@@ -814,6 +814,10 @@ fn pace(_d: usize) {
         if let Some(m) = crate::moves::report() {
             say!("{m}");
         }
+        let [with, without] = draw::instead::FRAMES.each_ref().map(|n| n.swap(0, Relaxed));
+        if with > 0 && without > 0 {
+            say!("  the upscaler: {with} frames had all it needs, {without} didn't");
+        }
         if let Some(m) = crate::shake::report() {
             say!("{m}");
         }

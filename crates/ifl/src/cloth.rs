@@ -11,7 +11,7 @@
 //! So a cloth takes the console's steps here, one every sixtieth of a second, whatever the frame rate. In between, each frame works out the step under way from where the last whole one
 //! left off, and shows as much of the way there as has gone by. What drives the cloth is the body of that very frame: the skin, the bodies it rests on and the way the whole figure goes
 //! are taken further, to where they will be when the step ends if they go on like this. So nothing lags behind the body, a cloth at rest stands still, and at the end of each step it is
-//! where the console would have it. A frame costs one step, as before.
+//! where the console would have it. A frame costs one step, as before (two at 30 frames a second).
 //!
 //! (The way of another port of the author's, `crates/runtime/src/cloth.rs`, which does the same for Havok's cloth; the author's own work. The solver is written anew after this game's code.)
 
@@ -394,10 +394,10 @@ impl Drive {
 }
 
 /// So much of a step is taken as gone where the figure has come so far (`come`) since it began, after a step of `way`: the time's share, but never so little that it would go more than twice as
-/// far as in the last step and a third of a metre (ten metres a second from standing). What drives a cloth is stretched to the step's end by it: where something holds the PC up, a frame of a
+/// far as in the last step and ten metres a second more. What drives a cloth is stretched to the step's end by it: where something holds the PC up, a frame of a
 /// thousandth of a second follows one of a twentieth, and the way it shows was not gone in that thousandth. (another port: stretched thirty times it tore a skirt apart.)
 fn gone(share: f32, come: f32, way: f32) -> f32 {
-    share.max((come / (2.0 * way + 33.0)).min(1.0)).max(0.02)
+    share.max((come / (2.0 * way + 1000.0 * STEP)).min(1.0)).max(0.02)
 }
 
 /// A cloth between two steps: what the last whole one left, what drove it then, and how long ago that was, by the clock on the wall and by the game's.

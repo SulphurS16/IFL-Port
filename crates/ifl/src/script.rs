@@ -138,6 +138,7 @@ enum Step {
     Upscale(String),
     Sharpen(u32),
     Mask(u32),
+    Sway(f32),
     MaskTell(String),
     World(u32),
     Cloth(Vec<String>),
@@ -271,6 +272,7 @@ fn step(line: &str) -> Result<Step, String> {
         }
         "upscale" => Step::Upscale(word(1)?.into()),
         "sharpen" => Step::Sharpen(number(1, None)? as u32),
+        "sway" => Step::Sway(number(1, None)? as f32),
         "mask" if w.get(1) == Some(&"tell") => Step::MaskTell(word(2)?.into()),
         "mask" => Step::Mask(number(1, None)? as u32),
         "world" if w.get(1) == Some(&"mark") => Step::World(u32::MAX),
@@ -607,6 +609,11 @@ fn play(line: &str, s: Step) {
         Step::World(u32::MAX) => crate::physics::MARK.store(true, std::sync::atomic::Ordering::Relaxed),
         Step::World(n) => crate::physics::TOLD.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::MaskTell(name) => *draw::flat::TELL.lock() = Some(crate::places::own().join(name + ".pgm")),
+        Step::Sway(at) => {
+            if let Err(e) = crate::steps::pictures_clock(at) {
+                say!("sway: {e}");
+            }
+        }
         Step::Mask(n) => draw::flat::STRONG.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::Sharpen(n) => {
             if let Err(e) = crate::upscaler::sharpen(n) {
