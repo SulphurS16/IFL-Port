@@ -992,11 +992,9 @@ fn longer(frame: u64) -> f64 {
         _ => 1.0,
     }
 }
-/// The least a frame counts for, for the motion blur (0x3c87fcb9).
-const SHUTTER: f64 = 0.0166;
 /// How much of the frame's own motion blur a picture `part` of the way from `frame` to the next one gets, whose picture before was `past` of the way from the frame before to this one. The
-/// engine makes a frame's movement one of a sixtieth of a second by the frame's length; such a picture moved for as long as lies between those two, which is longer or shorter where frames
-/// don't come evenly. (Seen on 2026-12-24 with a frame of 65 ms behind one of 24: between them nearly twice the blur of either.)
+/// blur shows so much of a second's movement, whatever the frame's length (`effects.rs`, `longer`); such a picture moved for as long as lies between those two, which is longer or shorter where
+/// frames don't come evenly. (Seen on 2026-12-24 with a frame of 65 ms behind one of 24: between them nearly twice the blur of either.)
 fn spans(frame: u64, past: f64, part: f64) -> f64 {
     let n = NEXT.lock().unwrap();
     let step = |f: u64| Some(n.steps[f as usize % 4]).filter(|s| s.0 == f).map(|s| s.2 as f64).filter(|s| (0.0..1.0).contains(s));
@@ -1004,7 +1002,8 @@ fn spans(frame: u64, past: f64, part: f64) -> f64 {
     blurs(last, step(frame + 1).unwrap_or(last), past, part)
 }
 fn blurs(last: f64, next: f64, past: f64, part: f64) -> f64 {
-    last.max(SHUTTER) / ((1.0 - past).max(0.0) * last + part * next).max(SHUTTER)
+    let span = (1.0 - past).max(0.0) * last + part * next;
+    if last > 1e-5 && span > 1e-5 { (last / span).min(20.0) } else { 1.0 }
 }
 /// The share of its last step that a thing goes on in a picture `part` of the way to the next frame. (Not so far that a limb which turns would come out
 /// longer than it is.)
@@ -2734,7 +2733,7 @@ mod tests {
         close(blurs(0.066, 0.024, 0.5, 0.5), 66.0 / 45.0);
         // The first picture behind a cut follows the frame itself: half the way, and never less than a sixtieth.
         close(blurs(0.05, 0.05, 1.0, 0.5), 2.0);
-        close(blurs(0.02, 0.02, 1.0, 0.5), 0.02 / 0.0166);
+        close(blurs(0.02, 0.02, 1.0, 0.5), 2.0);
     }
     #[test]
     fn a_moving_thing_goes_on() {

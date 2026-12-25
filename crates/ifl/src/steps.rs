@@ -30,6 +30,8 @@ static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// How long each frame lasts for the game's clock, as the bits of a float in seconds; 0: as long as it really took.
 static PRETEND: AtomicU32 = AtomicU32::new(0);
+/// Lengths of frames that take turns, for a rate that jumps (none: all as above), and whose turn it is.
+static TURNS: Mutex<(Vec<f32>, usize)> = Mutex::new((Vec::new(), 0));
 /// Every so many frames the hero's place into the log (0: not).
 pub static FOLLOW: AtomicU32 = AtomicU32::new(0);
 
@@ -47,6 +49,8 @@ pub fn hero() -> u64 {
 /// The end of a frame, on the game's main thread.
 pub fn frame() {
     crate::fighter::frame();
+    crate::cloth::frame();
+    crate::physics::frame();
     let every = FOLLOW.load(Relaxed);
     if every != 0 && crate::display::frames().is_multiple_of(every as u64) {
         let h = hero();
@@ -120,9 +124,12 @@ pub fn pretended() -> Option<f64> {
     let p = PRETEND.load(Acquire);
     (p != 0).then(|| 1.0 / f32::from_bits(p) as f64)
 }
-/// Each frame lasts `1/rate` s for the game from now on; 0: as long as it takes.
-pub fn pretend(rate: u32) {
-    PRETEND.store(if rate == 0 { 0 } else { (1.0 / rate.clamp(15, 2000) as f32).to_bits() }, Release);
+/// Each frame lasts `1/rate` s for the game from now on; 0: as long as it takes. Several: they take turns, a rate that jumps (`pretended` then gives their mean).
+pub fn pretend(rates: &[u32]) {
+    let long: Vec<f32> = rates.iter().filter(|&&r| r != 0).map(|&r| 1.0 / r.clamp(10, 2000) as f32).collect();
+    let mean = long.iter().sum::<f32>() / long.len().max(1) as f32;
+    *TURNS.lock().unwrap() = (if long.len() > 1 { long } else { Vec::new() }, 0);
+    PRETEND.store(if mean == 0.0 { 0 } else { mean.to_bits() }, Release);
 }
 
 ours! {
@@ -137,7 +144,11 @@ host::for_game! {
 fn clock_update(clock: *mut u8) {
     let p = PRETEND.load(Acquire);
     if p != 0 {
-        let back = (f32::from_bits(p) as f64 * sys::counter_frequency() as f64) as u64;
+        let mut turns = TURNS.lock().unwrap();
+        let (n, turn) = (turns.0.len(), turns.1);
+        let long = if n > 0 { turns.0[turn % n] } else { f32::from_bits(p) };
+        turns.1 = turn + 1;
+        let back = (long as f64 * sys::counter_frequency() as f64) as u64;
         // SAFETY: the clock's own object, which this function is handed each frame.
         unsafe { (clock.add(0x1c0) as *mut u64).write(sys::counter().wrapping_sub(back)) };
     } else {
@@ -785,23 +796,23 @@ pub fn near(metres: f32) -> Result<(), String> {
 /// The search at two pretended rates; the answer goes to `<own folder>/<name>.txt`.
 pub fn search(name: &str, low: u32, high: u32) -> Result<(), String> {
     use std::fmt::Write;
-    pretend(low);
+    pretend(&[low]);
     frames_pass(low * 2)?;
     let units = going_on()?;
     let at: Vec<u64> = units.iter().map(|u| u.at).collect();
     if at.is_empty() {
-        pretend(0);
+        pretend(&[]);
         return Err("nothing goes on".into());
     }
     let a = follow(&at, 40)?;
-    pretend(high);
+    pretend(&[high]);
     frames_pass(high)?;
     let b = follow(&at, 160)?;
     // (Once more at the low rate: what stopped or started meanwhile on its own, a car at a light, isn't taken for the rate's doing.)
-    pretend(low);
+    pretend(&[low]);
     frames_pass(low)?;
     let c = follow(&at, 40)?;
-    pretend(0);
+    pretend(&[]);
     let more = high as f64 / low as f64;
     let mut l: Vec<(Pace, Found)> = Vec::new();
     for (i, u) in units.iter().enumerate() {

@@ -138,12 +138,15 @@ enum Step {
     Upscale(String),
     Sharpen(u32),
     Mask(u32),
+    MaskTell(String),
+    World(u32),
+    Cloth(Vec<String>),
     Between(Vec<String>),
     Cores(sys::cores::Plan),
     Look(draw::LookAt),
     Tasks,
     Warp(u64, Option<u64>, u32, Option<String>),
-    Pretend(u32),
+    Pretend(Vec<u32>),
     Frames(u64),
     Limit(f64),
     Set(String, String),
@@ -268,7 +271,10 @@ fn step(line: &str) -> Result<Step, String> {
         }
         "upscale" => Step::Upscale(word(1)?.into()),
         "sharpen" => Step::Sharpen(number(1, None)? as u32),
+        "mask" if w.get(1) == Some(&"tell") => Step::MaskTell(word(2)?.into()),
         "mask" => Step::Mask(number(1, None)? as u32),
+        "world" if w.get(1) == Some(&"mark") => Step::World(u32::MAX),
+        "world" => Step::World(number(1, None)? as u32),
         "between" => Step::Between(w[1..].iter().map(|x| x.to_string()).collect()),
         "cores" => Step::Cores(cores(word(1)?)?),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
@@ -294,7 +300,8 @@ fn step(line: &str) -> Result<Step, String> {
             let flags = w.get(3).map(|t| hex(t)).transpose()?.map_or(crate::warp::DEVELOPERS, |f| f as u32);
             Step::Warp(hex(word(1)?)?, checkpoint, flags, w.get(4).map(|t| t.to_string()))
         }
-        "pretend" => Step::Pretend(number(1, None)? as u32),
+        "pretend" => Step::Pretend(w[1..].iter().map(|r| r.parse().map_err(|_| format!("pretend <rate>..., not {r}"))).collect::<Result<_, _>>()?),
+        "cloth" => Step::Cloth(w[1..].iter().map(|x| x.to_string()).collect()),
         "frames" => Step::Frames(number(1, None)? as u64),
         "limit" => Step::Limit(number(1, None)?),
         // (Settings as the player changes them: at once, and in the run's own file.)
@@ -592,6 +599,14 @@ fn play(line: &str, s: Step) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+        Step::Cloth(words) => {
+            if let Err(e) = crate::cloth::look::told(&words) {
+                say!("  {line}: {e}");
+            }
+        }
+        Step::World(u32::MAX) => crate::physics::MARK.store(true, std::sync::atomic::Ordering::Relaxed),
+        Step::World(n) => crate::physics::TOLD.store(n, std::sync::atomic::Ordering::Relaxed),
+        Step::MaskTell(name) => *draw::flat::TELL.lock() = Some(crate::places::own().join(name + ".pgm")),
         Step::Mask(n) => draw::flat::STRONG.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::Sharpen(n) => {
             if let Err(e) = crate::upscaler::sharpen(n) {
@@ -630,7 +645,7 @@ fn play(line: &str, s: Step) {
             Ok(at) => crate::warp::to(m, c, f, at.unwrap_or(0)),
             Err(e) => say!("no warp: {e}"),
         },
-        Step::Pretend(rate) => crate::steps::pretend(rate),
+        Step::Pretend(rates) => crate::steps::pretend(&rates),
         Step::Frames(n) => frames_until(display::frames() + n),
         Step::Limit(rate) => {
             crate::settings::LIMIT_SET.store(true, std::sync::atomic::Ordering::Relaxed);

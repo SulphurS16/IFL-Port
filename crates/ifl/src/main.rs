@@ -33,6 +33,7 @@ mod audio;
 mod begins;
 mod between;
 mod upscaler;
+mod cloth;
 mod compute;
 #[cfg(feature = "counted")]
 mod counted;
@@ -457,7 +458,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [between::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [between::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());

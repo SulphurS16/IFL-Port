@@ -83,6 +83,22 @@ pub fn reach(hundredths: u32) {
 
 /// Of the engine's object: where the record begins.
 const RECORD: usize = 0x90;
+/// In it: how much of what moved in a frame the motion blur shows. (0x1dd090 and 0x1dd7a0 multiply it by 0.0166 / the longer of 0.0166 and the second clock's step.)
+const BLUR: usize = 0x108;
+/// How long a frame was before the clock slowed it, and the second clock's step, which the blur goes by (`docs/ENGINE.md`, Time).
+const FRAME: u32 = 0xf297a0;
+const STEP: u32 = 0xf297b8;
+
+/// How much more of a frame's movement its blur needs to be as long as on the console: the engine shows a sixtieth of a second of it, but never more than the frame has, so that at 240 frames
+/// a second a quarter of the blur is left. On the console a frame has a thirtieth (of the game's time as slow as it goes: slow motion blurs less there too).
+fn longer(step: f32, frame: f32) -> f32 {
+    const LONG: f32 = 0.0166;
+    if !(step > 1e-5 && frame > 1e-5) {
+        return 1.0;
+    }
+    let as_there = (LONG / step).min(1.0 / 30.0 / frame);
+    (as_there * step.max(LONG) / LONG).clamp(1.0, 60.0)
+}
 for_game! {
     /// How far off the sun's shadows end: the scene's own wish, or 200 m.
     fn sun_reach(sun: usize) -> f32 {
@@ -91,6 +107,8 @@ for_game! {
     /// The frame's effects are worked out.
     fn worked_out(o: usize) {
         own::worked_out()(o);
+        // SAFETY: a number of the record the engine has just written, on the one thread that does; its clock's, which it set at the frame's beginning.
+        unsafe { *((o + RECORD + BLUR) as *mut f32) *= longer(*(host::at(STEP) as *const f32), *(host::at(FRAME) as *const f32)) };
         for ((_, numbers), share) in EFFECTS.iter().zip(&SHARES) {
             let share = share.load(Relaxed);
             if share != 100 {
@@ -105,4 +123,21 @@ for_game! {
 ours! {
     sun_reach (also): 0x2d4d50, fn(usize) -> f32, sun_reach;
     worked_out (also): 0x1f95a0, fn(usize), worked_out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn as_long_a_blur_at_every_rate() {
+        // How much of a second's movement is blurred, as the engine then reckons it.
+        let shown = |step: f32, frame: f32| step * longer(step, frame) * 0.0166 / step.max(0.0166);
+        for rate in [30.0f32, 45.0, 60.0, 90.0, 120.0, 165.0, 240.0, 450.0] {
+            assert!((shown(1.0 / rate, 1.0 / rate) - 0.0166).abs() < 1e-5, "{rate}");
+            // Slowed to 0.3 of the pace: all of a console's frame, a hundredth of a second.
+            assert!((shown(0.3 / rate, 1.0 / rate) - 0.01).abs() < 1e-5, "{rate}");
+        }
+        // Slower than the console's, and while the game stands still: as the engine has it.
+        assert_eq!((longer(0.05, 0.05), longer(0.0, 0.004), longer(0.015, 0.05)), (1.0, 1.0, 1.0));
+    }
 }
