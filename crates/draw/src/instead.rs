@@ -55,8 +55,8 @@ pub struct Found {
     /// Where flat particles changed the lit picture (`Places::flat`), and whether there were any: else what it says is of a frame before.
     pub flat: Option<(Arc<Flat>, bool)>,
 }
-/// While a step of ours is on: how many frames had all it needs, and how many didn't (the engine smoothed those itself, or they had no scene).
-pub static FRAMES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// While a step of ours is on: how many frames had all it needs, how many didn't (the engine smoothed those itself, or they had no scene), and in how many flat particles were found.
+pub static FRAMES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// The flat particles of a frame: the first and the last draw of them (its list, by where that lies, and its number there), and the lit picture they are drawn into.
 pub(crate) struct Particles {
@@ -160,6 +160,18 @@ fn particles(lists: &[Made], flat: &Arc<Flat>) -> Option<Particles> {
             }
         }
     }
+    if crate::flat::ASKED.swap(false, Relaxed) {
+        // (For tests: what draws there are whose numbers the card counted, and what they are drawn into.)
+        let mut into: std::collections::BTreeMap<String, u32> = Default::default();
+        for m in lists {
+            for d in m.draws.iter().filter(|d| matches!(d.corners, Corners::Indirect { .. })) {
+                let plain = matches!(d.corners, Corners::Indirect { indices: None, .. });
+                let t = m.stands[d.stand as usize].colors[0].map_or("no colour".to_string(), |t| format!("{}x{} format {}", t.held.image.desc.width, t.held.image.desc.height, t.held.image.desc.format.0));
+                *into.entry(format!("{} into {t}{}", if plain { "plain" } else { "by indices" }, if d.pixel == NONE { ", no pixel program" } else { "" })).or_default() += 1;
+            }
+        }
+        gpu::say(1, &format!("the mask for the upscaler, for scenes of {}x{}: {}; draws by numbers of the card's: {into:?}", flat.size.0, flat.size.1, if first.is_some() { "particles found" } else { "none found" }));
+    }
     let (f, l) = (first?, last?);
     Some(Particles { flat: flat.clone(), first: (f.0, f.1), last: (l.0, l.1), lit: f.2 })
 }
@@ -247,6 +259,7 @@ impl Card {
         let was = was?;
         known.moved = p.larger.map(|to| Moved { from: was, to });
         known.particles = p.flat.as_ref().and_then(|f| particles(lists, f));
+        FRAMES[2].fetch_add(known.particles.is_some() as u32, Relaxed);
         let flat = p.flat.clone().map(|f| (f, known.particles.is_some()));
         Some((Found { color: color?, motion: motion?, depth: depth?, to: p.larger.map_or(was, |l| l.color.held), was, before, flat }, known))
     }

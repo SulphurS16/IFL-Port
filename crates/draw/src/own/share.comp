@@ -1,0 +1,23 @@
+#version 460
+// How much rain, smoke, fire and dust changed each point of the lit picture, as a share of the brighter one (it doesn't go by how bright the scene is): the picture before those
+// particles held against the one behind them. What an upscaler is told of it: `mask.comp`.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1, r8) uniform writeonly image2D shares[];
+// `any`: 0, there were none.
+layout(push_constant) uniform Words { uvec2 size; uint before; uint behind; uint to; uint any_; };
+float most(vec3 v) { return max(v.x, max(v.y, v.z)); }
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    float s = 0.0;
+    if (any_ != 0) {
+        vec3 a = texelFetch(images[before], p, 0).rgb, b = texelFetch(images[behind], p, 0).rgb;
+        float light = max(most(a), most(b));
+        s = light > 0.0 ? most(abs(a - b)) / light : 0.0;
+        if (!(s >= 0.0)) s = 0.0;
+    }
+    imageStore(shares[to], p, vec4(min(s, 1.0)));
+}

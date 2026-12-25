@@ -128,7 +128,7 @@ pub fn choose(name: &str) -> Result<(), String> {
         let (out, render) = sizes();
         let step = match method {
             Method::Off => None,
-            m => match Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0).and_then(|s| Ok((s, Arc::new(Flat::new(k.g, render)?)))) {
+            m => match Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0).and_then(|s| Ok((s, Arc::new(Flat::new(k.g, render, 1 + draw::again::MOST)?)))) {
                 Ok(s) => Some(s),
                 Err(e) => return say!("{}: {e}", m.vendor_name()),
             },
@@ -312,11 +312,10 @@ impl Instead for InPlace {
             self.dt = self.last.map_or(16.7, |l| (now - l).as_secs_f32() * 1e3).clamp(0.1, 200.0);
             self.last = Some(now);
         }
-        // (Rain, smoke and fire stand in no picture of how things moved: where they are the present picture counts. A frame without any has said nothing of it.)
+        // (Rain, smoke and fire stand in no picture of how things moved: where they change, the present picture counts.)
         let (flat, any) = s.flat.as_ref().ok_or("nobody says where the particles are")?;
-        if !any {
-            flat.clear(c);
-        }
+        let cut = i32::from_le_bytes(f.notes[CUT..CUT + 4].try_into().unwrap()) != 0;
+        flat.weigh(c, *any, s.motion.image, place, cut);
         // (The game has centimetres. Its motion is where a point is less where it was, in parts of the picture.)
         let (x, y) = view.shifted_by();
         let ask = Ask {
@@ -329,7 +328,7 @@ impl Instead for InPlace {
             place,
             frame: f.number,
             jitter: ((x * size.width as f64 / 2.0) as f32, (-y * size.height as f64 / 2.0) as f32),
-            cut: i32::from_le_bytes(f.notes[CUT..CUT + 4].try_into().unwrap()) != 0,
+            cut,
             dt_ms: self.dt,
             near: word(0x584) / 100.0,
             far: word(0x588) / 100.0,

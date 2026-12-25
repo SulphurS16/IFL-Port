@@ -7,9 +7,9 @@
 //!
 //! So a frame shorter than the console's shortest gets as many as make 240 a second, one at least; the stiffness for that length as the engine works it out.
 //!
-//! And the library lets a body sleep by counting steps (0xa57e70, once a step for each that moves): it may once it has stayed within 5 cm for windows of 4, 8, 16, 32 and 64 steps, 244 in
-//! all. That is 8 s at 30 frames a second and 4 s at 60, but half a second at 450, where what rolls, slides or tips over slowly then stopped in the middle of it. It counts the console's 60
-//! steps a second at most here.
+//! And the library lets a body sleep by counting steps (0xa57e70, once a step for each that moves): it may once it has stayed within 5 cm for some windows of 4 steps, most of the game's
+//! things after 17 steps in all, some after up to 244. That is 0.6 s at 30 frames a second and 0.3 s at 60, but 0.04 s at 450, where what rolls, slides or tips over then stopped in the
+//! middle of it. It counts the console's 60 steps a second at most here.
 
 use host::ours;
 use std::sync::LazyLock;
@@ -56,7 +56,11 @@ host::for_game! {
     /// Whether a body may sleep: all bits set, or none. `state`: 16 bytes for each, its steps at +0xa, the windows it has come through at +0xb (0xff: it never sleeps).
     fn rests(state: *mut u8, motion: usize, kinds: usize, way: usize) -> i32 {
         if LOOK.load(Relaxed) {
-            return own::rests()(state, motion, kinds, way);
+            let may = own::rests()(state, motion, kinds, way);
+            if TOLD.load(Relaxed) != 0 {
+                resting(state, may != 0);
+            }
+            return may;
         }
         // SAFETY: the library's own record of the body, on the thread that works on it; the kind it is of (0x40 bytes) and how many times four windows that asks for.
         unsafe {
@@ -95,6 +99,18 @@ pub static TOLD: AtomicU32 = AtomicU32::new(0);
 /// Whether to note at the end of this frame what is awake; and what was.
 pub static MARK: AtomicBool = AtomicBool::new(false);
 static WERE: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Since when each body rests (by its record, clock 0), and how long those took that then might sleep (seconds).
+static RESTING: std::sync::Mutex<(std::collections::BTreeMap<usize, i32>, Vec<f32>)> = std::sync::Mutex::new((std::collections::BTreeMap::new(), Vec::new()));
+fn resting(state: *mut u8, may: bool) {
+    // SAFETY: the library's own record, just written by it on this thread; the game's clock.
+    let (through, now) = unsafe { (state.add(0xb).read(), *(host::at(0xf297a4) as *const i32)) };
+    let mut l = RESTING.lock().unwrap();
+    if through == 0 {
+        l.0.insert(state as usize, now);
+    } else if may && let Some(since) = l.0.remove(&(state as usize)) {
+        l.1.push(now.wrapping_sub(since) as f32 / 1440.0);
+    }
+}
 /// The end of a frame, on the game's main thread, when no step is under way.
 pub fn frame() {
     let every = TOLD.load(Relaxed) as u64;
@@ -152,6 +168,11 @@ pub fn frame() {
             return crate::say!("world: {} of {all} awake now are left out from here on", were.len());
         }
         speeds.sort_by(f32::total_cmp);
+        let mut took = std::mem::take(&mut RESTING.lock().unwrap().1);
+        took.sort_by(f32::total_cmp);
+        if !took.is_empty() {
+            crate::say!("world: {} bodies may sleep since the last line, after {:.2} s of rest at least, {:.2} in the middle", took.len(), took[0], took[took.len() / 2]);
+        }
         let of = |q: f32| speeds.get(((speeds.len() as f32 * q) as usize).min(speeds.len().saturating_sub(1))).copied().unwrap_or(0.0);
         let mean = |v: f32| v / goes.max(1) as f32;
         crate::say!("world: {awake} awake, {goes} go, {:.3} m/s on the mean, {:.3} squared, {most:.2} the fastest, turning {:.2} (frame {}, clock {}); half below {:.3}, nine tenths below {:.3}; {all} awake in all, the fastest of them {:.1}",

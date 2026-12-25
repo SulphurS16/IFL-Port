@@ -1,18 +1,21 @@
-//! Where flat particles (rain, smoke, fire, dust) changed the lit picture, and by how much: for an upscaler, which has no other way to know of them (`own/mask.comp`).
+//! Where flat particles (rain, smoke, fire, dust) change the lit picture from one frame to the next: for an upscaler, which has no other way to know of them (`own/mask.comp`).
 //!
-//! The lit picture is kept as it is before the first of them is drawn into it (`keep`) and held against what it is behind the last (`find`); both are recorded among the frame's
-//! own draws, so a picture between two frames, which draws them anew, has its own.
+//! The lit picture is kept as it is before the first of them is drawn into it (`keep`) and held against what it is behind the last (`find`, `own/share.comp`); both are recorded among the
+//! frame's own draws, so a picture between two frames, which draws them anew, has its own. Before the upscaler begins (`weigh`), what they changed is held against the frame before's, along
+//! the scene's motion.
 
 use gpu::{Access, Buffer, Commands, Format, Gpu, Image, ImageDesc, ImageKind, Pipeline, Region, Slots, View, ViewDesc, ViewKind, usage};
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-/// How much of a change they make counts, in hundredths. (0: an upscaler isn't told, as before 2026-12-25.)
+/// How much of a change they make counts, in hundredths. (0: an upscaler isn't told.)
 pub static STRONG: AtomicU32 = AtomicU32::new(400);
 
 /// (For tests, `mask tell <name>`: the next mask made goes into this file, and what it holds into the log.)
 pub static TELL: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// (The same step: the next frame says what it has of such particles.)
+pub static ASKED: AtomicBool = AtomicBool::new(false);
 
 struct Own {
     image: Image,
@@ -22,42 +25,70 @@ struct Own {
 pub struct Flat {
     g: &'static Gpu,
     pub size: (u32, u32),
+    share: Pipeline,
     program: Pipeline,
+    /// The lit picture before them; how much they changed it in this picture; what the upscaler is told.
     kept: Own,
+    now: Own,
     mask: Own,
+    /// How much they had changed it the frame before: for the game's own pictures, and for each place among those between.
+    last: Vec<Own>,
+    /// Which of those are there (a bit each).
+    known: AtomicU32,
     /// The images are as they were made.
     new: AtomicBool,
-    /// The lit pictures' entries in the card's table, by their images.
+    /// Others' pictures' entries in the card's table, by their images.
     seen: Mutex<Vec<(usize, View, Slots)>>,
     /// A mask on its way into a file: in how many more masks it is there for sure.
     told: Mutex<Option<(Buffer, PathBuf, u32)>>,
 }
 impl Flat {
-    /// For scenes of this size.
-    pub fn new(g: &'static Gpu, size: (u32, u32)) -> Result<Flat, String> {
+    /// For scenes of this size, and so many places among the pictures (`Instead::record`).
+    pub fn new(g: &'static Gpu, size: (u32, u32), places: usize) -> Result<Flat, String> {
         let own = |format: Format, written: bool| -> Result<Own, String> {
             let u = usage::SAMPLED | usage::STORAGE;
             let image = g.image(&ImageDesc { kind: ImageKind::D2, format, width: size.0, height: size.1, depth: 1, layers: 1, mips: 1, samples: 1, usage: u, cube: false })?;
             let view = g.view(&image, &whole(format, u))?;
             let slot = g.slots(1)?;
-            g.put(&[(slot.first, &view, written)]);
+            // (Read by the same number as it is written by.)
+            g.put(&[(slot.first, &view, false)]);
+            if written {
+                g.put(&[(slot.first, &view, true)]);
+            }
             Ok(Own { image, view, slot })
         };
         const R8: Format = Format(61);
-        let words: Vec<u32> = include_bytes!("own/mask.comp.spv").chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        Ok(Flat { g, size, program: g.compute(&g.module(&words)?, 0)?, kept: own(Format::RGBA16F, false)?, mask: own(R8, true)?, new: AtomicBool::new(true), seen: Mutex::default(), told: Mutex::default() })
+        let program = |code: &[u8]| -> Result<Pipeline, String> {
+            let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            g.compute(&g.module(&words)?, 0)
+        };
+        Ok(Flat {
+            g,
+            size,
+            share: program(include_bytes!("own/share.comp.spv"))?,
+            program: program(include_bytes!("own/mask.comp.spv"))?,
+            kept: own(Format::RGBA16F, false)?,
+            now: own(R8, true)?,
+            mask: own(R8, true)?,
+            last: (0..places).map(|_| own(R8, true)).collect::<Result<_, _>>()?,
+            known: AtomicU32::new(0),
+            new: AtomicBool::new(true),
+            seen: Mutex::default(),
+            told: Mutex::default(),
+        })
     }
     /// The mask, for whoever is to look at it.
     pub fn mask(&self) -> (&Image, &View) {
         (&self.mask.image, &self.mask.view)
     }
-    /// Whether a target is the lit picture of a scene this is made for.
+    /// Whether a target is the lit picture of a scene this is made for. (Its numbers are floats of 16 bits; as an image it is of the kind that can be read in several ways, too.)
     pub fn fits(&self, i: &Image) -> bool {
-        (i.desc.width, i.desc.height) == self.size && i.desc.format == Format::RGBA16F
+        const EITHER_WAY: Format = Format(9);
+        (i.desc.width, i.desc.height) == self.size && (i.desc.format == Format::RGBA16F || i.desc.format == EITHER_WAY)
     }
     fn ready(&self, c: &mut Commands) {
         if self.new.swap(false, Relaxed) {
-            [&self.kept, &self.mask].iter().for_each(|o| c.image(&o.image, Access::Nothing, Access::All));
+            [&self.kept, &self.now, &self.mask].into_iter().chain(&self.last).for_each(|o| c.image(&o.image, Access::Nothing, Access::All));
         }
         wait(c);
     }
@@ -68,23 +99,55 @@ impl Flat {
         c.copy_image(lit, &all, &self.kept.image, &all);
         wait(c);
     }
-    /// Outside of any pass, behind the last of the particles: what they changed.
-    pub(crate) fn find(&self, c: &mut Commands, lit: &'static Image) {
-        let at = lit as *const Image as usize;
+    /// The number in the card's table that another's picture is read by.
+    fn seen(&self, i: &'static Image, format: Format) -> Option<u32> {
+        let at = i as *const Image as usize;
         let mut l = self.seen.lock();
         if !l.iter().any(|s| s.0 == at) {
-            let new = self.g.view(lit, &whole(lit.desc.format, usage::SAMPLED)).and_then(|v| Ok((v, self.g.slots(1)?)));
-            match new {
+            match self.g.view(i, &whole(format, usage::SAMPLED)).and_then(|v| Ok((v, self.g.slots(1)?))) {
                 Ok((v, s)) => {
                     self.g.put(&[(s.first, &v, false)]);
                     l.push((at, v, s));
                 }
-                Err(e) => return gpu::say(2, &format!("the mask for the upscaler: {e}")),
+                Err(e) => {
+                    gpu::say(2, &format!("the mask for the upscaler: {e}"));
+                    return None;
+                }
             }
         }
-        let lit = l.iter().find(|s| s.0 == at).map_or(0, |s| s.2.first);
+        l.iter().find(|s| s.0 == at).map(|s| s.2.first)
+    }
+    fn groups(&self) -> (u32, u32) {
+        (self.size.0.div_ceil(8), self.size.1.div_ceil(8))
+    }
+    /// Outside of any pass, behind the last of the particles: what they changed.
+    pub(crate) fn find(&self, c: &mut Commands, lit: &'static Image) {
+        let Some(behind) = self.seen(lit, Format::RGBA16F) else { return };
         self.ready(c);
-        self.write(c, lit, STRONG.load(Relaxed) as f32 / 100.0);
+        self.shares(c, behind, true);
+    }
+    fn shares(&self, c: &mut Commands, behind: u32, any: bool) {
+        let (x, y) = self.groups();
+        c.compute(&self.share, &[self.size.0, self.size.1, self.kept.slot.first, behind, self.now.slot.first, any as u32], x, y, 1);
+        wait(c);
+    }
+    /// Before the upscaler makes the picture of a place: the mask. `any`: there were such particles in it; `motion`: how far each point moved; `cut`: the frame before is of somewhere else.
+    pub fn weigh(&self, c: &mut Commands, any: bool, motion: &'static Image, place: usize, cut: bool) {
+        self.ready(c);
+        if !any {
+            self.shares(c, self.kept.slot.first, false);
+        }
+        let place = place.min(self.last.len() - 1);
+        let last = &self.last[place];
+        let known = self.known.fetch_or(1 << place, Relaxed) >> place & 1 != 0 && !cut;
+        let Some(motion) = self.seen(motion, motion.desc.format) else { return };
+        let strong = STRONG.load(Relaxed) as f32 / 100.0;
+        let (x, y) = self.groups();
+        c.compute(&self.program, &[self.size.0, self.size.1, self.now.slot.first, last.slot.first, motion, self.mask.slot.first, strong.to_bits(), known as u32], x, y, 1);
+        wait(c);
+        let all = Region { size: [self.size.0, self.size.1, 1], layers: 1, ..Default::default() };
+        c.copy_image(&self.now.image, &all, &last.image, &all);
+        wait(c);
         self.tell(c);
     }
     fn tell(&self, c: &mut Commands) {
@@ -115,15 +178,6 @@ impl Flat {
                 Err(e) => gpu::say(2, &format!("the mask for the upscaler: {e}")),
             }
         }
-    }
-    /// For a frame without any: nothing was changed.
-    pub fn clear(&self, c: &mut Commands) {
-        self.ready(c);
-        self.write(c, self.kept.slot.first, 0.0);
-    }
-    fn write(&self, c: &mut Commands, lit: u32, strong: f32) {
-        c.compute(&self.program, &[self.size.0, self.size.1, self.kept.slot.first, lit, self.mask.slot.first, strong.to_bits()], self.size.0.div_ceil(8), self.size.1.div_ceil(8), 1);
-        wait(c);
     }
 }
 fn whole(format: Format, usage: u32) -> ViewDesc {

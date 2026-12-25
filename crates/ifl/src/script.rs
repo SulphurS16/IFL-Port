@@ -608,7 +608,10 @@ fn play(line: &str, s: Step) {
         }
         Step::World(u32::MAX) => crate::physics::MARK.store(true, std::sync::atomic::Ordering::Relaxed),
         Step::World(n) => crate::physics::TOLD.store(n, std::sync::atomic::Ordering::Relaxed),
-        Step::MaskTell(name) => *draw::flat::TELL.lock() = Some(crate::places::own().join(name + ".pgm")),
+        Step::MaskTell(name) => {
+            *draw::flat::TELL.lock() = Some(crate::places::own().join(name + ".pgm"));
+            draw::flat::ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Step::Sway(at) => {
             if let Err(e) = crate::steps::pictures_clock(at) {
                 say!("sway: {e}");
