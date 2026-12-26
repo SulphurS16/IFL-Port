@@ -142,6 +142,8 @@ struct Mark {
     frame: u64,
     /// It is the cut-out over the row (its lower and its upper edge, in parts of half the screen's height); else it stands where the row does.
     cut: bool,
+    /// It stands beside its row, as far to the side as the script has it (the challenges); else on it (the upgrades, whose rows stand beside each other too).
+    beside: bool,
     /// Where the script had it last, and what was put there instead.
     wants: [f32; 2],
     put: [f32; 2],
@@ -169,8 +171,7 @@ impl Mark {
             let half = (self.wants[1] - self.wants[0]) * 0.5;
             [row[1] / 540.0 - half, row[1] / 540.0 + half]
         } else {
-            // (On challenges it stands beside its row, on upgrades on it: as far to the side as the script has it.)
-            [if (self.wants[0] - row[0]).abs() > 100.0 { self.wants[0] } else { row[0] }, row[1]]
+            [if self.beside { self.wants[0] } else { row[0] }, row[1]]
         };
         // (All of its joints go along.)
         let joints = if self.cut { 0 } else { get::<i32>(self.thing + 0x290).clamp(0, 64) as usize };
@@ -760,7 +761,7 @@ pub fn look(menu: usize) {
                 Some(m) if m.thing == thing => (m.row, m.at, m.frame) = (row, at, frame),
                 l => {
                     let is = Mark::field(thing, cut).map(get::<f32>);
-                    *l = Some(Mark { thing, row, at, frame, cut, wants: is, put: is });
+                    *l = Some(Mark { thing, row, at, frame, cut, beside: !fields, wants: is, put: is });
                 }
             }
         }

@@ -168,14 +168,14 @@ pub fn available(m: Method) -> Result<(), String> {
         Method::Off => Ok(()),
         Method::Fsr => {
             if has("amd_fidelityfx_loader_vk.dll") && has("amd_fidelityfx_upscaler_vk.dll") {
-                Ok(())
+                microsofts(&has)
             } else {
                 Err("AMD FSR's libraries are not in the upscalers folder".into())
             }
         }
         Method::Xess => {
             if has("libxess.dll") {
-                Ok(())
+                microsofts(&has)
             } else {
                 Err("Intel XeSS's libxess.dll is not in the upscalers folder".into())
             }
@@ -191,6 +191,18 @@ pub fn available(m: Method) -> Result<(), String> {
             let beside = exe_dir().is_some_and(|d| d.join(NVIDIAS_FILE).is_file());
             if beside || has(NVIDIAS_FILE) { Ok(()) } else { Err(NO_FILE.into()) }
         }
+    }
+}
+/// What AMD's and Intel's libraries are built upon: Microsoft's runtime for C++, which nearly every PC has from some other program, but a fresh Windows doesn't.
+fn microsofts(beside: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let system = std::env::var_os("SystemRoot").map(|r| std::path::Path::new(&r).join("System32"));
+    let lacks = |n: &str| !beside(n) && system.as_ref().is_some_and(|s| !s.join(n).is_file());
+    match ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].into_iter().find(|n| lacks(n)) {
+        None => Ok(()),
+        Some(n) => Err(format!("it needs Microsoft's Visual C++ runtime, which this PC lacks ({n})")),
     }
 }
 /// NVIDIA's own library for DLSS, which isn't part of the port: the player has it from NVIDIA.

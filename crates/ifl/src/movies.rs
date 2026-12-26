@@ -24,7 +24,12 @@ mod at {
     /// What is read ahead and cut into pictures, and whether that was all.
     pub const DATA: usize = 0x80;
     pub const DATA_ENDS: usize = 0x2639;
-    /// The ring: which picture is wanted next, how many were put into it so far.
+    /// The ring's places (`Place`), how many they are, how large its pictures are, whether it is there; which picture is wanted next, how many were put into it so far.
+    pub const RING: usize = 0x26f8;
+    pub const PLACE_BYTES: usize = 0x26f0;
+    pub const PLACES: usize = 0x27e8;
+    pub const PICTURE: usize = 0x26e8;
+    pub const HAS_RING: usize = 0x27ec;
     pub const WANTED: usize = 0x27f0;
     pub const PUT: usize = 0x27f4;
     /// Of the player: what a frame is to show, two of them in turn (which movie's size, then where its brightness is described), and which now.
@@ -66,7 +71,9 @@ theirs! {
     fill: 0x4f8060, fn(usize, usize, u32);
     take_programs: 0x4e78e0, fn(usize, usize);
     take_numbers: 0x4e79c0, fn(usize, usize, usize);
-    make_ring: 0x2f5dc0, fn(usize, u32, u32) -> u8;
+    room_of: 0x2fc770, fn(usize, usize) -> usize;
+    place_in: 0x2fc950, fn(usize, usize, u32) -> usize;
+    data_ready: 0x2ff470, fn(usize);
     busy: 0x2f65b0, fn(usize, u8);
     set_state: 0x2f9160, fn(usize, usize, i32);
     read_on: 0x2f4f30, fn(usize) -> u8;
@@ -183,6 +190,43 @@ fn laid(width: u32, height: u32) -> Option<(layout::Laid, layout::Laid, usize)> 
     let from = (y.slice as usize).next_multiple_of(c.align as usize);
     Some((y, c, from))
 }
+/// The bytes a picture needs there.
+fn bytes(width: u32, height: u32) -> usize {
+    laid(width, height).map_or(0, |(_, c, from)| from + c.slice as usize).max((width * height * 3 / 2) as usize)
+}
+/// Ten places for a movie's pictures, or as many as there is room for, four at least (0x2f5dc0).
+///
+/// (The engine reckons with width x height x 3/2. The clips on the page of upgrades, 544x304, lie there with rows of 576, which is 512 bytes more than the places that makes: none of them ever fitted, and
+/// the engine began each anew a hundred times a second. On the console the last row of colours ran over into the next place. Seen on 2026-12-26.)
+fn make_ring(movie: usize, width: u32, height: u32) -> bool {
+    if get::<u8>(movie + at::HAS_RING) != 0 {
+        return get::<[u32; 2]>(movie + at::PICTURE) == [width, height];
+    }
+    let room = theirs::room_of()(host::at(at::PLAYER), movie);
+    if room == 0 {
+        return false;
+    }
+    let one = bytes(width, height).next_multiple_of(STEP);
+    let [_, _, end, next] = get::<[usize; 4]>(room);
+    let n = (end.saturating_sub(next.next_multiple_of(STEP)) / one).min(10);
+    put(movie + at::PLACE_BYTES, one as u32);
+    put(movie + at::PLACES, n as u32);
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let place = theirs::place_in()(room, movie, one as u32);
+        put(movie + at::RING + i * size_of::<Place>(), [place, one]);
+        if place == 0 {
+            return false;
+        }
+    }
+    put(movie + at::WANTED, [0u32; 2]);
+    put(movie + at::PICTURE, [width, height]);
+    put(movie + at::HAS_RING, 1u8);
+    theirs::data_ready()(movie + at::DATA);
+    true
+}
 fn copy(p: &Picture, to: &mut Place) -> Result<(), String> {
     let (y, c, from) = laid(p.width as u32, p.height as u32).ok_or("no such texture")?;
     let all = from + c.slice as usize;
@@ -217,12 +261,12 @@ fn forward() -> usize {
     }
     (Texture(std::array::from_fn(|i| u32::from_le_bytes([0, 1, 2, 3].map(|b| words[i * 4 + b])))).address() as usize) << 8
 }
-/// Where in the ring the last frames took their pictures from, with the frame's number.
-static TAKEN: std::sync::Mutex<[(usize, u64); 4]> = std::sync::Mutex::new([(0, 0); 4]);
+/// Where in the ring the last frames took their pictures from, with the frame's number by our count and by the engine's.
+static TAKEN: std::sync::Mutex<[(usize, u64, u64); 8]> = std::sync::Mutex::new([(0, 0, 0); 8]);
 /// A frame is handed over; only then the player's thread is told, and puts the next picture forward.
 pub fn frame_ends() {
     let frame = crate::display::frames();
-    TAKEN.lock().unwrap()[frame as usize % 4] = (forward(), frame);
+    TAKEN.lock().unwrap()[frame as usize % 8] = (forward(), frame, crate::display::handed_over());
 }
 /// The frame has gone out.
 pub fn frame_gone() {
@@ -233,6 +277,13 @@ pub fn frame_gone() {
 fn taken(place: usize) -> bool {
     let now = crate::display::frames();
     place == forward() || TAKEN.lock().unwrap().iter().any(|t| t.0 == place && t.1 + 2 >= now)
+}
+/// Whether the card hasn't drawn a frame yet that takes its picture from there. (New pixels go to it at once, past the frames on their way. Where it is late, as it waits for a program to be made, more
+/// than two are: until 2026-12-26 one of them then showed a picture some places further on, and the next went back, seen in the makers' logo, a test run.)
+fn not_drawn(place: usize) -> bool {
+    let Some(k) = draw::card() else { return false };
+    let last = crate::display::handed_over();
+    TAKEN.lock().unwrap().iter().any(|t| t.0 == place && !k.drawn((t.2 + 1).min(last)))
 }
 
 /// A place in the ring for the next picture, as soon as there is one; None: the movie is over.
@@ -263,8 +314,8 @@ fn room(thread: usize, movie: usize) -> Option<Option<&'static mut Place>> {
         if put < wanted {
             return Some(None);
         }
-        // (The one that is wanted can't wait for a frame that waits for it.)
-        if put > wanted && taken(place.at) && waited < 200 {
+        // (The one that is wanted can't wait for a frame that waits for it. What is on its way to the card waits for no movie.)
+        if put > wanted && taken(place.at) && waited < 200 || not_drawn(place.at) && waited < 5000 {
             waited += 1;
             std::thread::sleep(std::time::Duration::from_millis(1));
             continue;
@@ -439,7 +490,7 @@ for_game! {
         for number in 0..5u32 {
             let (width, height) = size_of_movie(number);
             let kind = get::<i32>(host::at(0xa8b0a0) + number as usize * 4) as usize;
-            most[kind] = most[kind].max((width * height * 3 / 2) as usize);
+            most[kind] = most[kind].max(bytes(width, height));
         }
         for (kind, most) in most.into_iter().enumerate() {
             let size = 10 * most.next_multiple_of(STEP);
@@ -470,7 +521,7 @@ for_game! {
             }
         };
         put(movie + at::DECODER, Box::into_raw(Box::new(d)));
-        if theirs::make_ring()(movie, width, height) == 0 {
+        if !make_ring(movie, width, height) {
             say!("no room for the pictures of a movie of {width}x{height}");
             return 0;
         }

@@ -4,6 +4,8 @@
 //! to put something else there: where it measures a text letter by letter (0x20dda0), and where it writes the corners of the letters it draws (0x20f1d0). What
 //! a sign stands for is asked anew whenever the player takes something else in hand, or sets another key: then every text of the menus is measured again.
 //!
+//! With a menu open the keys that count in menus stand there, but for texts that say how to play (`of_play`): what an upgrade does, tips, what a mission asks for.
+//!
 //! A few texts name a part of the console's controller in words ("the Controller", "the touchpad"; in French more of them). There the words give way to the
 //! sign, in the game's own sentence, where the engine looks a text up (0x6057d0).
 
@@ -44,9 +46,38 @@ pub fn button_of(code: u32) -> Option<u32> {
         _ => return None,
     })
 }
-/// What is to stand where the game has the sign `code`. None: that sign.
-pub fn cap(code: u32) -> Option<Cap> {
-    cap_in(code, crate::menus::at_hand())
+/// What is to stand where the game has the sign `code`, in the text with this number. None: that sign.
+pub fn cap(code: u32, text: u64) -> Option<Cap> {
+    cap_in(code, crate::menus::at_hand() && !of_play(text))
+}
+/// How the names of texts begin that say how to play, wherever they stand (`local/signtexts.py` lists all 188 texts with signs in them). The rest are a menu's own buttons, or are only shown while playing.
+/// (On the page of upgrades each stood there with the menu's keys until 2026-12-26: "Press E to fire", which is the way to the next page and drains neon.)
+const OF_PLAY: [&[u8]; 7] = [b"u_powerk_desc_", b"u_protip_", b"u_brief_", b"u_collect_", b"u_desc_", b"u_controls_", b"u_options_val_photo_"];
+/// Their numbers, and the others' that were looked up.
+static LOOKED_UP: LazyLock<std::sync::RwLock<HashMap<u64, bool>>> = LazyLock::new(Default::default);
+fn of_play(text: u64) -> bool {
+    LOOKED_UP.read().unwrap().get(&text).copied().unwrap_or(false)
+}
+/// A text was looked up: whether it is one of those its name says.
+fn note(number: u64, entry: usize) {
+    if entry == 0 || LOOKED_UP.read().unwrap().contains_key(&number) {
+        return;
+    }
+    // SAFETY: the engine's own entry, whose name ends as names do.
+    let name = unsafe { std::ffi::CStr::from_ptr((*(entry as *const Entry))[1] as *const _) }.to_bytes();
+    LOOKED_UP.write().unwrap().insert(number, OF_PLAY.iter().any(|p| name.starts_with(p)));
+}
+thread_local! {
+    /// The text that is being laid out on this thread.
+    static LAID_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// Of a text box: its number, and where its layout begins, which is all that whoever writes its corners gets.
+const NUMBER: usize = 0x1a0;
+const LAYOUT: usize = 0x140;
+/// The number of the text a layout is of. (One that is of no text box has something else there, which no text's number is like.)
+pub fn number_of(layout: usize) -> u64 {
+    // SAFETY: the engine's own object, or what lies behind one.
+    unsafe { ((layout - LAYOUT + NUMBER) as *const u64).read_unaligned() }
 }
 /// The same for the keys that count in menus, or for those while playing.
 pub fn cap_in(code: u32, menu: bool) -> Option<Cap> {
@@ -172,13 +203,22 @@ fn in_signs(number: u64, theirs: usize) -> usize {
 
 for_game! {
     fn look_up(table: usize, number: u64, part: usize) -> usize {
-        in_signs(number, own::look_up()(table, number, part))
+        let entry = own::look_up()(table, number, part);
+        note(number, entry);
+        in_signs(number, entry)
+    }
+    /// A text box is laid out: every letter of it is measured on the way.
+    fn lay_out(text: usize) {
+        // SAFETY: the engine's own text box.
+        LAID_OUT.set(unsafe { ((text + NUMBER) as *const u64).read_unaligned() });
+        own::lay_out()(text);
+        LAID_OUT.set(0);
     }
     fn measure(size: f32, letters: f32, fonts: usize, code: u32, next: u32, to: *mut Measured) {
         own::measure()(size, letters, fonts, code, next, to);
         // SAFETY: the engine's own, just written.
         let m = unsafe { &mut *to };
-        if m.letter & 0x8000 != 0 && pads::shown() != Hand::PlayStation && let Some(on) = paper::cap_on(fonts, m.letter & 0x7fff, size) {
+        if m.letter & 0x8000 != 0 && pads::shown() != Hand::PlayStation && let Some(on) = paper::cap_on(fonts, m.letter & 0x7fff, size, LAID_OUT.get()) {
             m.on = on;
         }
     }
@@ -193,6 +233,7 @@ for_game! {
 }
 ours! {
     look_up (also): 0x6057d0, fn(usize, u64, usize) -> usize, look_up;
+    lay_out (also): 0x608930, fn(usize), lay_out;
     measure (also): 0x20dda0, fn(f32, f32, usize, u32, u32, *mut Measured), measure;
     corners (also): 0x20f1d0, fn(usize, usize, usize, usize, usize, i32, i32, usize), corners;
 }
