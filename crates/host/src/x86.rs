@@ -35,8 +35,12 @@ impl<'a> Writer<'a> {
         Ok(at)
     }
     /// A jump to any address, near the program.
-    fn hop(&mut self, to: usize) -> Result<usize> {
-        let mut c = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    /// `rests`: with the upper halves of the wide registers empty from there on. The game's code never empties them, as the console's processor doesn't mind (1,788 of its functions use those
+    /// registers, and two instructions in all empty them). On Intel's every plain vector instruction behind such a function waits for the one before it, or costs some 70 steps at each change from
+    /// the one kind of code to the other: Rust's, Windows' and the driver's, and the port's if it is compiled without AVX. (Nobody hands anything on in those halves.)
+    pub fn hop(&mut self, to: usize, rests: bool) -> Result<usize> {
+        let mut c = if rests { vec![0xC5, 0xF8, 0x77] } else { vec![] }; // vzeroupper
+        c.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
         c.extend_from_slice(&(to as u64).to_le_bytes());
         self.put(&c)
     }
@@ -55,7 +59,8 @@ impl<'a> Writer<'a> {
         if len < 5 || self.image.get(at..at + len).is_none_or(|code| !s.sha256.is_empty() && crate::sha256(code) != s.sha256) {
             return broken(format!("the code at {at:#x} isn't what the port expects there"));
         }
-        let hop = self.hop(s.ours)?;
+        // (In the midst of a function: what it has in the registers stays.)
+        let hop = self.hop(s.ours, false)?;
         let rel = i32::try_from(hop as i64 - (self.base + at + 5) as i64).map_err(no)?;
         self.image[at] = 0xE8;
         self.image[at + 1..at + 5].copy_from_slice(&rel.to_le_bytes());
@@ -70,16 +75,17 @@ impl<'a> Writer<'a> {
             return broken(format!("there is no call of {:#x} at {at:#x}", c.from));
         }
         let to = if c.hand.is_empty() {
-            self.hop(c.ours)?
+            self.hop(c.ours, true)?
         } else {
             let mut a = CodeAssembler::new(64).map_err(no)?;
             for &(from, to) in c.hand {
                 match (from, to) {
-                    (Register::Xmm(f), Register::Xmm(t)) => a.movaps(xmm(t)?, xmm(f)?).map_err(no)?,
+                    (Register::Xmm(f), Register::Xmm(t)) => a.vmovaps(xmm(t)?, xmm(f)?).map_err(no)?,
                     (Register::Xmm(_), _) | (_, Register::Xmm(_)) => return broken(format!("the call at {at:#x} hands a vector to a register for words or the other way")),
                     (f, t) => a.mov(word(t)?, word(f)?).map_err(no)?,
                 }
             }
+            a.vzeroupper().map_err(no)?;
             a.mov(rax, c.ours as u64).map_err(no)?;
             a.jmp(rax).map_err(no)?;
             let code = a.assemble(self.next() as u64).map_err(no)?;
@@ -185,7 +191,7 @@ impl<'a> Writer<'a> {
             own.store(self.put(&way).map_err(why)?, SeqCst);
             len = n;
         }
-        let hop = self.hop(r.ours).map_err(why)?;
+        let hop = self.hop(r.ours, true).map_err(why)?;
         self.jump(at, len, hop).map_err(why)
     }
     /// Whether the jump at `at` goes to what was put near the program.

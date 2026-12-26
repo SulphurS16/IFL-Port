@@ -1,3 +1,8 @@
 # The game's functions keep frame pointers; with ours doing the same, every report can tell the true way to a place.
 [build]
 rustflags = ["-C", "force-frame-pointers=yes"]
+
+# On Intel's and AMD's processors the game's own code runs, which needs all these (`sys::lacks`): ours may use them too. It also has to go well with the game's: that leaves the wide registers
+# in a state in which code without AVX is slow on Intel's processors (`host`, `hop`). The launcher in the download is compiled without, so that it can say what is missing.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "force-frame-pointers=yes", "-C", "target-cpu=x86-64-v2", "-C", "target-feature=+avx,+f16c,+bmi1,+lzcnt,+popcnt,+movbe,+aes"]

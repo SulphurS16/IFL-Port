@@ -228,6 +228,7 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
                             let parts = sce_elf::nid::split_symbol(&s.name);
                             let nid = parts.map_or(s.name.as_str(), |n| n.0);
                             match ours.get(nid) {
+                                Some(i) if s.sym_type() == sce_elf::STT_FUNC => x.hop(i.ours as usize, true)? as u64,
                                 Some(i) => i.ours as u64,
                                 None => {
                                     let lib = parts.and_then(|n| dynamic.import_lib_by_id(n.1)).map_or("?", |l| l.name.as_str());
@@ -297,6 +298,19 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
     Ok(program())
 }
 
+/// Behind a function of the game's on a thread that goes on with work of ours: the upper halves of the wide registers are emptied (`Writer::hop` says why).
+pub fn rest_wide() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx")]
+        fn empty() {
+            std::arch::x86_64::_mm256_zeroupper()
+        }
+        // SAFETY: the program that was loaded needs AVX itself.
+        unsafe { empty() }
+    }
+}
+
 static MISSING: OnceLock<fn(&str) -> !> = OnceLock::new();
 for_game! {
     fn called_nobody(i: u32) {
@@ -361,6 +375,9 @@ struct Writer<'a> {
 impl<'a> Writer<'a> {
     fn new(_: usize, image: &'a mut [u8], _: &'a mut [u8]) -> Writer<'a> {
         Writer { image }
+    }
+    fn hop(&mut self, to: usize, _: bool) -> Result<usize> {
+        Ok(to)
     }
     fn nobody(&mut self, _: usize, _: usize) -> Result<usize> {
         Ok(0)

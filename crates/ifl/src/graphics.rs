@@ -365,23 +365,12 @@ for_game! {
     /// The nets of light probes in use, put together in one piece of memory: all of it if there are others now, else how they shine.
     /// (A job of the engine's. What it goes by is set up before it starts.)
     fn probes_fill() {
-        own::probes_fill()();
-        // SAFETY: the engine's object: its piece of memory, whether all of it is new, the nets and how many.
-        unsafe {
-            let o = host::at(0x8066730);
-            let (piece, all, nets) = (*((o + 0x408) as *const *const [usize; 12]), *((o + 0x410) as *const bool), *((o + 0x470) as *const i32));
-            let Some(piece) = piece.as_ref() else { return };
-            if all {
-                let (last, count) = (piece[10], piece[11] as u32 as usize);
-                wrote(piece[0], (last + count * 12).saturating_sub(piece[0]));
-                return;
-            }
-            for net in (0..nets.max(0) as usize).map(|i| *((o + 0x418 + i * 8) as *const usize)) {
-                let first = *((net + 0x1a4) as *const i32) as usize;
-                let count = *((*((net + 0x28) as *const usize) + 0x98) as *const i32) as usize;
-                wrote(piece[6] + first * 0x38, count * 0x38);
-            }
+        // (`switch share off`: by the engine's own, on this thread alone.)
+        let ours = crate::jobs::SHARES.load(std::sync::atomic::Ordering::Relaxed);
+        if !ours {
+            own::probes_fill()();
         }
+        fill_probes(ours);
     }
     /// The table of what the kinds of particles look like (52 bytes each, in the materials' order: how their picture is cut out and fades to the rim, over what depth, whether they are pieces
     /// of a ribbon, where the picture lies) is whole. The engine takes a new place for it whenever materials come or go (0x47ce70, in the main loop); one job writes the numbers (0x47d0e0), this
@@ -464,6 +453,88 @@ impl Puzzle {
         true
     }
 }
+/// Fills the table of all nets of light probes (`probes_fill`), if `ours`, and tells what of it is new. The same copies as the engine's own, on all threads that have nothing to do: where parts of
+/// the city come or go the whole table is made anew, up to 10 MB, on one thread 4 ms, and the next frame waited for it. (After another port of the author's, `graphics/placement.rs`, `fill_standing`.)
+fn fill_probes(ours: bool) {
+    /// So many bytes are a piece.
+    const PIECE: usize = 256 << 10;
+    /// A probe's place, how it shines, a number of three for each of its parts.
+    const PLACES: usize = 0x40;
+    const LIGHT: usize = 0x38;
+    const PARTS: usize = 0xc;
+    // SAFETY: the engine's object of the nets: the table in use, whether all of it is new, the nets and how many. They stay as they are until this job is done, and each has its own part of the table.
+    unsafe {
+        let o = host::at(0x8066730);
+        let word = |a: usize| *(a as *const usize);
+        let count = |a: usize| (*(a as *const i32)).max(0) as usize;
+        let (t, all) = (word(o + 0x408), *((o + 0x410) as *const bool));
+        if t == 0 {
+            return;
+        }
+        // From where (0: zeroes), to where, how much.
+        let mut l: Vec<(usize, usize, usize)> = Vec::new();
+        let mut put = |from: usize, to: usize, n: usize| l.extend((0..n.div_ceil(PIECE)).map(|k| (if from == 0 { 0 } else { from + k * PIECE }, to + k * PIECE, PIECE.min(n - k * PIECE))));
+        for net in (0..count(o + 0x470)).map(|i| word(o + 0x418 + 8 * i)) {
+            let d = word(net + 0x28);
+            let (probes, parts, light, to) = (count(d + 0x98), count(d + 0xa8), word(net + 0x198), word(t + 0x30) + count(net + 0x1a4) * LIGHT);
+            if !all {
+                wrote(to, probes * LIGHT);
+            } else {
+                put(word(net + 0x170), word(t + 0x20) + count(net + 0x1ac) * PLACES, count(net + 0x178) * PLACES);
+                let at = count(net + 0x1a8) * PARTS;
+                put(word(d + 0x90), word(t + 0x40) + at, parts * PARTS);
+                put(word(d + 0xa0), word(t + 0x50) + at, parts * PARTS);
+            }
+            if light != 0 {
+                let known = probes.min(count(light + 0x20));
+                put(word(light + 0x18), to, known * LIGHT);
+                put(0, to + known * LIGHT, (probes - known) * LIGHT);
+            } else if all {
+                put(0, to, probes * LIGHT);
+            }
+        }
+        if ours {
+            let groups = in_pieces(&l, PIECE);
+            crate::jobs::share(groups.len(), |g| {
+                for &(from, to, n) in &l[groups[g].clone()] {
+                    match from {
+                        0 => std::ptr::write_bytes(to as *mut u8, 0, n),
+                        _ => std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, n),
+                    }
+                }
+            });
+        }
+        if all {
+            // (The nets' own rows stand in front, written by whoever asked for the job.)
+            wrote(word(t), (word(t + 0x50) + count(t + 0x58) * PARTS).saturating_sub(word(t)));
+        }
+    }
+}
+/// Neighbours in a list of parts put together until they are worth a thread's while.
+fn in_pieces(l: &[(usize, usize, usize)], size: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut has = size;
+    for (i, x) in l.iter().enumerate() {
+        match out.last_mut() {
+            Some(r) if has + x.2 <= size => (r.end, has) = (i + 1, has + x.2),
+            _ => {
+                out.push(i..i + 1);
+                has = x.2;
+            }
+        }
+    }
+    out
+}
+#[cfg(test)]
+mod pieces_tests {
+    #[test]
+    fn neighbours_make_a_piece() {
+        let l: Vec<(usize, usize, usize)> = [100, 60, 40, 100, 10, 0, 91, 5].map(|n| (1, 1, n)).to_vec();
+        assert_eq!(super::in_pieces(&l, 100), [0..1, 1..3, 3..4, 4..6, 6..8]);
+        assert!(super::in_pieces(&[], 100).is_empty());
+    }
+}
+
 /// Bytes of a lamp in each of the two lists.
 const LAMP: [usize; 2] = [0xb0, 0x50];
 fn wrote(at: usize, size: usize) {

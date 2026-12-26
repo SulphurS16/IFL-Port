@@ -155,6 +155,7 @@ fn run(job: usize) {
         let _s = sys::spans::span("job", host::known(f) as u64);
         std::mem::transmute::<usize, host::game_fn!(fn(usize))>(f)(with);
     }
+    host::rest_wide();
     state(job).store(2, Release);
 }
 /// Until `done`: the jobs of `of` first; others' where nobody comes for them within a moment, or at once if whatever is left may be what is waited for (`of`: None).

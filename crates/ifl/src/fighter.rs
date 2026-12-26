@@ -6,7 +6,7 @@
 //! `alive`: hit points and neon are filled up each frame, so that a fight can go on for all its waves. `alive on|off` does that at any time.
 //! `weaken <points>`: nobody who is after her has more hit points than that, so that a fight comes to its end sooner (0: as they are).
 //! `face <x>,<y>,<z>` turns the view at a place with the mouse.
-//! `blow <metres>` puts the hero so far from the nearest living person, who is kept where they are, and has her look at them; `blow` says what they lost since (does a blow reach as far at every rate?).
+//! `blow <metres>` puts the hero so far from the nearest enemy, who is whole again and kept where they are, and has her look at them; `blow` says what they lost since (does a blow reach as far at every rate?).
 //! `words on`: every text and every number of the menus and the HUD goes into the log as it changes, with the game's clock.
 
 use crate::pads::{NOW, Stand, button};
@@ -281,12 +281,12 @@ pub fn blow(metres: Option<f32>) -> Result<(), String> {
             let has = get::<f32>(o + at::POINTS);
             return Ok(format!("a blow took {:.0} of {had:.0} points, {:.2} m away behind it", had - has, across(&p) / 100.0));
         };
-        let l = alive(|o, _| o != hero);
-        let (o, p) = l.into_iter().min_by(|a, b| across(&a.1).total_cmp(&across(&b.1))).ok_or("nobody is there")?;
+        let (o, p) = enemies().into_iter().min_by(|a, b| across(&a.1).total_cmp(&across(&b.1))).ok_or("nobody is there")?;
         let n = across(&p).max(1.0);
         let to = [p[0] + (me[0] - p[0]) / n * m * 100.0, p[1] + (me[1] - p[1]) / n * m * 100.0, p[2] + 5.0];
         probe::put_facing(hero, to, p)?;
-        let has = get::<f32>(o + at::POINTS);
+        let has = get::<f32>(o + 0xc10);
+        put(o + at::POINTS, has);
         *BEFORE.lock().unwrap() = Some((o, p, has));
         Ok(format!("{m} m before {o:x} with {has:.0} points"))
     })??;

@@ -425,7 +425,7 @@ impl App {
                 }
             }
             // (What is wrong with the card or its driver, the game would say too.)
-            Err(_) if suit => self.fail(say(exit::says(exit::GRAPHICS as u32))),
+            Err(_) if suit => self.fail(say(exit::says(if sys::lacks().is_empty() { exit::GRAPHICS } else { exit::PROCESSOR } as u32))),
             _ => {}
         }
     }
@@ -488,6 +488,10 @@ impl App {
     fn start(&mut self) {
         (self.waits, self.preparing) = (false, None);
         self.work.stop_checking();
+        // (The game's program is made for processors with all that the game needs, and can't say so itself on another.)
+        if !sys::lacks().is_empty() {
+            return self.fail(say(exit::says(exit::PROCESSOR as u32)));
+        }
         match self.work.play(&self.program, self.safe) {
             Ok(()) => {
                 self.running = true;

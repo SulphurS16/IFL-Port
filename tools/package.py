@@ -1,6 +1,11 @@
 r"""The download for players, put together and looked through: local/package/IFL-Port-<version>/ and the same as a zip, with its SHA-256.
 
-  python tools/package.py [--no-build] [--profile dist|release]
+  python tools/package.py [--no-build] [--profile dist|release] [--without-counts]
+
+The game's program is built by what it does most, once that was counted (`local/pgo/merged.profdata`), and is refused if those counts are another version's:
+
+  python tools/package.py --count       the program with counters in it, in a test run; every run of it that ends in order (a tour, `--prepare`) leaves its counts in local/pgo/raw
+  python tools/package.py --counted     puts those together for the next build (llvm-profdata of Rust's own version, from the folder of tools: PORT_TOOLS)
 
 Only what is listed here goes in: launcher, game, SDL, FFmpeg's decoder, AMD's and Intel's upscalers with their licences, README.txt, licences, and the list of all that (files.txt, by which
 the launcher updates and removes the port). Nothing of the game, no keys, nothing of this PC; NVIDIA's DLSS isn't in it (the launcher fetches it from NVIDIA). It is refused when a program
@@ -9,12 +14,14 @@ holds a path of this PC or its user's name, needs a library that isn't Windows' 
 
 Built with Cargo's `dist` profile (one piece; it takes a while). Beside it `<name>-debug` keeps what turns the addresses of a player's report into places in the code
 (`tools/symbols.py`). (After another port of the author's, `tools/build/package.py`.)"""
-import hashlib, os, re, shutil, struct, subprocess, sys, zipfile
+import glob, hashlib, os, re, shutil, struct, subprocess, sys, tomllib, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'local', 'package')
 HOST = 'x86_64-pc-windows-msvc'
 TARGET = os.path.join(ROOT, 'local', 'target-package')
+PGO = os.path.join(ROOT, 'local', 'pgo')
+COUNTS = os.path.join(PGO, 'merged.profdata')
 UPSCALERS = {
     'amd_fidelityfx_loader_vk.dll': '38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9',
     'amd_fidelityfx_upscaler_vk.dll': '4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7',
@@ -37,15 +44,49 @@ def stop(why):
     sys.exit('not packaged: ' + why)
 
 
-def build(profile):
+def build(profile, count=False, counts=None):
+    """Both programs: where each is. The launcher is made for any processor, so that it can say what one lacks; the game's program for those the game itself runs on (`.cargo/config.toml`)."""
     home = os.path.expanduser('~')
     cargo = os.environ.setdefault('CARGO_HOME', os.path.join(ROOT, 'local', 'cargo-home'))
     sysroot = subprocess.run(['rustc', '--print', 'sysroot'], capture_output=True, text=True, check=True).stdout.strip()
-    # (Where this PC keeps the sources must not be in the programs: neither our own paths nor the crates' nor Rust's. Frame pointers as in `.cargo/config.toml`.)
+    # (Where this PC keeps the sources must not be in the programs: neither our own paths nor the crates' nor Rust's.)
     flags = [f'--remap-path-prefix={a}={b}' for a, b in ((ROOT, 'ifl'), (os.path.abspath(cargo), 'cargo'), (sysroot, 'rust'), (home, 'home'))]
-    flags += ['-C', 'force-frame-pointers=yes', '-C', 'target-feature=+crt-static', '-C', 'link-arg=/PDBALTPATH:%_PDB%']
-    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags))
-    subprocess.run(['cargo', 'build', '--locked', '--offline', '--profile', profile, '--target', HOST, '--target-dir', TARGET, '-p', 'ifl', '-p', 'ifl-launcher'], cwd=ROOT, env=env, check=True)
+    flags += ['-C', 'target-feature=+crt-static', '-C', 'link-arg=/PDBALTPATH:%_PDB%']
+    config = tomllib.load(open(os.path.join(ROOT, '.cargo', 'config.toml'), 'rb'))
+    any_, its = config['build']['rustflags'], config['target']['cfg(target_arch = "x86_64")']['rustflags']
+    if count: its = its + ['-Cprofile-generate=' + os.path.join(PGO, 'raw')]
+    if counts: its = its + ['-Cprofile-use=' + counts]
+    made = {}
+    for what, own, where in (('ifl', its, TARGET + ('-counted' if count else '')),) + ((('ifl-launcher', any_, TARGET + '-launcher'),) if not count else ()):
+        env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS='\x1f'.join(flags + own))
+        subprocess.run(['cargo', 'build', '--locked', '--offline', '--profile', profile, '--target', HOST, '--target-dir', where, '-p', what], cwd=ROOT, env=env, check=True)
+        made[what] = os.path.join(where, HOST, profile)
+    return made
+
+
+def unit(profile, count=False):
+    """What Cargo calls the game's program: its functions' names go by it, and counts hold for no others. (It changes with the version.)"""
+    l = glob.glob(os.path.join(TARGET + ('-counted' if count else ''), HOST, profile, '.fingerprint', 'ifl-*', 'bin-ifl'))
+    return os.path.basename(os.path.dirname(max(l, key=os.path.getmtime))) if l else ''
+
+
+def count(profile):
+    d = build(profile, count=True)['ifl']
+    to = os.path.join(ROOT, 'local', 'run', 'counted')
+    os.makedirs(to, exist_ok=True)
+    shutil.rmtree(os.path.join(PGO, 'raw'), ignore_errors=True)
+    for f in (os.path.join(d, 'ifl.exe'), os.path.join(d, 'ifl.pdb'), os.path.join(ROOT, 'local', 'sdl', 'windows', 'SDL3.dll'), os.path.join(ROOT, 'local', 'video', 'windows', 'video.dll')): shutil.copy2(f, to)
+    print('a test run made')
+
+
+def counted(profile):
+    tools = os.environ.get('PORT_TOOLS', os.path.join(os.path.dirname(ROOT), 'Tools', 'tools'))
+    tool = glob.glob(os.path.join(tools, 'llvm-tools-*', '**', 'llvm-profdata.exe'), recursive=True)
+    raw = glob.glob(os.path.join(PGO, 'raw', '*.profraw'))
+    if not tool or not raw: stop('no llvm-profdata' if not tool else 'nothing was counted')
+    subprocess.run([tool[0], 'merge', '-o', COUNTS, *raw], check=True)
+    open(COUNTS + '.unit', 'w').write(unit(profile, True))
+    print(f'{len(raw)} runs counted: {COUNTS}, {os.path.getsize(COUNTS) / 1e6:.1f} MB')
 
 
 def imports(path):
@@ -70,21 +111,25 @@ def imports(path):
 
 
 def main(a):
-    profile, make = 'dist', True
+    profile, make, do, counts = 'dist', True, None, COUNTS if os.path.isfile(COUNTS) else None
     while a:
         k = a.pop(0)
         if k == '--no-build': make = False
         elif k == '--profile': profile = a.pop(0)
+        elif k in ('--count', '--counted'): do = count if k == '--count' else counted
+        elif k == '--without-counts': counts = None
         else: sys.exit(__doc__)
+    if do: return do(profile)
     version = re.search(r'^version = "(.+)"', open(os.path.join(ROOT, 'Cargo.toml'), encoding='utf-8').read(), re.M)[1]
-    if make: build(profile)
-    made = os.path.join(TARGET, HOST, profile)
+    if make: build(profile, counts=counts)
+    if counts and open(counts + '.unit').read() != unit(profile): stop('the counts are of another version: tools/package.py --count, runs with it, --counted (or --without-counts)')
+    made = {'ifl.exe': os.path.join(TARGET, HOST, profile), 'ifl-launcher.exe': os.path.join(TARGET + '-launcher', HOST, profile)}
     name = f'IFL-Port-{version}'
     d = os.path.join(OUT, name)
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(os.path.join(d, 'upscalers')); os.makedirs(os.path.join(d, 'licenses'))
     put = lambda src, to: shutil.copy2(src, os.path.join(d, to)) if os.path.isfile(src) else stop(f'{src} is missing')
-    for f in PROGRAMS: put(os.path.join(made, f), f)
+    for f in PROGRAMS: put(os.path.join(made[f], f), f)
     put(os.path.join(ROOT, 'local', 'sdl', 'windows', 'SDL3.dll'), 'SDL3.dll')
     put(os.path.join(ROOT, 'local', 'video', 'windows', 'video.dll'), 'video.dll')
     for f, sha in UPSCALERS.items():
@@ -137,8 +182,8 @@ def main(a):
     # (What reads the addresses in a player's report: stays here.)
     keep = os.path.join(OUT, name + '-debug')
     os.makedirs(keep, exist_ok=True)
-    for f in ('ifl.pdb', 'ifl_launcher.pdb'):
-        if os.path.isfile(os.path.join(made, f)): shutil.copy2(os.path.join(made, f), os.path.join(keep, f))
+    for f, of in (('ifl.pdb', 'ifl.exe'), ('ifl_launcher.pdb', 'ifl-launcher.exe')):
+        if os.path.isfile(os.path.join(made[of], f)): shutil.copy2(os.path.join(made[of], f), os.path.join(keep, f))
 
 
 if __name__ == '__main__':
