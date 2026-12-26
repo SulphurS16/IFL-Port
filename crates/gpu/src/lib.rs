@@ -13,8 +13,16 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    Buffer, Commands, Extras, Gpu, Image, Lane, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, SPARING, STEADY, Surface, Swapchain, Tree, TreeSize, Triangles, View, Wide, place, broken, left_out, owed,
+    Buffer, Commands, Extras, Gpu, Image, LagStep, Lane, MappedRange, Mark, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, SPARING, Surface, Swapchain, Tree, TreeSize, Triangles, View, Wide, place, broken, left_out, owed,
 };
+
+/// What NVIDIA's driver is to do for frames that begin late (`Swapchain::reflex`): say when they begin; keep the device's clocks up. (A card with little to do goes down and up again every few
+/// seconds, each time with a new speed of its link to the PC and a new clock of its memory.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Late {
+    pub says: bool,
+    pub boost: bool,
+}
 
 /// Uniform buffers a draw or run brings along (`Commands::uniforms`).
 pub const UNIFORMS: u32 = 18;
@@ -76,8 +84,9 @@ pub struct Caps {
     pub sparse: bool,
     /// It can be told when a picture handed to the window is on the screen (`Swapchain::on_screen`).
     pub present_wait: bool,
-    /// The driver can be told to keep the device's clocks up while a window of ours shows pictures (`STEADY`).
-    pub steady: bool,
+    /// Its driver says when a frame is to begin, and keeps the device's clocks up if told to: NVIDIA's Reflex (`Swapchain::reflex`). AMD's Anti-Lag 2 (`Gpu::anti_lag`).
+    pub reflex: bool,
+    pub anti_lag: bool,
     /// Triangles can be sorted for rays and rays sent from programs (`Gpu::tree`, `Commands::build`), and what the memory a build works in must be a
     /// multiple of.
     pub rays: bool,

@@ -9,18 +9,18 @@ PLAY
 3. Choose your game folder and press Play.
 
 Windows may warn about an unknown program. Choose "More info" and "Run anyway".
-To see that your download is the right one, compare its SHA-256 with the one on
-the page you got it from:
+To check your download, compare its SHA-256 with the one on the release page.
     certutil -hashfile IFL-Port-@VERSION@.zip SHA256
 
-The launcher prepares the game for your graphics card, once, and again after a
-new graphics driver. That takes a minute or two. You can play before it is
-done, but the game may stutter then.
+The launcher first prepares the game's shaders for your graphics card, once, and
+again after a new graphics driver. That takes about five minutes on a fast PC
+and longer on others. You can play before it is done, but the game may stutter
+then.
 
 
 THE GAME
-Any release of the game with its newest update, 1.04, dumped from your own PS4
-and decrypted. That is CUSA00575 (America), CUSA00897 (Europe), CUSA00996
+Your own copy of any release of the game with its newest update, 1.04, with its
+files decrypted. That is CUSA00575 (America), CUSA00897 (Europe), CUSA00996
 (Japan) or CUSA01064 (Asia). The update can be merged into the game's folder or
 lie beside it in a folder of its own, such as CUSA00575-patch. Add-ons you own
 are found in the same place. The launcher checks the files and says what is
@@ -30,14 +30,14 @@ Only the American release could be tried so far.
 
 YOUR PC
 Windows 10 or 11
-A processor with AVX and four cores or more
+A processor with four cores or more, Intel Core from 2013 on or AMD Ryzen
 A graphics card with Vulkan 1.3 and 6 GB, with a current driver
 16 GB of memory
 
 
 CONTROLS
-Controllers work by cable or Bluetooth, plugged in at any time.
-Keyboard and mouse, all of it can be changed:
+Controllers work by cable or Bluetooth, plugged in at any time. Every key and
+button can be changed. These are the keys at first.
   W A S D         move                    Space           jump, held to glide
   Mouse           camera                  Shift           dash, light speed
   Left button     main attack             F               melee

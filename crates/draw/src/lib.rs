@@ -222,6 +222,9 @@ impl Own {
     }
 }
 
+/// Whoever wants to know when a frame's commands go to the card, and have gone (`begins`).
+pub static TELLS: std::sync::OnceLock<fn(u64, gpu::Mark)> = std::sync::OnceLock::new();
+
 struct Job {
     lists: Vec<Made>,
     handed: std::time::Instant,
@@ -1114,7 +1117,10 @@ impl Card {
             }
             let submitted = sys::time::ticks();
             let _s = sys::spans::span("submits", j.id);
+            let tells = |at| if let (Some(f), Some(t)) = (&j.frame, TELLS.get()) { t(f.number, at) };
+            tells(gpu::Mark::SubmitBegin);
             let r = self.g.submit_on(gpu::Lane::Main, commands, &[], None, j.apart_before);
+            tells(gpu::Mark::SubmitEnd);
             drop(_s);
             {
                 let mut c = self.counts.lock();

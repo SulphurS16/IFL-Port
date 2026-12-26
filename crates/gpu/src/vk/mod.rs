@@ -1,5 +1,6 @@
 //! The layer on Vulkan 1.3.
 
+mod anti_lag;
 mod commands;
 mod fault;
 mod layout;
@@ -9,11 +10,13 @@ mod pieces;
 mod pipeline;
 mod query;
 mod rays;
+mod reflex;
 mod resources;
 mod rest;
 mod swapchain;
 mod wide;
 
+pub use anti_lag::Step as LagStep;
 pub use commands::{Commands, Pass, Submission, broken, left_out, owed};
 pub use memory::{MappedRange, Memory, SPARING};
 pub use pipeline::{Module, Part, Pipeline};
@@ -22,8 +25,9 @@ pub use query::Query;
 pub use rays::{Tree, TreeSize, Triangles, place};
 /// What one piece of work on the device signals and another waits for.
 pub type Semaphore = vk::Semaphore;
+pub use reflex::Mark;
 pub use resources::{Buffer, Image, Slots, View};
-pub use swapchain::{Present, Refusal, STEADY, Surface, Swapchain};
+pub use swapchain::{Present, Refusal, Surface, Swapchain};
 pub use wide::Wide;
 
 use crate::{Caps, gpu_log};
@@ -43,7 +47,9 @@ pub struct Gpu {
     /// Only with `Caps::present_wait`.
     pub(crate) on_screen: Option<khr::present_wait::Device>,
     /// What tells NVIDIA's driver to keep the card's clocks up while a window of ours shows pictures (`swapchain`), where it has that.
-    pub(crate) steady: Option<ash::nv::low_latency2::Device>,
+    /// NVIDIA's and AMD's own ways of beginning a frame late (`Caps::reflex`, `Caps::anti_lag`).
+    pub(crate) reflex: Option<reflex::Reflex>,
+    pub(crate) anti_lag: Option<anti_lag::Update>,
     /// To see memory of the process (`Caps::import`).
     pub(crate) host_memory: Option<HostMemory>,
     pub(crate) dynamic: ash::ext::extended_dynamic_state3::Device,
@@ -378,7 +384,12 @@ impl Gpu {
                 f2 = f2.push_next(&mut f_corners);
             }
             let present_wait = dhas(khr::present_id::NAME) && dhas(khr::present_wait::NAME) && !without("present_wait");
-            let steady = present_wait && dhas(ash::nv::low_latency2::NAME) && !without("steady");
+            let reflexes = present_wait && dhas(ash::nv::low_latency2::NAME) && !without("reflex");
+            let mut f_lag = anti_lag::Features::new(false);
+            let lag = dhas(anti_lag::NAME) && !without("anti_lag");
+            if lag {
+                f2 = f2.push_next(&mut f_lag);
+            }
             if present_wait {
                 f2 = f2.push_next(&mut f_numbers).push_next(&mut f_waits);
             }
@@ -518,7 +529,8 @@ impl Gpu {
                     && families_of(pdev)[family as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)
                     && !without("sparse"),
                 present_wait: f_numbers.present_id != 0 && f_waits.present_wait != 0,
-                steady: steady && f_numbers.present_id != 0 && f_waits.present_wait != 0,
+                reflex: reflexes && f_numbers.present_id != 0 && f_waits.present_wait != 0,
+                anti_lag: lag && f_lag.anti_lag != 0 || anti_lag::pretended(),
                 rays: rays && f_trees.acceleration_structure != 0 && f_rays.ray_query != 0,
                 scratch_align: (p_trees.min_acceleration_structure_scratch_offset_alignment as u64).max(16),
             };
@@ -688,10 +700,15 @@ impl Gpu {
             let mut w_waits = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
             if caps.present_wait {
                 names.extend([khr::present_id::NAME.as_ptr(), khr::present_wait::NAME.as_ptr()]);
-                if steady {
+                if caps.reflex {
                     names.push(ash::nv::low_latency2::NAME.as_ptr());
                 }
                 info = info.push_next(&mut w_numbers).push_next(&mut w_waits);
+            }
+            let mut w_lag = anti_lag::Features::new(true);
+            if caps.anti_lag && !anti_lag::pretended() {
+                names.push(anti_lag::NAME.as_ptr());
+                info = info.push_next(&mut w_lag);
             }
             // (Why it was lost, should it be.)
             let miles = dhas(ash::amd::buffer_marker::NAME) && !without("miles") && !pretended;
@@ -777,7 +794,13 @@ impl Gpu {
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
                 on_screen: caps.present_wait.then(|| khr::present_wait::Device::new(&instance, &dev)),
-                steady: caps.steady.then(|| ash::nv::low_latency2::Device::new(&instance, &dev)),
+                reflex: caps.reflex.then(|| reflex::Reflex::new(ash::nv::low_latency2::Device::new(&instance, &dev))),
+                anti_lag: if anti_lag::pretended() {
+                    Some(anti_lag::stand_in as anti_lag::Update)
+                } else {
+                    // (SAFETY: the extension's function by its name, with the type the registry gives it.)
+                    instance.get_device_proc_addr(dev.handle(), c"vkAntiLagUpdateAMD".as_ptr()).filter(|_| caps.anti_lag).map(|f| std::mem::transmute::<unsafe extern "system" fn(), anti_lag::Update>(f))
+                },
                 host_memory: if host { instance.get_device_proc_addr(dev.handle(), c"vkGetMemoryHostPointerPropertiesEXT".as_ptr()).map(|f| HostMemory { device: dev.handle(), get: std::mem::transmute::<unsafe extern "system" fn(), vk::PFN_vkGetMemoryHostPointerPropertiesEXT>(f) }) } else { None },
                 dynamic: ash::ext::extended_dynamic_state3::Device::new(&instance, &dev),
                 loops: ash::ext::attachment_feedback_loop_dynamic_state::Device::new(&instance, &dev),

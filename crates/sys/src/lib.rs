@@ -248,6 +248,11 @@ pub mod fault {
     use super::own;
     use std::sync::OnceLock;
 
+    /// Ends the program at once, whatever its threads are doing. (Nothing is tidied up: files that matter have to be written before.)
+    pub fn leave(code: i32) -> ! {
+        own::leave(code)
+    }
+
     /// For development alone: says once which code writes next into each page of a stretch of memory (Windows only; elsewhere nothing
     /// happens).
     pub fn who_writes(from: usize, to: usize, tell: fn(code: u64, address: u64, sp: u64)) {

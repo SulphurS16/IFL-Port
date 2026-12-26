@@ -146,6 +146,10 @@ pub fn set_rank(rank: Rank) {
     }
 }
 
+pub fn leave(code: i32) -> ! {
+    // SAFETY: ends this very program.
+    unsafe { libc::_exit(code) }
+}
 pub fn stack_end() -> usize {
     #[cfg(target_os = "macos")]
     // SAFETY: the calling thread's own.

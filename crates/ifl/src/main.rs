@@ -209,6 +209,15 @@ pub fn leave(code: u8) -> ! {
     runs(false);
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     std::mem::forget(ONE.lock());
+    // (The end asks the graphics driver for a few last things. One that never comes back from a call, as NVIDIA's did in another port of the author's on 2026-12-26 behind other windows, doesn't
+    // keep the program and its window.)
+    let in_any_case = move || {
+        std::thread::sleep(std::time::Duration::from_secs(25));
+        say!("the graphics driver doesn't answer: the program ends without it");
+        tell_the_player(code);
+        sys::fault::leave(code as i32)
+    };
+    let _ = std::thread::Builder::new().name("the end".into()).spawn(in_any_case);
     if let Some(k) = draw::card() {
         k.close();
         watching::finish();

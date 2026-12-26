@@ -6,6 +6,7 @@
 //! `alive`: hit points and neon are filled up each frame, so that a fight can go on for all its waves. `alive on|off` does that at any time.
 //! `weaken <points>`: nobody who is after her has more hit points than that, so that a fight comes to its end sooner (0: as they are).
 //! `face <x>,<y>,<z>` turns the view at a place with the mouse.
+//! `blow <metres>` puts the hero so far from the nearest living person, who is kept where they are, and has her look at them; `blow` says what they lost since (does a blow reach as far at every rate?).
 //! `words on`: every text and every number of the menus and the HUD goes into the log as it changes, with the game's clock.
 
 use crate::pads::{NOW, Stand, button};
@@ -268,6 +269,30 @@ static MOST: AtomicU32 = AtomicU32::new(0);
 pub fn weaken(points: f32) {
     MOST.store(points.to_bits(), Relaxed);
 }
+/// Whom `blow` keeps where they are, and what they had before.
+static BEFORE: Mutex<Option<(usize, [f32; 3], f32)>> = Mutex::new(None);
+pub fn blow(metres: Option<f32>) -> Result<(), String> {
+    let said = crate::warp::there(move || -> Result<String, String> {
+        let hero = steps::hero() as usize;
+        let me = probe::in_world(hero)?;
+        let across = |p: &[f32; 3]| (me[0] - p[0]).hypot(me[1] - p[1]);
+        let Some(m) = metres else {
+            let (o, p, had) = BEFORE.lock().unwrap().take().ok_or("nobody was stood before")?;
+            let has = get::<f32>(o + at::POINTS);
+            return Ok(format!("a blow took {:.0} of {had:.0} points, {:.2} m away behind it", had - has, across(&p) / 100.0));
+        };
+        let l = alive(|o, _| o != hero);
+        let (o, p) = l.into_iter().min_by(|a, b| across(&a.1).total_cmp(&across(&b.1))).ok_or("nobody is there")?;
+        let n = across(&p).max(1.0);
+        let to = [p[0] + (me[0] - p[0]) / n * m * 100.0, p[1] + (me[1] - p[1]) / n * m * 100.0, p[2] + 5.0];
+        probe::put_facing(hero, to, p)?;
+        let has = get::<f32>(o + at::POINTS);
+        *BEFORE.lock().unwrap() = Some((o, p, has));
+        Ok(format!("{m} m before {o:x} with {has:.0} points"))
+    })??;
+    say!("blow: {said} (frame {}, clock {})", crate::display::frames(), clock());
+    Ok(())
+}
 /// Turns the view at a place with the mouse.
 pub fn face(place: [f32; 3]) -> Result<(), String> {
     for _ in 0..8 {
@@ -314,6 +339,9 @@ pub fn frame() {
     }
     if ALIVE.load(Relaxed) && steps::hero() != 0 {
         stay_alive(steps::hero() as usize);
+    }
+    if let Some((o, p, _)) = *BEFORE.lock().unwrap() {
+        let _ = probe::put(o, p);
     }
     let mut g = FIGHT.lock().unwrap();
     let Some(f) = g.as_mut() else { return };

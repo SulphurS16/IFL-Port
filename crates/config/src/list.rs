@@ -22,7 +22,7 @@ static ALL: [Setting; 48] = [
     now("display.v_sync", "V-Sync", Kind::Choice(&["on", "fast", "off"]), "on", "Stops tearing. Off has the least delay."),
     now("display.hdr_brightness", "HDR Brightness", Kind::Number(&["desktop"], 50, 400), "desktop", "How bright white is in HDR."),
     // (It costs no frames where the game is what is slow: measured on 2026-12-24, `docs/HISTORY.md`. What it gains on a real screen is to be seen with the tests there.)
-    now("display.low_latency", "Low Latency", Kind::Choice(&["off", "on", "boost"]), "on", "Starts each frame as late as possible for faster response."),
+    now("display.low_latency", "Low Latency", Kind::Choice(&["off", "on", "reflex", "boost", "antilag"]), "on", "Starts each frame as late as possible for faster response."),
     now("display.pictures_between", "Frames In Between", Kind::Choice(&["off", "auto", "1", "2", "3"]), "auto", "Draws more frames for smoother motion when the card has time."),
     now("display.overlay", "Performance Overlay", Kind::Choice(&["off", "rate", "all"]), "off", "Shows the frame rate and more in the corner."),
     now("graphics.render_scale", "Render Scale", Kind::Number(&[], 25, 200), "100", "Lower is faster. Higher is smoother."),

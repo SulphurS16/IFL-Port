@@ -29,7 +29,7 @@ pub trait Here {
     fn own_size(&self) -> Option<[u32; 2]> {
         None
     }
-    /// Whether the graphics card can do this (`dlss`, `fsr`, `xess`, `rays`, `boost`: its driver can be told to keep its clocks up), as far as is known.
+    /// Whether the graphics card can do this (`dlss`, `fsr`, `xess`, `rays`, `reflex` and `boost`, `antilag`: its driver says when a frame begins), as far as is known.
     fn can(&self, _what: &str) -> bool {
         true
     }
@@ -67,7 +67,7 @@ pub fn offered(s: &Setting, now: &str, here: &dyn Here) -> Vec<String> {
     let mut l: Vec<String> = match (s.kind, s.key) {
         (Kind::Switch, k) if k.starts_with("graphics.ray_traced") && !here.can("rays") => words(&["off"]),
         (Kind::Switch, _) => words(&["off", "on"]),
-        (Kind::Choice(l), "display.low_latency" | "graphics.smoothing") => words(l).into_iter().filter(|w| !["boost", "dlss", "fsr", "xess"].contains(&w.as_str()) || here.can(w)).collect(),
+        (Kind::Choice(l), "display.low_latency" | "graphics.smoothing") => words(l).into_iter().filter(|w| !["reflex", "boost", "antilag", "dlss", "fsr", "xess"].contains(&w.as_str()) || here.can(w)).collect(),
         // (Those the player's copy has.)
         (Kind::Choice(l), "game.language") => {
             let have = here.languages();
@@ -131,7 +131,9 @@ pub fn called(s: &Setting, value: &str, here: &dyn Here) -> String {
         ("display.frame_limit", v) if RATES.iter().any(|r| r.to_string() == v) => v.into(),
         ("display.frame_limit", v) => fill("{} (Custom)", &[v]),
         ("display.window", "exclusive") => words("Fullscreen"),
-        ("display.low_latency", "boost") => format!("{} + Boost", say("On")),
+        ("display.low_latency", "reflex") => "NVIDIA Reflex".into(),
+        ("display.low_latency", "boost") => "Reflex + Boost".into(),
+        ("display.low_latency", "antilag") => "AMD Anti-Lag 2".into(),
         ("display.overlay", "rate") => words("Small"),
         ("display.overlay", "all") => words("Full"),
         ("display.pictures_between", v @ ("1" | "2" | "3")) => v.into(),

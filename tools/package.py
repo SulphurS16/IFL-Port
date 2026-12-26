@@ -21,6 +21,7 @@ UPSCALERS = {
     'libxess.dll': '251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7',
     'LICENSE-FidelityFX.md': None, 'LICENSE-XeSS.txt': None, 'THIRD-PARTY-XeSS.txt': None}
 PROGRAMS = ('ifl.exe', 'ifl-launcher.exe')
+GIT = next((g for g in (r'C:\Program Files\Git\cmd\git.exe',) if os.path.exists(g)), 'git')
 # Windows' own libraries (and what the makers' upscalers alone may need: the Visual C++ runtime, and Vulkan's loader from the graphics driver, without which there is no picture to begin with).
 SYSTEM = re.compile(r'^(api-ms-win-.*|ext-ms-.*|kernel32|kernelbase|ntdll|user32|gdi32|advapi32|ole32|oleaut32|shell32|shlwapi|setupapi|cfgmgr32|hid|imm32|winmm|psapi|pdh|dbghelp|bcrypt|bcryptprimitives|'
                     r'ws2_32|version|dwmapi|uxtheme|propsys|mf.*|avrt|dxgi|d3d12|powrprof|userenv|crypt32|combase|rpcrt4|secur32|synchronization)\.dll$', re.I)
@@ -122,6 +123,11 @@ def main(a):
         for f in files(): out.write(os.path.join(d, f), f)
     sha = hashlib.sha256(open(z, 'rb').read()).hexdigest()
     open(z + '.sha256', 'w', newline='\n').write(f'{sha}  {name}.zip\n')
+    # (Which commit it is of, for `tools/release/release.py`: none where the sources hold something that isn't committed.)
+    git = lambda *a: subprocess.run([GIT, '--no-optional-locks', *a], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+    changed = git('status', '--short', '--untracked-files=no', '--', 'crates', 'assets', 'res', 'licenses', 'docs/PLAYER_README.txt', 'Cargo.toml', 'Cargo.lock', 'THIRD_PARTY.md')
+    open(z + '.commit', 'w', newline='\n').write(('changed since ' if changed else '') + git('rev-parse', 'HEAD') + '\n')
+    if changed: print('not committed yet:\n' + changed)
     # (Signed with the author's key, which lies outside Git: the launcher takes no other update.)
     key = os.path.join(ROOT, 'local', 'keys', 'update-signing-key.pem')
     if os.path.isfile(key):

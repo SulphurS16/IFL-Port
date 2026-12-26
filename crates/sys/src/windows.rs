@@ -161,6 +161,11 @@ pub fn set_rank(rank: Rank) {
     unsafe { SetThreadPriority(GetCurrentThread(), p) };
 }
 
+pub fn leave(code: i32) -> ! {
+    // SAFETY: this very program.
+    unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    std::process::abort()
+}
 pub fn stack_end() -> usize {
     let (mut low, mut high) = (0, 0);
     // SAFETY: two places of ours.

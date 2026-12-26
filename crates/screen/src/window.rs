@@ -5,7 +5,7 @@
 
 use crate::line::{Line, Place};
 use crate::{Hdr, Look, Screen, place};
-use gpu::{Access, Gpu, Image, Present, Refusal, Surface, Swapchain, View};
+use gpu::{Access, Gpu, Image, LagStep, Late, Mark, Present, Refusal, Surface, Swapchain, View};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -51,6 +51,7 @@ const PATIENCE: Duration = Duration::from_millis(150);
 
 /// What the thread that shows shares with who draws.
 struct Shared {
+    g: &'static Gpu,
     images: Mutex<Swapchain>,
     /// Pictures drawn, in their order: the images' version, which of them, its moment, and its place among all.
     drawn: Mutex<VecDeque<(u64, usize, Instant, Place)>>,
@@ -69,6 +70,13 @@ struct Shared {
     /// With V-Sync the display took a picture: when, in microseconds since `began`. (0: it doesn't pace anything now.)
     took: AtomicU64,
     began: Instant,
+    /// NVIDIA's Reflex is told where frames are; AMD's Anti-Lag, up to which picture (0: not at all).
+    marks: AtomicBool,
+    lag: AtomicU64,
+}
+/// The number a picture is handed over with: higher for each that comes after another.
+pub fn number_of((frame, between): Place) -> u64 {
+    frame * 16 + between as u64
 }
 /// So long nobody hears of a picture on its way before the display counts as taking none.
 const SILENCE: Duration = Duration::from_millis(250);
@@ -155,8 +163,19 @@ impl Shared {
                 if images.version != version {
                     continue;
                 }
-                number += 1;
+                number = number_of(of).max(number + 1);
+                let marks = self.marks.load(Relaxed);
+                if marks {
+                    images.reflex_mark(number, Mark::PresentBegin);
+                }
+                // (One whose beginning Anti-Lag wasn't told of isn't told either.)
+                if number <= self.lag.load(Relaxed) && !between {
+                    self.g.anti_lag(Some((LagStep::Present, number)));
+                }
                 let r = images.present(i, number);
+                if marks {
+                    images.reflex_mark(number, Mark::PresentEnd);
+                }
                 if r.is_ok() {
                     self.refused.store(0, Relaxed);
                 }
@@ -222,6 +241,29 @@ impl Shows {
             l = self.0.line.1.wait_timeout(l, left).unwrap().0;
         }
     }
+    /// What NVIDIA's driver is to do for frames that begin late, for the window's images now and later.
+    pub fn reflex(&self, how: Late) {
+        self.0.marks.store(how.says, Relaxed);
+        self.0.images.lock().unwrap().reflex(how);
+    }
+    /// Tells Reflex where a frame of the game's is.
+    pub fn mark(&self, frame: u64, at: Mark) {
+        self.0.images.lock().unwrap().reflex_mark(number_of((frame, 0)), at);
+    }
+    /// Until Reflex says that the next frame may begin, so long at most.
+    pub fn reflex_waits(&self, most: Duration) {
+        let asked = self.0.images.lock().unwrap().reflex_asks();
+        // (The images are free again while it waits.)
+        if let Some(n) = asked {
+            self.0.g.reflex_waits(n, most);
+        }
+    }
+    /// A frame reads the controls next: AMD's Anti-Lag 2 holds it up as long as it has to. None: from now on not.
+    pub fn anti_lag(&self, frame: Option<u64>) {
+        let n = frame.map(|f| number_of((f, 0)));
+        self.0.g.anti_lag(n.map(|n| (LagStep::Input, n)));
+        self.0.lag.store(n.unwrap_or(0), Relaxed);
+    }
     /// The game's own frames that came onto the screen since this was last asked, and when.
     pub fn came(&self) -> Vec<(u64, Instant)> {
         std::mem::take(&mut self.0.line.0.lock().unwrap().came)
@@ -232,7 +274,7 @@ impl Window {
     /// `surface` makes one for the window, now and again whenever the driver has lost it.
     pub fn new(g: &'static Gpu, surface: Box<dyn Fn() -> Result<Surface, String> + Send>, size: fn() -> (u32, u32), mode: Present, hdr: bool) -> Result<Window, String> {
         let s = surface()?;
-        let shared = Arc::new(Shared { images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), refused: AtomicU32::new(0), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
+        let shared = Arc::new(Shared { g, marks: AtomicBool::new(false), lag: AtomicU64::new(0), images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), refused: AtomicU32::new(0), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
         let to = shared.clone();
         std::thread::Builder::new().name("shows".into()).spawn(move || to.run()).map_err(|e| e.to_string())?;
         if g.caps.present_wait {

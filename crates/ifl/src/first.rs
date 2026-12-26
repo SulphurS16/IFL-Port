@@ -20,7 +20,7 @@ fn able(g: &'static gpu::Gpu) -> &'static Can {
         let is = |m| upscale::available(m).is_ok();
         let dlss = is(upscale::Method::Dlss);
         // (NVIDIA's own file for it isn't part of the download.)
-        Can { dlss, dlss_file: !dlss && upscale::lacks_only_the_file(), fsr: is(upscale::Method::Fsr), xess: is(upscale::Method::Xess), rays: g.caps.rays, boost: g.caps.steady }
+        Can { dlss, dlss_file: !dlss && upscale::lacks_only_the_file(), fsr: is(upscale::Method::Fsr), xess: is(upscale::Method::Xess), rays: g.caps.rays, reflex: g.caps.reflex, anti_lag: g.caps.anti_lag }
     })
 }
 /// Whether this one can do what a setting offers (`config::shown::Here`); as long as there is no card, everything.

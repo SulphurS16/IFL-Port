@@ -337,9 +337,12 @@ impl Programs {
             seen.formats_line(l);
         }
         seen.used = known.used.iter().map(|n| n.to_string()).chain(read(USED).lines().map(str::to_string)).collect();
-        // (For development, `IFL_TRANSLATED_AS=<the translator's hash of another build>`: what was kept by that one holds, where nothing of how programs are translated changed but its text.)
-        let translator = std::env::var("IFL_TRANSLATED_AS").unwrap_or_else(|_| shaders::TRANSLATOR.into());
-        let mark = [&translator[..], gpu::MADE_BY, &format!("{c:?} {options:?}")].iter().flat_map(|s| s.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        // (Of what the card can do only what makes a program or a pipeline another one. All of it was in there until 2026-12-26: a driver that can do one thing more would have had every program made
+        // anew. Which card and driver it is, the store's folder says.)
+        let can = (c.lanes, c.usual_lanes, c.parts, c.dynamic_clamp, c.depth_bounds, c.one_layout, c.loops, c.loops_told, c.exact_samples, c.storage_read_any, c.robust);
+        let mark = [shaders::TRANSLATOR, gpu::MADE_BY, &format!("{can:?} {options:?}")].iter().flat_map(|s| s.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        // (For development, `IFL_KEPT_AS=<the mark of another build>`, from its log: what that one kept holds, where nothing of how programs are made changed but the text of the code.)
+        let mark = std::env::var("IFL_KEPT_AS").ok().and_then(|m| u64::from_str_radix(&m, 16).ok()).unwrap_or(mark);
         if let Some(f) = folder {
             _ = std::fs::create_dir_all(f);
             g.guard_in(f);

@@ -98,7 +98,7 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 18] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 17] = [
     ("strands", &draw::play::STRANDS_ON),
     ("runs_later", &crate::runs::ON),
     ("joins", &draw::play::JOINS),
@@ -108,7 +108,6 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 18] = [
     ("even_shown", &crate::window::EVENLY),
     ("loads_wait", &display::WAITS_FOR_LOADS),
     ("signs_go", &crate::marks::ON),
-    ("steady", &gpu::STEADY),
     ("places_by_blocks", &crate::sounds::BY_BLOCKS),
     ("sounds_timed", &crate::sounds::TIMED),
     ("whole_time", &crate::ticks::WHOLE),
@@ -213,6 +212,7 @@ enum Step {
     Kind(usize, f32),
     Alive(bool),
     Weaken(f32),
+    Blow(Option<f32>),
     Face([f32; 3]),
     /// What the physics can throw about within so many metres.
     Bodies(f32),
@@ -421,6 +421,7 @@ fn step(line: &str) -> Result<Step, String> {
         "kind" => Step::Kind(number(1, None)? as usize, number(2, Some(300.0))? as f32),
         "alive" => Step::Alive(word(1)? == "on"),
         "weaken" => Step::Weaken(number(1, None)? as f32),
+        "blow" => Step::Blow(if w.len() > 1 { Some(number(1, None)? as f32) } else { None }),
         "face" => {
             let p: Vec<f32> = word(1)?.split(',').filter_map(|n| n.parse().ok()).collect();
             Step::Face(p.try_into().map_err(|_| "face <x>,<y>,<z>")?)
@@ -935,6 +936,11 @@ fn play(line: &str, s: Step) {
         }
         Step::Alive(on) => crate::fighter::ALIVE.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Weaken(points) => crate::fighter::weaken(points),
+        Step::Blow(metres) => {
+            if let Err(e) = crate::fighter::blow(metres) {
+                say!("blow: {e}");
+            }
+        }
         Step::Face(at) => {
             if let Err(e) = crate::fighter::face(at) {
                 say!("face: {e}");

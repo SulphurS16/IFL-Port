@@ -11,13 +11,54 @@
 //! - and just so early that its work comes to the card in time (`latency`): before the card is done with the frame before the last, or after it where the card is what holds the game up.
 //!
 //! Both only wait where the frame would have waited later on. (The setting: `display.low_latency`; how long it takes stands in the log's frame lines.)
+//!
+//! The makers' own ways, where the driver says when a frame begins, are a choice (`Way`): NVIDIA's Reflex and AMD's Anti-Lag 2, after another port of the author's (`crates/iss/src/begins.rs`).
 
 use crate::window;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
 
-pub static ON: AtomicBool = AtomicBool::new(false);
+/// How frames are begun late (`display.low_latency`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Off,
+    /// The port's own, for every card: as above.
+    Own,
+    /// NVIDIA's Reflex, where the driver itself says when; with the card's clocks kept up.
+    Reflex,
+    Boost,
+    /// AMD's Anti-Lag 2: the same.
+    AntiLag,
+}
+static WAY: AtomicU8 = AtomicU8::new(Way::Off as u8);
+/// The player's choice, as the setting's word has it.
+pub fn choose(word: &str) {
+    let w = [("on", Way::Own), ("reflex", Way::Reflex), ("boost", Way::Boost), ("antilag", Way::AntiLag)].into_iter().find(|x| x.0 == word).map_or(Way::Off, |x| x.1);
+    let before = WAY.swap(w as u8, Relaxed);
+    if before == Way::AntiLag as u8 && w != Way::AntiLag && let Some(s) = window::SHOWS.get() {
+        s.anti_lag(None);
+    }
+}
+/// How they are begun now. (What this card or driver can't do is the port's own; so are pictures between two frames, which need the next frame's camera early.)
+fn way(k: &draw::Card) -> Way {
+    let caps = &k.g.caps;
+    match WAY.load(Relaxed) {
+        x if x == Way::Off as u8 => Way::Off,
+        x if x == Way::Reflex as u8 && caps.reflex && !k.between_on.load(Relaxed) => Way::Reflex,
+        x if x == Way::Boost as u8 && caps.reflex && !k.between_on.load(Relaxed) => Way::Boost,
+        x if x == Way::AntiLag as u8 && caps.anti_lag && !k.between_on.load(Relaxed) => Way::AntiLag,
+        _ => Way::Own,
+    }
+}
+/// Reflex says when frames begin just now, and is told where they are.
+static SAYS: AtomicBool = AtomicBool::new(false);
+/// Tells the maker's driver where a frame is.
+pub fn mark(frame: u64, at: gpu::Mark) {
+    if SAYS.load(Relaxed) && let Some(s) = window::SHOWS.get() {
+        s.mark(frame, at);
+    }
+}
 /// Whether a frame may begin before the card is done with the one before the last (`early on|off` in a list of steps; `IFL_EARLY=0`). On since 2026-12-25: 5 to 6 % more pictures wherever the
 /// game's thread and the card take about as long (a test run).
 pub static EARLY: AtomicBool = AtomicBool::new(true);
@@ -89,6 +130,7 @@ fn hold(k: &'static draw::Card, frame: u64) {
 /// A frame was handed over: from here on nothing writes over what the one before the last is drawn from but what waits for it itself.
 pub fn handed(k: &'static draw::Card, frame: u64) {
     MAIN.set(true);
+    mark(frame, gpu::Mark::Ended);
     // (Pictures between two frames are made from the frame's own lists, again and again: they keep to one frame ahead.)
     let may = EARLY.load(Relaxed) && THROUGH.load(Relaxed) == frame && !k.between_on.load(Relaxed);
     MAY.store(may, Relaxed);
@@ -121,7 +163,24 @@ pub fn begin(frame: u64) {
         }
     }
     let mut later = 0.0;
-    if ON.load(Relaxed) {
+    let way = way(k);
+    // (What NVIDIA's driver is to do follows the way there is now: the clocks are kept up with pictures between too.)
+    static TOLD: Mutex<gpu::Late> = Mutex::new(gpu::Late { says: false, boost: false });
+    let how = gpu::Late { says: matches!(way, Way::Reflex | Way::Boost), boost: WAY.load(Relaxed) == Way::Boost as u8 };
+    if k.g.caps.reflex && let Some(w) = shows && std::mem::replace(&mut *TOLD.lock().unwrap(), how) != how {
+        let _ = draw::TELLS.set(mark);
+        SAYS.store(how.says, Relaxed);
+        w.reflex(how);
+    }
+    if how.says && let Some(w) = shows {
+        let from = Instant::now();
+        w.reflex_waits(Duration::from_millis(100));
+        WAITED[0].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
+    } else if way == Way::AntiLag && let Some(w) = shows {
+        let from = Instant::now();
+        w.anti_lag(Some(frame));
+        WAITED[0].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
+    } else if way != Way::Off {
         let from = Instant::now();
         if let (Some(w), Some(rate)) = (shows, window::rate()) {
             w.begin(frame, crate::between::share(), rate);
@@ -150,6 +209,9 @@ pub fn begin(frame: u64) {
     }
     BEGUN.lock().unwrap()[frame as usize % 64] = (frame, Some(Instant::now()));
     s.learned.begins(frame, sys::time::ticks(), later);
+    // (The game reads the controls right behind.)
+    mark(frame, gpu::Mark::Begin);
+    mark(frame, gpu::Mark::Input);
 }
 
 host::for_game! {
