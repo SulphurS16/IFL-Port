@@ -85,32 +85,65 @@ struct Measured {
     letter: u16,
     on: f32,
 }
-/// The texts that name a part of the controller in words, by the game's names for them.
-const IN_WORDS: [&str; 8] = [
+/// The texts that name a part of the controller in words, by the game's names for them (all there are: `local/partwords.py` looked through the four languages).
+const IN_WORDS: [&str; 16] = [
     "u_collectible_neon_graffiti_train_02",
-    "u_hint_turret",
-    "u_hint_drain",
+    "u_hint_aim",
     "u_hint_apartment_door",
+    "u_hint_drain",
+    "u_hint_move",
+    "u_hint_shadow_core",
+    "u_hint_shadow_linchpin",
+    "u_hint_three_powers",
+    "u_hint_turret",
+    "u_hint_two_powers",
     "u_interact_press_for_details",
     "u_powerk_desc_laserdrain",
     "u_powerk_desc_laserdrain_alt",
     "u_protip_drain_01",
+    "u_protip_ftp_12",
+    "u_st1_uhint_open_door",
 ];
-/// Those words in the game's four languages, and the sign for them. (Turning the controller aims the graffiti: the right stick does it as well, and the mouse.)
-const FOR_WORDS: [(&str, &str); 10] = [
-    ("the Controller", "\u{f08c}"),
+/// Those words in the game's four languages, in small letters, and the sign for them; the first that fits counts, so what is part of another comes behind it. (Turning the controller aims the
+/// graffiti: the right stick does it as well, and the mouse. A stick has its sign beside its name already: the name goes.)
+const FOR_WORDS: [(&str, &str); 28] = [
+    ("the controller", "\u{f08c}"),
     ("la manette", "\u{f08c}"),
-    ("el control", "\u{f08c}"),
+    ("o controle direito \u{f08c}", "\u{f08c}"),
+    ("o controle esquerdo \u{f08a}", "\u{f08a}"),
     ("o controle", "\u{f08c}"),
+    ("el control", "\u{f08c}"),
+    ("right stick \u{f08c}", "\u{f08c}"),
+    ("left stick \u{f08a}", "\u{f08a}"),
+    ("le joystick droit \u{f08c}", "\u{f08c}"),
+    ("le joystick gauche \u{f08a}", "\u{f08a}"),
+    ("el joystick derecho \u{f08c}", "\u{f08c}"),
+    ("el joystick izquierdo \u{f08a}", "\u{f08a}"),
+    ("the touch pad button with both thumbs", "\u{f098}"),
+    ("the touch pad button", "\u{f098}"),
+    ("touch pad button", "\u{f098}"),
+    ("the touch pad", "\u{f098}"),
     ("the touchpad", "\u{f098}"),
+    ("la touche pav\u{e9} tactile enfonc\u{e9}e \u{e0} l'aide de vos deux pouces", "\u{f098} enfonc\u{e9}e"),
     ("la touche pav\u{e9} tactile", "\u{f098}"),
     ("le pav\u{e9} tactile", "\u{f098}"),
+    ("du pav\u{e9} tactile", "de \u{f098}"),
+    ("el bot\u{f3}n del touch pad con los dos pulgares", "\u{f098}"),
+    ("el bot\u{f3}n del touch pad", "\u{f098}"),
     ("el touch pad", "\u{f098}"),
+    ("o bot\u{e3}o do touch pad com ambos os polegares", "\u{f098}"),
+    ("o bot\u{e3}o do touch pad", "\u{f098}"),
     ("o touch pad", "\u{f098}"),
     ("o touchpad", "\u{f098}"),
 ];
 fn with_signs(text: &str) -> Option<String> {
-    FOR_WORDS.iter().find(|(w, _)| text.contains(w)).map(|(w, sign)| text.replacen(w, sign, 1))
+    // (Each language has them with large and small letters. The small ones take as many bytes in all four.)
+    let small = text.to_lowercase();
+    if small.len() != text.len() {
+        return None;
+    }
+    let (at, w, sign) = FOR_WORDS.iter().find_map(|(w, sign)| small.find(w).map(|at| (at, w, sign)))?;
+    Some([&text[..at], sign, &text[at + w.len()..]].concat())
 }
 /// An entry of the engine's table of texts: at +8 the text's name and, behind that one's end, its words.
 type Entry = [u64; 4];
@@ -185,6 +218,15 @@ mod tests {
     fn words_for_the_console_give_way_to_a_sign() {
         assert_eq!(with_signs("Turn the Controller now").as_deref(), Some("Turn \u{f08c} now"));
         assert_eq!(with_signs("Tenez la touche pav\u{e9} tactile.").as_deref(), Some("Tenez \u{f098}."));
+        assert_eq!(with_signs("Press the Touch Pad Button now").as_deref(), Some("Press \u{f098} now"));
+        assert_eq!(with_signs("Press Touch Pad Button").as_deref(), Some("Press \u{f098}"));
+        assert_eq!(with_signs("Use Right Stick \u{f08c} here").as_deref(), Some("Use \u{f08c} here"));
+        assert_eq!(with_signs("Use o controle esquerdo \u{f08a} aqui").as_deref(), Some("Use \u{f08a} aqui"));
+        assert_eq!(with_signs("Pulsa el bot\u{f3}n del Touch Pad ya").as_deref(), Some("Pulsa \u{f098} ya"));
         assert_eq!(with_signs("Nothing here"), None);
+        // (What is part of another stands behind it, or it would never be found.)
+        for (i, (w, _)) in FOR_WORDS.iter().enumerate() {
+            assert!(!FOR_WORDS[..i].iter().any(|(e, _)| w.contains(e)), "{w}");
+        }
     }
 }

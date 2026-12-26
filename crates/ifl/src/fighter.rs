@@ -92,6 +92,9 @@ struct Fight {
     looked: f32,
     drone: usize,
     chased: f32,
+    /// What she wrecks where a task wants that, and what she has been at already.
+    thing: usize,
+    wrecked: std::collections::HashSet<usize>,
 }
 impl Fight {
     /// Nobody is near who is after her: what the mission wants.
@@ -130,12 +133,14 @@ impl Fight {
             (self.goal, self.there, self.times, self.tired) = (goal, 0.0, 0, 0.0);
         }
         self.there += step;
-        // (A second for whatever begins there; then every twenty seconds once more, from another side. Where something is to be opened or used she stands where it is done.)
-        let turn = (self.there / 20.0) as i32;
+        // (A second for whatever begins there; then every fourteen seconds once more, first onto it, as onto a lorry, then from each side. Where something is to be opened or used she stands
+        // where it is done.)
+        let turn = (self.there / TURN) as i32;
         let sign = crate::menus::sign_there().filter(|(s, _)| far(s, &goal) < 1500.0);
         let use_at = sign.map(|(s, n)| [s[0] + n[0] * 150.0, s[1] + n[1] * 150.0, me[2] + 5.0]).or_else(|| probe::use_button(goal, 1500.0)).filter(|_| turn % 2 == 0);
-        if (use_at.is_some_and(|p| far(&p, &me) > 60.0) || far(&goal, &me) > 400.0) && self.there % 20.0 > 1.0 && self.there % 20.0 < 1.0 + step * 1.5 {
-            let to = use_at.unwrap_or([goal[0] + [0.0, 250.0, -250.0, 0.0, 0.0][turn as usize % 5], goal[1] + [0.0, 0.0, 0.0, 250.0, -250.0][turn as usize % 5], goal[2] + 60.0]);
+        if (use_at.is_some_and(|p| far(&p, &me) > 60.0) || use_at.is_none() && turn > 0 || far(&goal, &me) > 400.0) && self.there % TURN > 1.0 && self.there % TURN < 1.0 + step * 1.5 {
+            let [x, y, z] = [[0.0, 0.0, 60.0], [0.0, 0.0, 500.0], [250.0, 0.0, 60.0], [-250.0, 0.0, 60.0], [0.0, 250.0, 60.0], [0.0, -250.0, 60.0]][turn as usize % 6];
+            let to = use_at.unwrap_or([goal[0] + x, goal[1] + y, goal[2] + z]);
             self.leaps += 1;
             if let Err(e) = probe::put_facing(hero, to, sign.map_or(goal, |s| s.0)) {
                 say!("play: {e}");
@@ -143,8 +148,8 @@ impl Fight {
         }
         // (What may be wanted there, one after another: nothing but to be there, to fire at it, to strike it, the neon's heavy attack.)
         let press = self.there % 0.5 < 0.15;
-        match (self.there % 20.0) as i32 {
-            8..=10 => {
+        match (self.there % TURN) as i32 {
+            4..=6 => {
                 (hands.buttons, hands.triggers[0]) = (button::L2, 255);
                 self.aim([goal[0], goal[1], goal[2] + 80.0], step);
                 if press {
@@ -152,8 +157,8 @@ impl Fight {
                     hands.triggers[1] = 255;
                 }
             }
-            12..=13 if press => hands.buttons |= button::SQUARE,
-            15..=16 if press => hands.buttons |= button::R1,
+            8..=9 if press => hands.buttons |= button::SQUARE,
+            11..=12 if press => hands.buttons |= button::R1,
             _ => {}
         }
         hands
@@ -185,19 +190,34 @@ impl Fight {
             }
             (self.breakables, self.looked) = (l, 0.0);
         }
-        if self.drone == 0 {
-            return hands;
+        // (None about: other tasks want the city wrecked. Three seconds for each thing that can be broken, the nearest first.)
+        if self.drone == 0 && self.idle > 8.0 {
+            if self.thing == 0 || self.chased > 3.0 {
+                let Ok(me) = probe::in_world(hero) else { return hands };
+                let far = |p: &[f32; 3]| p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+                let l = [23, BREAKABLE].into_iter().flat_map(probe::of_kind).filter(|o| !self.wrecked.contains(&o.0) && far(&o.1) < 8000.0 * 8000.0);
+                self.thing = l.min_by(|a, b| far(&a.1).total_cmp(&far(&b.1))).map_or(0, |o| o.0);
+                self.wrecked.insert(self.thing);
+                self.chased = 0.0;
+            }
         }
-        let Ok(p) = probe::in_world(self.drone) else { return hands };
-        // (Beside it anew every two seconds: by then she has fallen too far.)
-        if self.chased % 2.0 < step {
+        let Ok(p) = probe::in_world(if self.drone != 0 { self.drone } else { self.thing }) else {
+            self.thing = 0;
+            return hands;
+        };
+        // (Beside a drone anew every two seconds: by then she has fallen too far.)
+        if self.chased % if self.drone != 0 { 2.0 } else { 9.0 } < step {
             self.leaps += 1;
-            if let Err(e) = probe::put_facing(hero, [p[0] - 700.0, p[1], p[2] + 300.0], p) {
+            if let Err(e) = probe::put_facing(hero, [p[0] - 700.0, p[1], p[2] + if self.drone != 0 { 300.0 } else { 100.0 }], p) {
                 say!("play: {e}");
             }
         }
         self.chased += step;
-        (hands.buttons, hands.triggers[0]) = (button::L2, 255);
+        if self.drone == 0 && self.chased % 1.0 < 0.15 {
+            hands.buttons |= button::R1;
+        }
+        hands.buttons |= button::L2;
+        hands.triggers[0] = 255;
         self.aim(p, step);
         if self.chased % 0.25 < 0.12 {
             hands.buttons |= button::R2;
@@ -220,6 +240,8 @@ impl Fight {
 const BREAKABLE: usize = 20;
 /// What a drone's camera shows, with "Exit Feed" on it.
 const FEED: u64 = 0x9ee6_98a0_2ce0_472d;
+/// So long (s) at the place of a goal until it is tried in another way.
+const TURN: f32 = 14.0;
 /// "0:25 remaining".
 const REMAINING: u64 = 0x002c_f6fa_4d5a_d0b6;
 /// Nobody further away than this (cm) keeps her from the mission.
@@ -266,7 +288,7 @@ pub fn face(place: [f32; 3]) -> Result<(), String> {
 pub fn fight(seconds: f32, alive: bool, goals: bool) {
     let mut f = FIGHT.lock().unwrap();
     *f = Some(Fight {
-        left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, went: Instant::now(), goals, goal: [0.0; 3], there: 0.0, held: 0.0, times: 0, tired: 0.0, leaps: 0, idle: 0.0, breakables: Vec::new(), looked: 0.0, drone: 0, chased: 0.0,
+        left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, went: Instant::now(), goals, goal: [0.0; 3], there: 0.0, held: 0.0, times: 0, tired: 0.0, leaps: 0, idle: 0.0, breakables: Vec::new(), looked: 0.0, drone: 0, chased: 0.0, thing: 0, wrecked: Default::default(),
     });
     let since = Instant::now();
     while f.is_some() && since.elapsed().as_secs_f32() < 60.0 + seconds * 30.0 {
@@ -357,6 +379,15 @@ pub fn frame() {
     {
         (f.at, f.on, f.points) = (*o, 0.0, get(o + at::POINTS));
         say!("fight: at {o:x}, {:.1} m away, {} hit points, of {} {}", far(p) / 100.0, f.points, all.len(), when());
+    }
+    // (Who keeps far off for two seconds has her beside them: a fight that is to try something needs both near each other.)
+    if f.alive && f.on > 2.0 && let Some((o, p)) = all.iter().find(|e| e.0 == f.at) && far(p) > 2500.0 {
+        say!("fight: after {o:x}, {:.0} m away {}", far(p) / 100.0, when());
+        f.on = 0.0;
+        f.leaps += 1;
+        if let Err(e) = probe::put_facing(hero, [p[0] - 800.0, p[1], p[2] + 150.0], *p) {
+            say!("fight: {e}");
+        }
     }
     let mut hands = Stand::REST;
     let view = crate::between::looks();

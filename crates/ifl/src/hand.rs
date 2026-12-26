@@ -69,11 +69,12 @@ struct Thumb {
     /// Since when it goes over the pad, and when the game last wanted it to.
     began: Option<Instant>,
     wanted: Option<Instant>,
-    /// The key that drew it presses nothing more until it was let go: the door is open, and it may still be held.
+    /// Whether the key was down when last looked at; the key that drew it presses nothing more until it was let go: the door is open, and it may still be held.
+    held: bool,
     spent: bool,
 }
 impl Thumb {
-    const AWAY: Thumb = Thumb { began: None, wanted: None, spent: false };
+    const AWAY: Thumb = Thumb { began: None, wanted: None, held: false, spent: false };
 }
 static THUMB: Mutex<Thumb> = Mutex::new(Thumb::AWAY);
 /// A place on the pad, from 0 to 1 each way, in its steps.
@@ -88,10 +89,12 @@ impl Thumb {
             return;
         }
         let pressed = s.buttons & button::TOUCH != 0;
+        // (Whoever holds the key already as they come to a door, to drain some neon there, has to press it anew, as on the console.)
+        let anew = !std::mem::replace(&mut self.held, pressed) && pressed;
         self.spent &= pressed;
         if wants == Some(Wants::Stroke) {
             self.wanted = Some(now);
-            if pressed && !self.spent {
+            if anew {
                 self.began.get_or_insert(now);
             }
         }
@@ -224,9 +227,15 @@ mod tests {
         assert!(look(7900, 0, Some(Wants::Stroke)).1[0].is_some());
         assert_eq!(look(8100, 0, Some(Wants::Stroke)), (0, [None; 2]));
         assert_eq!(look(8200, button::TOUCH, Some(Wants::Stroke)), (button::TOUCH, [middle, None]));
+        assert_eq!(look(12_000, 0, None), (0, [None; 2]));
+        // Held since before the prompt came: it goes on pressing the button and draws nothing.
+        assert_eq!(look(12_100, button::TOUCH, Some(Wants::Press)), (button::TOUCH, [middle, None]));
+        for ms in [12_200, 12_400, 12_900] {
+            assert_eq!(look(ms, button::TOUCH, Some(Wants::Stroke)), (button::TOUCH, [middle, None]));
+        }
         // A finger on a touchpad of the player's own counts for itself.
         let mut own = Stand { fingers: [Some((5, 5)), None], ..Stand::REST };
-        thumb.lay(&mut own, Some(Wants::Stroke), t + Duration::from_millis(8300));
+        thumb.lay(&mut own, Some(Wants::Stroke), t + Duration::from_millis(13_000));
         assert!(own.fingers[0] == Some((5, 5)) && thumb.began.is_none());
     }
 }
