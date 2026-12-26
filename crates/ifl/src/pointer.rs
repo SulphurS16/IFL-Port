@@ -65,7 +65,7 @@ fn tap(what: &[u64]) {
         DOWN => button::DOWN,
         LEFT => button::LEFT,
         RIGHT => button::RIGHT,
-        _ => button::CROSS,
+        _ => pads::confirm(),
     };
     pads::tap(&what.iter().map(one).collect::<Vec<_>>());
 }
@@ -169,7 +169,12 @@ fn seen(top: usize) -> Vec<Seen> {
             at: Rect::new(a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])),
             colour: get(text + 0x1dc),
             size,
-            sign: signs.first().and_then(|c| crate::signs::button_of(match c { 0xf08e => 0xf083, 0xf08f => 0xf080, c => *c })),
+            // (Two signs are whichever button confirms and goes back in this copy.)
+            sign: signs.first().and_then(|c| match c {
+                0xf08e => Some(crate::pads::confirm()),
+                0xf08f => Some(crate::pads::back()),
+                c => crate::signs::button_of(*c),
+            }),
             alone: words.chars().filter(|c| !c.is_whitespace()).count() == signs.len(),
         });
     });

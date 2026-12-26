@@ -267,7 +267,7 @@ impl App {
     pub fn read_again(&mut self) {
         let (changed, wrong) = self.settings.look();
         if changed.contains(&"game.language") {
-            crate::words::choose(&self.settings.get("game.language"));
+            self.speak();
         }
         if !wrong.is_empty() && self.status.0.is_empty() && wrong.iter().any(|w| w.contains("can't be read")) {
             self.fail(say("The settings can't be read now."));
@@ -306,10 +306,17 @@ impl App {
     fn prepared(&self) -> Option<f32> {
         self.preparing.filter(|p| *p < 1.0 && (self.waits || self.since.elapsed() > Duration::from_millis(2500)))
     }
+    /// Another language: what is wrong with the game's files is said anew in it.
+    fn speak(&mut self) {
+        crate::words::choose(&self.settings.get("game.language"));
+        if self.checking.is_none() && self.wrong.as_ref().is_some_and(|l| !l.is_empty()) {
+            self.look_at_game(false);
+        }
+    }
     /// Sets a setting and writes the file.
     fn set(&mut self, key: &str, value: &str) {
         match self.settings.set(key, value) {
-            Ok(_) if key == "game.language" => crate::words::choose(&self.settings.get(key)),
+            Ok(_) if key == "game.language" => self.speak(),
             Ok(_) => {}
             Err(e) if e.contains("couldn't be read") => self.fail(say("The settings can't be read now.")),
             Err(e) => self.fail(fill("The settings can't be written. {}", &[&e])),

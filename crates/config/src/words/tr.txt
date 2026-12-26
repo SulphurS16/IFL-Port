@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	{} güncellemesi eksik. 
 {} files are damaged. The first is {}.	{} dosya hasarlı. İlki {}.
 {} was changed. The port needs the original file.	{} değiştirilmiş. Port özgün dosyayı ister.
 It holds {}. The port needs inFAMOUS First Light.	İçinde {} var. Port inFAMOUS First Light oyununu ister.
-This release has a program the port doesn't know. Please report it as {}.	Bu sürümde portun tanımadığı bir program var. Lütfen {} olarak bildir.
+The port doesn't know this release's program yet. Please report it.	Port bu sürümün programını henüz tanımıyor. Lütfen bildir.
 The update is version {}. The port needs {}.	Güncelleme sürümü {}. Portun istediği {}.
 Safe Mode	Güvenli Mod
 Starts once in a window with default settings.	Bir kez pencerede varsayılan ayarlarla başlar.

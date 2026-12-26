@@ -255,8 +255,8 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Option<Vec<Wrong>> {
         Ok(Program::WithoutUpdate) => wrong(exit::GAME_VERSION, missing()),
         _ if folders.len() == 1 && t.version == "1.00" => wrong(exit::GAME_VERSION, missing()),
         _ if !t.version.is_empty() && t.version != VERSION => wrong(exit::GAME_VERSION, fill("The update is version {}. The port needs {}.", &[&t.version, VERSION])),
-        // (Another release with a program of its own: the port can't know its places. Its number tells which.)
-        Ok(Program::Other(id)) if known && t.id != TITLE_ID => wrong(exit::GAME_VERSION, fill("This release has a program the port doesn't know. Please report it as {}.", &[id])),
+        // (Another release with a program of its own: whether the port can play it, it finds out as it starts, `host::kin`.)
+        Ok(Program::Other(_)) if known && t.id != TITLE_ID => {}
         Ok(Program::Other(_)) => wrong(exit::GAME_UNUSABLE, fill("{} was changed. The port needs the original file.", &[&name])),
         Err(Unusable::Encrypted) => wrong(exit::GAME_UNUSABLE, fill("{} is still encrypted. The port needs decrypted files.", &[&name])),
         Err(Unusable::Damaged) => wrong(exit::GAME_UNUSABLE, fill("{} is damaged.", &[&name])),

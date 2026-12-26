@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	La mise à jour {} manqu
 {} files are damaged. The first is {}.	{} fichiers sont endommagés. Le premier est {}.
 {} was changed. The port needs the original file.	{} a été modifié. Le port exige le fichier d'origine.
 It holds {}. The port needs inFAMOUS First Light.	Il contient {}. Le port exige inFAMOUS First Light.
-This release has a program the port doesn't know. Please report it as {}.	Cette édition a un programme que le port ne connaît pas. Merci de le signaler comme {}.
+The port doesn't know this release's program yet. Please report it.	Le port ne connaît pas encore le programme de cette édition. Merci de le signaler.
 The update is version {}. The port needs {}.	La mise à jour est en version {}. Le port exige la {}.
 Safe Mode	Mode sans échec
 Starts once in a window with default settings.	Démarre une fois en fenêtre avec les réglages par défaut.

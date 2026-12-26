@@ -140,7 +140,7 @@ fn question(s: &mut State, input: &Input) -> Option<Vec<Draw>> {
         out.push(Draw::Text { x: look.list.left + look.heading_in, y, style: look.row, colour: look.headings, text: t.clone(), clip: look.list });
     }
     out.extend(book.draw(&page, &look, &Theirs, 1.0));
-    prompts(&[(button::CROSS, "Select"), (button::CIRCLE, "Back")], 760.0, -476.0, 1.0, &mut out);
+    prompts(&[(crate::pads::confirm(), "Select"), (crate::pads::back(), "Back")], 760.0, -476.0, 1.0, &mut out);
     Some(out)
 }
 /// The two panels, as the game's page has them; over other things than the pause menu with a shade behind them.
@@ -261,8 +261,8 @@ impl State {
             down: down(button::DOWN) || stick(1, 1),
             left: down(button::LEFT) || stick(0, -1),
             right: down(button::RIGHT) || stick(0, 1),
-            ok: pressed(button::CROSS),
-            back: pressed(button::CIRCLE),
+            ok: pressed(crate::pads::confirm()),
+            back: pressed(crate::pads::back()),
             reset: pressed(button::TRIANGLE),
             pointer: self.pointer.map(|p| p.map(|v| v / menus::size())),
             moved: std::mem::take(&mut self.moved),
@@ -689,8 +689,8 @@ fn drawn() -> (Vec<Draw>, bool) {
     out.extend(book.draw(&p, &look, &Theirs, strength));
     let mut l = Vec::new();
     match p.rows.get(book.row).map(|r| &r.what) {
-        Some(What::Press(_)) => l.push((button::CROSS, "Select")),
-        Some(What::Keys(_)) if !book.waits() => l.extend([(button::CROSS, "Change"), (button::TRIANGLE, "Default")]),
+        Some(What::Press(_)) => l.push((crate::pads::confirm(), "Select")),
+        Some(What::Keys(_)) if !book.waits() => l.extend([(crate::pads::confirm(), "Change"), (button::TRIANGLE, "Default")]),
         Some(What::Choice { .. } | What::Bar { .. }) => l.push((button::TRIANGLE, "Default")),
         _ => {}
     }
@@ -698,7 +698,7 @@ fn drawn() -> (Vec<Draw>, bool) {
     let right = if matches!(place, Place::Pause { .. }) {
         640.0
     } else {
-        l.push((button::CIRCLE, "Back"));
+        l.push((crate::pads::back(), "Back"));
         760.0
     };
     prompts(&l, right, -476.0, strength, &mut out);

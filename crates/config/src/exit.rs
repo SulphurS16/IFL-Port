@@ -31,6 +31,8 @@ pub const PROCESSOR: u8 = 11;
 pub const START: u8 = 12;
 /// The PC has no memory left.
 pub const NO_MEMORY: u8 = 13;
+/// A program of the game the port doesn't know well enough: another release's, built otherwise, or one that was changed.
+pub const OTHER_PROGRAM: u8 = 14;
 /// It crashed (the log says where).
 pub const CRASH: u8 = 101;
 /// The game's program gave up by itself.
@@ -53,6 +55,7 @@ pub fn says(code: u32) -> &'static str {
         PROCESSOR => "This PC's processor is too old for the game.",
         NO_MEMORY => "The PC ran out of memory. Close other programs and try again.",
         START => "The game couldn't start. The logs show what happened.",
+        OTHER_PROGRAM => "The port doesn't know this release's program yet. Please report it.",
         CRASH => "The game crashed. The logs show what happened.",
         // (What it noticed itself, and numbers of the system's own.)
         _ => "The game stopped because of a fault. The logs show what happened.",
@@ -60,7 +63,7 @@ pub fn says(code: u32) -> &'static str {
 }
 
 /// All there are.
-pub const ALL: [u8; 16] = [FINE, ENDED, ARGUMENTS, CARD_LOST, RUNNING, NO_GAME, GAME_UNUSABLE, GAME_VERSION, GRAPHICS, FOLDER, ADDRESSES, PROCESSOR, START, NO_MEMORY, CRASH, GAVE_UP];
+pub const ALL: [u8; 17] = [FINE, ENDED, ARGUMENTS, CARD_LOST, RUNNING, NO_GAME, GAME_UNUSABLE, GAME_VERSION, GRAPHICS, FOLDER, ADDRESSES, PROCESSOR, START, NO_MEMORY, OTHER_PROGRAM, CRASH, GAVE_UP];
 
 #[cfg(test)]
 mod tests {

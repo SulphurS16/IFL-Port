@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	Opdateringen {} mangler.
 {} files are damaged. The first is {}.	{} filer er beskadiget. Den første er {}.
 {} was changed. The port needs the original file.	{} er blevet ændret. Porten skal bruge den originale fil.
 It holds {}. The port needs inFAMOUS First Light.	Den indeholder {}. Porten skal bruge inFAMOUS First Light.
-This release has a program the port doesn't know. Please report it as {}.	Denne udgave har et program, som porten ikke kender. Meld det som {}.
+The port doesn't know this release's program yet. Please report it.	Porten kender ikke denne udgaves program endnu. Meld det gerne.
 The update is version {}. The port needs {}.	Opdateringen er version {}. Porten kræver {}.
 Safe Mode	Fejlsikret tilstand
 Starts once in a window with default settings.	Starter én gang i et vindue med standardindstillinger.

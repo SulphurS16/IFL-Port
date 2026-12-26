@@ -13,9 +13,8 @@
 //!
 //! `IFL_OFTEN=0`: once a frame, as the engine has it (to compare); `switch minds off` in a list of steps: the minds alone.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
 
 const EVERY: f32 = 1.0 / 40.0;
@@ -80,9 +79,8 @@ impl Minds {
         }
     }
 }
-thread_local! {
-    static MINDS: RefCell<Minds> = RefCell::default();
-}
+/// (One for all threads, whichever they think on.)
+static MINDS: LazyLock<Mutex<Minds>> = LazyLock::new(Default::default);
 /// How often minds were made up, and how often they stayed as they were, since this was last asked.
 static MADE_UP: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 pub fn told() -> Option<String> {
@@ -95,9 +93,9 @@ pub static TOLD: AtomicBool = AtomicBool::new(false);
 
 host::for_game! {
     fn mind(tree: usize) -> usize {
-        // SAFETY: the engine's tree and its clock, on the thread its people think on.
+        // SAFETY: the engine's tree and its clock, on the thread that works on it.
         let (is_on, now) = unsafe { (*((tree + IS_ON) as *const usize), *(host::at(PLAIN) as *const i32)) };
-        let time = MINDS.with_borrow_mut(|m| m.now(tree, now));
+        let time = MINDS.lock().unwrap().now(tree, now);
         let stays = is_on != 0 && !time && MINDFUL.load(Relaxed) && !*THEIRS;
         MADE_UP[stays as usize].fetch_add(1, Relaxed);
         if stays { is_on } else { own::mind()(tree) }

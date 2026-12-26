@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	Uppdateringen {} saknas.
 {} files are damaged. The first is {}.	{} filer är skadade. Den första är {}.
 {} was changed. The port needs the original file.	{} har ändrats. Porten behöver originalfilen.
 It holds {}. The port needs inFAMOUS First Light.	Den innehåller {}. Porten behöver inFAMOUS First Light.
-This release has a program the port doesn't know. Please report it as {}.	Den här utgåvan har ett program som porten inte känner till. Rapportera det som {}.
+The port doesn't know this release's program yet. Please report it.	Porten känner inte till den här utgåvans program än. Rapportera det gärna.
 The update is version {}. The port needs {}.	Uppdateringen är version {}. Porten kräver {}.
 Safe Mode	Felsäkert läge
 Starts once in a window with default settings.	Startar en gång i ett fönster med standardinställningar.

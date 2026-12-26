@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	Falta a atualização {}
 {} files are damaged. The first is {}.	{} ficheiros estão danificados. O primeiro é {}.
 {} was changed. The port needs the original file.	{} foi alterado. O port precisa do ficheiro original.
 It holds {}. The port needs inFAMOUS First Light.	Contém {}. O port precisa de inFAMOUS First Light.
-This release has a program the port doesn't know. Please report it as {}.	Esta edição tem um programa que o port não conhece. Comunica-o como {}.
+The port doesn't know this release's program yet. Please report it.	O port ainda não conhece o programa desta edição. Comunica-o, por favor.
 The update is version {}. The port needs {}.	A atualização é a versão {}. O port precisa da {}.
 Safe Mode	Modo de segurança
 Starts once in a window with default settings.	Inicia uma vez em janela com as definições predefinidas.

@@ -461,7 +461,7 @@ static FIND: Mutex<Option<Seen>> = Mutex::new(None);
 fn place(a: u64) -> String {
     let base = host::base() as u64;
     let size = host::program().size as u64;
-    if (base..base + size).contains(&a) { format!("+{:x}", a - base) } else { format!("{a:x}") }
+    if (base..base + size).contains(&a) { format!("+{:x}", host::known(a as usize)) } else { format!("{a:x}") }
 }
 
 /// Finds a number by how it changes, between two of the game's frames. `start`: a copy of the game's memory (but the blocks for the
@@ -598,7 +598,7 @@ pub fn objects(how: &str) -> Result<(), String> {
     let w: Vec<u64> = how.split_whitespace().map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16)).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let (&table, fields) = w.split_first().ok_or("which class's table?")?;
     let fields = fields.to_vec();
-    let table = host::base() as u64 + table;
+    let table = host::at(table as u32) as u64;
     let told = Arc::new(Mutex::new(Vec::<String>::new()));
     let out = told.clone();
     at_frames(Box::new(move || {
@@ -696,7 +696,7 @@ pub fn moving(metres: f32, frames: u32, only: Option<u64>) -> Result<(), String>
             let f = |j: usize, half: u32| f32::from_bits((w[j] >> half) as u32);
             let p = [f(0x24, 0), f(0x24, 32), f(0x25, 0)];
             let d = p.iter().zip(was).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
-            if w[0] == host::base() as u64 + table && (2.0..5000.0).contains(&d) && only.is_none_or(|t| t == table) {
+            if w[0] == host::at(table as u32) as u64 && (2.0..5000.0).contains(&d) && only.is_none_or(|t| t == table) {
                 l.push((d, table, o, was, p));
             }
         }

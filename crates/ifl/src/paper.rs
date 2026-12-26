@@ -16,7 +16,7 @@ use pages::{Draw, Letters, Rect, Style};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-mod at {
+pub(crate) mod at {
     pub const WRITERS: u32 = 0xfae6e0;
     pub const WRITER: usize = 0x32b70;
     /// The letters' material, with the slots of its two pictures; a white picture (+0x18).
@@ -34,7 +34,7 @@ mod at {
     pub const PICTURE: usize = 0x48;
     pub const ONE_BY_SIZE: usize = 0x50;
 }
-fn get<T: Copy>(at: usize) -> T {
+pub(crate) fn get<T: Copy>(at: usize) -> T {
     // SAFETY: a field of an object of the engine's, or a word of its data.
     unsafe { (at as *const T).read_unaligned() }
 }
@@ -86,41 +86,67 @@ const _: () = assert!(size_of::<Batch>() == 0xb0 && std::mem::offset_of!(Batch, 
 const MOST: usize = 4096;
 const TURNS: usize = 3;
 /// The letters' part of a line, and how far down in it they stand (the engine's own numbers for Latin letters, 0xa80fd0); signs take all of it.
-const LETTER: f32 = 0.8;
-const DOWN: f32 = 0.15;
+pub(crate) const LETTER: f32 = 0.8;
+pub(crate) const DOWN: f32 = 0.15;
 /// Signs: a font of their own.
 const SIGNS: std::ops::Range<u32> = 0xf080..0xf900;
 
 /// A font of the engine's.
 #[derive(Clone, Copy, PartialEq)]
-struct Font(usize);
+pub(crate) struct Font(pub usize);
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Letter {
-    code: u16,
-    from: [u16; 2],
-    size: [u16; 2],
-    beside: i16,
-    below: i16,
-    next: u16,
-    channels: u32,
-    _a: u32,
+pub(crate) struct Letter {
+    pub code: u16,
+    pub from: [u16; 2],
+    pub size: [u16; 2],
+    pub beside: i16,
+    pub below: i16,
+    pub next: u16,
+    pub channels: u32,
+    pub _a: u32,
     /// Closer to or farther from some letters behind it: where the pairs stand (the other's number, how much), and how many.
-    pairs: usize,
+    pub pairs: usize,
 }
 const _: () = assert!(size_of::<Letter>() == 0x20);
+/// Memory the processor writes and the card reads, of the engine's; it stays ours.
+pub(crate) fn take(bytes: usize, align: usize) -> usize {
+    theirs::take_memory()(host::at(at::MEMORY), bytes, 0, align, 0x5e)
+}
 impl Font {
     /// The font of a kind, or the one of its signs. (The first kind stands in for one that isn't there, as in the engine.)
     fn of(kind: u32, signs: bool) -> Option<Font> {
         let one = |k: u32| get::<usize>(host::at(at::WRITERS) + k as usize * at::WRITER + signs as usize * 8);
         [kind.min(6), 0].into_iter().map(one).find(|f| *f != 0).map(Font)
     }
-    fn letter(self, code: u32) -> Option<Letter> {
+    /// A letter that is in it.
+    pub fn find(self, code: u32) -> Option<Letter> {
         let (l, n): (usize, i32) = (get(self.0 + at::LETTERS), get(self.0 + at::COUNT));
+        if l == 0 {
+            return None;
+        }
         // SAFETY: the font's own table.
         let l = unsafe { std::slice::from_raw_parts(l as *const Letter, n.max(0) as usize) };
-        let find = |c: u32| l.binary_search_by_key(&c, |x| x.code as u32).ok().map(|i| l[i]);
-        find(if code == 0xa0 { 0x20 } else { code }).or_else(|| find('?' as u32))
+        l.binary_search_by_key(&code, |x| x.code as u32).ok().map(|i| l[i])
+    }
+    /// What can stand for a letter. (Not every language's font has every sign.)
+    fn others(code: u32) -> &'static [char] {
+        match char::from_u32(code) {
+            Some('\u{a0}') => &[' '],
+            Some('\u{b0}') => &['\u{ba}', '\u{2da}', ' '],
+            Some('\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{ab}' | '\u{bb}') => &['"'],
+            Some('\u{2018}' | '\u{2019}') => &['\''],
+            Some('\u{2013}' | '\u{2014}') => &['-'],
+            _ => &[],
+        }
+    }
+    /// Whether a letter can be written with it, or something that stands for it. (Signs of buttons have a font of their own.)
+    pub fn has(self, code: u32) -> bool {
+        SIGNS.contains(&code) || code >= PLAYING || self.find(code).is_some() || Font::others(code).iter().any(|c| self.find(*c as u32).is_some())
+    }
+    /// (The next best one, before the engine's own way out.)
+    fn letter(self, code: u32) -> Option<Letter> {
+        self.find(code).or_else(|| Font::others(code).iter().chain(&['?']).find_map(|c| self.find(*c as u32)))
     }
     /// How far on the letter behind stands, for a size of 1.
     fn on(self, l: &Letter, next: u32) -> f32 {
@@ -142,16 +168,14 @@ impl Font {
         let half = (edge / 2) as f32;
         let down = if sign { 0.0 } else { (get::<u16>(self.0 + at::LINE) as f32 * DOWN).trunc() };
         let [w, h] = l.size.map(|n| (n + edge) as f32);
+        // (One of ours lies point for point on the screen's.)
+        let whole = |v: f32| crate::letters::ours(self.0).map_or(v, |(_, by)| (v * by).round() / by);
+        let (x, top) = (whole(x), whole(top));
         let (left, up) = (x + (l.beside as f32 - half) * size, top - (down - half + l.below as f32) * size);
         let (u, v) = (l.from[0] as f32 - half, l.from[1] as f32 - half);
         self.part([left, up, left + w * size, up - h * size], [u, v, u + w, v + h], colour, l.channels)
     }
     /// A part of the font's picture (left, top, right, bottom, in its points) laid over a place (the same way round).
-    fn has(self, code: u32) -> bool {
-        let (l, n): (usize, i32) = (get(self.0 + at::LETTERS), get(self.0 + at::COUNT));
-        // SAFETY: the font's own table.
-        unsafe { std::slice::from_raw_parts(l as *const Letter, n.max(0) as usize) }.binary_search_by_key(&code, |x| x.code as u32).is_ok()
-    }
     fn part(self, to: [f32; 4], from: [f32; 4], colour: u32, channels: u32) -> [Corner; 4] {
         let by: [f32; 2] = get(self.0 + at::ONE_BY_SIZE);
         let one = |x: usize, y: usize| Corner { at: [to[x], to[y], 0.0], on: [from[x] * by[0], 1.0 - from[y] * by[1]], colour, channels };
@@ -160,12 +184,18 @@ impl Font {
     fn wide(self, text: &str, size: f32) -> f32 {
         text.chars().filter_map(|c| self.letter(c as u32)).map(|l| self.on(&l, 0)).sum::<f32>() * size * LETTER
     }
+    /// The number a part of what is written has for it: a kind of the engine's, or one of ours.
+    fn number(self, kind: u32) -> u32 {
+        crate::letters::ours(self.0).map_or(kind, |(i, _)| OURS + i as u32)
+    }
 }
+/// Our own fonts' numbers begin here, behind the engine's seven.
+const OURS: u32 = 100;
 /// Whether the game's font for rows has every letter of a text. (Yes as long as there is none yet.)
 pub fn shows(text: &str) -> bool {
     host::base() == 0 || Font::of(0, false).is_none_or(|f| text.chars().all(|c| f.has(c as u32)))
 }
-/// Whether the game's fonts for rows and headings have every letter of the port's texts in a language (by the console's number). Yes as long as there are no fonts yet.
+/// Whether the port's texts in a language (by the console's number) can be written: with the game's fonts, or with letters of the player's system (`letters`). Yes as long as there are no fonts yet.
 pub fn writes(language: usize) -> bool {
     use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
     static KNOWN: [AtomicU8; config::texts::LANGUAGES.len()] = [const { AtomicU8::new(0) }; config::texts::LANGUAGES.len()];
@@ -178,9 +208,11 @@ pub fn writes(language: usize) -> bool {
         let all: std::collections::BTreeSet<char> = config::texts::all_of(language).flat_map(|t| t.chars().chain(t.chars().flat_map(char::to_uppercase))).filter(|c| !c.is_whitespace()).collect();
         let none: String = all.iter().filter(|c| !rows.has(**c as u32) || !headings.has(**c as u32)).collect();
         // (Said before anybody else asks: a line of the log may ask for a text, too.)
-        known.store(1 + !none.is_empty() as u8, Relaxed);
+        let others = none.is_empty() || crate::letters::can(language);
+        known.store(1 + !others as u8, Relaxed);
         if !none.is_empty() {
-            crate::say!("the game's fonts lack {} of the {} letters the port's texts need in {}: they are in English. {}", none.chars().count(), all.len(), config::texts::LANGUAGES[language].0, none.chars().take(60).collect::<String>());
+            let how = if others { "others are drawn for them" } else { "they are in English" };
+            crate::say!("the game's fonts lack {} of the {} letters the port's texts need in {}: {how}. {}", none.chars().count(), all.len(), config::texts::LANGUAGES[language].0, none.chars().take(60).collect::<String>());
         }
     }
     known.load(Relaxed) == 1
@@ -193,6 +225,14 @@ const ON_CAP: f32 = 0.7;
 const CAP: f32 = 0.8;
 const BESIDE: f32 = 0.17;
 const APART: f32 = 0.06;
+/// The font for what is written on a cap in a line `size` high: ours where the game's lacks a letter.
+fn on_cap(main: Font, c: &Cap, size: f32) -> Font {
+    let Cap::Key(t) = c else { return main };
+    match crate::letters::hand(main, Style { font: 0, size: size * ON_CAP }, &t.chars().collect::<Vec<_>>()) {
+        crate::letters::Hand::Ours(f) => f,
+        _ => main,
+    }
+}
 /// How far on the next letter stands behind a cap in a line `size` high.
 fn cap_wide(main: Font, c: &Cap, size: f32) -> f32 {
     match c {
@@ -252,6 +292,13 @@ pub fn letters_at(writer: usize, number: i32) -> usize {
     let half: i32 = get(writer + HALF);
     get::<usize>(writer + HALVES + half as usize * 8) + number as usize * size_of::<[Corner; 4]>()
 }
+/// A cap in the engine's own texts, which have their fonts' pictures and no other: with its English name where the font lacks a letter of the player's language.
+fn written_with(main: Font, c: Cap) -> Cap {
+    match c {
+        Cap::Key(t) if !t.chars().all(|c| main.has(c as u32)) => Cap::Key(config::texts::in_english(&t).into()),
+        c => c,
+    }
+}
 /// How far on the next letter stands behind the sign `letter` (which one of its font) of a text with these fonts, if a cap stands for it.
 pub fn cap_on(fonts: usize, letter: u16, size: f32) -> Option<f32> {
     let (main, signs): (usize, usize) = (get(fonts), get(fonts + 8));
@@ -259,7 +306,7 @@ pub fn cap_on(fonts: usize, letter: u16, size: f32) -> Option<f32> {
         return None;
     }
     let code: u16 = get(get::<usize>(signs + at::LETTERS) + letter as usize * size_of::<Letter>());
-    Some(cap_wide(Font(main), &crate::signs::cap(code as u32)?, size))
+    Some(cap_wide(Font(main), &written_with(Font(main), crate::signs::cap(code as u32)?), size))
 }
 /// Puts caps where the engine has just written signs: from its letter `from` on.
 pub fn caps(writer: usize, batch: usize, text: usize, from: i32) {
@@ -281,7 +328,7 @@ pub fn caps(writer: usize, batch: usize, text: usize, from: i32) {
         let c = unsafe { place(i).read_unaligned() };
         // (Which sign it is: by where it lies on their picture, and that no letter of the text's own font has its channels.)
         let Some(l) = table.iter().find(|l| l.channels == c[0].channels && signs.corners(l, true, 0.0, 0.0, 1.0, 0)[0].on == c[0].on && signs.corners(l, true, 0.0, 0.0, 1.0, 0)[2].on == c[2].on) else { continue };
-        let Some(cap) = crate::signs::cap(l.code as u32) else { continue };
+        let Some(cap) = crate::signs::cap(l.code as u32).map(|c| written_with(main, c)) else { continue };
         // From the sign's corner back to its line.
         let own = signs.corners(l, true, 0.0, 0.0, size, 0);
         let (x, top) = (c[0].at[0] - own[0].at[0], c[0].at[1] - own[0].at[1]);
@@ -318,7 +365,17 @@ impl Letters for Theirs {
 pub const PLAYING: u32 = 0x10_0000;
 /// A text's letters: the font, the letter, how far on the next one stands, and the cap that stands in a sign's place.
 fn run(style: Style, text: &str) -> impl Iterator<Item = (Font, Letter, f32, Option<crate::signs::Cap>)> + '_ {
-    let mut l = text.chars().peekable();
+    let mut l: Vec<char> = text.chars().collect();
+    // (What the game's font lacks a letter for is written with one of ours altogether.)
+    let own = match Font::of(style.font, false).map(|m| crate::letters::hand(m, style, &l)) {
+        Some(crate::letters::Hand::Ours(f)) => Some(f),
+        Some(crate::letters::Hand::Coming) => {
+            l.clear();
+            None
+        }
+        _ => None,
+    };
+    let mut l = l.into_iter().peekable();
     let code = |c: char| if c as u32 >= PLAYING { c as u32 - PLAYING } else { c as u32 };
     // (A sign another one stands for is as wide as that one: `signs`.)
     std::iter::from_fn(move || {
@@ -326,10 +383,10 @@ fn run(style: Style, text: &str) -> impl Iterator<Item = (Font, Letter, f32, Opt
             let given = l.next()?;
             let c = code(given);
             let signs = SIGNS.contains(&c);
-            let Some((f, x)) = Font::of(style.font, signs).and_then(|f| f.letter(c).map(|x| (f, x))) else { continue };
+            let Some((f, x)) = own.filter(|_| !signs).or_else(|| Font::of(style.font, signs)).and_then(|f| f.letter(c).map(|x| (f, x))) else { continue };
             let menu = given as u32 == c && crate::menus::open();
             if signs && let (Some(cap), Some(m)) = (crate::signs::cap_in(c, menu), Font::of(style.font, false)) {
-                return Some((f, x, cap_wide(m, &cap, style.size), Some(cap)));
+                return Some((f, x, cap_wide(on_cap(m, &cap, style.size), &cap, style.size), Some(cap)));
             }
             let next = l.peek().map_or(0, |c| code(*c));
             let on = f.on(&x, if SIGNS.contains(&next) == signs { next } else { 0 });
@@ -381,8 +438,15 @@ fn corners(list: &[Draw]) -> Vec<(Option<u32>, [Corner; 4])> {
                 for (f, l, on, cap) in run(*style, text) {
                     let signs = SIGNS.contains(&(l.code as u32));
                     match (cap, Font::of(style.font, false)) {
-                        (Some(cap), Some(m)) => out.extend(cap_corners(m, f, &cap, x, top, style.size, colour).into_iter().filter_map(|c| cut(c, clip)).map(|c| (Some(style.font), c))),
-                        _ => out.extend(cut(f.corners(&l, signs, x, top, style.size, colour), clip).map(|c| (Some(style.font), c))),
+                        (Some(cap), Some(m)) => {
+                            let m = on_cap(m, &cap, style.size);
+                            out.extend(cap_corners(m, f, &cap, x, top, style.size, colour).into_iter().filter_map(|c| cut(c, clip)).map(|c| (Some(m.number(style.font)), c)))
+                        }
+                        // (A sign goes with whatever letters stand before it: its picture is the same for all.)
+                        _ => {
+                            let of = if signs { out.last().and_then(|x: &(Option<u32>, _)| x.0) } else { None }.unwrap_or(f.number(style.font));
+                            out.extend(cut(f.corners(&l, signs, x, top, style.size, colour), clip).map(|c| (Some(of), c)))
+                        }
                     }
                     x += on;
                 }
@@ -482,7 +546,8 @@ fn write(context: usize) {
     for (font, from, to) in parts {
         for (k, slot) in at::PICTURES.into_iter().enumerate() {
             let slot: i8 = get(material + slot);
-            if let Some(f) = Font::of(font, k == 1).filter(|_| slot != -1) {
+            let own = font.checked_sub(OURS).filter(|_| k == 0).and_then(|i| crate::letters::numbered(i as usize));
+            if let Some(f) = own.or_else(|| Font::of(font, k == 1)).filter(|_| slot != -1) {
                 theirs::picture()(context, 3, slot as u32, get(f.0 + at::PICTURE));
             }
         }

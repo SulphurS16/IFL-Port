@@ -100,6 +100,29 @@ const IN_MENUS: [(keys::Input, u32); 17] = {
         (Key(79), RIGHT), (Wheel(true), UP), (Wheel(false), DOWN), (Key(20), L2), (Key(8), R2), (Key(58), TRIANGLE), (Key(21), SQUARE),
     ]
 };
+/// Whether the circle confirms in this copy's menus and the cross goes back, as in Japan. The copy's own card says it (`ATTRIBUTE` of its `param.sfo`: with 2 it is the cross), and the game
+/// has it out of its `playgo.pgm` (0x181870). All its menus go by that word, and two of the signs in its texts. (Found in another port of the author's, `crates/iss/src/pads.rs` there, a1a634c.)
+fn circle_confirms() -> bool {
+    const CARD: u32 = 0xf2d4f8;
+    // SAFETY: the engine's word for it, once there is an engine. (Before it has read the card there is no menu.)
+    host::base() != 0 && unsafe { *(host::at(CARD) as *const u32) } & 2 == 0
+}
+/// The button that confirms in menus, and the one that goes back.
+pub fn confirm() -> u32 {
+    if circle_confirms() { button::CIRCLE } else { button::CROSS }
+}
+pub fn back() -> u32 {
+    if circle_confirms() { button::CROSS } else { button::CIRCLE }
+}
+/// The keys of menus and what they press in this copy's.
+fn in_menus() -> impl Iterator<Item = (keys::Input, u32)> {
+    let as_here = |b| match b {
+        button::CROSS => confirm(),
+        button::CIRCLE => back(),
+        b => b,
+    };
+    IN_MENUS.iter().map(move |(k, b)| (*k, as_here(*b)))
+}
 /// What the player had in hand last.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hand {
@@ -169,7 +192,7 @@ pub fn shown() -> Hand {
 }
 /// The key that presses one of the console's buttons, as it is written on its cap: in menus theirs, else the first of the player's own.
 pub fn key_for(b: u32, menu: bool) -> Option<String> {
-    if menu && let Some(m) = IN_MENUS.iter().find(|m| m.1 == b) {
+    if menu && let Some(m) = in_menus().find(|m| m.1 == b) {
         return Some(config::caps::cap(&keys::Bound { with: 0, input: m.0 }));
     }
     let l = layout();
@@ -316,7 +339,7 @@ fn with_keyboard(mut s: Stand, look: &Look, layout: &Layout, menu: bool) -> Stan
         }
     }
     if menu {
-        IN_MENUS.iter().filter(|(k, _)| look.has(*k)).for_each(|(_, bit)| s.buttons |= bit);
+        in_menus().filter(|(k, _)| look.has(*k)).for_each(|(_, bit)| s.buttons |= bit);
     }
     // (The triggers go all the way with their buttons: the game reads how far they are in.)
     for (i, bit) in [0x100, 0x200].into_iter().enumerate() {

@@ -29,6 +29,7 @@
 //!   writes <place> [<frames>]      (who writes four bytes there: into the log; a place in the program as +<offset>, an address in hex, or `object0+120`)
 //!   track <place> <frames>         (how far the float there goes a frame and a second of the game's: into the log)
 //!   spoken                         (which languages the game's own letters are enough for: into the log)
+//!   tongue <language> | off        (the port's own words in a language this copy hasn't got: japanese, korean, chinese, chinese_s, russian, ...)
 //!   where                          (where every thread of the program stands: into the log)
 //!   clock                          (the clock's factors that aren't 1 and its pulse of slow motion: into the log)
 //!   upgrade <name>|0x<number> [<flags>]   (gives the hero an upgrade through the game's own setter: its flags and 7, or those given)
@@ -150,6 +151,8 @@ enum Step {
     Where,
     /// Which languages the game's own letters are enough for, into the log.
     Spoken,
+    /// The port's own words in another language.
+    Tongue(String),
     Switch(&'static std::sync::atomic::AtomicBool, bool),
     NamesAll(bool),
     Apart(u8),
@@ -286,6 +289,7 @@ fn step(line: &str) -> Result<Step, String> {
         }
         "where" => Step::Where,
         "spoken" => Step::Spoken,
+        "tongue" => Step::Tongue(word(1)?.into()),
         "since" => Step::Since(w[1..].iter().map(|x| x.to_string()).collect()),
         "early" => Step::Early(match word(1)? { "on" => true, "off" => false, w => return Err(format!("early on or off, not {w}")) }),
         "ahead" => Step::Ahead(number(1, None)? as u32),
@@ -421,7 +425,7 @@ fn step(line: &str) -> Result<Step, String> {
 /// A place for `writes` and `track`: `+<offset>` in the program, an address, or by a thing's name as in the other steps (`object0+120`).
 fn address(text: &str) -> Result<u64, String> {
     match text.strip_prefix('+') {
-        Some(o) => u64::from_str_radix(o, 16).map(|o| host::base() as u64 + o).map_err(|_| format!("{text} isn't a place")),
+        Some(o) => u32::from_str_radix(o, 16).map(|o| host::at(o) as u64).map_err(|_| format!("{text} isn't a place")),
         None => match u64::from_str_radix(text.trim_start_matches("0x"), 16) {
             Ok(a) => Ok(a),
             Err(_) => crate::probe::place(text).map(|a| a as u64),
@@ -703,6 +707,7 @@ fn play(line: &str, s: Step) {
         Step::Switch(s, on) => s.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Since(ref w) => crate::ticks::since(w),
         Step::Where => crate::report::threads(),
+        Step::Tongue(l) => crate::speak(&l).unwrap_or_else(|e| say!("tongue: {e}")),
         Step::Spoken => say!("the game's letters are enough for {}", (0..config::texts::LANGUAGES.len()).filter(|n| crate::paper::writes(*n)).map(|n| config::texts::LANGUAGES[n].0).collect::<Vec<_>>().join(", ")),
         Step::NamesAll(on) => drop(draw::card().map(|k| k.names_all.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Early(on) => crate::begins::EARLY.store(on, std::sync::atomic::Ordering::Relaxed),

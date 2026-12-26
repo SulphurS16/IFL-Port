@@ -101,6 +101,23 @@ pub fn all_of(language: usize) -> impl Iterator<Item = &'static str> {
     words(language.min(LANGUAGES.len() - 1)).values().copied()
 }
 
+/// Whether a language is written with letters no font of ours has.
+pub fn of_the_east(name: &str) -> bool {
+    matches!(name, "japanese" | "korean" | "chinese" | "chinese_s")
+}
+/// The language of our texts now, by its name.
+pub fn now() -> &'static str {
+    LANGUAGES[language()].0
+}
+/// All letters our texts in it need, capitals too, each once, with those of numbers and names.
+pub fn letters() -> std::collections::BTreeSet<char> {
+    let plain = (' '..='~').chain('\u{a0}'..='\u{ff}');
+    LANGUAGES[language()].2.chars().filter(|c| !c.is_control()).flat_map(|c| [c].into_iter().chain(c.to_uppercase())).chain(plain).collect()
+}
+/// What a text of ours in the player's language is in English (itself, if it isn't one of ours).
+pub fn in_english(text: &str) -> &str {
+    words(language()).iter().find(|w| *w.1 == text).map_or(text, |w| w.0)
+}
 /// Which language the player reads, by the console's number: whoever knows says so.
 static LANGUAGE: OnceLock<fn() -> usize> = OnceLock::new();
 fn language() -> usize {

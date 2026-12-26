@@ -296,7 +296,7 @@ The update {} is missing. It goes in a folder named {}.
 {} files are damaged. The first is {}.
 {} was changed. The port needs the original file.
 It holds {}. The port needs inFAMOUS First Light.
-This release has a program the port doesn't know. Please report it as {}.
+The port doesn't know this release's program yet. Please report it.
 The update is version {}. The port needs {}.
 Safe Mode
 Starts once in a window with default settings.

@@ -19,10 +19,13 @@ done, but the game may stutter then.
 
 
 THE GAME
-The American release, CUSA00575, with its update 1.04, dumped from your own PS4
-and decrypted. The game folder holds two folders, CUSA00575 and
-CUSA00575-patch. The launcher checks them and says what is missing. The port
-decrypts nothing.
+Any release of the game with its newest update, 1.04, dumped from your own PS4
+and decrypted. That is CUSA00575 (America), CUSA00897 (Europe), CUSA00996
+(Japan) or CUSA01064 (Asia). The update can be merged into the game's folder or
+lie beside it in a folder of its own, such as CUSA00575-patch. Add-ons you own
+are found in the same place. The launcher checks the files and says what is
+missing. The port decrypts nothing.
+Only the American release could be tried so far.
 
 
 YOUR PC

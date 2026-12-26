@@ -7,7 +7,7 @@ use sys::fault::{Fault, Kind};
 pub fn place(a: u64) -> String {
     let base = host::base() as u64;
     if base != 0 && (base..base + host::program().size as u64 + (1 << 20)).contains(&a) {
-        return format!("game+{:#x}", a - base);
+        return format!("game+{:#x}", host::known(a as usize));
     }
     match sys::fault::file_of(a as usize) {
         Some((name, at)) => format!("{name}+{at:#x}"),
@@ -30,7 +30,7 @@ fn others(sp: u64, most: usize) -> Vec<String> {
 /// Calls in one line: the game's as in the engine notes, others by the file they are in.
 pub fn line(way: &[u64]) -> String {
     let (base, size) = (host::base() as u64, if host::base() != 0 { host::program().code.1 as u64 } else { 0 });
-    way.iter().map(|a| if size != 0 && (base..base + size).contains(a) { format!("{:x}", a - base) } else { place(*a) }).collect::<Vec<_>>().join(" ")
+    way.iter().map(|a| if size != 0 && (base..base + size).contains(a) { format!("{:x}", host::known(*a as usize)) } else { place(*a) }).collect::<Vec<_>>().join(" ")
 }
 /// Where every thread of the program stands, a line each: for something that has stood still too long.
 pub fn threads() {
@@ -51,7 +51,7 @@ pub fn callers(sp: u64, most: usize) -> Vec<u64> {
             // SAFETY: the game's code.
             let b = unsafe { std::slice::from_raw_parts((v - 7) as *const u8, 7) };
             if b[2] == 0xE8 || b[5] == 0xFF || b[4] == 0xFF || b[1] == 0xFF || b[0] == 0xFF {
-                l.push(v - base);
+                l.push(host::known(v as usize) as u64);
                 if l.len() == most {
                     break;
                 }

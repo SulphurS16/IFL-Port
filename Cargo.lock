@@ -178,6 +178,7 @@ name = "ifl"
 version = "0.1.0"
 dependencies = [
  "atrac9",
+ "canvas",
  "clib",
  "config",
  "draw",

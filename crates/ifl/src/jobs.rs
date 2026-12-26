@@ -108,7 +108,7 @@ fn put(list: usize) {
 }
 fn is_fine(job: usize) -> bool {
     // SAFETY: a job of the engine's, as in `run`.
-    FINE.contains(&unsafe { *((job + 8) as *const usize) }.wrapping_sub(host::base()))
+    FINE.contains(&host::known(unsafe { *((job + 8) as *const usize) }))
 }
 fn call() {
     CALLS.fetch_add(1, SeqCst);
@@ -151,7 +151,7 @@ fn take(of: Option<usize>) -> Option<usize> {
 fn run(job: usize) {
     unsafe {
         let (f, with) = (*((job + 8) as *const usize), *((job + 0x10) as *const usize));
-        let _s = sys::spans::span("job", (f - host::base()) as u64);
+        let _s = sys::spans::span("job", host::known(f) as u64);
         std::mem::transmute::<usize, host::game_fn!(fn(usize))>(f)(with);
     }
     state(job).store(2, Release);
@@ -231,7 +231,7 @@ host::for_game! {
                 // (While there is more, one more comes.)
                 more();
                 // SAFETY: the engine's job.
-                let mut what = unsafe { *((j + 8) as *const usize) }.wrapping_sub(host::base()) as u64;
+                let mut what = host::known(unsafe { *((j + 8) as *const usize) }) as u64;
                 if what == DRAWS {
                     // SAFETY: with the context it draws into: which pass, and which piece of it.
                     let [pass, piece] = unsafe { *((*((j + 0x10) as *const usize) + 0xde90) as *const [u32; 2]) };

@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	De update {} ontbreekt. 
 {} files are damaged. The first is {}.	{} bestanden zijn beschadigd. Het eerste is {}.
 {} was changed. The port needs the original file.	{} is gewijzigd. De port heeft het originele bestand nodig.
 It holds {}. The port needs inFAMOUS First Light.	Er staat {} in. De port heeft inFAMOUS First Light nodig.
-This release has a program the port doesn't know. Please report it as {}.	Deze uitgave heeft een programma dat de port niet kent. Meld het als {}.
+The port doesn't know this release's program yet. Please report it.	De port kent het programma van deze uitgave nog niet. Meld het alsjeblieft.
 The update is version {}. The port needs {}.	De update is versie {}. De port heeft {} nodig.
 Safe Mode	Veilige modus
 Starts once in a window with default settings.	Start eenmaal in een venster met standaardinstellingen.

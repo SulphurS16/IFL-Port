@@ -54,6 +54,7 @@ mod inhand;
 mod jobs;
 mod keeping;
 mod lens;
+mod letters;
 mod log;
 mod look;
 mod looks;
@@ -112,6 +113,7 @@ const PROGRAM: host::Known = host::Known {
     identity: config::game::PROGRAM,
     thread_reads: 3674,
     sse4a: &[(0x9748b0, 0x9769d0), (0x9775c0, 0x9793d0)],
+    kin: include_bytes!("../../../data/program-1.04.bin"),
 };
 /// Where it lies in memory: always the same where that is free, so that addresses in reports mean the same.
 const PLACES: [usize; 4] = [0x10_0000_0000, 0x18_0000_0000, 0x60_0000_0000, 0x70_0000_0000];
@@ -221,6 +223,13 @@ fn cant_start(code: u8, why: &str) -> ! {
     std::process::exit(code as i32)
 }
 
+/// For tests (`tongue <language>`): words of ours in a language this copy of the game hasn't got.
+static TONGUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+pub fn speak(language: &str) -> Result<(), String> {
+    let n = if language == "off" { usize::MAX } else { config::texts::number(language).ok_or("a language by the engine's name for it")? };
+    TONGUE.store(n, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
 /// Whoever started the program tells the player how it ended (`--launcher`).
 static TOLD_BY_OTHERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// It ended other than the player wished: the port's launcher says what happened and what to do, unless somebody else does. (Also from a fault: nothing of this
@@ -243,6 +252,10 @@ pub fn tell_the_player(code: u8) {
 /// Which language the port's own words are in, by the console's number: the one the engine has for its texts, before there is an engine the player's choice or the system's. English where the
 /// game's own letters lack some of that language's (`paper::writes`).
 fn language() -> usize {
+    let test = TONGUE.load(std::sync::atomic::Ordering::Relaxed);
+    if test < config::texts::LANGUAGES.len() && paper::writes(test) {
+        return test;
+    }
     let n = match host::base() {
         0 => system::LANGUAGE.load(std::sync::atomic::Ordering::Relaxed),
         // SAFETY: the engine's word for it.
@@ -426,7 +439,13 @@ fn main() {
     if !wrong.is_empty() {
         cant_start(game::code(&wrong), &game::lines(&wrong).join(" "));
     }
-    let program = std::fs::read(folders[0].join("eboot.bin")).unwrap_or_else(|e| cant_start(exit::GAME_UNUSABLE, &format!("The game's program can't be read: {e}")));
+    // (`IFL_FRONT`, for tests: a folder whose files go before the player's: another release's card, `playgo.pgm`, or a program made to lie otherwise, `host/examples/kin.rs`.)
+    let mut folders = folders;
+    if let Some(f) = std::env::var_os("IFL_FRONT").filter(|_| window::TEST.load(std::sync::atomic::Ordering::Relaxed)) {
+        folders.insert(0, f.into());
+    }
+    let file = folders.iter().map(|f| f.join("eboot.bin")).find(|f| f.is_file()).unwrap_or_default();
+    let program = std::fs::read(file).unwrap_or_else(|e| cant_start(exit::GAME_UNUSABLE, &format!("The game's program can't be read: {e}")));
     places::set(places::Places { game: folders, add_ons, own: paths.user, made: paths.made });
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) && settings::get().first() {
         // (Tests are alike whatever the screen, but where they bring settings of their own.)
@@ -514,12 +533,16 @@ fn main() {
     let p = host::load(program, &known, &PLACES, &imports, &table, &calls, &swaps, &sinces, missing).unwrap_or_else(|e| {
         let code = match &e {
             host::Error::Unreadable(_) => exit::GAME_UNUSABLE,
-            host::Error::Unknown(_) => exit::GAME_VERSION,
+            host::Error::Unknown(_) => exit::OTHER_PROGRAM,
             host::Error::Broken(_) => exit::ADDRESSES,
         };
         cant_start(code, &e.to_string())
     });
     say!("the program lies at {:#x}; {} functions of ours in it, {} calls, {} swaps and {} ticks, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), calls.len(), swaps.len(), sinces.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
+
+    if let Some(t) = host::kinship() {
+        say!("this isn't the program the port was made after, but nearly: {t}");
+    }
 
     // What the program gets to start with: how many words, and the words.
     static WORDS: [usize; 4] = [1, 0, 0, 0];

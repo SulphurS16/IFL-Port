@@ -23,11 +23,11 @@ Alt+Enter switches between a window and the whole screen.	Alt+Enterでウィン�
 Monitor	モニター
 The screen the game is on.	ゲームを表示する画面
 Resolution	解像度
-The size of the picture.	映像の解像度。
+The size of the picture.	映像の解像度
 Refresh Rate	リフレッシュレート
 The screen's rate in fullscreen.	フルスクリーン時の画面の周波数
 Frame Rate Limit	フレームレート上限
-The most frames per second.	毎秒の最大フレーム数。
+The most frames per second.	毎秒の最大フレーム数
 V-Sync	V-Sync
 Stops tearing. Off has the least delay.	ティアリングを防ぎます。OFFは遅延が最小です
 Low Latency	低遅延
@@ -84,7 +84,7 @@ Reflections of bright lights in the lens.	明るい光がレンズに映る効�
 Vignette	ビネット
 Darker corners of the picture.	映像の四隅を暗くします
 Film Grain	フィルム粒子
-Fine noise over the picture.	映像に細かいノイズを加えます。
+Fine noise over the picture.	映像に細かいノイズを加えます
 Mouse Sensitivity	マウス感度
 How fast the mouse turns the camera.	マウスでカメラが回る速さ
 Vertical Sensitivity	上下の感度
@@ -215,7 +215,7 @@ High	高
 Max	最高
 Custom	カスタム
 Custom...	指定...
-Enter a number from 20 to 1000.	20から1000の数値を入力してください。
+Enter a number from 20 to 1000.	20から1000の数値を入力してください
 {} (Custom)	{}（指定値）
 Same	左右と同じ
 Automatic	自動
@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	アップデート{}が�
 {} files are damaged. The first is {}.	{}個のファイルが破損しています。最初は{}です
 {} was changed. The port needs the original file.	{}は変更されています。元のファイルが必要です
 It holds {}. The port needs inFAMOUS First Light.	中身は{}です。inFAMOUS First Lightが必要です
-This release has a program the port doesn't know. Please report it as {}.	この版のプログラムは未対応です。{}としてご報告ください
+The port doesn't know this release's program yet. Please report it.	この版のプログラムにはまだ対応していません。ご報告ください
 The update is version {}. The port needs {}.	更新データのバージョンは{}です。移植版には{}が必要です
 Safe Mode	セーフモード
 Starts once in a window with default settings.	初期設定のウィンドウで一度だけ起動します
@@ -294,7 +294,7 @@ Put all settings back to default?	すべての設定を初期状態に戻しま�
 All settings are back to default.	すべての設定を初期状態に戻しました
 The settings can't be read now.	今は設定を読み込めません
 The settings can't be written. {}	設定を保存できません。{}
-Remove the port from this PC? The game's files stay.	このPCから移植版を削除しますか？ゲームのファイルは残ります。
+Remove the port from this PC? The game's files stay.	このPCから移植版を削除しますか？ゲームのファイルは残ります
 Delete saves too	セーブも削除
 The port is removed.	移植版を削除しました
 The port is removed. Delete what is left by hand. {}	移植版を削除しました。残りは手動で削除してください。{}
@@ -328,11 +328,11 @@ There are no logs yet.	ログはまだありません
 The game is running.	ゲームは実行中です
 The game can't be started. {}	ゲームを起動できません。{}
 The game didn't end properly last time. Safe Mode may help.	前回正常に終了しませんでした。セーフモードをお試しください
-The game was ended from outside.	ゲームが外部から強制終了されました。
+The game was ended from outside.	ゲームが外部から強制終了されました
 The game was started in a way it doesn't know.	ゲームが不明な方法で起動されました
 The graphics card stopped answering. A current driver may help.	グラフィックカードが応答しなくなりました。最新ドライバーをお試しください
 The game is already running.	ゲームはすでに実行中です
-The game's files weren't found.	ゲームのファイルが見つかりません。
+The game's files weren't found.	ゲームのファイルが見つかりません
 The game's files aren't right.	ゲームのファイルが正しくありません
 The port needs inFAMOUS First Light with update 1.04.	inFAMOUS First Lightとアップデート1.04が必要です
 The game needs Vulkan 1.3. A current graphics driver may help.	Vulkan 1.3が必要です。最新のグラフィックドライバーで直ることがあります

@@ -23,11 +23,11 @@ Alt+Enter switches between a window and the whole screen.	Alt+Enter 切换窗口
 Monitor	显示器
 The screen the game is on.	显示游戏的屏幕
 Resolution	分辨率
-The size of the picture.	画面的大小。
+The size of the picture.	画面的大小
 Refresh Rate	刷新率
 The screen's rate in fullscreen.	全屏时的屏幕刷新率
 Frame Rate Limit	FPS 上限
-The most frames per second.	每秒最多画面数（FPS）。
+The most frames per second.	每秒最多画面数（FPS）
 V-Sync	垂直同步
 Stops tearing. Off has the least delay.	防止画面撕裂。关闭时延迟最低
 Low Latency	低延迟
@@ -84,7 +84,7 @@ Reflections of bright lights in the lens.	强光在镜头上的反射
 Vignette	暗角
 Darker corners of the picture.	让画面四角变暗
 Film Grain	胶片颗粒
-Fine noise over the picture.	为画面加上细微噪点。
+Fine noise over the picture.	为画面加上细微噪点
 Mouse Sensitivity	鼠标灵敏度
 How fast the mouse turns the camera.	鼠标转动视角的速度
 Vertical Sensitivity	垂直灵敏度
@@ -215,7 +215,7 @@ High	高
 Max	最高
 Custom	自定义
 Custom...	自定义...
-Enter a number from 20 to 1000.	请输入 20 到 1000 之间的数字。
+Enter a number from 20 to 1000.	请输入 20 到 1000 之间的数字
 {} (Custom)	{}（自定义）
 Same	与水平相同
 Automatic	自动
@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	缺少更新 {}。请放
 {} files are damaged. The first is {}.	{} 个文件已损坏。第一个是 {}
 {} was changed. The port needs the original file.	{} 已被更改。需要原始文件
 It holds {}. The port needs inFAMOUS First Light.	内容是 {}。需要 inFAMOUS First Light
-This release has a program the port doesn't know. Please report it as {}.	此版本的程序尚未支持。请报告为 {}
+The port doesn't know this release's program yet. Please report it.	此版本的程序尚未支持。请反馈
 The update is version {}. The port needs {}.	更新版本为 {}。移植版需要 {}
 Safe Mode	安全模式
 Starts once in a window with default settings.	以默认设置在窗口中启动一次
@@ -294,7 +294,7 @@ Put all settings back to default?	将所有设置恢复默认？
 All settings are back to default.	所有设置已恢复默认
 The settings can't be read now.	目前无法读取设置
 The settings can't be written. {}	无法写入设置。{}
-Remove the port from this PC? The game's files stay.	是否要从此电脑删除移植版？游戏文件会保留。
+Remove the port from this PC? The game's files stay.	是否要从此电脑删除移植版？游戏文件会保留
 Delete saves too	同时删除存档
 The port is removed.	移植版已删除
 The port is removed. Delete what is left by hand. {}	移植版已删除。请手动删除剩余内容。{}
@@ -328,11 +328,11 @@ There are no logs yet.	尚无日志
 The game is running.	游戏正在运行
 The game can't be started. {}	无法启动游戏。{}
 The game didn't end properly last time. Safe Mode may help.	游戏上次未正常结束。可尝试安全模式
-The game was ended from outside.	游戏被外部强制结束。
+The game was ended from outside.	游戏被外部强制结束
 The game was started in a way it doesn't know.	游戏以无法识别的方式启动
 The graphics card stopped answering. A current driver may help.	显卡停止响应。更新驱动可能有帮助
 The game is already running.	游戏已在运行
-The game's files weren't found.	找不到游戏文件。
+The game's files weren't found.	找不到游戏文件
 The game's files aren't right.	游戏文件不正确
 The port needs inFAMOUS First Light with update 1.04.	需要 inFAMOUS First Light 和更新 1.04
 The game needs Vulkan 1.3. A current graphics driver may help.	游戏需要 Vulkan 1.3。更新显卡驱动程序可能有帮助

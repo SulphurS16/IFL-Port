@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 atrac9 = { path = "../atrac9" }
+canvas = { path = "../canvas" }
 clib = { path = "../clib" }
 config = { path = "../config" }
 draw = { path = "../draw" }

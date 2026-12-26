@@ -497,7 +497,7 @@ pub fn sources() -> Result<(), String> {
             let line = format!(
                 "{e:x}: {} of {} (state {}), at {:.1} {:.1} {:.1}, {:.1} m away, on {owner:x} (table +{:x})",
                 float(e + 0x30)?, float(def + 0x2c)?, word(e + 0x28)? as u32 as i32, p[0], p[1], p[2], far / 100.0,
-                (word(owner)? as usize).wrapping_sub(host::base())
+                host::known(word(owner)? as usize)
             );
             l.push((far, line, e as u64, p));
             e = word(e + 0x40)? as usize;

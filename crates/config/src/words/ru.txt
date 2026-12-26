@@ -270,7 +270,7 @@ The update {} is missing. It goes in a folder named {}.	Нет обновлен�
 {} files are damaged. The first is {}.	Повреждено файлов, всего {}. Первый из них {}.
 {} was changed. The port needs the original file.	Файл {} изменён. Порту нужен исходный файл.
 It holds {}. The port needs inFAMOUS First Light.	Там {}. Порту нужна inFAMOUS First Light.
-This release has a program the port doesn't know. Please report it as {}.	У этого издания программа, которую порт не знает. Сообщите о ней как {}.
+The port doesn't know this release's program yet. Please report it.	Порт ещё не знает программу этого издания. Сообщите о ней.
 The update is version {}. The port needs {}.	Обновление имеет версию {}. Порту нужна версия {}.
 Safe Mode	Безопасный режим
 Starts once in a window with default settings.	Один запуск в окне с настройками по умолчанию.
