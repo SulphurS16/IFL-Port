@@ -27,7 +27,7 @@
 //!   frames <n>                     limit <frames a second> (0: none)      follow <n> (the hero's place into the log every n frames; 0: not)
 //!   steps <name> [<low> <high>]    (what goes on by the frame instead of by time, at two pretended rates: <own folder>/<name>.txt)
 //!   find start|fell|rose|same|changed|near [%<within>] <number>...   (a number found by how it changes: into the log)
-//!   writes <place> [<frames>]      (who writes four bytes there: into the log; a place in the program as +<offset>, an address in hex, or `object0+120`)
+//!   writes|uses <place> [<frames>] (who writes four bytes there, or reads them too: into the log; a place in the program as +<offset>, an address in hex, or `object0+120`)
 //!   track <place> <frames>         (how far the float there goes a frame and a second of the game's: into the log)
 //!   spoken                         (which languages the game's own letters are enough for: into the log)
 //!   tongue <language> | off        (the port's own words in a language this copy hasn't got: japanese, korean, chinese, chinese_s, russian, ...)
@@ -98,7 +98,7 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 14] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 15] = [
     ("strands", &draw::play::STRANDS_ON),
     ("cuts_runs", &display::CUTS_RUNS),
     ("even_steps", &crate::evenly::ON),
@@ -113,6 +113,7 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 14] = [
     ("looks_stay", &crate::looks::KEEP),
     ("shutter", &crate::shutter::ON),
     ("minds", &crate::often::MINDFUL),
+    ("flights", &crate::flights::ON),
 ];
 enum Step {
     Wait(f64),
@@ -195,7 +196,7 @@ enum Step {
     Follow(u32),
     Steps(String, u32, u32),
     Find(String),
-    Writes(String, u32),
+    Writes(String, u32, bool),
     Track(String, u32),
     Upgrade(String, Option<u32>),
     Clock,
@@ -377,9 +378,9 @@ fn step(line: &str) -> Result<Step, String> {
         "follow" => Step::Follow(number(1, None)? as u32),
         "steps" => Step::Steps(w.get(1).unwrap_or(&"steps").to_string(), number(2, Some(30.0))? as u32, number(3, Some(120.0))? as u32),
         "find" => Step::Find(rest()),
-        "writes" | "track" => {
+        "writes" | "uses" | "track" => {
             let t = word(1)?.to_string();
-            if w[0] == "writes" { Step::Writes(t, number(2, Some(60.0))? as u32) } else { Step::Track(t, number(2, Some(120.0))? as u32) }
+            if w[0] != "track" { Step::Writes(t, number(2, Some(60.0))? as u32, w[0] == "uses") } else { Step::Track(t, number(2, Some(120.0))? as u32) }
         }
         "upgrade" => Step::Upgrade(word(1)?.into(), w.get(2).map(|t| u32::from_str_radix(t.trim_start_matches("0x"), 16).map_err(|_| format!("{t} isn't a number in hex"))).transpose()?),
         "clock" => Step::Clock,
@@ -803,8 +804,8 @@ fn play(line: &str, s: Step) {
                 say!("find: {e}");
             }
         }
-        Step::Writes(at, frames) => {
-            if let Err(e) = address(&at).and_then(|a| crate::steps::writes(a, frames)) {
+        Step::Writes(at, frames, reads) => {
+            if let Err(e) = address(&at).and_then(|a| crate::steps::writes(a, frames, reads)) {
                 say!("writes: {e}");
             }
         }

@@ -254,10 +254,10 @@ pub mod fault {
         own::who_writes(from, to, tell)
     }
 
-    /// For development alone: tells of every write to one word of memory (4 bytes, at a multiple of 4) by any thread there is now: where the
+    /// For development alone: tells of every write to one word of memory, and with `reads` of every read (4 bytes, at a multiple of 4) by any thread there is now: where the
     /// code goes on behind it, and the calls that led there. One word at a time; 0: no more. (Windows on x86 only.)
-    pub fn each_write(word: usize, tell: fn(code: u64, word: usize, way: &[u64])) {
-        own::each_write(word, tell)
+    pub fn each_use(word: usize, reads: bool, tell: fn(code: u64, word: usize, way: &[u64])) {
+        own::each_use(word, reads, tell)
     }
 
     /// The file whose code lies at an address, and how far into it.

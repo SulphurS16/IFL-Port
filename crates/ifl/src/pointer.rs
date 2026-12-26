@@ -291,23 +291,18 @@ pub fn placed(o: usize) {
 static SEEN: AtomicBool = AtomicBool::new(false);
 /// Whether the wheel is for what is seen, and no key like the others: the port's own pages; the page of options while the pointer is in use on it; the long list beside the challenges; the map.
 pub fn takes_wheel() -> bool {
-    let theirs = || SEEN.load(Relaxed) && SCROLL.lock().unwrap().mine.is_some() || LISTED_NOW.lock().unwrap().lives();
+    let theirs = || SEEN.load(Relaxed) && SCROLL.lock().unwrap().mine.is_some() || shown(1);
     (crate::pages::open() || menus::open() && theirs() || zoomable()) && !pads::waits()
 }
 /// The wheel over one of the game's own.
 pub fn wheel(by: f32) {
-    if crate::window::TEST.load(Relaxed) {
-        crate::say!("the wheel, {by}: the map {}, the long list {}", zoomable(), LISTED_NOW.lock().unwrap().lives());
-    }
-    let mut l = LISTED_NOW.lock().unwrap();
-    if l.lives() {
-        l.wheel -= by * ENTRY;
-        return;
-    }
-    drop(l);
     if zoomable() {
         let mut z = ZOOMS.lock().unwrap();
         *z = (*z + by * NOTCH).clamp(-6.0 * NOTCH, 6.0 * NOTCH);
+        return;
+    }
+    if shown(1) {
+        LISTED_NOW.lock().unwrap().wheel -= by * ENTRY;
         return;
     }
     let mut s = SCROLL.lock().unwrap();
@@ -333,11 +328,10 @@ struct Listed {
     /// Its speed in units for a thirtieth of a second, and what the script was given last.
     speed: f32,
     gave: f32,
-    /// What the wheel still wants, in units down, and the frame the list was last worked in.
+    /// What the wheel still wants, in units down.
     wheel: f32,
-    seen: u64,
 }
-static LISTED_NOW: Mutex<Listed> = Mutex::new(Listed { speed: 0.0, gave: 0.0, wheel: 0.0, seen: 0 });
+static LISTED_NOW: Mutex<Listed> = Mutex::new(Listed { speed: 0.0, gave: 0.0, wheel: 0.0 });
 impl Listed {
     /// Its next step in units, for a frame so long: from what the script holds of the last one, by the game's own next speed.
     fn step(&mut self, holds: f32, long: f32, next: impl FnOnce(f32) -> f32) -> f32 {
@@ -350,9 +344,6 @@ impl Listed {
         self.gave = self.speed * share + by;
         self.gave
     }
-    fn lives(&self) -> bool {
-        crate::display::frames().saturating_sub(self.seen) < 3
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -362,16 +353,21 @@ impl Listed {
 /// For how many seconds the wheel still pushes the right stick, which zooms the map: up (closer) is more. And how long a notch does.
 static ZOOMS: Mutex<f32> = Mutex::new(0.0);
 const NOTCH: f32 = 0.12;
-/// The frame in which the map was last seen. (Looked for in every eighth: it means going through all things of the menus and the HUD.)
-static ZOOMABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-fn zoomable() -> bool {
-    ZOOMABLE.load(Relaxed).checked_add(20).is_some_and(|f| crate::display::frames() < f)
+/// The frame in which the map was last seen, and the page of challenges. (Looked for in every eighth: it means going through all things of the menus and the HUD.)
+static ON: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; 2];
+fn shown(page: usize) -> bool {
+    ON[page].load(Relaxed).checked_add(20).is_some_and(|f| crate::display::frames() < f)
 }
-fn look_for_what_zooms() {
+fn zoomable() -> bool {
+    shown(0)
+}
+fn look_for_pages() {
     let now = crate::display::frames();
-    if now % 8 == 0 {
-        if menus::top_name() == menus::PAUSE && menus::thing(MAP).is_some_and(|o| place_of(o)[0].abs() < 4.0) {
-            ZOOMABLE.store(now, Relaxed);
+    if now % 8 == 0 && menus::top_name() == menus::PAUSE {
+        for (page, on) in [MAP, CHALLENGES].into_iter().zip(&ON) {
+            if menus::thing(page).is_some_and(|o| place_of(o)[0].abs() < 4.0) {
+                on.store(now, Relaxed);
+            }
         }
     }
 }
@@ -453,7 +449,7 @@ for_game! {
     /// A pad's bytes become the engine's numbers: of the left stick, right at +8, up at +0xc, how far at +0x10.
     fn sticks(pad: usize) {
         own::sticks()(pad);
-        look_for_what_zooms();
+        look_for_pages();
         if let Some([x, y]) = STICK.lock().unwrap().take() {
             // SAFETY: the engine's own pad, on the thread that has just written it.
             unsafe { ((pad + 8) as *mut [f32; 3]).write_unaligned([x, y, x.hypot(y)]) };
@@ -466,9 +462,6 @@ for_game! {
             let share = (z.abs() / long).min(1.0);
             *z = if share < 1.0 || !zoomable() { 0.0 } else { *z - way * long };
             put(pad + 0x14, [0.0, way * share, share]);
-            if crate::window::TEST.load(Relaxed) {
-                crate::say!("the stick {} for the map, at {pad:x}", way * share);
-            }
         }
     }
 }
@@ -484,7 +477,6 @@ for_game! {
             return own::smooth()(script, told);
         }
         let mut l = LISTED_NOW.lock().unwrap();
-        l.seen = crate::display::frames();
         let step = l.step(holds, long, |speed| {
             put(told + 4, speed);
             own::smooth()(script, told);
@@ -693,7 +685,7 @@ mod tests {
         // The game's own next speed, near enough: it follows what is wanted, and gets quicker by a hundred a second at most.
         let next = |speed: f32, wanted: f32, long: f32| speed + ((wanted - speed) * (1.0 - (-long / 0.05).exp())).clamp(-100.0 * long, 100.0 * long);
         let goes = |rate: u32, wheel: f32| {
-            let mut l = Listed { speed: 0.0, gave: 0.0, wheel, seen: 0 };
+            let mut l = Listed { speed: 0.0, gave: 0.0, wheel };
             let (mut at, mut holds, long) = (0.0, 0.0, 1.0 / rate as f32);
             for i in 0..2 * rate {
                 // (The stick for a second.)

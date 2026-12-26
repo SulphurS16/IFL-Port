@@ -47,9 +47,11 @@ mod evenly;
 mod fighter;
 mod files;
 mod first;
+mod flights;
 mod gives;
 mod graphics;
 mod hand;
+mod held;
 mod hud;
 mod inhand;
 mod jobs;
@@ -500,7 +502,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [begins::table(), between::table(), boom::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [begins::table(), between::table(), boom::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());
@@ -563,4 +565,24 @@ fn main() {
     window::run(|| w.seconds.is_some_and(|n| t.elapsed() >= Duration::from_secs(n)) || stopped());
     say!("the end: {}", if stopped() { "a test's wish" } else if w.seconds.is_some() { "the time is up" } else { "the player's wish" });
     leave(exit::FINE)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Whoever has functions of the game's to take over must be in the one table of them: a part that is forgotten there does nothing, and nobody says so (2026-12-26, `held.rs`).
+    #[test]
+    fn every_part_is_in_the_table() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let main = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let mut seen = 0;
+        for f in std::fs::read_dir(&src).unwrap() {
+            let f = f.unwrap().path();
+            let (name, text) = (f.file_stem().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&f).unwrap_or_default());
+            if text.lines().any(|l| l.trim_start().starts_with("ours! {")) && name != "main" {
+                seen += 1;
+                assert!([format!("{name}::table()"), format!("{name}::hooks()")].iter().any(|t| main.contains(t.as_str())), "{name}.rs isn't in the table");
+            }
+        }
+        assert!(seen > 30);
+    }
 }

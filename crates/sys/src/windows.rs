@@ -446,11 +446,11 @@ fn way_from(_c: &CONTEXT, _end: u64, _most: usize) -> Vec<u64> {
     Vec::new()
 }
 
-/// The word `each_write` is about, and whom to tell.
+/// The word `each_use` is about, and whom to tell.
 static WORD: std::sync::Mutex<Option<(usize, fn(u64, usize, &[u64]))>> = std::sync::Mutex::new(None);
 /// The processor itself watches the word: each thread has registers for that, which another thread sets while it stands still.
 #[cfg(target_arch = "x86_64")]
-pub fn each_write(word: usize, tell: fn(u64, usize, &[u64])) {
+pub fn each_use(word: usize, reads: bool, tell: fn(u64, usize, &[u64])) {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     *WORD.lock().unwrap() = (word != 0).then_some((word, tell));
     let set = move || {
@@ -469,8 +469,8 @@ pub fn each_write(word: usize, tell: fn(u64, usize, &[u64])) {
                         c.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
                         if GetThreadContext(h, &mut c.0) != 0 {
                             (c.0.Dr0, c.0.Dr6) = (word as u64, 0);
-                            // (The first of four: on, when written, four bytes.)
-                            c.0.Dr7 = if word == 0 { 0 } else { 1 | 0b1101 << 16 };
+                            // (The first of four: on, when written or when read too, four bytes.)
+                            c.0.Dr7 = if word == 0 { 0 } else { 1 | if reads { 0b1111 } else { 0b1101 } << 16 };
                             SetThreadContext(h, &c.0);
                         }
                         ResumeThread(h);
@@ -485,7 +485,7 @@ pub fn each_write(word: usize, tell: fn(u64, usize, &[u64])) {
     let _ = std::thread::spawn(set).join();
 }
 #[cfg(not(target_arch = "x86_64"))]
-pub fn each_write(_word: usize, _tell: fn(u64, usize, &[u64])) {}
+pub fn each_use(_word: usize, _reads: bool, _tell: fn(u64, usize, &[u64])) {}
 #[cfg(target_arch = "x86_64")]
 fn word_written(p: *mut EXCEPTION_POINTERS) -> bool {
     // SAFETY: as the system gives it.

@@ -921,7 +921,7 @@ fn pace(_d: usize) {
         if let Some(m) = crate::shake::report() {
             say!("{m}");
         }
-        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::packages::told()].into_iter().flatten() {
+        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::flights::told(), crate::packages::told()].into_iter().flatten() {
             say!("{m}");
         }
         let (pieces, loudest) = crate::audio::played();

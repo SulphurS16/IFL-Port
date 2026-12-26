@@ -552,20 +552,20 @@ pub fn find(how: &str) -> Result<(), String> {
 
 /// Who writes four bytes at `at`, for so many frames: each place in the code once, into the log, with those it was called from. (The
 /// processor itself watches the place, in the threads there are; for test runs only.)
-pub fn writes(at: u64, frames: u32) -> Result<(), String> {
+pub fn writes(at: u64, frames: u32, reads: bool) -> Result<(), String> {
     static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     fn told(code: u64, word: usize, way: &[u64]) {
         let mut s = SEEN.lock().unwrap();
         if s.len() < 24 && !s.contains(&code) {
             s.push(code);
-            say!("  {} is written by {}, called from {}", place(word as u64), crate::report::place(code), way.iter().take(8).map(|a| crate::report::place(*a)).collect::<Vec<_>>().join(" "));
+            say!("  {} is touched by the code before {}, called from {}", place(word as u64), crate::report::place(code), way.iter().take(8).map(|a| crate::report::place(*a)).collect::<Vec<_>>().join(" "));
         }
     }
     SEEN.lock().unwrap().clear();
-    sys::fault::each_write(at as usize, told);
+    sys::fault::each_use(at as usize, reads, told);
     let r = frames_pass(frames);
-    sys::fault::each_write(0, told);
-    say!("writes: {} places in the code wrote {} in {frames} frames", SEEN.lock().unwrap().len(), place(at));
+    sys::fault::each_use(0, false, told);
+    say!("writes: {} places in the code {} {} in {frames} frames", SEEN.lock().unwrap().len(), if reads { "touched" } else { "wrote" }, place(at));
     r
 }
 

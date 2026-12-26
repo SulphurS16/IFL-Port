@@ -505,10 +505,10 @@ fn held_after(q: [f32; 4], turning: [f32; 3], pushed: [f32; 3], seconds: f32) ->
 fn in_space(n: &Stand) -> [f32; 4] {
     let mut h = IN_SPACE.lock().unwrap();
     let now = std::time::Instant::now();
-    // (One without such sensors, and the keyboard, is level.)
+    // (One without such sensors, and the keyboard: `held.rs`.)
     if n.turning == Stand::REST.turning && n.pushed == Stand::REST.pushed {
         *h = Held3 { q: [0.0, 0.0, 0.0, 1.0], last: None };
-        return h.q;
+        return crate::held::stands(n.sticks);
     }
     if let Some(l) = h.last.replace(now) {
         h.q = held_after(h.q, n.turning, n.pushed, (now - l).as_secs_f32().min(0.1));

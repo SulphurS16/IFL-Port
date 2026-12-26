@@ -67,7 +67,8 @@ fn scripts_pass() {
             }
         }
     }
-    own::scripts_pass()()
+    // (Some of them have their turn less often: `flights.rs`.)
+    crate::flights::around(SCRIPTS, || own::scripts_pass()());
 }
 
 /// The game's clock: its object; clock 0's time in ticks and its step (a float, in seconds) in that.

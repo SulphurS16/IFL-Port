@@ -41,6 +41,8 @@ const PITCH: [f32; 2] = [-1.4526, 1.5277];
 
 /// The mouse moved so many counts (from the window, or from a list of steps in test runs).
 pub fn moved(dx: f64, dy: f64) {
+    let [sideways, up] = *RADIANS.lock().unwrap();
+    crate::held::moved((dx * sideways) as f32, -(dy * up) as f32);
     let mut m = MOVED.lock().unwrap();
     m.0 += dx;
     m.1 += dy;

@@ -422,7 +422,7 @@ pub fn frame() {
         static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if WATCHED.swap(at, std::sync::atomic::Ordering::Relaxed) != at {
             TOLD.store(0, std::sync::atomic::Ordering::Relaxed);
-            sys::fault::each_write(at, |code, word, way| {
+            sys::fault::each_use(at, false, |code, word, way| {
                 if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
                     let way: Vec<String> = way.iter().take(12).map(|a| crate::report::place(*a)).collect();
                     say!("heap: {word:#x} is written by the code before {}, called from {}", crate::report::place(code), way.join(" "));

@@ -277,7 +277,7 @@ fn way_from(mut frame: u64, most: usize) -> Vec<u64> {
     l
 }
 
-pub fn each_write(_word: usize, _tell: fn(u64, usize, &[u64])) {}
+pub fn each_use(_word: usize, _reads: bool, _tell: fn(u64, usize, &[u64])) {}
 pub fn who_writes(_from: usize, _to: usize, _tell: fn(u64, u64, u64)) {}
 
 pub fn library(file: &std::path::Path) -> Option<usize> {
