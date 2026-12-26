@@ -20,7 +20,7 @@ use std::sync::{LazyLock, Mutex};
 const PS4: f32 = 960.0;
 const HIGH: f32 = 540.0;
 
-mod at {
+pub mod at {
     /// The screen's width and height in the menus' units (display.rs).
     pub const SCREEN: u32 = 0x1f272c0;
     /// Of a thing of the menus: what it hangs on; its joints (64 bytes each, the first its own place) and how many; how it is pegged; whether
@@ -30,6 +30,8 @@ mod at {
     pub const COUNT: usize = 0x290;
     pub const PEGS: usize = 0x504;
     pub const IN_WORLD: usize = 0x596;
+    /// Of what draws shapes or letters: the pass it is for.
+    pub const PASS: usize = 0x118;
     /// The name of the world that is on (the engine's kind of text: how many hold it, two bytes, then the text itself).
     pub const WORLD: u32 = 0x81a41a0;
     /// The menu on top of their stack (nought: none is open).
@@ -322,10 +324,12 @@ for_game! {
         }
         if TELL.load(Relaxed) {
             // SAFETY: as above.
-            note(unsafe { *part });
+            note(get(material + at::PASS), unsafe { *part });
         }
         // SAFETY: as above.
         prompts(unsafe { *part });
+        // SAFETY: as above.
+        world_signs(get(material + at::PASS), unsafe { *part });
         // SAFETY: as above.
         crate::marks::shapes(material, unsafe { *part });
         own::shapes()(material, part)
@@ -355,18 +359,31 @@ pub fn tell(name: &str) {
     say!("shapes {name}: {}", l.len());
     let _ = std::fs::write(crate::places::own().join(format!("shapes-{name}.txt")), l.join("\n"));
 }
-fn note([_, view, _, range]: [usize; 4]) {
+fn note(pass: i32, [_, view, _, range]: [usize; 4]) {
     let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
     let mut l = TOLD.lock().unwrap();
     for i in range as u32 as i32..(range >> 32) as i32 {
         let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
         let owner: usize = get(get::<usize>(entry + 0x10) + 0x88);
+        // (What stands in the world: everything of that pass, whose ever it is, with its size and where it is, less the camera's origin.)
+        if pass == 0x21 {
+            let shape: usize = get(get::<usize>(entry + 0x18));
+            let class = if owner == 0 { 0 } else { get::<usize>(owner).wrapping_sub(host::at(0)) };
+            let on: usize = if owner == 0 { 0 } else { get(owner + at::ON) };
+            let m: [f32; 16] = get(entry + 0x40);
+            l.push(format!(
+                "in the world: {:016x} on {:016x}, class {class:x}, half {:.1?} of {:.2}, about {:.1?}, at {:.0?}, strong {:.2}, axes {:.2?} {:.2?}, shown for {:?}", name_of(owner), name_of(on), get::<[f32; 3]>(shape + 0x2c),
+                get::<f32>(shape + 0x44), get::<[f32; 3]>(shape + 0x38), &m[12..15], if owner == 0 || !is_a_thing(owner) { -1.0 } else { theirs::strong()(owner, get(get::<usize>(entry + 0x10) + 0xec)) }, &m[0..3], &m[4..7],
+                crate::pads::shown()
+            ));
+            continue;
+        }
         if owner == 0 || !is_theirs(owner) {
             continue;
         }
         let r = takes(entry);
         let on: usize = get(owner + at::ON);
-        l.push(format!("{:016x} on {:016x}, world {}: {:.0} {:.0} to {:.0} {:.0}", name_of(owner), name_of(on), get::<u8>(owner + at::IN_WORLD), r.left, r.bottom, r.right, r.top));
+        l.push(format!("{:016x} on {:016x}, pass {pass}, world {}: {:.0} {:.0} to {:.0} {:.0}", name_of(owner), name_of(on), get::<u8>(owner + at::IN_WORLD), r.left, r.bottom, r.right, r.top));
     }
 }
 /// The rectangle a shape in the view's list takes, in the menus' units.
@@ -386,14 +403,24 @@ fn takes(entry: usize) -> Rect {
     let (x, y) = (side(0), side(1));
     Rect::new(x.0, y.0, x.1, y.1)
 }
-/// The prompt of the HUD that says what a button does here ("Drain Neon"): a picture of the button, moving, over a label. What it was worked out for stands in
-/// it as a control of the engine's (+0x5c8).
+/// The prompt of the HUD that says what a button does here ("Drain Neon"): a picture of the button, moving, over a label.
 const PROMPT: u64 = 0x9c32_3e2f_0e40_22c4;
+/// It has an entry of 16 bytes for each of the engine's buttons (by its bit): the number of what the button does here, -1 where it does nothing (0x6401a0; until 2026-12-26 a word was read
+/// that says it of another kind of prompt, and every one of these had the touchpad's key).
+const FOR_BUTTONS: usize = 0x758;
 /// The one at the places where missions, races, drones and graffiti start: the directional buttons with the upper one lit, over what starts there.
 const STARTS: u64 = 0x7270_bfe9_5bda_495f;
 /// The one that wants a finger drawn over the touchpad ("OPEN DOOR", "PULL LEVER"): its label, and on it the arrow. (Found in another port of the author's.)
 const STROKE: u64 = 0xa5a2_ce95_74dd_af62;
 const ARROW: u64 = 0x002c_f6f9_f0df_904b;
+/// The same from further away: it stands in the world itself, on what is to be opened: the touchpad on a square, and before it the arrow, half as wide and high as that.
+const FAR_STROKE: u64 = 0xb134_c038_7118_421b;
+const FAR_ARROW: [f32; 2] = [62.4, 124.8];
+/// What can be done to somebody who is down ("Subdue"): one or two lines that stand in the world, each with its button painted on a square before it, half as wide as this. Of each line the
+/// engine's control (`button_of` makes the button of it), then its text's number.
+const DEEDS: u64 = 0x033b_c57c_c3f2_2a42;
+const SQUARE: f32 = 20.0;
+const LINES: [usize; 2] = [0x5c8, 0x5d8];
 /// The picture of the console's controller being turned about, beside the words that say how graffiti is aimed.
 const TURNED: u64 = 0xaea9_5333_da4c_3ae1;
 /// The prompt that was drawn in this frame: where its text begins, how strong the picture is drawn, and which sign belongs there.
@@ -425,7 +452,19 @@ fn prompts([_, view, _, range]: [usize; 4]) {
             continue;
         }
         let strong = theirs::strong()(owner, get(get::<usize>(entry + 0x10) + 0xec));
-        let button = if starts { crate::pads::button::UP } else if stroke { 0 } else { theirs::button_of()(get(owner + 0x5c8)) };
+        // (While it fades away it stands for no button any more: then the last one still.)
+        static LAST: AtomicU32 = AtomicU32::new(0x40000);
+        // (By the engine's own bits: up is its first.)
+        let button = if starts {
+            1
+        } else if stroke {
+            0
+        } else {
+            (0..32).find(|b| get::<u64>(owner + FOR_BUTTONS + 16 * b) != u64::MAX).map_or(LAST.load(Relaxed), |b| 1 << b)
+        };
+        if name == PROMPT {
+            LAST.store(button, Relaxed);
+        }
         if strong > 0.3 {
             match button {
                 _ if stroke => crate::hand::prompted(crate::hand::Wants::Stroke(None)),
@@ -433,7 +472,7 @@ fn prompts([_, view, _, range]: [usize; 4]) {
                 0x10000 | 0x40000 => crate::hand::prompted(crate::hand::Wants::Press),
                 _ => {}
             }
-            crate::hand::asks_for(if stroke || button >= 0x10000 { crate::pads::button::TOUCH } else { button });
+            crate::hand::asks_for(if stroke { crate::pads::button::TOUCH } else { crate::pads::from_engine(button) });
         }
         if TELL.load(Relaxed) && stroke {
             TOLD.lock().unwrap().push(format!("a stroke's: {name:016x} {:?} strong {strong}", get::<[f32; 16]>(entry + 0x40)));
@@ -465,6 +504,77 @@ fn prompts([_, view, _, range]: [usize; 4]) {
         *p = Some(([m[3][0] + left * m[0][0], m[3][1]], p.map_or(0.0, |x| x.1).max(strong), sign));
         (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
     }
+}
+/// With another thing in hand than the console's controller: what of its buttons stands in the world isn't drawn, and the player's own key is written there (`paper::there`).
+fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) {
+    // (0x22 and 0x23 are the map's and the screen's.)
+    if matches!(pass, 0x22 | 0x23) || crate::pads::shown() == crate::pads::Hand::PlayStation {
+        return;
+    }
+    let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
+    for i in range as u32 as i32..(range >> 32) as i32 {
+        let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
+        let part: usize = get(entry + 0x10);
+        let owner: usize = get(part + 0x88);
+        let name = if owner == 0 { 0 } else { name_of(owner) };
+        if name != FAR_STROKE && name != DEEDS {
+            continue;
+        }
+        let shape: usize = get(get::<usize>(entry + 0x18));
+        let (half, middle): ([f32; 2], [f32; 3]) = (get(shape + 0x2c), get(shape + 0x38));
+        let is = |size: [f32; 2]| half.iter().zip(size).all(|(a, b)| (a - b).abs() < 0.5);
+        let m: [[f32; 4]; 4] = get(entry + 0x40);
+        let sign = if name == FAR_STROKE {
+            // (Both go, and the key stands in the square's middle, as large as the arrow was high.)
+            (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
+            if !is(FAR_ARROW) {
+                continue;
+            }
+            0xf098
+        } else {
+            // (The other shape is what lies behind the words.) Its line: the text beside it.
+            if !is([SQUARE; 2]) {
+                continue;
+            }
+            let high = |t: usize| {
+                let mut w = [[0f32; 4]; 4];
+                theirs::stands()(&mut w, t);
+                (w[3][2] - m[3][2] - get::<f32>(view + 0x428)).abs()
+            };
+            let line = texts_of(owner).into_iter().filter(|t| get::<i32>(t + 0x170) > 0).min_by(|a, b| high(*a).total_cmp(&high(*b)));
+            let number = line.map(|t| get::<u64>(t + 0x1a0));
+            let Some(l) = LINES.iter().find(|l| Some(get::<u64>(owner + *l + 8)) == number) else { continue };
+            let sign = theirs::sign_of()(theirs::button_of()(get(owner + l))) & 0xffff;
+            if sign == 0 {
+                continue;
+            }
+            (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
+            sign
+        };
+        if crate::window::TEST.load(Relaxed) && name == FAR_STROKE {
+            // SAFETY: the view's own origin.
+            let (from, eye): ([f32; 3], [f32; 3]) = (get(view + 0x420), get(view + 0x130));
+            let at: [f32; 3] = std::array::from_fn(|c| m[3][c] + from[c]);
+            // (Which way it faces: to where it is seen from.)
+            let n: [f32; 2] = [m[0][1], -m[0][0]];
+            let l = n[0].hypot(n[1]).max(1e-6) * if n[0] * (eye[0] - at[0]) + n[1] * (eye[1] - at[1]) < 0.0 { -1.0 } else { 1.0 };
+            let mut s = SIGN.lock().unwrap();
+            if s.is_none_or(|s| (0..2).any(|c| (s.0[c] - at[c]).abs() > 30.0)) {
+                say!("a stroke is wanted at {:.0},{:.0},{:.0}, facing {:.2} {:.2} (pass {pass})", at[0], at[1], at[2], n[0] / l, n[1] / l);
+            }
+            *s = Some((at, [n[0] / l, n[1] / l], std::time::Instant::now()));
+        }
+        let mut way = m;
+        if name == DEEDS {
+            way[3] = std::array::from_fn(|c| m[3][c] + (0..3).map(|k| middle[k] * m[k][c]).sum::<f32>());
+        }
+        crate::paper::there(sign, theirs::strong()(owner, get(part + 0xec)), 2.0 * half[1], way, view, pass);
+    }
+}
+/// For the test player: where such a sign stood last, and the way it faces.
+static SIGN: Mutex<Option<([f32; 3], [f32; 2], std::time::Instant)>> = Mutex::new(None);
+pub fn sign_there() -> Option<([f32; 3], [f32; 2])> {
+    SIGN.lock().unwrap().filter(|s| s.2.elapsed().as_secs_f32() < 20.0).map(|s| (s.0, s.1))
 }
 /// What stands there instead: above the text, from where that begins.
 pub fn prompt() -> Vec<pages::Draw> {

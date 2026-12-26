@@ -60,8 +60,40 @@ pub struct Submission {
     gpu: &'static Gpu,
     /// Recorded for a family for compute alone.
     compute_only: bool,
+    /// The driver had no memory for it, or it couldn't even be begun: it must not be sent (`Commands::finish`).
+    broken: bool,
+    /// It needs nothing of what is sent with it (`apart`).
+    apart: bool,
+    /// Numbers it writes for the processor, by where they go in its memory: who waits for them waits for ever if it isn't sent (`owed`).
+    owes: Arc<[(usize, u32)]>,
 }
 unsafe impl Send for Submission {}
+
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+/// How many recordings the driver had no memory for so far.
+pub fn left_out() -> u64 {
+    LEFT_OUT.load(Relaxed)
+}
+/// For tests: one in so many counts as one of those (`GPU_BREAK_END=<n>`).
+fn breaks() -> bool {
+    static EACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static N: AtomicU64 = AtomicU64::new(1);
+    let each = *EACH.get_or_init(|| std::env::var("GPU_BREAK_END").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    each > 0 && N.fetch_add(1, Relaxed).is_multiple_of(each)
+}
+/// What of a list goes to the card: all of it, or, where a recording is missing, only what needs nothing of the others.
+fn goes(l: &[Submission]) -> impl Iterator<Item = &Submission> {
+    let broken = broken(l);
+    l.iter().filter(move |s| !s.broken && (!broken || s.apart))
+}
+/// Whether something of what is sent together is missing, so that all of it is left out (but what is `apart`).
+pub fn broken(l: &[Submission]) -> bool {
+    l.iter().any(|s| s.broken)
+}
+/// The numbers for the processor that are missing where these don't go to the card: to be written once the card is done with the submission all the same.
+pub fn owed(l: &[Submission]) -> Vec<(usize, u32)> {
+    l.iter().filter(|s| s.broken || !s.apart).flat_map(|s| s.owes.iter().copied()).collect()
+}
 
 impl Drop for Submission {
     fn drop(&mut self) {
@@ -93,7 +125,7 @@ impl Submission {
     /// Kept, to be submitted several times (`again`); as it is if it wasn't begun for that.
     pub fn keep(mut self) -> Submission {
         match self.r.take() {
-            Some(r) if r.more && !self.compute_only => Submission { r: None, kept: Some(Arc::new(Kept { r: Some(r), _begun: self.begun.take(), gpu: self.gpu, last: AtomicU64::new(0) })), begun: None, gpu: self.gpu, compute_only: false },
+            Some(r) if r.more && !self.compute_only => Submission { r: None, kept: Some(Arc::new(Kept { r: Some(r), _begun: self.begun.take(), gpu: self.gpu, last: AtomicU64::new(0) })), begun: None, gpu: self.gpu, compute_only: false, broken: self.broken, apart: self.apart, owes: self.owes.clone() },
             r => {
                 self.r = r;
                 self
@@ -102,7 +134,21 @@ impl Submission {
     }
     /// The same recording once more. None: it isn't kept.
     pub fn again(&self) -> Option<Submission> {
-        Some(Submission { r: None, kept: Some(self.kept.clone()?), begun: None, gpu: self.gpu, compute_only: false })
+        Some(Submission { r: None, kept: Some(self.kept.clone()?), begun: None, gpu: self.gpu, compute_only: false, broken: self.broken, apart: self.apart, owes: self.owes.clone() })
+    }
+    /// One that couldn't even be begun: what is sent with it is left out as with one the driver had no memory for.
+    pub fn missing(gpu: &'static Gpu) -> Submission {
+        LEFT_OUT.fetch_add(1, Relaxed);
+        Submission { r: None, kept: None, begun: None, gpu, compute_only: false, broken: true, apart: false, owes: Arc::new([]) }
+    }
+    /// It needs nothing of what is sent with it (new data for the card): it goes also where something of the rest is missing.
+    pub fn apart(mut self) -> Submission {
+        self.apart = true;
+        self
+    }
+    pub fn owes(mut self, l: Vec<(usize, u32)>) -> Submission {
+        self.owes = l.into();
+        self
     }
     fn raw(&self) -> vk::CommandBuffer {
         self.r.as_ref().or(self.kept.as_ref().and_then(|k| k.r.as_ref())).expect("a recording").raw
@@ -281,7 +327,7 @@ impl Gpu {
         self.submit_as(lane, l, &[], None, after, Some(number))
     }
     fn submit_as(&self, lane: Lane, l: Vec<Submission>, wait: &[vk::Semaphore], signal: Option<vk::Semaphore>, after: u64, number: Option<u64>) -> Result<u64, String> {
-        let infos: Vec<_> = l.iter().map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.raw())).collect();
+        let infos: Vec<_> = goes(&l).map(|s| vk::CommandBufferSubmitInfo::default().command_buffer(s.raw())).collect();
         let mut waits: Vec<_> = wait.iter().map(|&s| vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)).collect();
         let apart = self.apart.as_ref().filter(|_| lane == Lane::Apart);
         let (other, timeline, count) = match (apart, &self.apart) {
@@ -372,8 +418,19 @@ impl Commands {
     pub fn finish(mut self) -> Submission {
         self.barriers();
         // SAFETY: the recording was begun by `commands`.
-        let _ = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
-        Submission { r: self.r.take(), kept: None, begun: Some(self.begun), gpu: self.gpu, compute_only: self.compute_only }
+        // (**One the driver had no memory for must not be sent**: it may hold work without what that needs, and the card is lost with it (another port of the author's, 2026-12-25). Nor may the
+        // others of its list without it: they go by what it was to make, and the card was lost just as well (another port). So all of it is left out, and the picture before it stays a moment longer.)
+        let mut r = unsafe { self.gpu.dev.end_command_buffer(self.cmd) };
+        if breaks() {
+            r = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        }
+        if let Err(e) = r {
+            let n = LEFT_OUT.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::say(2, &format!("the driver couldn't finish a recording ({e}): what it belongs to is left out ({n} so far)"));
+            }
+        }
+        Submission { r: self.r.take(), kept: None, begun: Some(self.begun), gpu: self.gpu, compute_only: self.compute_only, broken: r.is_err(), apart: false, owes: Arc::new([]) }
     }
 
     pub fn gpu(&self) -> &'static Gpu {

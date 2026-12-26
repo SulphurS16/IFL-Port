@@ -1046,13 +1046,13 @@ impl Card {
             let (mut commands, cut, marks, counts, trail, pictures, asked) = match made {
                 Some(m) => m,
                 None => {
-                    let mut p = match Player::new(self, nows[0], gpu::Lane::Main, j.id, 0) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            gpu::say(2, &e);
-                            continue;
-                        }
-                    };
+                    match Player::new(self, nows[0], gpu::Lane::Main, j.id, 0) {
+                    // (Nothing of it can be recorded: it is submitted all the same, so that its marks are written, and what waits for it goes on.)
+                    Err(e) => {
+                        gpu::say(2, &e);
+                        (vec![gpu::Submission::missing(self.g)], None, play::marks_of(&j.lists), Counts::default(), Vec::new(), Vec::new(), Vec::new())
+                    }
+                    Ok(mut p) => {
                     p.instead(known);
                     p.blurs(self.moves_in(&j.lists));
                     if let Some((a, _)) = times {
@@ -1082,8 +1082,12 @@ impl Card {
                     pictures.extend(looked);
                     nows[0] = n;
                     (parts.into_iter().map(|x| x.0).collect(), cut, marks, counts, trail, pictures, asked)
+                    }
+                    }
                 }
             };
+            let mut marks = marks;
+            marks.extend(play::owed(&commands, gpu::broken(&commands)));
             if let (Some(at), Some((f, _)), Some(frame)) = (cut, &found, &j.frame) {
                 match self.instead_of(f, 0, frame) {
                     Ok(c) => commands.insert(at, c),
@@ -1301,7 +1305,7 @@ impl Card {
                     // (Even a list that failed is submitted, so that the frames know which to wait for.)
                     gpu::say(2, &e);
                     times.into_iter().flat_map(|(a, b)| [a, b]).for_each(|q| self.g.forget(gpu::Query::Time, q));
-                    (Vec::new(), Vec::new(), 0)
+                    (Vec::new(), play::marks_of(&j.lists), 0)
                 }
             };
             let times = if commands.is_empty() { None } else { times };
@@ -1369,6 +1373,11 @@ impl Card {
     fn submit_apart(&self, mut run: Vec<Unit>) {
         let last = run.last().unwrap().number;
         let after = run.iter().map(|u| u.after).max().unwrap_or(0);
+        // (With one that is missing all of them are left out: each one's marks, in their order.)
+        let broken = run.iter().any(|u| gpu::broken(&u.commands));
+        for u in &mut run {
+            u.marks.extend(play::owed(&u.commands, broken));
+        }
         let commands: Vec<gpu::Submission> = run.iter_mut().flat_map(|u| std::mem::take(&mut u.commands)).collect();
         let _s = sys::spans::span("submits apart", last);
         let r = self.g.submit_numbered(gpu::Lane::Apart, commands, after, last);
@@ -1421,7 +1430,7 @@ impl Card {
             self.work.record(&mut head, w);
             j.taken = Some((work::Waiting::default(), f));
         }
-        let head = head.finish();
+        let head = head.finish().apart();
         let once = Arc::new(self.once(&j.lists));
         let Some(made) = self.make_stretches(j, nows, None, known, Some(&once)) else {
             // (What waited to be sent goes all the same.)

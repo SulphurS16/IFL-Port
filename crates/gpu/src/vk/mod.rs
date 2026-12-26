@@ -14,7 +14,7 @@ mod rest;
 mod swapchain;
 mod wide;
 
-pub use commands::{Commands, Pass, Submission};
+pub use commands::{Commands, Pass, Submission, broken, left_out, owed};
 pub use memory::{MappedRange, Memory, SPARING};
 pub use pipeline::{Module, Part, Pipeline};
 pub use pieces::Keeper;

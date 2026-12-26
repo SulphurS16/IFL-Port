@@ -350,6 +350,7 @@ impl Card {
             line(0, &mut |i| all[i].take())
         };
         let commands: Vec<Submission> = std::iter::once(kept.head).chain(parts).chain([kept.tail]).collect();
+        let owed = crate::play::owed(&commands, gpu::broken(&commands));
         let submitted = sys::time::ticks();
         let main = match g.submit_on(Lane::Main, commands, &[], None, j.apart_before) {
             Ok(n) => n,
@@ -413,6 +414,7 @@ impl Card {
         }
         // (The frame is done for the game once the last of these is: its marks, the questions its recordings asked.)
         let last = watched.last_mut().unwrap();
+        kept.marks.extend(owed);
         (last.marks, last.asked, last.frame) = (std::mem::take(&mut kept.marks), std::mem::take(&mut kept.asked), Some(frame.number));
         self.watched.lock().extend(watched);
         self.watch.notify_one();

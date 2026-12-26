@@ -52,6 +52,11 @@ pub fn playing() -> bool {
     last > 0 && crate::display::frames() <= last + 3
 }
 
+/// The movies that are open, and when each began: in the log's seconds, and by the game's clock.
+static BEGAN: std::sync::Mutex<Vec<(usize, f64, i32)>> = std::sync::Mutex::new(Vec::new());
+fn game_clock() -> i32 {
+    get(host::at(0xf297a4))
+}
 /// For tests (`--no-movies`): every movie ends before it begins, as if it couldn't be read.
 pub static NONE: AtomicBool = AtomicBool::new(false);
 /// The makers' logo before the title is left out (a setting).
@@ -471,6 +476,7 @@ for_game! {
         }
         theirs::busy()(movie, 1);
         theirs::set_state()(get(thread), movie, 2);
+        BEGAN.lock().unwrap().push((movie, crate::log::seconds(), game_clock()));
         1
     }
     /// The movie's data into pictures, until there is no more or the player ends it.
@@ -520,7 +526,16 @@ for_game! {
     fn close(movie: usize) {
         let d: *mut Decoder = get(movie + at::DECODER);
         if !d.is_null() {
-            say!("a movie is over{}", films());
+            let began = {
+                let mut l = BEGAN.lock().unwrap();
+                l.iter().position(|b| b.0 == movie).map(|i| l.swap_remove(i))
+            };
+            // (All of the game's have 29.97 pictures a second. Those over the whole screen go by their sound, the televisions of the city by the game's clock.)
+            let pace = began.map(|b| {
+                let (n, game) = (get::<i32>(movie + at::WANTED), (game_clock() - b.2) as f64 / 1440.0);
+                format!(" after {:.1} s, {game:.1} of the game's, at its picture {n} ({:.1} s of film)", crate::log::seconds() - b.1, n as f64 / 29.97)
+            }).unwrap_or_default();
+            say!("a movie is over{pace}{}", films());
             put(movie + at::DECODER, 0usize);
             // SAFETY: made by `open`; the engine closes a movie when its decoding has ended.
             drop(unsafe { Box::from_raw(d) });

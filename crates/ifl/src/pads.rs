@@ -42,6 +42,21 @@ pub mod button {
     pub const CIRCLE: u32 = 0x2000;
     pub const CROSS: u32 = 0x4000;
 }
+/// The engine's own numbers for these: its bit for each of the console's (0xa872e0). It has more of its own: 0x10000 a finger on the touchpad, 0x20000 its button with two on it, 0x80000 the one that
+/// confirms and 0x100000 the one that goes back.
+const ENGINES: [(u32, u32); 16] = [
+    (button::L3, 0x4000), (button::R3, 0x8000), (button::OPTIONS, 0x1000), (button::L2, 0x200), (button::R2, 0x800), (button::L1, 0x100), (button::R1, 0x400), (button::TRIANGLE, 0x10),
+    (button::CIRCLE, 0x80), (button::CROSS, 0x20), (button::SQUARE, 0x40), (button::UP, 0x1), (button::RIGHT, 0x8), (button::DOWN, 0x2), (button::LEFT, 0x4), (button::TOUCH, 0x40000),
+];
+/// Which of the console's buttons one of the engine's is.
+pub fn from_engine(bit: u32) -> u32 {
+    match bit {
+        0x10000 | 0x20000 => button::TOUCH,
+        0x80000 => confirm(),
+        0x100000 => back(),
+        _ => ENGINES.iter().find(|e| e.1 == bit).map_or(0, |e| e.0),
+    }
+}
 /// What a list of steps does (`script`): then that counts, and nothing else.
 pub static NOW: Mutex<Stand> = Mutex::new(Stand::REST);
 pub static BY_SCRIPT: AtomicBool = AtomicBool::new(false);

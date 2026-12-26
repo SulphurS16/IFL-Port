@@ -38,14 +38,22 @@ mod at {
 }
 /// Those who are after her, alive, with where they are.
 fn enemies() -> Vec<(usize, [f32; 3])> {
+    alive(|o, _| get::<u32>(o + at::HOSTILE) & 1 != 0)
+}
+/// Guards who have done nothing yet, round a place where the mission wants somebody beaten: they are stronger than passers-by (35 hit points).
+fn guards(place: [f32; 3]) -> Vec<(usize, [f32; 3])> {
+    alive(|o, p| get::<f32>(o + 0xc10) > 50.0 && get::<u32>(o + at::HOSTILE) & 1 == 0 && p.iter().zip(place).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() < 2500.0 * 2500.0)
+}
+fn alive(which: impl Fn(usize, &[f32; 3]) -> bool) -> Vec<(usize, [f32; 3])> {
     let mut o: usize = get(host::at(0x8187ec0) + PEOPLE);
     let mut l = Vec::new();
     for _ in 0..5000 {
         if o == 0 {
             break;
         }
-        if get::<u8>(o + at::THERE) != 0 && get::<u32>(o + at::HOSTILE) & 1 != 0 && get::<i32>(o + at::DOES) != 7 && get::<f32>(o + at::POINTS) > 0.0
+        if get::<u8>(o + at::THERE) != 0 && get::<i32>(o + at::DOES) != 7 && get::<f32>(o + at::POINTS) > 0.0
             && let Ok(p) = probe::in_world(o)
+            && which(o, &p)
         {
             l.push((o, p));
         }
@@ -91,6 +99,14 @@ impl Fight {
             return hands;
         }
         self.held = 0.0;
+        // (Looking through a drone's camera: for three seconds, then out of it.)
+        if menus::things(FEED).into_iter().any(|o| menus::seen(o) > 0.5) {
+            self.there += step;
+            if self.there % 3.2 > 3.0 {
+                hands.buttons |= button::CIRCLE;
+            }
+            return hands;
+        }
         let Ok(goal) = probe::goal() else { return hands };
         let far = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
         if far(&goal, &self.goal) > 200.0 {
@@ -98,12 +114,14 @@ impl Fight {
             (self.goal, self.there) = (goal, 0.0);
         }
         self.there += step;
-        // (A second for whatever begins there; then every twenty seconds once more, from another side.)
+        // (A second for whatever begins there; then every twenty seconds once more, from another side. Where something is to be opened or used she stands where it is done.)
         let turn = (self.there / 20.0) as i32;
-        if far(&goal, &me) > 400.0 && self.there % 20.0 > 1.0 && self.there % 20.0 < 1.0 + step * 1.5 {
-            let to = [goal[0] + [0.0, 250.0, -250.0, 0.0, 0.0][turn as usize % 5], goal[1] + [0.0, 0.0, 0.0, 250.0, -250.0][turn as usize % 5], goal[2] + 60.0];
+        let sign = crate::menus::sign_there().filter(|(s, _)| far(s, &goal) < 1500.0);
+        let use_at = sign.map(|(s, n)| [s[0] + n[0] * 150.0, s[1] + n[1] * 150.0, me[2] + 5.0]).or_else(|| probe::use_button(goal, 1500.0)).filter(|_| turn % 2 == 0);
+        if (use_at.is_some_and(|p| far(&p, &me) > 60.0) || far(&goal, &me) > 400.0) && self.there % 20.0 > 1.0 && self.there % 20.0 < 1.0 + step * 1.5 {
+            let to = use_at.unwrap_or([goal[0] + [0.0, 250.0, -250.0, 0.0, 0.0][turn as usize % 5], goal[1] + [0.0, 0.0, 0.0, 250.0, -250.0][turn as usize % 5], goal[2] + 60.0]);
             self.leaps += 1;
-            if let Err(e) = probe::put(hero, to) {
+            if let Err(e) = probe::put_facing(hero, to, sign.map_or(goal, |s| s.0)) {
                 say!("play: {e}");
             }
         }
@@ -135,6 +153,8 @@ impl Fight {
         mouse::moved(-(across * share).clamp(-most, most) / 0.0012, -(up * share).clamp(-most, most) / 0.0012);
     }
 }
+/// What a drone's camera shows, with "Exit Feed" on it.
+const FEED: u64 = 0x9ee6_98a0_2ce0_472d;
 /// Nobody further away than this (cm) keeps her from the mission.
 const NEAR: f32 = 4500.0;
 static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
@@ -233,7 +253,10 @@ pub fn frame() {
         stay_alive(hero);
     }
     let when = || format!("(frame {}, clock {now})", crate::display::frames());
-    let all = enemies();
+    let mut all = enemies();
+    if f.goals && let Some(place) = probe::to_beat() {
+        all.extend(guards(place));
+    }
     let Ok(me) = probe::in_world(hero) else { return };
     let far = |p: &[f32; 3]| p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
     if f.goals && !all.iter().any(|e| far(&e.1) < NEAR) {

@@ -20,6 +20,21 @@ pub enum Mark {
     Number { at: usize, value: u64, bytes: u8 },
     Time { at: usize },
 }
+/// The marks the card was to write itself in these, if `all` that they are sent with is left out (`gpu::broken`).
+pub(crate) fn owed(l: &[gpu::Submission], all: bool) -> Vec<Mark> {
+    if !all {
+        return Vec::new();
+    }
+    gpu::owed(l).into_iter().map(|(at, value)| Mark::Number { at, value: value as u64, bytes: 4 }).collect()
+}
+/// All the marks of lists of which nothing can be recorded: whoever waits for them goes on.
+pub(crate) fn marks_of(lists: &[Made]) -> Vec<Mark> {
+    lists.iter().flat_map(|l| &l.ops).filter_map(|o| match *o {
+        Op::Mark { at, value, bytes } => Some(Mark::Number { at, value, bytes }),
+        Op::Time { at } => Some(Mark::Time { at }),
+        _ => None,
+    }).collect()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -388,6 +403,7 @@ impl Player {
         self.send_changed();
         self.outside();
         self.c.barriers();
+        let mut owes = Vec::new();
         // (A list with marks the card can't write leaves all to the marks' thread: they are seen in their order, as on the console.)
         if !self.marks.is_empty() {
             let card: Vec<Mark> = self.on_card.drain(..).map(|(_, _, at, value)| Mark::Number { at, value: value as u64, bytes: 4 }).collect();
@@ -398,8 +414,9 @@ impl Player {
             self.c.buffers(Access::All, Access::CopyTo);
             self.wait(Access::All, Access::Host);
             self.c.barriers();
-            for (b, at, _, value) in std::mem::take(&mut self.on_card) {
+            for (b, at, to, value) in std::mem::take(&mut self.on_card) {
                 self.c.fill_buffer(b, at, 4, value);
+                owes.push((to, value));
             }
         }
         self.wait(Access::All, Access::Host);
@@ -412,7 +429,7 @@ impl Player {
         let when = self.when;
         let mut parts = std::mem::take(&mut self.done);
         let last = Played { parts: Vec::new(), cut: self.cut, once: self.once, now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images) };
-        parts.push((self.c.finish(), when));
+        parts.push((self.c.finish().owes(owes), when));
         Played { parts, ..last }
     }
     /// A number the processor waits for, once the card has done all before it. The card writes it itself where it reaches it (the game's

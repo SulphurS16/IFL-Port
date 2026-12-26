@@ -22,6 +22,9 @@ pub(crate) mod at {
     /// The letters' material, with the slots of its two pictures; a white picture (+0x18).
     pub const MATERIAL: u32 = 0x7fb0810;
     pub const PICTURES: [usize; 2] = [0x120, 0x121];
+    /// The engine's materials for letters that aren't on the screen, one for each such pass.
+    pub const IN_WORLD: [u32; 2] = [0x7fb0818, 0x7fb0820];
+    pub const DISPLAY: u32 = 0x11362d0;
     pub const WHITE: u32 = 0x7fb0c38;
     /// Memory for what the processor writes and the card reads.
     pub const MEMORY: u32 = 0xf10f00;
@@ -49,6 +52,8 @@ theirs! {
     picture: 0x4e5f70, fn(usize, u32, u32, usize);
     screen: 0x635a10, fn(*mut [[f32; 4]; 4], u32) -> usize;
     write: 0x20fe70, fn(usize, *const Batch, *const usize, *const [[f32; 4]; 4], usize);
+    group: 0x4e7ba0, fn(usize, *const [usize; 4]);
+    frame_memory: 0x237300, fn(usize, u32, u32) -> usize;
 }
 
 /// A corner of a letter, as the engine's program reads it.
@@ -82,6 +87,27 @@ struct Batch {
 }
 const _: () = assert!(size_of::<Batch>() == 0xb0 && std::mem::offset_of!(Batch, first) == 0x90 && std::mem::offset_of!(Batch, strength) == 0x84);
 
+impl Batch {
+    /// `n` letters from the `from`-th on, whole, each as strong as it is coloured.
+    fn plain(matrix: [[f32; 4]; 4], from: usize, n: usize) -> Batch {
+        Batch {
+            matrix,
+            edge: [0.0; 4],
+            edge_wide: 0.0,
+            edge_on: 0,
+            _a: [0; 2],
+            seen: [-1.0, -1.0, 1.0, 1.0],
+            fade: [1.0, 0.0001, -0.0001, 1.0, 0.0],
+            strength: 1.0,
+            size: [1.0, -1.0],
+            first: (from * 4) as u16,
+            count: (n * 4) as u16,
+            _b: 0,
+            wipe: get::<usize>(host::at(at::WHITE)) + 0x18,
+            wipe_on: [1.0, 1.0, 0.0, 0.0],
+        }
+    }
+}
 /// How many letters and boxes a frame has room for; frames take three places in turn.
 const MOST: usize = 4096;
 const TURNS: usize = 3;
@@ -499,9 +525,111 @@ struct Room {
 }
 static ROOM: Mutex<Room> = Mutex::new(Room { at: 0, turn: 0 });
 
+/// A sign that stands in the world: which, how strong, and the way from units of its own (it is a line `HIGH` of them high, about its middle) to the world as the view's list has it, less the
+/// camera's place; the view it is seen by.
+struct There {
+    sign: u32,
+    strong: f32,
+    way: [[f32; 4]; 4],
+    view: usize,
+    pass: i32,
+}
+static THERE: Mutex<Vec<There>> = Mutex::new(Vec::new());
+const HIGH: f32 = 76.0;
+/// The signs that stood there lately, ready to be written, and for how many frames more they are kept so. (They are put together where everything else is written: another thread draws that pass.)
+static CAPS: Mutex<Vec<(u32, Vec<(Option<u32>, [Corner; 4])>, u32)>> = Mutex::new(Vec::new());
+/// Where a sign of the console's would have been drawn in the world: `high` units of `way`'s from its lower edge to its upper one.
+pub fn there(sign: u32, strong: f32, high: f32, way: [[f32; 4]; 4], view: usize, pass: i32) {
+    let by = high / HIGH;
+    let way = std::array::from_fn(|r| if r < 3 { way[r].map(|x| x * by) } else { way[3] });
+    let mut l = THERE.lock().unwrap();
+    if l.len() < 32 && strong > 0.004 {
+        l.push(There { sign, strong, way, view, pass });
+    }
+    let mut c = CAPS.lock().unwrap();
+    match c.iter_mut().find(|c| c.0 == sign) {
+        Some(c) => c.2 = 60,
+        None => c.push((sign, Vec::new(), 60)),
+    }
+}
+fn make_caps() {
+    let mut c = CAPS.lock().unwrap();
+    c.retain_mut(|c| {
+        c.2 = c.2.saturating_sub(1);
+        c.2 > 0
+    });
+    let all = Rect::new(-4000.0, -4000.0, 4000.0, 4000.0);
+    for (sign, l, _) in c.iter_mut() {
+        let text = char::from_u32(*sign).map(String::from).unwrap_or_default();
+        let style = Style { font: 1, size: HIGH };
+        let x = -Theirs.width(style, &text) * 0.5;
+        *l = corners(&[Draw::Text { x, y: 0.0, style, colour: [1.0; 4], text, clip: all }]);
+    }
+}
+/// Behind the pass of what the HUD has standing in the world: the player's own keys are written there by the engine's own material for letters in the world, against the scene's depth. So they
+/// hide behind what stands before them, and go along in pictures between as all that is there.
+fn into_the_world(context: usize, pass: i32) {
+    let l: Vec<There> = THERE.lock().unwrap().extract_if(.., |t| t.pass == pass).collect();
+    if l.is_empty() {
+        return;
+    }
+    let Some(material) = at::IN_WORLD.map(|a| get::<usize>(host::at(a))).into_iter().find(|m| *m != 0 && get::<i32>(m + crate::menus::at::PASS) == pass) else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        return ONCE.call_once(|| crate::say!("no material for letters in pass {pass:x}: the player's keys don't show in the world"));
+    };
+    let caps = CAPS.lock().unwrap();
+    // Of each sign its pieces by font: as many batches, with what the engine keeps for each of its texts (whose letters, how they are written).
+    let mut pieces: Vec<(u32, [[f32; 4]; 4], f32, Vec<[Corner; 4]>)> = Vec::new();
+    for t in &l {
+        let Some((_, c, _)) = caps.iter().find(|c| c.0 == t.sign) else { continue };
+        for (font, corner) in c {
+            let font = font.unwrap_or(0);
+            match pieces.last_mut() {
+                Some(p) if p.0 == font && p.1 == t.way => p.3.push(*corner),
+                _ => pieces.push((font, t.way, t.strong, vec![*corner])),
+            }
+        }
+    }
+    let n: usize = pieces.iter().map(|p| p.3.len()).sum();
+    if n == 0 {
+        return;
+    }
+    let base = theirs::frame_memory()(host::at(at::DISPLAY), (n * size_of::<[Corner; 4]>()) as u32, 0x10);
+    if base == 0 {
+        return;
+    }
+    let mut first = 0;
+    let mut batches = Vec::new();
+    let mut fonts = Vec::new();
+    for (font, way, strong, l) in &pieces {
+        for (i, c) in l.iter().enumerate() {
+            let mut c = *c;
+            c.iter_mut().for_each(|x| x.colour = x.colour & 0xff_ffff | (((x.colour >> 24) as f32 * strong + 0.5) as u32) << 24);
+            // SAFETY: room for as many, taken above for this frame.
+            unsafe { ((base + (first + i) * size_of::<[Corner; 4]>()) as *mut [Corner; 4]).write_unaligned(c) };
+        }
+        batches.push(Batch::plain(*way, first, l.len()));
+        first += l.len();
+        let of = |signs: bool| font.checked_sub(OURS).filter(|_| !signs).and_then(|i| crate::letters::numbered(i as usize)).or_else(|| Font::of(*font, signs)).map_or(0, |f| f.0);
+        fonts.push([of(false), of(true), base]);
+    }
+    if fonts.iter().any(|f| f[0] == 0 || f[1] == 0) {
+        return;
+    }
+    // (A view of the engine's holds what is drawn as a list and the order in it. This one has nothing but our letters.)
+    let items: Vec<[usize; 2]> = (0..fonts.len()).map(|i| [fonts[i].as_ptr() as usize, &raw const batches[i] as usize]).collect();
+    let list: Vec<[usize; 16]> = items.iter().map(|i| std::array::from_fn(|k| if k == 2 { i.as_ptr() as usize } else { 0 })).collect();
+    let order: Vec<u64> = (0..list.len() as u64).collect();
+    let mut view = vec![0usize; 0x5030 / 8];
+    view[0] = get(l[0].view);
+    (view[0x5020 / 8], view[0x5028 / 8]) = (list.as_ptr() as usize, order.as_ptr() as usize);
+    // (As the engine draws each group of a pass's list that has one material.)
+    theirs::group()(material, &[context, view.as_ptr() as usize, 0, list.len() << 32]);
+}
 /// Writes everything of this frame, into the engine's own list.
 fn write(context: usize) {
     crate::signs::look();
+    make_caps();
     // (The prompt's own sign is the first of them.)
     let mut list = crate::menus::prompt();
     let prompt = if list.is_empty() { 0 } else { corners(&list).len() };
@@ -551,22 +679,7 @@ fn write(context: usize) {
                 theirs::picture()(context, 3, slot as u32, get(f.0 + at::PICTURE));
             }
         }
-        let batch = Batch {
-            matrix: std::array::from_fn(|i| std::array::from_fn(|k| (i == k) as u32 as f32)),
-            edge: [0.0; 4],
-            edge_wide: 0.0,
-            edge_on: 0,
-            _a: [0; 2],
-            seen: [-1.0, -1.0, 1.0, 1.0],
-            fade: [1.0, 0.0001, -0.0001, 1.0, 0.0],
-            strength: 1.0,
-            size: [1.0, -1.0],
-            first: (from * 4) as u16,
-            count: ((to - from) * 4) as u16,
-            _b: 0,
-            wipe: get::<usize>(host::at(at::WHITE)) + 0x18,
-            wipe_on: [1.0, 1.0, 0.0, 0.0],
-        };
+        let batch = Batch::plain(std::array::from_fn(|i| std::array::from_fn(|k| (i == k) as u32 as f32)), from, to - from);
         theirs::write()(material, &batch, &base, &screen, context);
     }
     theirs::end()(context);
@@ -578,8 +691,16 @@ for_game! {
         write(context);
     }
 }
+for_game! {
+    /// The draws of one pass are written down (its number stands in the context).
+    fn pass(context: usize) {
+        own::pass()(context);
+        into_the_world(context, get(context + 0xde90));
+    }
+}
 ours! {
     letters (also): 0x20e960, fn(usize, usize), letters;
+    pass (also): 0x1c8a70, fn(usize), pass;
 }
 
 #[cfg(test)]

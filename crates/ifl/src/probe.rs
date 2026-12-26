@@ -477,8 +477,8 @@ pub fn in_world(o: usize) -> Result<[f32; 3], String> {
 /// The map (0x821e910): its layers from +0x20 on, the next at +0x198, each with the signs it is given (+0x130, how many +0x138, 0x60 bytes each: where twice, what it stands for +0x18, its number
 /// +0x38, its name +0x48, its kind the byte +0x59). (After another port of the author's, `crates/iss/src/probe.rs` there, 25fcb20.)
 const MAP: u32 = 0x821e910;
-/// The kind of the sign that says where the task under way wants the player.
-const GOAL: u8 = 0x49;
+/// The names of the signs that say where the task under way wants the player: a place or a thing (0x377640 puts it there), and those to be beaten. (In another port their kind is 0x49.)
+const GOALS: [u64; 2] = [0xbb41_f3fd_af82_a30f, 0x8448_4926_01e2_db08];
 struct Sign {
     layer: usize,
     kind: u8,
@@ -510,7 +510,11 @@ fn far(a: &[f32; 3], b: &[f32; 3]) -> f32 {
 pub fn goal() -> Result<[f32; 3], String> {
     let me = in_world(crate::steps::hero() as usize)?;
     let l = signs()?;
-    l.iter().filter(|s| s.kind == GOAL && s.at[0].is_finite()).map(|s| s.at).min_by(|a, b| far(a, &me).total_cmp(&far(b, &me))).ok_or("no sign of a task stands on the map".into())
+    l.iter().filter(|s| GOALS.contains(&s.name) && s.at[0].is_finite()).map(|s| s.at).min_by(|a, b| far(a, &me).total_cmp(&far(b, &me))).ok_or("no sign of a task stands on the map".into())
+}
+/// Where those stand who are to be beaten, if the task under way says so.
+pub fn to_beat() -> Option<[f32; 3]> {
+    signs().ok()?.into_iter().find(|s| s.name == GOALS[1] && s.at[0].is_finite()).map(|s| s.at)
 }
 /// `signs <name>`: every sign of the map into <own folder>/signs-<name>.txt, how many of each kind into the log.
 pub fn list_signs(name: &str) -> Result<(), String> {
@@ -523,8 +527,36 @@ pub fn list_signs(name: &str) -> Result<(), String> {
         lines.push((d, format!("layer {} kind {:02x} {:.0},{:.0},{:.0} {d:.0} m away of {:x} named {:016x}", s.layer, s.kind, s.at[0], s.at[1], s.at[2], s.of, s.name)));
     }
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    say!("signs {name}: {}", kinds.iter().map(|((l, k), n)| format!("{l}:{k:02x} {n} times")).collect::<Vec<_>>().join(", "));
+    say!("signs {name}: the goal {:?}; {}", there(goal)?, kinds.iter().map(|((l, k), n)| format!("{l}:{k:02x} {n} times")).collect::<Vec<_>>().join(", "));
     let _ = std::fs::write(crate::places::own().join(format!("signs-{name}.txt")), lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join("\n"));
+    Ok(())
+}
+/// `kind <number> [<metres>]`: everything of one of the engine's kinds that is that near, by its own lists (the kinds' names: 0xea8480; 24 a helicopter, 30 a door, 51 a prompt). They are `object0`
+/// and so on afterwards.
+pub fn kind(kind: usize, within: f32) -> Result<(), String> {
+    let l = there(move || {
+        let me = in_world(crate::steps::hero() as usize).unwrap_or_default();
+        let mut o = word(host::at(0x8187ec0) + 0x18178 + kind * 16).unwrap_or(0) as usize;
+        let mut l = Vec::new();
+        for _ in 0..20_000 {
+            if o == 0 {
+                break;
+            }
+            if let Ok(p) = in_world(o) && far(&p, &me) <= within * 100.0 {
+                let b = |k: usize| word(o + k).map_or(0, |w| w as u8);
+                l.push((o, word(o).unwrap_or(0) as usize, far(&p, &me) / 100.0, p, b(0xe5)));
+            }
+            o = word(o + 0x88).unwrap_or(0) as usize;
+        }
+        l.sort_by(|a, b| a.2.total_cmp(&b.2));
+        *crate::steps::FOUND.lock().unwrap() = l.iter().map(|p| p.0 as u64).collect();
+        l
+    })?;
+    say!("{} of kind {kind} within {within} m", l.len());
+    let start = host::at(0);
+    l.iter().take(40).enumerate().for_each(|(i, (o, table, far, p, there))| {
+        say!("  object{i} {o:x} of table {:x}, {far:.0} m away at {:.0},{:.0},{:.0}{}", table.wrapping_sub(start), p[0], p[1], p[2], if *there != 0 { "" } else { ", not in the world" })
+    });
     Ok(())
 }
 /// `people [<metres>]`: who is that near, with what the fighter goes by. They are `object0` and so on afterwards.
@@ -735,7 +767,7 @@ const PARTICLES: u32 = 0x7f9bfa0;
 /// `particles<n>.bin` (12 MB, half a second; `tools/particles.py` looks at them).
 pub fn particles(with_records: bool) -> Result<(), String> {
     static TIMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let (mut l, records) = there(move || -> Result<(Vec<(u32, String)>, Vec<u8>), String> {
+    let (mut l, records, when) = there(move || -> Result<(Vec<(u32, String)>, Vec<u8>, (u64, i32)), String> {
         // (All records of the last step, 96 bytes each, as they are now.)
         let mut records = vec![0u8; if with_records { 0x20000 * 96 } else { 0 }];
         if with_records {
@@ -779,10 +811,10 @@ pub fn particles(with_records: bool) -> Result<(), String> {
                 }
             }
         }
-        Ok((l, records))
+        Ok((l, records, (crate::display::frames(), word(host::at(0xf297a4))? as i32)))
     })??;
     l.sort_by_key(|x| std::cmp::Reverse(x.0));
-    say!("particles: {} systems, {} of them with any", l.len(), l.iter().filter(|x| x.0 > 0).count());
+    say!("particles: {} systems, {} of them with any (frame {}, clock {})", l.len(), l.iter().filter(|x| x.0 > 0).count(), when.0, when.1);
     for x in l.iter().take(12) {
         say!("  {}", x.1);
     }
@@ -897,7 +929,13 @@ fn far_particles() -> Result<(), String> {
 pub fn goto(at: &str, ahead: f32, up: f32) -> Result<(), String> {
     let at = at.to_string();
     let told = there(move || -> Result<String, String> {
-        // (`goal`: where the task's sign stands on the map; or a place in numbers.)
+        // (`goal`: where the task's sign stands on the map; or a place in numbers; `sign`: before a door that wants a stroke, where she stands now in height.)
+        if at == "sign" {
+            let ((s, n), hero) = (crate::menus::sign_there().ok_or("no such sign was seen")?, crate::steps::hero() as usize);
+            let z = in_world(hero)?[2];
+            put_facing(hero, [s[0] + n[0] * ahead, s[1] + n[1] * ahead, z + up], [s[0], s[1], z])?;
+            return Ok(format!("she stands {ahead} cm before the sign at {:.0} {:.0} {:.0}", s[0], s[1], s[2]));
+        }
         let numbers: Vec<f32> = at.split(',').filter_map(|n| n.parse().ok()).collect();
         let free = if at == "goal" { Some(goal()?) } else { <[f32; 3]>::try_from(numbers).ok() };
         let o = if free.is_some() { 0 } else { place(&at)? };
@@ -953,16 +991,33 @@ pub fn put_at(to: [f32; 3], turned: Option<[f32; 2]>) -> Result<(), String> {
             return Err("the hero isn't in the world".into());
         }
         put(hero, to)?;
-        if let Some(t) = turned {
-            let camera = place("camera+330")?;
-            // SAFETY: as in `goto`; the camera's object is there with the hero.
-            unsafe {
-                std::mem::transmute::<usize, game_fn!(fn(u64, f32))>(host::at(0x68e480))(hero as u64, t[0]);
-                (camera as *mut [f32; 2]).write_unaligned(t);
-            }
-        }
-        Ok(())
+        turned.map_or(Ok(()), |t| turn(hero, t))
     })?
+}
+/// Turns the hero and the player's camera so far round, and the camera up or down. For the main thread, between two frames.
+fn turn(hero: usize, to: [f32; 2]) -> Result<(), String> {
+    let camera = place("camera+330")?;
+    // SAFETY: as in `goto`; the camera's object is there with the hero.
+    unsafe {
+        std::mem::transmute::<usize, game_fn!(fn(u64, f32))>(host::at(0x68e480))(hero as u64, to[0]);
+        (camera as *mut [f32; 2]).write_unaligned(to);
+    }
+    Ok(())
+}
+/// Puts her at a place, looking at another. For the main thread, between two frames.
+pub fn put_facing(hero: usize, to: [f32; 3], at: [f32; 3]) -> Result<(), String> {
+    put(hero, to)?;
+    turn(hero, [(at[1] - to[1]).atan2(at[0] - to[0]), 0.0])
+}
+/// Where something is to be opened or used near a place: the nearest of the engine's `USE_BUTTON`s (they stand where she has to stand).
+pub fn use_button(near: [f32; 3], within: f32) -> Option<[f32; 3]> {
+    let mut o = word(host::at(0x8187ec0) + 0x18178 + 130 * 16).ok()? as usize;
+    let mut l = Vec::new();
+    while o != 0 && l.len() < 2000 {
+        l.push(in_world(o).ok());
+        o = word(o + 0x88).ok()? as usize;
+    }
+    l.into_iter().flatten().filter(|p| far(p, &near) < within).min_by(|a, b| far(a, &near).total_cmp(&far(b, &near)))
 }
 /// Places in the world by names of a list's own (`mark`), read off the open map.
 static MARKS: Mutex<Vec<(String, [f32; 2])>> = Mutex::new(Vec::new());

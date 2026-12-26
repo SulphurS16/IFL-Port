@@ -10,7 +10,7 @@
 //! its top each time, with all that each asks for. What they are doing goes on in each frame apart from that (0xc00d0 calls it right behind). At 240 frames a second they changed their minds up to 240
 //! times a second. Here each does so 60 times a second, as on a PS4 at its fastest, not all in the same frame; one that does nothing yet is asked every time. (Found in other ports of the author's
 //! port, `crates/iss/src/often.rs` there, 758e54e.) **What they are at has to be right in every frame all the same**: it goes on right behind the question and takes for granted what its conditions
-//! made sure of, an opponent that is there for one (0x125390 reads its place in the group round the hero). So the conditions of what is on, and of all it is part of, are asked in every frame, as the
+//! made sure of: that the opponent is there for one, or the line somebody stands in (0x125390 looks their place in it up). So the conditions of what is on, and of all it is part of, are asked in every frame, as the
 //! engine does it, and only the search for something better waits. Without that a fight ended the game (another port). Asking them changes nothing and throws no dice in any of the 66 classes.
 //!
 //! `IFL_OFTEN=0`: once a frame, as the engine has it (to compare); `switch minds off` in a list of steps: the minds alone.

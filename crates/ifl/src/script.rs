@@ -53,6 +53,7 @@
 //!   land <name> [<cm up>]          (the hero put over it, 6000 cm above the world's zero if not said, to come down by herself)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it; `goal`: where the task's sign stands on the map; or <x>,<y>,<z>)
 //!   signs <name>                   (every sign of the map: <own folder>/signs-<name>.txt)     people [<metres>]   (who is about, `object<n>` in a place)
+//!   kind <number> [<metres>]       (everything of one of the engine's kinds, nearest first: `probe.rs`)
 //!   alive on | off                 (the hero's hit points and neon stay full)     weaken <points>   (nobody after her has more hit points; 0: as they are)
 //!   face <x>,<y>,<z>               (the view turned there with the mouse)
 //!   put <x> <y> <z> [<heading> [<pitch>]]  (the hero put there; both the hero and the camera turned so, in radians)
@@ -203,6 +204,7 @@ enum Step {
     Words(bool),
     Signs(String),
     People(f32),
+    Kind(usize, f32),
     Alive(bool),
     Weaken(f32),
     Face([f32; 3]),
@@ -409,6 +411,7 @@ fn step(line: &str) -> Result<Step, String> {
         "objects" => Step::Objects(rest()),
         "signs" => Step::Signs(word(1)?.into()),
         "people" => Step::People(number(1, Some(60.0))? as f32),
+        "kind" => Step::Kind(number(1, None)? as usize, number(2, Some(300.0))? as f32),
         "alive" => Step::Alive(word(1)? == "on"),
         "weaken" => Step::Weaken(number(1, None)? as f32),
         "face" => {
@@ -900,6 +903,11 @@ fn play(line: &str, s: Step) {
         Step::People(within) => {
             if let Err(e) = crate::probe::people(within) {
                 say!("people: {e}");
+            }
+        }
+        Step::Kind(kind, within) => {
+            if let Err(e) = crate::probe::kind(kind, within) {
+                say!("kind: {e}");
             }
         }
         Step::Alive(on) => crate::fighter::ALIVE.store(on, std::sync::atomic::Ordering::Relaxed),

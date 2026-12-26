@@ -13,7 +13,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    Buffer, Commands, Extras, Gpu, Image, Lane, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, SPARING, STEADY, Surface, Swapchain, Tree, TreeSize, Triangles, View, Wide, place,
+    Buffer, Commands, Extras, Gpu, Image, Lane, MappedRange, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, SPARING, STEADY, Surface, Swapchain, Tree, TreeSize, Triangles, View, Wide, place, broken, left_out, owed,
 };
 
 /// Uniform buffers a draw or run brings along (`Commands::uniforms`).
