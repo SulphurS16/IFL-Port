@@ -856,9 +856,21 @@ impl Gpu {
         self.submitted.load(Acquire) + 1
     }
 
-    pub fn finished(&self) -> u64 {
+    /// How far a queue is, by its own count. None: the device is lost. (NVIDIA's driver says then that everything is done, by the highest number there is: whoever waited went on as if nothing had
+    /// happened. another port.)
+    fn count(&self, timeline: vk::Semaphore) -> Option<u64> {
         // SAFETY: the device's own semaphore.
-        let v = unsafe { self.dev.get_semaphore_counter_value(self.timeline) }.unwrap_or(0);
+        match unsafe { self.dev.get_semaphore_counter_value(timeline) } {
+            Ok(v) if v != u64::MAX => Some(v),
+            Err(e) if e != vk::Result::ERROR_DEVICE_LOST => Some(0),
+            _ => {
+                self.lost();
+                None
+            }
+        }
+    }
+    pub fn finished(&self) -> u64 {
+        let v = self.count(self.timeline).unwrap_or(0);
         self.finished.fetch_max(v, AcqRel).max(v)
     }
 
@@ -881,6 +893,10 @@ impl Gpu {
             if e == vk::Result::ERROR_DEVICE_LOST {
                 self.lost();
             }
+            return false;
+        }
+        // (A lost one has done everything, by its own word.)
+        if self.count(self.timeline).is_none() {
             return false;
         }
         self.finished.fetch_max(n, AcqRel);
@@ -924,8 +940,7 @@ impl Gpu {
     pub fn finished_on(&self, lane: Lane) -> u64 {
         match (lane, &self.apart) {
             (Lane::Apart, Some(a)) => {
-                // SAFETY: the device's own semaphore.
-                let v = unsafe { self.dev.get_semaphore_counter_value(a.timeline) }.unwrap_or(0);
+                let v = self.count(a.timeline).unwrap_or(0);
                 a.finished.fetch_max(v, AcqRel).max(v)
             }
             (Lane::Apart, None) => u64::MAX,
@@ -948,8 +963,22 @@ impl Gpu {
             }
             return false;
         }
+        if self.count(a.timeline).is_none() {
+            return false;
+        }
         a.finished.fetch_max(n, AcqRel);
         true
+    }
+    /// Whether the device finishes submission `n` within so many seconds.
+    pub fn done_within(&self, lane: Lane, n: u64, seconds: u64) -> bool {
+        if self.finished_on(lane) >= n {
+            return true;
+        }
+        let timeline = self.apart.as_ref().filter(|_| lane == Lane::Apart).map_or(self.timeline, |a| a.timeline);
+        let (s, v) = ([timeline], [n]);
+        // SAFETY: the device's own semaphore.
+        let r = unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), seconds * 1_000_000_000) };
+        r != Err(vk::Result::TIMEOUT)
     }
     /// The number the next submission on a queue gets.
     pub fn next_on(&self, lane: Lane) -> u64 {

@@ -275,8 +275,14 @@ impl Gpu {
             over
         };
         for r in over {
+            // (First its memory back, then the pool: it waits here begun already. NVIDIA's driver, 621.40, gives the memory of a pool that goes with a recording under way to others while it is still in
+            // use: some run of a program elsewhere holds nothing but zeros then, and the device is lost with it. Vulkan allows it. Found and proven in another port of the author's, c1560a0c, which had
+            // lost the card eight times in two days by it: `docs/HISTORY.md`, 2026-12-26.)
             // SAFETY: the device is done with it, and nobody else has it.
-            unsafe { self.dev.destroy_command_pool(r.pool, None) };
+            unsafe {
+                let _ = self.dev.reset_command_pool(r.pool, vk::CommandPoolResetFlags::RELEASE_RESOURCES);
+                self.dev.destroy_command_pool(r.pool, None);
+            }
         }
     }
 

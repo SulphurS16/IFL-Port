@@ -289,14 +289,16 @@ pub fn placed(o: usize) {
 }
 /// The page of options is the one that is seen.
 static SEEN: AtomicBool = AtomicBool::new(false);
-/// Whether the wheel is for what is seen, and no key like the others: the port's own pages; the page of options while the pointer is in use on it; the long list beside the challenges; the map and
-/// what a drone's camera shows.
+/// Whether the wheel is for what is seen, and no key like the others: the port's own pages; the page of options while the pointer is in use on it; the long list beside the challenges; the map.
 pub fn takes_wheel() -> bool {
     let theirs = || SEEN.load(Relaxed) && SCROLL.lock().unwrap().mine.is_some() || LISTED_NOW.lock().unwrap().lives();
     (crate::pages::open() || menus::open() && theirs() || zoomable()) && !pads::waits()
 }
 /// The wheel over one of the game's own.
 pub fn wheel(by: f32) {
+    if crate::window::TEST.load(Relaxed) {
+        crate::say!("the wheel, {by}: the map {}, the long list {}", zoomable(), LISTED_NOW.lock().unwrap().lives());
+    }
     let mut l = LISTED_NOW.lock().unwrap();
     if l.lives() {
         l.wheel -= by * ENTRY;
@@ -357,12 +359,10 @@ impl Listed {
 // The map. Its cursor stays in the middle and the map goes by under it, by the left stick: the script adds the stick's way to the place it looks at. So it is
 // brought to a place by a stick that is pushed as far as that is away, further than a hand could.
 
-/// For how many seconds the wheel still pushes the right stick, which zooms the map and a drone's camera: up (closer) is more. And how long a notch does.
+/// For how many seconds the wheel still pushes the right stick, which zooms the map: up (closer) is more. And how long a notch does.
 static ZOOMS: Mutex<f32> = Mutex::new(0.0);
 const NOTCH: f32 = 0.12;
-/// What a drone's camera shows, with "Exit Feed" on it.
-pub const FEED: u64 = 0x9ee6_98a0_2ce0_472d;
-/// The frame in which one of the two was last seen. (Looked for in every eighth: it means going through all things of the menus and the HUD.)
+/// The frame in which the map was last seen. (Looked for in every eighth: it means going through all things of the menus and the HUD.)
 static ZOOMABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 fn zoomable() -> bool {
     ZOOMABLE.load(Relaxed).checked_add(20).is_some_and(|f| crate::display::frames() < f)
@@ -370,8 +370,7 @@ fn zoomable() -> bool {
 fn look_for_what_zooms() {
     let now = crate::display::frames();
     if now % 8 == 0 {
-        let there = if menus::open() { menus::top_name() == menus::PAUSE && menus::thing(MAP).is_some_and(|o| place_of(o)[0].abs() < 4.0) } else { menus::things(FEED).into_iter().any(|o| menus::seen(o) > 0.5) };
-        if there {
+        if menus::top_name() == menus::PAUSE && menus::thing(MAP).is_some_and(|o| place_of(o)[0].abs() < 4.0) {
             ZOOMABLE.store(now, Relaxed);
         }
     }
@@ -467,6 +466,9 @@ for_game! {
             let share = (z.abs() / long).min(1.0);
             *z = if share < 1.0 || !zoomable() { 0.0 } else { *z - way * long };
             put(pad + 0x14, [0.0, way * share, share]);
+            if crate::window::TEST.load(Relaxed) {
+                crate::say!("the stick {} for the map, at {pad:x}", way * share);
+            }
         }
     }
 }

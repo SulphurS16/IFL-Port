@@ -1575,6 +1575,19 @@ impl Card {
                     }
                 }
             };
+            // (Nothing here should take the card two seconds: what it is at is said while it is at it, whether it comes to an end or not.)
+            if !self.g.done_within(lane, w.submission, 2) {
+                let began = std::time::Instant::now();
+                gpu::say(2, &format!("submission {} has taken the card two seconds: {}", w.submission, self.g.tell_waits(lane, w.submission)));
+                self.tell_where();
+                let next = self.g.finished_on(gpu::Lane::Apart) + 1;
+                if let Some((_, l)) = self.apart_ran.lock().iter().find(|x| x.0 == next) {
+                    gpu::say(2, &format!("  submission {next} of the queue apart runs {}", l.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
+                }
+                if self.g.done_within(lane, w.submission, 12) {
+                    gpu::say(2, &format!("submission {} is done, {:.1} s later", w.submission, began.elapsed().as_secs_f32()));
+                }
+            }
             let waited = self.g.wait_on(lane, w.submission);
             let seen = sys::time::ticks();
             if !waited {
