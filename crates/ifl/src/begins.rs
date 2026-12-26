@@ -24,12 +24,14 @@ pub static EARLY: AtomicBool = AtomicBool::new(true);
 
 struct State {
     learned: latency::Begins,
-    /// When the last frames began, by number.
-    begun: [(u64, Option<Instant>); 64],
     /// From there until they were on the screen, with V-Sync: how many, milliseconds, the longest.
     screen: (u32, f64, f64),
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// When the last frames began, by number. By itself, and never held for longer than a look: the card's thread asks for it before it shows a frame (`began`), while the main thread, which holds the
+/// rest, sleeps or waits for that very thread. (Until 2026-12-26 it was one of `State`. Where the card's thread was a frame behind, at a slow start most likely, both waited for each other, and 15 s
+/// later the port gave up with "the graphics card doesn't answer": a test run. And each picture of a game with a limit waited until the next frame had begun.)
+static BEGUN: Mutex<[(u64, Option<Instant>); 64]> = Mutex::new([(u64::MAX, None); 64]);
 /// Microseconds the frames waited to begin, and on their way.
 static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The last frame that waited at its lists: only behind such a one the next may begin early. (While the game loads, other loops of the engine's draw.)
@@ -43,7 +45,7 @@ pub fn goes_through() -> bool {
 }
 /// When a frame began, one of the last 64.
 pub fn began(frame: u64) -> Option<Instant> {
-    let (n, at) = STATE.lock().unwrap().as_ref()?.begun[frame as usize % 64];
+    let (n, at) = BEGUN.lock().unwrap()[frame as usize % 64];
     at.filter(|_| n == frame)
 }
 thread_local! {
@@ -107,11 +109,11 @@ impl State {
 pub fn begin(frame: u64) {
     let Some(k) = draw::card() else { return };
     let mut s = STATE.lock().unwrap();
-    let s = s.get_or_insert_with(|| State { learned: latency::Begins::new(sys::time::per_second()), begun: [(u64::MAX, None); 64], screen: (0, 0.0, 0.0) });
+    let s = s.get_or_insert_with(|| State { learned: latency::Begins::new(sys::time::per_second()), screen: (0, 0.0, 0.0) });
     s.learn(k);
-    let shows = window::SHOWS.get();
+    let (shows, begun) = (window::SHOWS.get(), *BEGUN.lock().unwrap());
     for (n, at) in shows.map(|w| w.came()).unwrap_or_default() {
-        if let (f, Some(from)) = s.begun[n as usize % 64]
+        if let (f, Some(from)) = begun[n as usize % 64]
             && f == n
         {
             let ms = at.saturating_duration_since(from).as_secs_f64() * 1e3;
@@ -146,7 +148,7 @@ pub fn begin(frame: u64) {
         }
         WAITED[0].fetch_add(from.elapsed().as_micros() as u64, Relaxed);
     }
-    s.begun[frame as usize % 64] = (frame, Some(Instant::now()));
+    BEGUN.lock().unwrap()[frame as usize % 64] = (frame, Some(Instant::now()));
     s.learned.begins(frame, sys::time::ticks(), later);
 }
 
@@ -195,4 +197,18 @@ pub fn told() -> String {
         c.in_line / n,
         c.missed
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_cards_thread_is_answered_while_the_main_thread_waits() {
+        // (As the main thread has it while it waits for the card's.)
+        let _waits = STATE.lock().unwrap();
+        BEGUN.lock().unwrap()[5] = (69, Some(Instant::now()));
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send((began(69).is_some(), began(5).is_some())));
+        assert_eq!(told.recv_timeout(Duration::from_secs(5)), Ok((true, false)));
+    }
 }
