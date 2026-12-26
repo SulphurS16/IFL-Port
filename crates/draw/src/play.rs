@@ -1052,6 +1052,12 @@ impl Player {
             self.wait(Access::Compute, Access::Compute);
         }
         let images = &m.images[s.images.0 as usize..s.images.1 as usize];
+        // (None of the game's looks at the picture behind an upscaler's step. One that did would see the small one the frame no longer goes on in, `instead`.)
+        if let Some(x) = self.known.as_ref().filter(|_| self.after).and_then(|k| k.moved)
+            && images.iter().any(|i| std::ptr::eq(i.held, x.from))
+        {
+            self.k.strange(0, &format!("the run {} that looks at the picture behind the upscaler", r.program.name));
+        }
         if self.lane == gpu::Lane::Main && images.iter().any(|i| self.fresh(i.held) || i.writes && self.seen(i.held)) {
             self.wait(Access::Compute, Access::Compute);
         }

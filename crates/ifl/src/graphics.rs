@@ -541,6 +541,7 @@ mod pieces_tests {
 
 /// Bytes of a lamp in each of the two lists.
 const LAMP: [usize; 2] = [0xb0, 0x50];
+/// The game wrote there, for the card: told of behind the writing, for the bytes are taken as they are now.
 fn wrote(at: usize, size: usize) {
     if let Some(k) = draw::card() {
         k.wrote(at, at + size);

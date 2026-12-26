@@ -115,10 +115,51 @@ use std::time::{Duration, Instant};
 /// The game's program, update 1.04: one for all releases.
 const PROGRAM: host::Known = host::Known {
     identity: config::game::PROGRAM,
-    thread_reads: 3674,
+    thread_reads: Some(3674),
     sse4a: &[(0x9748b0, 0x9769d0), (0x9775c0, 0x9793d0)],
     kin: &[],
 };
+/// All that the port puts into the game's program: functions in the place of the game's, single calls that go to ours, instructions that become a call, ticks that become the time as it was.
+struct Takes {
+    table: Vec<host::Replace>,
+    calls: Vec<host::Call>,
+    swaps: Vec<host::Swap>,
+    sinces: Vec<host::Since>,
+}
+impl Takes {
+    /// `things`: with what tells of things (`--tell-things`); `test`: with what only test runs need.
+    fn new(things: bool, test: bool) -> Takes {
+        let mut table = [begins::table(), between::table(), boom::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+        // (`IFL_POOLS=0`: the game's own, for comparing.)
+        if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
+            table.extend(pools::table());
+        }
+        // (`IFL_JOBS=0`: the engine's own job queue, for comparing.)
+        if std::env::var_os("IFL_JOBS").is_none_or(|v| v != "0") {
+            table.extend(jobs::table());
+        }
+        if things {
+            table.extend(look::table());
+        }
+        if test {
+            table.extend(probe::table());
+            table.extend(dice::table());
+            table.extend(ahead::table());
+        }
+        let mut calls = moves::calls();
+        calls.extend(looks::calls());
+        if test {
+            calls.extend(warp::calls());
+            calls.extend(probe::calls());
+        }
+        Takes { table, calls, swaps: ticks::swaps(), sinces: ticks::sinces() }
+    }
+    /// Where in the program that is. (All of them are on the list a program that isn't the known one is looked at by, `config::game::is_held`.)
+    fn places(&self) -> Vec<u32> {
+        let changed = self.table.iter().map(|r| r.at).chain(self.calls.iter().map(|c| c.at)).chain(self.swaps.iter().map(|s| s.at)).chain(self.sinces.iter().map(|s| s.at));
+        changed.chain(PROGRAM.sse4a.iter().map(|r| r.0)).collect()
+    }
+}
 /// Where it lies in memory: always the same where that is free, so that addresses in reports mean the same.
 const PLACES: [usize; 4] = [0x10_0000_0000, 0x18_0000_0000, 0x60_0000_0000, 0x70_0000_0000];
 
@@ -352,9 +393,12 @@ fn asked() -> Option<u8> {
                 return Some(exit::ARGUMENTS);
             }
         }
+        // (For development: the places of the game's program where something is put, for the list of those that are looked at, `host/examples/holds.rs`.)
+        ["--places"] => Takes::new(true, true).places().iter().for_each(|at| println!("{at:#x}")),
         ["--check-game", folder] | ["--check-game", folder, "--whole"] => {
             let l = game::check(Path::new(folder), a.len() == 3, &|_, _| true).unwrap_or_default();
             game::lines(&l).iter().for_each(|l| println!("{l}"));
+            l.iter().flat_map(|w| &w.files).for_each(|f| println!("  {f}"));
             return Some(game::code(&l));
         }
         ["--probe-hardware"] | ["--probe-hardware", _] => {
@@ -525,38 +569,35 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [begins::table(), between::table(), boom::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
-    // (`IFL_POOLS=0`: the game's own, for comparing.)
-    if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
-        table.extend(pools::table());
-    }
     // (`IFL_EARLY=0`: no frame begins before the card is done with the one before the last, for comparing.)
     if std::env::var_os("IFL_EARLY").is_some_and(|v| v == "0") {
         begins::EARLY.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    // (`IFL_JOBS=0`: the engine's own job queue, for comparing.)
-    if std::env::var_os("IFL_JOBS").is_none_or(|v| v != "0") {
-        table.extend(jobs::table());
-    }
     let _ = sys::spans::NAME.set(clib::threads::name);
-    if look::ON.load(std::sync::atomic::Ordering::Relaxed) {
-        table.extend(look::table());
+    let test = window::TEST.load(std::sync::atomic::Ordering::Relaxed);
+    let Takes { table, calls, swaps, sinces } = Takes::new(look::ON.load(std::sync::atomic::Ordering::Relaxed), test);
+    // A file that isn't the known one is played if all that is changed here is in it as in that one (`game::fits`): the same code in another wrapping, for older consoles say, or with something else changed.
+    let (mut identity, mut thread_reads) = (PROGRAM.identity, PROGRAM.thread_reads);
+    if let Some((id, fit)) = game::fits(&program) {
+        match fit {
+            Ok(game::Fit::Same) => {}
+            Ok(f) => {
+                identity = id.leak();
+                match f {
+                    game::Fit::Holds(n) => {
+                        thread_reads = None;
+                        say!("this isn't the program the port was made after: other code in {n} of its pieces, but none where the port takes hold of it");
+                    }
+                    game::Fit::Code(n) => say!("this isn't the program the port was made after, but its code is the same: other constants in {n} of its pieces"),
+                    game::Fit::Same => {}
+                }
+            }
+            Err(e) => say!("this isn't the program the port was made after: something else at {} of the places it takes hold of, first at {:#x}", e.places, e.first),
+        }
     }
-    if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
-        table.extend(probe::table());
-        table.extend(dice::table());
-        table.extend(ahead::table());
-    }
-    let mut calls = moves::calls();
-    calls.extend(looks::calls());
-    if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
-        calls.extend(warp::calls());
-        calls.extend(probe::calls());
-    }
-    let (swaps, sinces) = (ticks::swaps(), ticks::sinces());
-    // (For development, `IFL_KIN=<file>`: where each of the known program's functions lies, by which one built otherwise is known again, `host::kin`. It is made from the game, so no player has it.)
+    // (For development, `IFL_KIN=<file>`: where each of the known program's functions lies, by which one built otherwise is known again, `host::kin`. That list, of all functions the game has, stays here.)
     let kin = std::env::var_os("IFL_KIN").and_then(|f| std::fs::read(f).ok()).map_or(&[][..], |b| Vec::leak(b));
-    let known = host::Known { kin, ..PROGRAM };
+    let known = host::Known { identity, thread_reads, kin, ..PROGRAM };
     let p = host::load(program, &known, &PLACES, &imports, &table, &calls, &swaps, &sinces, missing).unwrap_or_else(|e| {
         let code = match &e {
             host::Error::Unreadable(_) => exit::GAME_UNUSABLE,
@@ -611,5 +652,20 @@ mod tests {
             }
         }
         assert!(seen > 30);
+    }
+    /// Every place of the game's program something is put in, and every function of its that is called, is on the list of those that are looked at in a program that isn't the known one: else one built
+    /// otherwise could be changed in a wrong place. (To make the list anew: `docs/TESTING.md`, "The lists that go with the port".)
+    #[test]
+    fn every_place_is_looked_at() {
+        let mut at = super::Takes::new(true, true).places();
+        assert!(at.len() > 400);
+        for f in std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap() {
+            for l in std::fs::read_to_string(f.unwrap().path()).unwrap_or_default().split(": 0x").skip(1) {
+                let (n, rest) = l.split_at(l.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(l.len()));
+                at.extend(rest.starts_with(", fn(").then(|| u32::from_str_radix(n, 16).unwrap()));
+            }
+        }
+        let l: Vec<String> = at.iter().filter(|a| !config::game::is_held(**a)).map(|a| format!("{a:#x}")).collect();
+        assert!(l.is_empty(), "not on the list: {}", l.join(" "));
     }
 }

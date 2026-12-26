@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	Нет обновлен�
 {} is missing.	Нет файла {}.
 {} is still encrypted. The port needs decrypted files.	{} всё ещё зашифрован. Порту нужны расшифрованные файлы.
 {} is damaged.	{} повреждён.
-{} files are missing. The first is {}.	Не хватает файлов, всего {}. Первый из них {}.
-{} files are damaged. The first is {}.	Повреждено файлов, всего {}. Первый из них {}.
+{} files are missing.	Не хватает файлов, всего {}.
+{} files are damaged.	Повреждено файлов, всего {}.
+All of them are in the logs.	Все они есть в журналах.
 {} was changed. The port needs the original file.	Файл {} изменён. Порту нужен исходный файл.
 It holds {}. The port needs inFAMOUS First Light.	Там {}. Порту нужна inFAMOUS First Light.
 The port doesn't know this release's program yet. Please report it.	Порт ещё не знает программу этого издания. Сообщите о ней.

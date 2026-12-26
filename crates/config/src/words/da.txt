@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	Opdateringen {} mangler.
 {} is missing.	{} mangler.
 {} is still encrypted. The port needs decrypted files.	{} er stadig krypteret. Porten kræver dekrypterede filer.
 {} is damaged.	{} er beskadiget.
-{} files are missing. The first is {}.	{} filer mangler. Den første er {}.
-{} files are damaged. The first is {}.	{} filer er beskadiget. Den første er {}.
+{} files are missing.	{} filer mangler.
+{} files are damaged.	{} filer er beskadiget.
+All of them are in the logs.	De står alle i logfilerne.
 {} was changed. The port needs the original file.	{} er blevet ændret. Porten skal bruge den originale fil.
 It holds {}. The port needs inFAMOUS First Light.	Den indeholder {}. Porten skal bruge inFAMOUS First Light.
 The port doesn't know this release's program yet. Please report it.	Porten kender ikke denne udgaves program endnu. Meld det gerne.

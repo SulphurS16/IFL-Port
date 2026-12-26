@@ -85,6 +85,9 @@ enum Release {
     Installing,
 }
 
+/// So many files that are missing or damaged are named on the page, and where all of them are named if there are more.
+const NAMED: usize = 5;
+const FILES_LIST: &str = "game-files.txt";
 /// What is known of this PC.
 #[derive(Default)]
 pub struct Here {
@@ -360,6 +363,10 @@ impl App {
             Told::Checked { wrong: Some(l), whole, .. } => {
                 (self.checking, self.looking) = (None, None);
                 self.whole = whole && l.is_empty();
+                // (More names than there is room for: all of them lie with the logs, until the files are right.)
+                let (list, many) = (self.paths.logs().join(FILES_LIST), l.iter().any(|w| w.files.len() > NAMED));
+                let text: String = l.iter().map(|w| format!("{}\r\n{}\r\n", w.says, w.files.iter().map(|f| format!("  {f}\r\n")).collect::<String>())).collect();
+                let _ = if many { std::fs::create_dir_all(self.paths.logs()).and_then(|_| files::replace(&list, text.as_bytes())) } else { std::fs::remove_file(list) };
                 self.wrong = Some(l);
                 self.prepare();
             }
@@ -877,6 +884,12 @@ impl App {
             Some(l) => {
                 for w in l {
                     y = ui.paragraph(LEFT, y, room, &w.says, BAD) + 2.0;
+                    for f in w.files.iter().take(NAMED) {
+                        y = ui.paragraph(LEFT + 12.0, y, WIDE - 12.0, f, TEXT);
+                    }
+                    if w.files.len() > NAMED {
+                        y = ui.paragraph(LEFT + 12.0, y, WIDE - 12.0, say("All of them are in the logs."), TEXT);
+                    }
                 }
             }
         }

@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	{} güncellemesi eksik. 
 {} is missing.	{} eksik.
 {} is still encrypted. The port needs decrypted files.	{} hâlâ şifreli. Port, şifresi çözülmüş dosyalar ister.
 {} is damaged.	{} hasarlı.
-{} files are missing. The first is {}.	{} dosya eksik. İlki {}.
-{} files are damaged. The first is {}.	{} dosya hasarlı. İlki {}.
+{} files are missing.	{} dosya eksik.
+{} files are damaged.	{} dosya hasarlı.
+All of them are in the logs.	Hepsi günlüklerde.
 {} was changed. The port needs the original file.	{} değiştirilmiş. Port özgün dosyayı ister.
 It holds {}. The port needs inFAMOUS First Light.	İçinde {} var. Port inFAMOUS First Light oyununu ister.
 The port doesn't know this release's program yet. Please report it.	Port bu sürümün programını henüz tanımıyor. Lütfen bildir.

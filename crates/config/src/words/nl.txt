@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	De update {} ontbreekt. 
 {} is missing.	{} ontbreekt.
 {} is still encrypted. The port needs decrypted files.	{} is nog versleuteld. De port heeft ontsleutelde bestanden nodig.
 {} is damaged.	{} is beschadigd.
-{} files are missing. The first is {}.	{} bestanden ontbreken. Het eerste is {}.
-{} files are damaged. The first is {}.	{} bestanden zijn beschadigd. Het eerste is {}.
+{} files are missing.	{} bestanden ontbreken.
+{} files are damaged.	{} bestanden zijn beschadigd.
+All of them are in the logs.	Ze staan allemaal in de logboeken.
 {} was changed. The port needs the original file.	{} is gewijzigd. De port heeft het originele bestand nodig.
 It holds {}. The port needs inFAMOUS First Light.	Er staat {} in. De port heeft inFAMOUS First Light nodig.
 The port doesn't know this release's program yet. Please report it.	De port kent het programma van deze uitgave nog niet. Meld het alsjeblieft.

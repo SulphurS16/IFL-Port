@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	アップデート{}が�
 {} is missing.	{}がありません
 {} is still encrypted. The port needs decrypted files.	{}は暗号化されたままです。移植版には復号済みファイルが必要です
 {} is damaged.	{}が破損しています
-{} files are missing. The first is {}.	{}個のファイルがありません。最初は{}です
-{} files are damaged. The first is {}.	{}個のファイルが破損しています。最初は{}です
+{} files are missing.	{}個のファイルがありません
+{} files are damaged.	{}個のファイルが破損しています
+All of them are in the logs.	すべてログにあります
 {} was changed. The port needs the original file.	{}は変更されています。元のファイルが必要です
 It holds {}. The port needs inFAMOUS First Light.	中身は{}です。inFAMOUS First Lightが必要です
 The port doesn't know this release's program yet. Please report it.	この版のプログラムにはまだ対応していません。ご報告ください

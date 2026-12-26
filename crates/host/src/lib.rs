@@ -22,14 +22,14 @@ use sys::{Access, memory};
 
 /// A program this port knows, to the byte.
 pub struct Known {
-    /// `Module::identity`: SHA-256 over what it loads, whatever its file is wrapped in.
+    /// `Module::identity`: SHA-256 over what it loads, whatever its file is wrapped in. (Of the one it was made after, or of one whoever loads it has looked at: all that the tables name is in it as in
+    /// that one.)
     pub identity: &'static str,
-    /// Places where it reads its thread's data, all `mov <register>, fs:[0]`.
-    pub thread_reads: usize,
+    /// Places where it reads its thread's data, all `mov <register>, fs:[0]`. None: a program with other code, nobody has counted them.
+    pub thread_reads: Option<usize>,
     /// Functions with instructions only AMD's processors have (SSE4a): where from, where to.
     pub sse4a: &'static [(u32, u32)],
-    /// For programs that are almost this one, built for another region say: where everything lies in this one (`kin`). Empty: another program is taken where all lies in it as in this one
-    /// (`lies_alike`).
+    /// For programs that are almost this one, built for another region say: where everything lies in this one (`kin`). Empty: none is tried.
     pub kin: &'static [u8],
 }
 
@@ -58,19 +58,6 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static MOVED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static MOVES: OnceLock<kin::Moves> = OnceLock::new();
-/// The program isn't the known one, but all lies in it where it does there.
-static ALIKE: AtomicBool = AtomicBool::new(false);
-/// Whether the functions the port stands for lie in this program where they do in the known one. Seven in ten of them begin as compilers begin a function that calls others (`push rbp`, `mov rbp, rsp`);
-/// where anything before one of them is a byte longer or shorter, one in fifty does by chance. So nothing of the game has to be known here to tell. (Those at the end count by themselves: a
-/// change right before them would hardly show among all.)
-fn lies_alike(image: &[u8], table: &[Replace]) -> bool {
-    let mut l: Vec<usize> = table.iter().map(|r| r.at as usize).collect();
-    l.sort_unstable();
-    l.dedup();
-    let begin = |l: &[usize]| l.iter().filter(|&&a| image.get(a..a + 4) == Some(&[0x55, 0x48, 0x89, 0xe5])).count();
-    let last = &l[l.len().saturating_sub(16)..];
-    l.len() >= 100 && begin(&l) * 100 >= l.len() * 62 && begin(last) * 2 >= last.len()
-}
 static PROGRAM: OnceLock<Program> = OnceLock::new();
 
 /// Where the program lies (0 before it is loaded).
@@ -106,9 +93,6 @@ fn moved(offset: u32, to: bool) -> u32 {
 }
 /// For the log, where the program isn't the known one: how it lies against that.
 pub fn kinship() -> Option<String> {
-    if ALIKE.load(Relaxed) {
-        return Some("another program, in which all lies where it does there".into());
-    }
     #[cfg(target_arch = "x86_64")]
     return MOVES.get().map(kin::Moves::told);
     #[cfg(not(target_arch = "x86_64"))]
@@ -157,6 +141,9 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
     let m = Module::parse(file).map_err(|e| Error::Unreadable(e.0))?;
     let sum = m.identity().ok_or_else(|| Error::Unreadable("a part of it is missing".into()))?;
     let other = sum != known.identity;
+    if other && known.kin.is_empty() {
+        return Err(Error::Unknown(sum));
+    }
     let dynamic = m.dynamic().map_err(|e| Error::Broken(e.0))?;
     let size = m.image_span(memory::PAGE as u64) as usize;
     let Some(base) = places.iter().find_map(|p| memory::take(*p, size + NEAR)) else { return broken("no room for the program in memory") };
@@ -186,12 +173,6 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
     }
 
     // Another one than the known: whether all that the port takes hold of is in it, and where.
-    let alike = other && known.kin.is_empty();
-    if alike && !lies_alike(image, table) {
-        return Err(Error::Unknown(sum));
-    }
-    ALIKE.store(alike, SeqCst);
-    let other = other && !alike;
     #[cfg(target_arch = "x86_64")]
     if other {
         let m = kin::Kin(known.kin).find(image, code).map_err(|e| Error::Unknown(format!("{sum}; {e}")))?;
@@ -258,7 +239,7 @@ pub fn load(file: Vec<u8>, known: &Known, places: &[usize], imports: &[Import], 
     if !no_object.is_empty() {
         return broken(format!("it reads objects of its system's that nobody has: {}", no_object.join(", ")));
     }
-    x.thread_reads(code, (!other).then_some(known.thread_reads))?;
+    x.thread_reads(code, known.thread_reads.filter(|_| !other))?;
     x.sse4a(&known.sse4a.iter().map(|(from, to)| (there(*from), there(*from) + (to - from))).collect::<Vec<_>>())?;
     for r in table {
         x.replace(&Replace { at: there(r.at), ..*r })?;
@@ -406,22 +387,6 @@ impl<'a> Writer<'a> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_program_that_lies_otherwise_is_told() {
-        // Functions of nobody's, seven in ten with the usual beginning.
-        let mut image = vec![0u8; 400 * 64];
-        let table: Vec<super::Replace> = (0..400u32).map(|i| super::Replace { at: i * 64, name: "one", ours: 0, own: None }).collect();
-        for r in table.iter().filter(|r| r.at / 64 % 10 < 7) {
-            image[r.at as usize..][..4].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
-        }
-        assert!(super::lies_alike(&image, &table));
-        // Something longer by eight bytes, early, in the middle and right before the last ones.
-        for from in [640, 12_800, 390 * 64] {
-            let mut other = image.clone();
-            other.splice(from..from, [0x90; 8]);
-            assert!(!super::lies_alike(&other, &table), "{from}");
-        }
-    }
     /// A number below 1.2e-38 counts as zero, whether it comes out of a calculation or goes into one.
     #[test]
     fn tiny_numbers_count_as_zero() {

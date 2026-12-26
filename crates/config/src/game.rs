@@ -1,14 +1,16 @@
 //! The player's copy of the game: where it lies, whether it is all there, decrypted, the version the port is for, and undamaged. What is wrong is said in short
 //! plain lines. The port changes nothing in it and copies nothing from it.
 //!
-//! **There is no list of the game's files here, nor sums of them** (the author, 2026-12-26: nothing made from the game is in what is published). What a copy lacks is told by the copy itself: each
-//! package says in its head how long it is, each archive where its last piece ends, and packages, archives and languages come in pairs. One number names the program the port was made after.
+//! Three lists say what a right copy is: every file with its length and its sum (`files.txt`), the sums of the program's code piece by piece (`code.txt`), and those of the places in it the port takes
+//! hold of (`holds.txt`). Names, numbers and sums, from which no part of the game can be made. They were made from the American release. Of another one, which nobody here has seen, a file is held
+//! against what it says of itself: a package says in its head how long it is, an archive where its last piece ends, and packages, archives and languages come in pairs.
 //!
 //! (After another port of the author's, `crates/config/src/game.rs`.)
 
 use crate::exit;
 use crate::texts::{fill, say};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,11 +27,46 @@ pub const VERSION: &str = "1.04";
 pub const PROGRAM: &str = "1ac9d1cc4bceea4c279061c9481c51ead87d448d4cb4661df231df9923c9af6d";
 const WITHOUT_UPDATE: &str = "01d903984aaaa2b1225905b73eaef3b07c1a92ab8da606b7848f3b559d59e15d";
 
-/// Something that is wrong with the player's copy, in a short line; and the exit code that says the same.
+/// Every file the game plays from, the update's over the game's: how long, the first half of its SHA-256, its path. (`tools/files.py`)
+const FILES: &str = include_str!("files.txt");
+/// The program's code in pieces of 64 KB, a line each: the first eight bytes of the piece's SHA-256; the first line says how many of them hold code, the others constants alone. (`cargo run -p
+/// config --example code`.) For a program that is another file but the same code.
+const CODE: &str = include_str!("code.txt");
+pub const PIECE: usize = 64 << 10;
+/// What the port takes hold of in the program: the functions it stands in for, calls or changes something in. For each where it begins, how long it is, and the first eight bytes of its SHA-256.
+/// (`crates/host/examples/holds.rs`.) For a program with other code: it is played only if all of these are in it as they should be, so nothing is ever changed in a wrong place.
+const HOLDS: &str = include_str!("holds.txt");
+struct File {
+    bytes: u64,
+    sum: &'static str,
+    path: &'static str,
+}
+fn files() -> impl Iterator<Item = File> {
+    FILES.lines().filter_map(|l| {
+        let mut w = l.splitn(3, ' ');
+        Some(File { bytes: w.next()?.parse().ok()?, sum: w.next()?, path: w.next()? })
+    })
+}
+/// The places of `HOLDS`: from where to where, and what they add up to.
+fn holds() -> impl Iterator<Item = (std::ops::Range<usize>, &'static str)> {
+    HOLDS.lines().filter_map(|l| {
+        let mut w = l.split(' ');
+        let mut n = || usize::from_str_radix(w.next()?, 16).ok();
+        let (at, long) = (n()?, n()?);
+        Some((at..at + long, w.next()?))
+    })
+}
+/// Whether that place of the program is one of those that are looked at before anything is changed in it.
+pub fn is_held(at: u32) -> bool {
+    holds().any(|h| h.0.contains(&(at as usize)))
+}
+
+/// Something that is wrong with the player's copy, in a short line; the exit code that says the same; and which files it is about, if there are several.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wrong {
     pub code: u8,
     pub says: String,
+    pub files: Vec<String>,
 }
 /// The exit code for all of it: that of the first thing.
 pub fn code(l: &[Wrong]) -> u8 {
@@ -109,26 +146,69 @@ enum Unusable {
     Encrypted,
     Damaged,
 }
+/// How a program the port can play is like the one it was made after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    /// To the byte.
+    Same,
+    /// The same code with other constants, in so many pieces of them: every place the port goes by is where it was.
+    Code(usize),
+    /// Other code in so many pieces, but all that the port takes hold of is as it should be, and where.
+    Holds(usize),
+}
+/// How a program differs the port can't play: at so many of the places it takes hold of lies something else, first there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Misfit {
+    pub places: usize,
+    pub first: usize,
+}
 /// What the game's program is to the port.
 #[derive(Clone, Debug, PartialEq)]
 enum Program {
-    /// The one it knows.
     Fits,
     WithoutUpdate,
-    /// Another one. Whether all lies in it as in that one the port finds out as it starts (`host::load`).
     Other,
 }
 /// The game's program: what it is, or why it can't be used.
 fn program(path: &Path) -> Result<Program, Unusable> {
+    // (Read in small parts first would be quicker, but it is 18 MB.)
     let bytes = std::fs::read(path).map_err(|_| Unusable::Missing)?;
-    // (Told apart by the words of the reader: a sealed one, or one that isn't whole or no program at all.)
     let m = sce_elf::Module::parse(bytes).map_err(|e| if e.0.contains("encrypted") { Unusable::Encrypted } else { Unusable::Damaged })?;
     let id = m.identity().ok_or(Unusable::Damaged)?;
     Ok(match &id[..] {
-        PROGRAM => Program::Fits,
         WITHOUT_UPDATE => Program::WithoutUpdate,
+        _ if fit(&id, m.code().unwrap_or_default()).is_ok() => Program::Fits,
         _ => Program::Other,
     })
+}
+/// The sum a piece of code goes by in the lists.
+pub fn sum_of(piece: &[u8]) -> String {
+    Sha256::digest(piece).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+fn fit(id: &str, code: &[u8]) -> Result<Fit, Misfit> {
+    if id == PROGRAM {
+        return Ok(Fit::Same);
+    }
+    let mut l = CODE.lines();
+    let first: usize = l.next().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
+    let sums: Vec<&str> = l.collect();
+    let here: Vec<String> = code.chunks(PIECE).map(sum_of).collect();
+    let others: Vec<usize> = (0..here.len().max(sums.len())).filter(|&i| here.get(i).map(String::as_str) != sums.get(i).copied()).collect();
+    if others.iter().all(|i| *i >= first) {
+        return Ok(Fit::Code(others.len()));
+    }
+    let off: Vec<usize> = holds().filter(|(at, sum)| code.get(at.clone()).is_none_or(|b| sum_of(b) != *sum)).map(|h| h.0.start).collect();
+    match off.first() {
+        None => Ok(Fit::Holds(others.len())),
+        Some(first) => Err(Misfit { places: off.len(), first: *first }),
+    }
+}
+/// What a program (its file's bytes) is to the port, for whoever loads it: its identity, and whether it can be played. None: it can't be read.
+pub fn fits(program: &[u8]) -> Option<(String, Result<Fit, Misfit>)> {
+    let m = sce_elf::Module::parse(program.to_vec()).ok()?;
+    let id = m.identity()?;
+    let f = fit(&id, m.code()?);
+    Some((id, f))
 }
 /// Which release lies in these folders (`find`), for the log: its number, and whose it is.
 pub fn release(folders: &[PathBuf]) -> String {
@@ -137,6 +217,15 @@ pub fn release(folders: &[PathBuf]) -> String {
     format!("{} ({whose}) {}", if t.id.is_empty() { "?" } else { &t.id }, t.version)
 }
 
+/// A file that only copies with that language have: packages of its texts and voices, archives of its voices. The language, by the game's name for it.
+fn language(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?;
+    if let Some(l) = name.strip_prefix("lang_") {
+        return l.split('_').next();
+    }
+    let l = name.strip_suffix(".psarc")?;
+    (!l.starts_with("music_")).then(|| l.split('_').next()).flatten()
+}
 /// The languages in the player's folders, by the game's names for them, as the names of the packages with their texts have them.
 pub fn languages(folders: &[PathBuf]) -> Vec<String> {
     let mut l: Vec<String> = Vec::new();
@@ -185,8 +274,34 @@ fn long(path: &Path) -> Option<u64> {
     };
     entries.chunks_exact(each).map(end).try_fold(0, |m, e| Some(m.max(e?)))
 }
+/// Files by their paths in small letters: where each is and how long.
+type There = HashMap<String, (PathBuf, u64)>;
+/// The packages with a language's texts: without any there are no words in the game.
+const TEXTS: (&str, &str) = ("art/cache/lang_", "_text.xpps");
+const ENGLISH: &str = "art/cache/lang_english_text.xpps";
+/// What is missing of the American release, what isn't as long as it should be, and files it doesn't have.
+fn by_the_list(there: &There) -> (Vec<String>, Vec<String>, There) {
+    let all: Vec<(File, String)> = files().map(|f| (f.path.to_lowercase(), f)).map(|(n, f)| (f, n)).collect();
+    // (A language of which nothing is there was left out, and the others play without it. One of which something is there has to be whole.)
+    let spoken: HashSet<&str> = all.iter().filter(|x| there.contains_key(&x.1)).filter_map(|x| language(x.0.path)).collect();
+    let mut missing: Vec<String> = all.iter().filter(|x| !there.contains_key(&x.1) && language(x.0.path).is_none_or(|l| spoken.contains(l))).map(|x| x.0.path.into()).collect();
+    if !there.keys().any(|n| n.starts_with(TEXTS.0) && n.ends_with(TEXTS.1)) && !missing.iter().any(|m| m == ENGLISH) {
+        missing.push(ENGLISH.into());
+    }
+    let bad = all.iter().filter(|x| there.get(&x.1).is_some_and(|t| t.1 != x.0.bytes)).map(|x| x.0.path.into()).collect();
+    let known: HashSet<&str> = all.iter().map(|x| &x.1[..]).collect();
+    (missing, bad, there.iter().filter(|x| !known.contains(&x.0[..])).map(|x| (x.0.clone(), x.1.clone())).collect())
+}
+/// What is missing of another release. It has languages and a first logo of its own, and whether all else is the same nobody here has seen: a copy that is right must never be called wrong. So what belongs
+/// together has to be there. Only where many of the American one's files aren't there, it can't be whole, and those are named.
+fn by_itself(there: &There) -> Vec<String> {
+    const MANY: usize = 30;
+    let common = |f: &File| language(f.path).is_none() && !f.path.ends_with("/splash_america.bsf");
+    let missing: Vec<String> = files().filter(|f| common(f) && !there.contains_key(&f.path.to_lowercase())).map(|f| f.path.into()).collect();
+    if missing.len() < MANY { lacks(there) } else { missing }
+}
 /// What a copy must have to be whole, as far as it can be told without a list: what the game begins with, and one of each pair whose other one is there.
-fn lacks(there: &HashMap<String, (PathBuf, u64)>) -> Vec<String> {
+fn lacks(there: &There) -> Vec<String> {
     let mut l: Vec<String> = ["art/cache/all_shaders.xpps", "art/cache/world_title.xpps", "art/cache/psarc/music_a.psarc", "art/cache/psarc/music_b.psarc"].map(str::to_string).into();
     for p in there.keys() {
         // (Its finest pictures lie apart from a package; the archives of sounds come in two halves; the update's stand beside the game's.)
@@ -195,21 +310,18 @@ fn lacks(there: &HashMap<String, (PathBuf, u64)>) -> Vec<String> {
             l.extend([("_a.psarc", "_b.psarc"), ("_b.psarc", "_a.psarc"), ("_a_p.psarc", "_a.psarc"), ("_b_p.psarc", "_b.psarc")].iter().filter_map(|(a, b)| Some(format!("{}{b}", p.strip_suffix(a)?))));
         }
     }
-    let packages = there.keys().filter_map(|p| p.strip_prefix("art/cache/lang_")?.strip_suffix("_text.xpps")).count();
-    if packages == 0 {
-        l.push("art/cache/lang_english_text.xpps".into());
+    if !there.keys().any(|n| n.starts_with(TEXTS.0) && n.ends_with(TEXTS.1)) {
+        l.push(ENGLISH.into());
     }
     l.retain(|p| !there.contains_key(p));
     l.sort();
     l.dedup();
     l
 }
-/// Every release has several hundred packages: with fewer, many are missing.
-const PACKAGES: usize = 400;
 
 /// Every file under a folder's `art`, by its path in small letters: where it is and how long.
-fn there(folders: &[PathBuf]) -> HashMap<String, (PathBuf, u64)> {
-    fn into(at: &Path, way: &str, l: &mut HashMap<String, (PathBuf, u64)>, deep: u32) {
+fn there(folders: &[PathBuf]) -> There {
+    fn into(at: &Path, way: &str, l: &mut There, deep: u32) {
         for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
             let way = format!("{way}/{}", e.file_name().to_string_lossy().to_lowercase());
             match e.metadata() {
@@ -234,55 +346,64 @@ fn there(folders: &[PathBuf]) -> HashMap<String, (PathBuf, u64)> {
 /// How far `check` is: files looked at, or bytes read, of so many; false ends it.
 pub type Told<'a> = &'a (dyn Fn(u64, u64) -> bool + Sync);
 
-/// Looks at the game in the folder the player chose, and says what is wrong with it (nothing: it can be played). Quick: which it is, whether its program is the right
-/// one, whether what belongs together is there and each file as long as it says. With `whole` every file is read to its end too. None: it was ended before it was through.
+/// Looks at the game in the folder the player chose, and says what is wrong with it (nothing: it can be played). Quick: which it is, whether its program is one the port knows,
+/// whether every file is there and as long as it should be. With `whole` every file is read and compared too. None: it was ended before it was through.
 pub fn check(dir: &Path, whole: bool, told: Told) -> Option<Vec<Wrong>> {
     if dir.as_os_str().is_empty() {
-        return Some(vec![Wrong { code: exit::NO_GAME, says: say("Choose the folder that holds the game and its update.").into() }]);
+        return Some(vec![Wrong { code: exit::NO_GAME, says: say("Choose the folder that holds the game and its update.").into(), files: Vec::new() }]);
     }
     let folders = find(dir);
     let Some(first) = folders.first() else {
-        return Some(vec![Wrong { code: exit::NO_GAME, says: say("The game isn't in this folder.").into() }]);
+        return Some(vec![Wrong { code: exit::NO_GAME, says: say("The game isn't in this folder.").into(), files: Vec::new() }]);
     };
     let t = title(first);
     let program = program(&first.join("eboot.bin"));
-    let mut l = Vec::new();
-    let mut wrong = |code, says: String| l.push(Wrong { code, says });
     // (Its program tells for sure which it is; what the folder says of itself may be missing.)
     let name = Path::new(first.file_name().unwrap_or_default()).join("eboot.bin").display().to_string();
     let known = RELEASES.iter().any(|r| r.0 == t.id);
-    let missing = || fill("The update {} is missing. It goes in a folder named {}.", &[VERSION, &format!("{}-patch", if known { &t.id } else { TITLE_ID })]);
+    let another = known && t.id != TITLE_ID;
+    let wrong = |code, says: String| Wrong { code, says, files: Vec::new() };
+    // Another game, or without its update: what its files are then says nothing.
+    let without = match &program {
+        Ok(Program::Fits) => None,
+        _ if !t.id.is_empty() && !known => Some(fill("It holds {}. The port needs inFAMOUS First Light.", &[&format!("{} {}", t.name, t.id).trim()])),
+        p if *p == Ok(Program::WithoutUpdate) || folders.len() == 1 && t.version == "1.00" => {
+            Some(fill("The update {} is missing. It goes in a folder named {}.", &[VERSION, &format!("{}-patch", if known { &t.id } else { TITLE_ID })]))
+        }
+        _ if !t.version.is_empty() && t.version != VERSION => Some(fill("The update is version {}. The port needs {}.", &[&t.version, VERSION])),
+        _ => None,
+    };
+    if let Some(says) = without {
+        return Some(vec![wrong(exit::GAME_VERSION, says)]);
+    }
+    let mut l = Vec::new();
     match &program {
-        Ok(Program::Fits) => {}
-        _ if !t.id.is_empty() && !known => wrong(exit::GAME_VERSION, fill("It holds {}. The port needs inFAMOUS First Light.", &[&format!("{} {}", t.name, t.id).trim()])),
-        Ok(Program::WithoutUpdate) => wrong(exit::GAME_VERSION, missing()),
-        _ if folders.len() == 1 && t.version == "1.00" => wrong(exit::GAME_VERSION, missing()),
-        _ if !t.version.is_empty() && t.version != VERSION => wrong(exit::GAME_VERSION, fill("The update is version {}. The port needs {}.", &[&t.version, VERSION])),
-        // (Another release's, or one that was changed a little: whether the port can play it, it finds out as it starts.)
-        Ok(Program::Other) => {}
-        Err(Unusable::Encrypted) => wrong(exit::GAME_UNUSABLE, fill("{} is still encrypted. The port needs decrypted files.", &[&name])),
-        Err(Unusable::Damaged) => wrong(exit::GAME_UNUSABLE, fill("{} is damaged.", &[&name])),
-        Err(Unusable::Missing) => wrong(exit::GAME_UNUSABLE, fill("{} is missing.", &[&name])),
+        Ok(Program::Other) if another => l.push(wrong(exit::OTHER_PROGRAM, say(exit::says(exit::OTHER_PROGRAM as u32)).into())),
+        Ok(Program::Other) => l.push(wrong(exit::GAME_UNUSABLE, fill("{} was changed. The port needs the original file.", &[&name]))),
+        Ok(_) => {}
+        Err(Unusable::Encrypted) => l.push(wrong(exit::GAME_UNUSABLE, fill("{} is still encrypted. The port needs decrypted files.", &[&name]))),
+        Err(Unusable::Damaged) => l.push(wrong(exit::GAME_UNUSABLE, fill("{} is damaged.", &[&name]))),
+        Err(Unusable::Missing) => l.push(wrong(exit::GAME_UNUSABLE, fill("{} is missing.", &[&name]))),
     }
     let there = there(&folders);
-    let mut bad = short(&there, &|n, of| whole || told(n, of))?;
-    let missing = if there.keys().filter(|p| p.ends_with(".xpps")).count() < PACKAGES && !there.is_empty() { vec!["art/cache".to_string()] } else { lacks(&there) };
+    let (missing, mut bad, by_themselves) = if another { (by_itself(&there), Vec::new(), there.clone()) } else { by_the_list(&there) };
+    bad.extend(short(&by_themselves, &|n, of| whole || told(n, of))?);
     if whole {
-        bad.extend(read(&there, told)?);
+        bad.extend(read(&there, !another, told)?);
     }
     bad.sort();
     bad.dedup();
-    for (l, one, more) in [(missing, "{} is missing.", "{} files are missing. The first is {}."), (bad, "{} is damaged.", "{} files are damaged. The first is {}.")] {
-        match &l[..] {
+    for (files, one, more) in [(missing, "{} is missing.", "{} files are missing."), (bad, "{} is damaged.", "{} files are damaged.")] {
+        match &files[..] {
             [] => {}
-            [f] => wrong(exit::GAME_UNUSABLE, fill(one, &[f])),
-            [f, ..] => wrong(exit::GAME_UNUSABLE, fill(more, &[&l.len().to_string(), f])),
+            [f] => l.push(wrong(exit::GAME_UNUSABLE, fill(one, &[f]))),
+            _ => l.push(Wrong { code: exit::GAME_UNUSABLE, says: fill(more, &[&files.len().to_string()]), files }),
         }
     }
     Some(l)
 }
 /// Those that aren't as long as they say themselves. (By several at a time: right after the PC's start each of the thousand has to come from the disk, and one after the other that took seven seconds.)
-fn short(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<String>> {
+fn short(there: &There, told: Told) -> Option<Vec<String>> {
     let all: Vec<(&String, &(PathBuf, u64))> = there.iter().collect();
     let (next, stop, bad) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
@@ -304,8 +425,9 @@ fn short(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<Stri
     });
     (!stop.load(Relaxed)).then(|| bad.into_inner().unwrap())
 }
-/// Reads every file to its end: those that can't be read. None: it was ended.
-fn read(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<String>> {
+/// Reads every file whole: those that can't be read, and, by the list, those that aren't what they should be. None: it was ended.
+fn read(there: &There, by_the_list: bool, told: Told) -> Option<Vec<String>> {
+    let sums: HashMap<String, File> = files().filter(|_| by_the_list).map(|f| (f.path.to_lowercase(), f)).collect();
     let all: Vec<(&String, &(PathBuf, u64))> = there.iter().collect();
     let of: u64 = all.iter().map(|x| x.1.1).sum();
     let (next, done, stop, bad) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicBool::new(false), Mutex::new(Vec::new()));
@@ -315,7 +437,8 @@ fn read(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<Strin
             s.spawn(|| {
                 let mut b = vec![0u8; 4 << 20];
                 while let Some((name, (path, long))) = all.get(next.fetch_add(1, Relaxed)) {
-                    let mut got = 0;
+                    let known = sums.get(&name[..]);
+                    let (mut got, mut sum) = (0, Sha256::new());
                     let r = std::fs::File::open(path).and_then(|mut file| {
                         loop {
                             let n = file.read(&mut b)?;
@@ -323,6 +446,9 @@ fn read(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<Strin
                                 return Ok(());
                             }
                             got += n as u64;
+                            if known.is_some() {
+                                sum.update(&b[..n]);
+                            }
                             if !told((done.fetch_add(n as u64, Relaxed) + n as u64).min(of), of) {
                                 stop.store(true, Relaxed);
                             }
@@ -331,8 +457,9 @@ fn read(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<Strin
                     if stop.load(Relaxed) {
                         return;
                     }
-                    if r.is_err() || got != *long {
-                        bad.lock().unwrap().push(name.to_string());
+                    let other = known.is_some_and(|f| sum.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect::<String>() != f.sum);
+                    if r.is_err() || got != *long || other {
+                        bad.lock().unwrap().push(known.map_or(name.to_string(), |f| f.path.into()));
                     }
                 }
             });
@@ -412,6 +539,56 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]
+    fn the_lists_are_whole() {
+        let l: Vec<File> = files().collect();
+        assert_eq!(l.len(), FILES.lines().count());
+        assert!(l.len() > 600 && l.iter().all(|f| f.bytes > 0 && f.sum.len() == 32 && f.path.starts_with("art/")));
+        let languages: std::collections::BTreeSet<&str> = l.iter().filter_map(|f| language(f.path)).collect();
+        assert_eq!(languages.into_iter().collect::<Vec<_>>(), ["brazilian", "english", "french", "latino"]);
+        let h: Vec<_> = holds().collect();
+        assert_eq!(h.len(), HOLDS.lines().count());
+        // (No list of the game's functions: those the port has to do with, one in eighty.)
+        assert!((400..2000).contains(&h.len()) && h.iter().all(|x| x.1.len() == 16 && !x.0.is_empty()) && h.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+        assert!(is_held(h[0].0.start as u32) && is_held(h[0].0.end as u32 - 1) && !is_held(0));
+        let c: Vec<&str> = CODE.lines().collect();
+        let code: usize = c[0].parse().unwrap();
+        assert!(code > 100 && code < c.len() - 1 && c[1..].iter().all(|s| s.len() == 16));
+        // (Code of nobody's: nothing of it is the game's.)
+        assert_eq!(fit("", &vec![1u8; (c.len() - 1) * PIECE]), Err(Misfit { places: h.len(), first: h[0].0.start }));
+        assert_eq!(fit("", &[]), Err(Misfit { places: h.len(), first: h[0].0.start }));
+    }
+    #[test]
+    fn what_is_missing_is_named() {
+        let whole: There = files().map(|f| (f.path.to_lowercase(), (PathBuf::new(), f.bytes))).collect();
+        let (missing, bad, others) = by_the_list(&whole);
+        assert_eq!((missing.len(), bad.len(), others.len()), (0, 0, 0));
+        // One is gone, one is too short, one nobody knows; a language was left out, of another a part is gone.
+        let mut there = whole.clone();
+        there.remove("art/cache/world_title.xpps").unwrap();
+        there.get_mut("art/cache/all_shaders.xpps").unwrap().1 -= 1;
+        there.insert("art/cache/more.xpps".into(), (PathBuf::new(), 1));
+        there.retain(|n, _| language(n) != Some("french"));
+        let part = files().find(|f| language(f.path) == Some("latino")).unwrap().path;
+        there.remove(&part.to_lowercase()).unwrap();
+        let (mut missing, bad, others) = by_the_list(&there);
+        missing.sort();
+        let mut l = vec![part, "art/cache/world_title.xpps"];
+        l.sort();
+        assert_eq!((missing, bad), (l.iter().map(|p| p.to_string()).collect(), vec!["art/cache/all_shaders.xpps".to_string()]));
+        assert_eq!(others.into_keys().collect::<Vec<_>>(), ["art/cache/more.xpps"]);
+        there.retain(|n, _| language(n).is_none());
+        assert!(by_the_list(&there).0.contains(&ENGLISH.to_string()));
+        // Another release without some files of this one's may be right; one without many isn't whole.
+        let names: Vec<String> = files().filter(|f| f.path.ends_with(".hires.xpps")).map(|f| f.path.to_lowercase()).collect();
+        assert!(names.len() > 40);
+        let less = |n: usize| {
+            let mut l = whole.clone();
+            l.retain(|p, _| !names[..n].contains(p) && !matches!(language(p), Some("french" | "latino")));
+            by_itself(&l)
+        };
+        assert_eq!((less(5), less(40).len()), (vec![], 40));
+    }
+    #[test]
     fn what_is_wrong_is_said() {
         let d = folder("says");
         let of = |d: &Path| check(d, false, &|_, _| true).unwrap();
@@ -419,27 +596,21 @@ mod tests {
         assert_eq!(lines(&of(Path::new(""))), ["Choose the folder that holds the game and its update."]);
         dump(&d.join("a"), "CUSA00001", "01.00", "gd");
         let l = of(&d);
-        assert_eq!((code(&l), l[0].says.as_str()), (exit::GAME_VERSION, "It holds A Game CUSA00001. The port needs inFAMOUS First Light."));
+        assert_eq!((code(&l), &lines(&l)[..]), (exit::GAME_VERSION, &["It holds A Game CUSA00001. The port needs inFAMOUS First Light.".to_string()][..]));
         std::fs::remove_dir_all(d.join("a")).unwrap();
-        // This one, without its update; a package shorter than it says, others missing.
+        // This one, without its update: that alone is said.
         dump(&d.join("b"), TITLE_ID, "01.00", "gd");
-        let put = |at: &str, b: &[u8]| {
-            let p = d.join("b/art/cache").join(at);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, b).unwrap();
-        };
-        put("world_title.xpps", &package(70));
-        let l = lines(&of(&d));
-        assert_eq!(l[..], ["The update 1.04 is missing. It goes in a folder named CUSA00575-patch.", "art/cache is missing.", "art/cache/world_title.xpps is damaged."]);
-        // With as many as a copy has: what belongs to what is there.
-        (0..PACKAGES).for_each(|i| put(&format!("p{i}.xpps"), &package(64)));
-        ["b1.hires.xpps", "all_shaders.xpps", "world_title.xpps", "lang_english_text.xpps"].iter().for_each(|n| put(n, &package(64)));
-        ["music_a", "music_b", "english_a_p", "english_a"].iter().for_each(|n| put(&format!("psarc/{n}.psarc"), &archive(0)));
-        let l = lines(&of(&d));
-        assert_eq!(l[1..], ["2 files are missing. The first is art/cache/b1.xpps."]);
-        put("b1.xpps", &package(64));
-        put("psarc/english_b.psarc", &archive(3));
-        assert_eq!(lines(&of(&d))[1..], ["art/cache/psarc/english_b.psarc is damaged."]);
+        assert_eq!(lines(&of(&d)), ["The update 1.04 is missing. It goes in a folder named CUSA00575-patch."]);
+        // With it, a program that is none, a file too short, the others missing.
+        dump(&d.join("b-patch"), TITLE_ID, "01.04", "gp");
+        let p = d.join("b/art/cache/world_title.xpps");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "short").unwrap();
+        let l = of(&d);
+        let name = Path::new("b-patch").join("eboot.bin");
+        let gone = files().filter(|f| language(f.path).is_none()).count();
+        assert_eq!(lines(&l), [format!("{} is damaged.", name.display()), format!("{gone} files are missing."), "art/cache/world_title.xpps is damaged.".into()]);
+        assert!(l[1].files.len() == gone && l[1].files.contains(&ENGLISH.to_string()) && l[2].files.is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
     /// Another release: found as the first is, asked for its own update, its languages its own, its files held against what they say themselves.
@@ -450,26 +621,58 @@ mod tests {
         dump(&game, "CUSA00897", "01.00", "gd");
         dump(&d.join("other"), "CUSA00004", "01.00", "gd");
         let of = |d: &Path| check(d, false, &|_, _| true).unwrap();
-        assert_eq!(lines(&of(&d))[0], "The update 1.04 is missing. It goes in a folder named CUSA00897-patch.");
+        assert_eq!(lines(&of(&d)), ["The update 1.04 is missing. It goes in a folder named CUSA00897-patch."]);
         dump(&update, "CUSA00897", "01.04", "gp");
         assert_eq!((find(&d), release(&find(&d))), (vec![update.clone(), game.clone()], "CUSA00897 (Europe) 1.04".to_string()));
-        // (A package as long as it says; one that isn't; a language only this release has.)
-        let put = |n: &str, long: u32| {
+        // (A package as long as it says; one that isn't, and an archive; a language only this release has.)
+        let put = |n: &str, b: &[u8]| {
             let p = update.join("art/cache").join(n);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, &package(long)[..64]).unwrap();
+            std::fs::write(p, b).unwrap();
         };
-        (0..PACKAGES).for_each(|i| put(&format!("p{i}.xpps"), 64));
-        put("lang_german_text.xpps", 64);
-        put("more.xpps", 70);
+        put("lang_german_text.xpps", &package(64));
+        put("more.xpps", &package(70));
+        put("psarc/german_a.psarc", &archive(0));
+        put("psarc/german_b.psarc", &archive(3));
         assert_eq!(languages(&find(&d)), ["german"]);
-        let l = lines(&of(&d));
-        assert!(l.iter().any(|t| t == "art/cache/more.xpps is damaged."), "{l:?}");
-        assert!(!l.iter().any(|t| t.contains("lang_") || t.contains("splash_")), "{l:?}");
+        let l = of(&d);
+        assert_eq!(l.last().map(|w| w.files.clone()), Some(vec!["art/cache/more.xpps".to_string(), "art/cache/psarc/german_b.psarc".into()]));
+        assert!(!l.iter().flat_map(|w| &w.files).any(|t| t.contains("lang_") || t.contains("splash_")), "{l:?}");
         // Both releases there: the one with its update.
         dump(&d.join("american"), TITLE_ID, "01.00", "gd");
         assert_eq!(find(&d), [update, game]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+    /// (`cargo test -p config -- --ignored owners`, with IFL_GAME: a real program, and what is made of it when something in it is another way.)
+    #[test]
+    #[ignore]
+    fn owners_program() {
+        let f = find(Path::new(&std::env::var("IFL_GAME").unwrap()))[0].join("eboot.bin");
+        let b = std::fs::read(f).unwrap();
+        assert_eq!(fits(&b), Some((PROGRAM.to_string(), Ok(Fit::Same))));
+        let m = sce_elf::Module::parse(b).unwrap();
+        let known = m.code().unwrap();
+        let with = |at: usize| {
+            let mut c = known.to_vec();
+            c[at] ^= 1;
+            let t = std::time::Instant::now();
+            let r = fit("another", &c);
+            println!("{at:#x}: {r:?} in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            r
+        };
+        assert_eq!(fit("another", known), Ok(Fit::Code(0)));
+        let constants: usize = CODE.lines().next().unwrap().parse::<usize>().unwrap() * PIECE;
+        assert_eq!(with(constants + 5), Ok(Fit::Code(1)));
+        let h: Vec<_> = holds().collect();
+        let free = h.windows(2).find(|w| w[1].0.start - w[0].0.end > 100).unwrap()[0].0.end + 50;
+        assert_eq!(with(free), Ok(Fit::Holds(1)));
+        for x in [&h[0], &h[h.len() / 2], &h[h.len() - 1]] {
+            assert_eq!(with(x.0.end - 1), Err(Misfit { places: 1, first: x.0.start }));
+        }
+        // All of it from somewhere on lies 16 bytes further: everything behind that is told.
+        let mut c = known.to_vec();
+        c.splice(h[100].0.end..h[100].0.end, [0xCC; 16]);
+        assert_eq!(fit("another", &c).map_err(|e| (e.first, e.places > 400)), Err((h[101].0.start, true)));
     }
     /// (`cargo test -p config -- --ignored owners`, with IFL_GAME: the whole check of a real copy.)
     #[test]

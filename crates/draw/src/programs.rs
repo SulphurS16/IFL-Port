@@ -318,6 +318,16 @@ const WHOLE: u8 = 4;
 const CORNERS: u8 = 5;
 const MANY: u8 = 6;
 
+/// What a program's part of pipelines is made of.
+fn part_desc<'a>(m: &'a Module, kind: u8, values: &'a [u32]) -> PipelineDesc<'a> {
+    let d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
+    if kind == PIXEL_PART { PipelineDesc { pixel: Some(m), pixel_constants: values, ..d } } else { PipelineDesc { vertex: Some(m), vertex_constants: values, ..d } }
+}
+/// A pixel program's variant as `FORMATS` notes it: `<missing> <flip> <dual>`.
+fn variant_use(p: &'static Program, words: &[u32]) -> Use {
+    let [missing, flip, dual] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or(0));
+    Use { missing, flip: flip as u8, dual: dual != 0, ..Use::plain(p) }
+}
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
 }
@@ -544,14 +554,19 @@ impl Programs {
             s => self.part(Use::plain(p), if s == Stage::Pixel { PIXEL_PART } else { FRONT_PART }, 0).is_some(),
         }
     }
-    /// As play was seen to have it (`FORMATS`): with images of other kinds, cut, its parts for formats and special uses.
-    pub fn ready_as_seen(&self, p: &'static Program) {
+    /// What play was seen to have of it (`FORMATS`): the program with the images it had, and the lines of its parts.
+    fn as_seen(&self, p: &'static Program) -> (Vec<&'static Program>, Vec<(String, Vec<u32>)>) {
         let l = self.seen.lock().formats.get(&p.name).cloned().unwrap_or_default();
         let images = |w: &[u32]| -> Images { w.chunks_exact(3).filter_map(|x| Some((x[0], *Shape::ALL.get(x[1] as usize)?, *Class::ALL.get(x[2] as usize)?))).collect() };
         let mut its: Vec<&'static Program> = l.iter().filter(|x| x.0 == "images").map(|x| self.with_images(p, &images(&x.1))).collect();
         if its.is_empty() {
             its.push(p);
         }
+        (its, l)
+    }
+    /// As play was seen to have it: with images of other kinds, cut, its parts for formats and special uses.
+    pub fn ready_as_seen(&self, p: &'static Program) {
+        let (its, l) = self.as_seen(p);
         for p in its {
             self.ready(p);
             for (part, words) in &l {
@@ -803,12 +818,13 @@ impl Programs {
         };
         let Some(s) = self.store.as_ref().filter(|_| kind == COMPUTE || self.g.caps.parts) else { return self.ready(p) };
         if kind != COMPUTE {
-            return self.keep_part(s, Use::plain(p), kind);
+            return self.keep_part(s, Use::plain(p), kind, 0);
         }
         s.has_key(&self.name(&Use::plain(p), kind, &self.format_values(0))) || self.make_compute(p).is_some()
     }
-    fn keep_part(&self, s: &Store, u: Use, kind: u8) -> bool {
-        let name = self.name(&u, kind, &self.format_values(0));
+    fn keep_part(&self, s: &Store, u: Use, kind: u8, formats: u32) -> bool {
+        let values = self.format_values(formats);
+        let name = self.name(&u, kind, &values);
         if s.has_key(&name) {
             return true;
         }
@@ -820,8 +836,9 @@ impl Programs {
                 let v = Variant { missing_inputs: u.missing, flip_targets: u.flip, dual: u.dual, images: p.images.clone(), cut: p.cut, ..Default::default() };
                 p.source.translate(&self.options, &v)?.spirv
             };
-            let (m, d) = (self.g.module(&words)?, PipelineDesc { samples: 1, clamp_depth: true, ..Default::default() });
-            if kind == PIXEL_PART { self.g.part_pixel(&PipelineDesc { pixel: Some(&m), ..d }) } else { self.g.part_front(&PipelineDesc { vertex: Some(&m), ..d }) }
+            let m = self.g.module(&words)?;
+            let d = part_desc(&m, kind, &values);
+            if kind == PIXEL_PART { self.g.part_pixel(&d) } else { self.g.part_front(&d) }
         };
         match make() {
             Ok(x) => {
@@ -850,11 +867,30 @@ impl Programs {
                 for q in std::iter::once(p).chain(shapes.into_iter().map(|l| form(l, p.cut))) {
                     self.keep(q);
                     if x.targets == 3 {
-                        self.keep_part(s, Use { dual: true, ..Use::plain(q) }, PIXEL_PART);
+                        self.keep_part(s, Use { dual: true, ..Use::plain(q) }, PIXEL_PART, 0);
                     }
                 }
             }
             _ => {}
+        }
+    }
+    /// All that `ready_as_seen` makes, for a first start: each is let go of once the store has it.
+    pub fn keep_as_seen(&self, p: &'static Program) {
+        let Some(s) = self.store.as_ref().filter(|_| self.g.caps.parts) else { return self.ready_as_seen(p) };
+        let (its, l) = self.as_seen(p);
+        for p in its {
+            self.keep(p);
+            for (part, words) in &l {
+                let (u, kind, formats) = match &part[..] {
+                    "cut" => (Use::plain(self.cut(p)), FRONT_PART, 0),
+                    "variant" => (variant_use(p, words), PIXEL_PART, 0),
+                    "pixel" => (Use::plain(p), PIXEL_PART, self.formats_of(words)),
+                    "lines" => (Use::plain(p), LINES_PART, self.formats_of(words)),
+                    "front" => (Use::plain(p), FRONT_PART, self.formats_of(words)),
+                    _ => continue,
+                };
+                self.keep_part(s, u, kind, formats);
+            }
         }
     }
     /// Whether play has shown other forms of it than the plain one (`ready_as_seen`).
@@ -957,8 +993,7 @@ impl Programs {
     /// Has a pixel program's variant made, with its part of pipelines (as `FORMATS` notes them: `<name> variant <missing> <flip>
     /// <dual>`), so that it is kept for the next start.
     pub fn ready_variant(&self, p: &'static Program, words: &[u32]) -> bool {
-        let [missing, flip, dual] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or(0));
-        let u = Use { missing, flip: flip as u8, dual: dual != 0, ..Use::plain(p) };
+        let u = variant_use(p, words);
         if self.g.caps.parts { self.part(u, PIXEL_PART, 0).is_some() } else { self.variant(u).is_some() }
     }
 
@@ -1060,16 +1095,12 @@ impl Programs {
         if let Some(p) = self.parts.read().get(&key) {
             return Some(p.clone());
         }
-        fn desc<'a>(m: &'a Module, kind: u8, values: &'a [u32]) -> PipelineDesc<'a> {
-            let d = PipelineDesc { samples: 1, clamp_depth: true, wireframe: kind == LINES_PART, ..Default::default() };
-            if kind == PIXEL_PART { PipelineDesc { pixel: Some(m), pixel_constants: values, ..d } } else { PipelineDesc { vertex: Some(m), vertex_constants: values, ..d } }
-        }
         let (values, none) = (self.format_values(formats), self.g.no_module());
         let make = || {
-            let d = desc(self.module_of(u)?, kind, &values);
+            let d = part_desc(self.module_of(u)?, kind, &values);
             if kind == PIXEL_PART { self.g.part_pixel(&d) } else { self.g.part_front(&d) }.map_err(|e| gpu::say(2, &format!("program {} for formats {values:x?}: {e}", u.program().name))).ok()
         };
-        let p = Arc::new(self.known_or(&self.name(&u, kind, &values), |k| self.g.part_known(&desc(&none, kind, &values), k), |x| x.key(), make)?);
+        let p = Arc::new(self.known_or(&self.name(&u, kind, &values), |k| self.g.part_known(&part_desc(&none, kind, &values), k), |x| x.key(), make)?);
         Some(self.parts.write().entry(key).or_insert(p).clone())
     }
 

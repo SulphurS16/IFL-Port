@@ -693,7 +693,11 @@ impl Card {
         let mut l = self.empty.lock();
         for mut m in lists {
             l.append(&mut m.later);
-            l.push(m);
+            // (Contexts nobody wrote into go along as lists that never were any: they didn't come from here. Kept, they were hundreds more in every frame, and as the last ones are taken first, each
+            // list got its memory anew: a megabyte or more a frame, 6 GB in a minute at worst. 2026-12-26, a few hours long.)
+            if m.ops.capacity() > 0 {
+                l.push(m);
+            }
         }
     }
     /// What the runs and copies of these lists touch, where that may meet what waits. None: nothing waits.

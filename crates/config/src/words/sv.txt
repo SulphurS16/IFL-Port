@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	Uppdateringen {} saknas.
 {} is missing.	{} saknas.
 {} is still encrypted. The port needs decrypted files.	{} är fortfarande krypterad. Porten kräver dekrypterade filer.
 {} is damaged.	{} är skadad.
-{} files are missing. The first is {}.	{} filer saknas. Den första är {}.
-{} files are damaged. The first is {}.	{} filer är skadade. Den första är {}.
+{} files are missing.	{} filer saknas.
+{} files are damaged.	{} filer är skadade.
+All of them are in the logs.	Alla finns i loggarna.
 {} was changed. The port needs the original file.	{} har ändrats. Porten behöver originalfilen.
 It holds {}. The port needs inFAMOUS First Light.	Den innehåller {}. Porten behöver inFAMOUS First Light.
 The port doesn't know this release's program yet. Please report it.	Porten känner inte till den här utgåvans program än. Rapportera det gärna.

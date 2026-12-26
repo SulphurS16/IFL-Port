@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	Das Update {} fehlt. Es 
 {} is missing.	{} fehlt.
 {} is still encrypted. The port needs decrypted files.	{} ist noch verschlüsselt. Der Port braucht entschlüsselte Dateien.
 {} is damaged.	{} ist beschädigt.
-{} files are missing. The first is {}.	{} Dateien fehlen. Die erste ist {}.
-{} files are damaged. The first is {}.	{} Dateien sind beschädigt. Die erste ist {}.
+{} files are missing.	{} Dateien fehlen.
+{} files are damaged.	{} Dateien sind beschädigt.
+All of them are in the logs.	Alle stehen in den Protokollen.
 {} was changed. The port needs the original file.	{} wurde verändert. Der Port braucht die Originaldatei.
 It holds {}. The port needs inFAMOUS First Light.	Er enthält {}. Der Port braucht inFAMOUS First Light.
 The port doesn't know this release's program yet. Please report it.	Der Port kennt das Programm dieser Ausgabe noch nicht. Bitte melde es.

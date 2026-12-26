@@ -266,8 +266,9 @@ The update {} is missing. It goes in a folder named {}.	업데이트 {}이(가) 
 {} is missing.	{} 파일이 없습니다
 {} is still encrypted. The port needs decrypted files.	{} 파일이 아직 암호화되어 있습니다. 이식판에는 복호화된 파일이 필요합니다
 {} is damaged.	{} 파일이 손상되었습니다
-{} files are missing. The first is {}.	파일 {}개가 없습니다. 첫 번째는 {}입니다
-{} files are damaged. The first is {}.	파일 {}개가 손상되었습니다. 첫 번째는 {}입니다
+{} files are missing.	파일 {}개가 없습니다.
+{} files are damaged.	파일 {}개가 손상되었습니다.
+All of them are in the logs.	모두 로그에 있습니다
 {} was changed. The port needs the original file.	{} 파일이 변경되었습니다. 원본 파일이 필요합니다
 It holds {}. The port needs inFAMOUS First Light.	들어 있는 것은 {}입니다. inFAMOUS First Light가 필요합니다
 The port doesn't know this release's program yet. Please report it.	이 버전의 프로그램은 아직 지원하지 않습니다. 알려 주세요
