@@ -82,6 +82,8 @@ ours! {
     right(also): 0x2aa450, fn(usize) -> f32, right;
     up(also): 0x2aa460, fn(usize) -> f32, up;
     far(also): 0x2aa470, fn(usize) -> f32, far;
+    invert_x(also): 0x315390, fn(usize, usize), invert_x;
+    invert_y(also): 0x3153c0, fn(usize, usize), invert_y;
 }
 host::for_game! {
     /// The right stick's place for a script: to the right, up, and how far it is pushed.
@@ -94,6 +96,18 @@ host::for_game! {
     fn far(pad: usize) -> f32 {
         let [x, y] = as_stick();
         own::far()(pad).max(x.hypot(y))
+    }
+    /// That first lesson also takes from the way the stick goes, against where the light is, whether the player wants it inverted, and keeps that as the option. A mouse that wavers says nothing about a
+    /// stick, and has a setting of its own. (The page of options comes here too: the mouse turns nothing then.)
+    fn invert_x(script: usize, to: usize) {
+        if as_stick() == [0.0; 2] {
+            own::invert_x()(script, to)
+        }
+    }
+    fn invert_y(script: usize, to: usize) {
+        if as_stick() == [0.0; 2] {
+            own::invert_y()(script, to)
+        }
     }
     fn turn_(camera: u64, a: u64, b: u64, c: u64, angles: *mut [f32; 2], speeds: *mut [f32; 2], x: f32, y: f32) {
         turn(camera, a, b, c, angles, speeds, x, y)

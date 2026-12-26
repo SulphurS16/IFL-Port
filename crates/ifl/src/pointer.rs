@@ -289,12 +289,25 @@ pub fn placed(o: usize) {
 }
 /// The page of options is the one that is seen.
 static SEEN: AtomicBool = AtomicBool::new(false);
-/// Whether the wheel is the list's: the pointer is in use on that page.
-pub fn scrolls() -> bool {
-    SEEN.load(Relaxed) && SCROLL.lock().unwrap().mine.is_some()
+/// Whether the wheel is for what is seen, and no key like the others: the port's own pages; the page of options while the pointer is in use on it; the long list beside the challenges; the map and
+/// what a drone's camera shows.
+pub fn takes_wheel() -> bool {
+    let theirs = || SEEN.load(Relaxed) && SCROLL.lock().unwrap().mine.is_some() || LISTED_NOW.lock().unwrap().lives();
+    (crate::pages::open() || menus::open() && theirs() || zoomable()) && !pads::waits()
 }
-/// The wheel over the list.
+/// The wheel over one of the game's own.
 pub fn wheel(by: f32) {
+    let mut l = LISTED_NOW.lock().unwrap();
+    if l.lives() {
+        l.wheel -= by * ENTRY;
+        return;
+    }
+    drop(l);
+    if zoomable() {
+        let mut z = ZOOMS.lock().unwrap();
+        *z = (*z + by * NOTCH).clamp(-6.0 * NOTCH, 6.0 * NOTCH);
+        return;
+    }
     let mut s = SCROLL.lock().unwrap();
     if let Some(m) = s.mine {
         s.mine = Some((m - by * 92.0).clamp(0.0, s.most));
@@ -306,9 +319,63 @@ pub fn let_go() {
 }
 
 // ---------------------------------------------------------------------------
+// The long list of what there is to achieve, beside the page of challenges. Its script puts it on by a speed of its own that follows the right stick, in units *a frame*: right at the console's 30, and
+// the only loop in all of the game's scripts that goes by the frame instead of by time (`tools/re/byframe.py`). It takes that speed from a function of the game's (0x30e870, a number that goes on towards
+// another) with four numbers nobody else gives it; there it gets as much of its way as the frame is long. The wheel moves the list as well.
+
+/// Those numbers: how much quicker it may get in a second, and how soon it follows.
+const LISTED: [f32; 4] = [100.0, 0.0, 0.05, 0.0];
+/// How far a notch of the wheel moves it: an entry.
+const ENTRY: f32 = 122.0;
+struct Listed {
+    /// Its speed in units for a thirtieth of a second, and what the script was given last.
+    speed: f32,
+    gave: f32,
+    /// What the wheel still wants, in units down, and the frame the list was last worked in.
+    wheel: f32,
+    seen: u64,
+}
+static LISTED_NOW: Mutex<Listed> = Mutex::new(Listed { speed: 0.0, gave: 0.0, wheel: 0.0, seen: 0 });
+impl Listed {
+    /// Its next step in units, for a frame so long: from what the script holds of the last one, by the game's own next speed.
+    fn step(&mut self, holds: f32, long: f32, next: impl FnOnce(f32) -> f32) -> f32 {
+        let share = (long * 30.0).max(1e-4);
+        // (What isn't the step it was given: it has begun anew.)
+        let speed = if holds.to_bits() == self.gave.to_bits() { self.speed } else { holds / share };
+        self.speed = next(speed);
+        let by = self.wheel * (1.0 - (-long / 0.06).exp());
+        self.wheel -= by;
+        self.gave = self.speed * share + by;
+        self.gave
+    }
+    fn lives(&self) -> bool {
+        crate::display::frames().saturating_sub(self.seen) < 3
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The map. Its cursor stays in the middle and the map goes by under it, by the left stick: the script adds the stick's way to the place it looks at. So it is
 // brought to a place by a stick that is pushed as far as that is away, further than a hand could.
 
+/// For how many seconds the wheel still pushes the right stick, which zooms the map and a drone's camera: up (closer) is more. And how long a notch does.
+static ZOOMS: Mutex<f32> = Mutex::new(0.0);
+const NOTCH: f32 = 0.12;
+/// What a drone's camera shows, with "Exit Feed" on it.
+pub const FEED: u64 = 0x9ee6_98a0_2ce0_472d;
+/// The frame in which one of the two was last seen. (Looked for in every eighth: it means going through all things of the menus and the HUD.)
+static ZOOMABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+fn zoomable() -> bool {
+    ZOOMABLE.load(Relaxed).checked_add(20).is_some_and(|f| crate::display::frames() < f)
+}
+fn look_for_what_zooms() {
+    let now = crate::display::frames();
+    if now % 8 == 0 {
+        let there = if menus::open() { menus::top_name() == menus::PAUSE && menus::thing(MAP).is_some_and(|o| place_of(o)[0].abs() < 4.0) } else { menus::things(FEED).into_iter().any(|o| menus::seen(o) > 0.5) };
+        if there {
+            ZOOMABLE.store(now, Relaxed);
+        }
+    }
+}
 /// The left stick for the next look, if the map is to go somewhere (right and up are more; 1 is all the way in).
 static STICK: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 /// What the map's middle goes in a second with the stick all the way in, in the menus' units (measured: 39,000 cm at 37,500 to half its width); it comes to that
@@ -387,14 +454,42 @@ for_game! {
     /// A pad's bytes become the engine's numbers: of the left stick, right at +8, up at +0xc, how far at +0x10.
     fn sticks(pad: usize) {
         own::sticks()(pad);
+        look_for_what_zooms();
         if let Some([x, y]) = STICK.lock().unwrap().take() {
             // SAFETY: the engine's own pad, on the thread that has just written it.
             unsafe { ((pad + 8) as *mut [f32; 3]).write_unaligned([x, y, x.hypot(y)]) };
+        }
+        let mut z = ZOOMS.lock().unwrap();
+        if *z != 0.0 {
+            let way = z.signum();
+            // (By the clock that goes on in menus; the last of it in as much of a frame as is left.)
+            let long = get::<f32>(host::at(0xf297d8)).max(1e-4);
+            let share = (z.abs() / long).min(1.0);
+            *z = if share < 1.0 || !zoomable() { 0.0 } else { *z - way * long };
+            put(pad + 0x14, [0.0, way * share, share]);
         }
     }
 }
 ours! {
     sticks (also): 0x2a7780, fn(usize), sticks;
+    smooth (also): 0x30e870, fn(usize, usize), smooth;
+}
+for_game! {
+    /// A script's number goes on towards another: the answer, then what it is, what it is to be, how long the frame lasts, and four numbers for how.
+    fn smooth(script: usize, told: usize) {
+        let [_, holds, _, long, how @ ..]: [f32; 8] = get(told);
+        if how != LISTED {
+            return own::smooth()(script, told);
+        }
+        let mut l = LISTED_NOW.lock().unwrap();
+        l.seen = crate::display::frames();
+        let step = l.step(holds, long, |speed| {
+            put(told + 4, speed);
+            own::smooth()(script, told);
+            get(told)
+        });
+        put(told, step);
+    }
 }
 
 /// Before the engine works its menu.
@@ -590,6 +685,31 @@ mod tests {
     #[test]
     fn words_have_the_engines_numbers() {
         assert_eq!((UP, DOWN, LEFT, RIGHT, YES), (0x2e99, 0x63593cc, 0x6b1c38b, 0x2c9982f82, 0x12fddd));
+    }
+    #[test]
+    fn the_long_list_goes_as_far_at_every_rate() {
+        // The game's own next speed, near enough: it follows what is wanted, and gets quicker by a hundred a second at most.
+        let next = |speed: f32, wanted: f32, long: f32| speed + ((wanted - speed) * (1.0 - (-long / 0.05).exp())).clamp(-100.0 * long, 100.0 * long);
+        let goes = |rate: u32, wheel: f32| {
+            let mut l = Listed { speed: 0.0, gave: 0.0, wheel, seen: 0 };
+            let (mut at, mut holds, long) = (0.0, 0.0, 1.0 / rate as f32);
+            for i in 0..2 * rate {
+                // (The stick for a second.)
+                let wanted = if wheel == 0.0 && i < rate { 38.0 } else { 0.0 };
+                holds = l.step(holds, long, |s| next(s, wanted, long));
+                at += holds;
+            }
+            at
+        };
+        let at_30 = goes(30, 0.0);
+        assert!((1000.0..1300.0).contains(&at_30), "{at_30}");
+        for rate in [60, 144, 240, 450] {
+            assert!((goes(rate, 0.0) / at_30 - 1.0).abs() < 0.03, "{rate}: {}", goes(rate, 0.0));
+        }
+        // Three notches of the wheel, three entries.
+        for rate in [30, 60, 240] {
+            assert!((goes(rate, 3.0 * ENTRY) - 3.0 * ENTRY).abs() < 1.0, "{rate}: {}", goes(rate, 3.0 * ENTRY));
+        }
     }
     #[test]
     fn a_way_through_the_fields() {

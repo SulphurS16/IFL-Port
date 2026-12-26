@@ -782,7 +782,11 @@ fn play(line: &str, s: Step) {
                         keys::Input::Key(k) | keys::Input::Either(k, _) => crate::pads::key(k as u32, on),
                         // (As SDL numbers them.)
                         keys::Input::Mouse(n) => crate::pads::mouse_button(match n { 2 => 3, 3 => 2, n => n }, on),
-                        keys::Input::Wheel(way) => if on { crate::pads::wheel(way) },
+                        keys::Input::Wheel(up) => match on {
+                            true if crate::pointer::takes_wheel() => crate::pages::wheel(if up { 1.0 } else { -1.0 }),
+                            true => crate::pads::wheel(up),
+                            false => {}
+                        },
                     }
                 }
             }

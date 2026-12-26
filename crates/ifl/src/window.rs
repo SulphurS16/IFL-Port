@@ -395,7 +395,7 @@ pub fn run(until: impl Fn() -> bool) {
                 moved = Instant::now();
                 crate::pages::click(down);
             }
-            Some(sdl::Event::Wheel { y, .. }) if !test && (crate::pages::open() || crate::menus::open() && crate::pointer::scrolls()) && !pads::waits() => crate::pages::wheel(y),
+            Some(sdl::Event::Wheel { y, .. }) if !test && crate::pointer::takes_wheel() => crate::pages::wheel(y),
             Some(sdl::Event::Button { number, down }) => {
                 moved = Instant::now();
                 if !test {

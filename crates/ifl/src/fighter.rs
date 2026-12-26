@@ -238,8 +238,7 @@ impl Fight {
 }
 /// The engine's kind of thing that can be broken: signs, cars' parts, and the police's drones.
 const BREAKABLE: usize = 20;
-/// What a drone's camera shows, with "Exit Feed" on it.
-const FEED: u64 = 0x9ee6_98a0_2ce0_472d;
+use crate::pointer::FEED;
 /// So long (s) at the place of a goal until it is tried in another way.
 const TURN: f32 = 14.0;
 /// "0:25 remaining".

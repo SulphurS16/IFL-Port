@@ -523,7 +523,7 @@ fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) -> Vec<usize> {
         return out;
     }
     let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
-    let mut from = None;
+    let (mut from, mut bare) = (None, Vec::new());
     for i in range as u32 as i32..(range >> 32) as i32 {
         let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
         let part: usize = get(entry + 0x10);
@@ -556,7 +556,10 @@ fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) -> Vec<usize> {
             };
             let line = texts_of(owner).into_iter().filter(|t| get::<i32>(t + 0x170) > 0).min_by(|a, b| high(*a).total_cmp(&high(*b)));
             let number = line.map(|t| get::<u64>(t + 0x1a0));
-            let Some(l) = LINES.iter().find(|l| Some(get::<u64>(owner + *l + 8)) == number) else { continue };
+            // (From further off the words aren't there, only the squares, one for each line.)
+            let l = if line.is_some() { LINES.iter().find(|l| Some(get::<u64>(owner + *l + 8)) == number) } else { LINES.get(bare.iter().filter(|o| **o == owner).count()) };
+            bare.push(owner);
+            let Some(l) = l else { continue };
             let sign = theirs::sign_of()(theirs::button_of()(get(owner + l))) & 0xffff;
             if sign == 0 {
                 continue;
