@@ -49,6 +49,7 @@ mod files;
 mod first;
 mod gives;
 mod graphics;
+mod hand;
 mod hud;
 mod inhand;
 mod jobs;

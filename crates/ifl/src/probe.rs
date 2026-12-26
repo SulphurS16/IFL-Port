@@ -474,6 +474,85 @@ pub fn in_world(o: usize) -> Result<[f32; 3], String> {
     on_joint(local, (word(parent + 0x288)? as usize).wrapping_add_signed(joint * 64))
 }
 
+/// The map (0x821e910): its layers from +0x20 on, the next at +0x198, each with the signs it is given (+0x130, how many +0x138, 0x60 bytes each: where twice, what it stands for +0x18, its number
+/// +0x38, its name +0x48, its kind the byte +0x59). (After another port of the author's, `crates/iss/src/probe.rs` there, 25fcb20.)
+const MAP: u32 = 0x821e910;
+/// The kind of the sign that says where the task under way wants the player.
+const GOAL: u8 = 0x49;
+struct Sign {
+    layer: usize,
+    kind: u8,
+    of: usize,
+    at: [f32; 3],
+    name: u64,
+}
+fn signs() -> Result<Vec<Sign>, String> {
+    let mut l = Vec::new();
+    let mut layer = word(host::at(MAP) + 0x20)? as usize;
+    for k in 0..64 {
+        if layer == 0 {
+            break;
+        }
+        let (list, n) = (word(layer + 0x130)? as usize, word(layer + 0x138)? as i32);
+        for s in (0..n.clamp(0, 5000) as usize).map(|i| list + i * 0x60) {
+            let of = word(s + 0x18)? as usize;
+            let at = if of != 0 { in_world(of).unwrap_or([f32::NAN; 3]) } else { [float(s)?, float(s + 4)?, float(s + 8)?] };
+            l.push(Sign { layer: k, kind: (word(s + 0x58)? >> 8) as u8, of, at, name: word(s + 0x48)? });
+        }
+        layer = word(layer + 0x198)? as usize;
+    }
+    Ok(l)
+}
+fn far(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
+}
+/// Where the task under way wants the player: its sign's place, with several the nearest to the hero.
+pub fn goal() -> Result<[f32; 3], String> {
+    let me = in_world(crate::steps::hero() as usize)?;
+    let l = signs()?;
+    l.iter().filter(|s| s.kind == GOAL && s.at[0].is_finite()).map(|s| s.at).min_by(|a, b| far(a, &me).total_cmp(&far(b, &me))).ok_or("no sign of a task stands on the map".into())
+}
+/// `signs <name>`: every sign of the map into <own folder>/signs-<name>.txt, how many of each kind into the log.
+pub fn list_signs(name: &str) -> Result<(), String> {
+    let (l, me) = there(|| signs().map(|l| (l, in_world(crate::steps::hero() as usize).unwrap_or_default())))??;
+    let mut kinds = std::collections::BTreeMap::<(usize, u8), usize>::new();
+    let mut lines: Vec<(f32, String)> = Vec::new();
+    for s in &l {
+        *kinds.entry((s.layer, s.kind)).or_default() += 1;
+        let d = far(&s.at, &me) / 100.0;
+        lines.push((d, format!("layer {} kind {:02x} {:.0},{:.0},{:.0} {d:.0} m away of {:x} named {:016x}", s.layer, s.kind, s.at[0], s.at[1], s.at[2], s.of, s.name)));
+    }
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    say!("signs {name}: {}", kinds.iter().map(|((l, k), n)| format!("{l}:{k:02x} {n} times")).collect::<Vec<_>>().join(", "));
+    let _ = std::fs::write(crate::places::own().join(format!("signs-{name}.txt")), lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join("\n"));
+    Ok(())
+}
+/// `people [<metres>]`: who is that near, with what the fighter goes by. They are `object0` and so on afterwards.
+pub fn people(within: f32) -> Result<(), String> {
+    let l = there(move || {
+        let me = in_world(crate::steps::hero() as usize).unwrap_or_default();
+        let through = |a: usize, k: usize| word(a + k).ok().filter(|w| *w != 0 && *w >> 47 == 0 && w & 7 == 0).map(|w| w as usize);
+        let mut o = word(host::at(0x8187ec0) + crate::fighter::PEOPLE).unwrap_or(0) as usize;
+        let mut l = Vec::new();
+        for _ in 0..5000 {
+            if o == 0 {
+                break;
+            }
+            if let Ok(p) = in_world(o) && far(&p, &me) <= within * 100.0 {
+                let name = through(o, 0x30).and_then(|a| through(a, 0x28)).and_then(|a| word(a + 0x18).ok()).unwrap_or(0);
+                l.push((o, name, far(&p, &me) / 100.0, p, crate::fighter::how(o)));
+            }
+            o = word(o + 0x88).unwrap_or(0) as usize;
+        }
+        l.sort_by(|a, b| a.2.total_cmp(&b.2));
+        *crate::steps::FOUND.lock().unwrap() = l.iter().map(|p| p.0 as u64).collect();
+        l
+    })?;
+    say!("{} people within {within} m", l.len());
+    l.iter().enumerate().for_each(|(i, (o, name, far, p, how))| say!("  object{i} {o:x} called {name:016x}, {far:.0} m away at {:.0},{:.0},{:.0}, {how}", p[0], p[1], p[2]));
+    Ok(())
+}
+
 /// The power sources the last `sources` found, the nearest to the hero first, with where each is in the world.
 static FOUND_SOURCES: Mutex<Vec<(u64, [f32; 3])>> = Mutex::new(Vec::new());
 
@@ -818,16 +897,19 @@ fn far_particles() -> Result<(), String> {
 pub fn goto(at: &str, ahead: f32, up: f32) -> Result<(), String> {
     let at = at.to_string();
     let told = there(move || -> Result<String, String> {
-        let o = place(&at)?;
+        // (`goal`: where the task's sign stands on the map; or a place in numbers.)
+        let numbers: Vec<f32> = at.split(',').filter_map(|n| n.parse().ok()).collect();
+        let free = if at == "goal" { Some(goal()?) } else { <[f32; 3]>::try_from(numbers).ok() };
+        let o = if free.is_some() { 0 } else { place(&at)? };
         let hero = crate::steps::hero() as usize;
         if hero == 0 {
             return Err("the hero isn't in the world".into());
         }
         let listed = FOUND_SOURCES.lock().unwrap().iter().find(|s| s.0 == o as u64).map(|s| s.1);
-        let (p, (fx, fy)) = match listed {
+        let (p, (fx, fy)) = match listed.or(free) {
             Some(p) => {
                 let me = in_world(hero)?;
-                (p, (me[0] - p[0], me[1] - p[1]))
+                (p, if me[0].to_bits() == p[0].to_bits() && me[1].to_bits() == p[1].to_bits() { (1.0, 0.0) } else { (me[0] - p[0], me[1] - p[1]) })
             }
             None => (in_world(o)?, (float(o + 0x160)?, float(o + 0x164)?)),
         };

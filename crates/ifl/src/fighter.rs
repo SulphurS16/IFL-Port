@@ -2,12 +2,16 @@
 //!
 //! `fight <seconds> [alive]`: for so long by the game's clock the hero aims at an enemy (L2; the camera is turned as the mouse turns it, as quickly as a hand),
 //! fires (R2) while it is in front of her, steps to one side and the other, and goes on to the next one. Whether a shot hits and all that follows is the game's.
-//! `alive`: hit points and neon are filled up each frame, so that a fight can go on for all its waves.
+//! `play <seconds>`: the same, and where nobody is after her she goes where the mission's sign stands on the map (a leap, not a walk), and does what the prompt there asks for.
+//! `alive`: hit points and neon are filled up each frame, so that a fight can go on for all its waves. `alive on|off` does that at any time.
+//! `weaken <points>`: nobody who is after her has more hit points than that, so that a fight comes to its end sooner (0: as they are).
+//! `face <x>,<y>,<z>` turns the view at a place with the mouse.
 //! `words on`: every text and every number of the menus and the HUD goes into the log as it changes, with the game's clock.
 
 use crate::pads::{NOW, Stand, button};
 use crate::{menus, mouse, probe, say, steps};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
@@ -24,7 +28,7 @@ fn clock() -> i32 {
     get(host::at(0xf297a4))
 }
 /// The people: the engine's list of a class, the next one at +0x88.
-const PEOPLE: usize = 0x18178 + 7 * 16;
+pub const PEOPLE: usize = 0x18178 + 7 * 16;
 mod at {
     /// In the world; hit points; hostile to the hero (0x3587b0); what it is at (0x358a40: 7 is dead).
     pub const THERE: usize = 0xe5;
@@ -65,14 +69,118 @@ struct Fight {
     downs: u32,
     /// When the game's clock last went on.
     went: Instant,
+    /// Whether she goes after the mission too: where its sign stood last, for how long she has been there, and for how long a button is held for a prompt.
+    goals: bool,
+    goal: [f32; 3],
+    there: f32,
+    held: f32,
+    leaps: u32,
 }
+impl Fight {
+    /// Nobody is near who is after her: what the mission wants.
+    fn on(&mut self, hero: usize, me: [f32; 3], step: f32) -> Stand {
+        let mut hands = Stand::REST;
+        if let Some(asked) = crate::hand::asks() {
+            if self.held == 0.0 {
+                say!("play: a prompt asks for {asked:x} (frame {})", crate::display::frames());
+            }
+            self.held += step;
+            if self.held % 1.6 < 1.2 {
+                hands.buttons |= asked;
+            }
+            return hands;
+        }
+        self.held = 0.0;
+        let Ok(goal) = probe::goal() else { return hands };
+        let far = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+        if far(&goal, &self.goal) > 200.0 {
+            say!("play: the goal is at {:.0},{:.0},{:.0}, {:.0} m away (frame {})", goal[0], goal[1], goal[2], far(&goal, &me) / 100.0, crate::display::frames());
+            (self.goal, self.there) = (goal, 0.0);
+        }
+        self.there += step;
+        // (A second for whatever begins there; then every twenty seconds once more, from another side.)
+        let turn = (self.there / 20.0) as i32;
+        if far(&goal, &me) > 400.0 && self.there % 20.0 > 1.0 && self.there % 20.0 < 1.0 + step * 1.5 {
+            let to = [goal[0] + [0.0, 250.0, -250.0, 0.0, 0.0][turn as usize % 5], goal[1] + [0.0, 0.0, 0.0, 250.0, -250.0][turn as usize % 5], goal[2] + 60.0];
+            self.leaps += 1;
+            if let Err(e) = probe::put(hero, to) {
+                say!("play: {e}");
+            }
+        }
+        // (What may be wanted there, one after another: nothing but to be there, to fire at it, to strike it, the neon's heavy attack.)
+        let press = self.there % 0.5 < 0.15;
+        match (self.there % 20.0) as i32 {
+            8..=10 => {
+                (hands.buttons, hands.triggers[0]) = (button::L2, 255);
+                self.aim([goal[0], goal[1], goal[2] + 80.0], step);
+                if press {
+                    hands.buttons |= button::R2;
+                    hands.triggers[1] = 255;
+                }
+            }
+            12..=13 if press => hands.buttons |= button::SQUARE,
+            15..=16 if press => hands.buttons |= button::R1,
+            _ => {}
+        }
+        hands
+    }
+    /// Turns the view towards a place, as a hand would.
+    fn aim(&self, p: [f32; 3], step: f32) {
+        let Some((eye, ahead)) = crate::between::looks() else { return };
+        let to: [f64; 3] = std::array::from_fn(|i| p[i] as f64 - eye[i]);
+        let across = turned(ahead[1].atan2(ahead[0]), to[1].atan2(to[0]));
+        let up = to[2].atan2(to[0].hypot(to[1])) - ahead[2].clamp(-1.0, 1.0).asin();
+        let share = 1.0 - (-step as f64 / 0.06).exp();
+        let most = 12.0 * step as f64;
+        mouse::moved(-(across * share).clamp(-most, most) / 0.0012, -(up * share).clamp(-most, most) / 0.0012);
+    }
+}
+/// Nobody further away than this (cm) keeps her from the mission.
+const NEAR: f32 = 4500.0;
 static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
 static OVER: Condvar = Condvar::new();
 
-/// Fights for so many seconds of the game's.
-pub fn fight(seconds: f32, alive: bool) {
+/// How somebody is, for a list.
+pub fn how(o: usize) -> String {
+    let (there, hostile, does) = (get::<u8>(o + at::THERE) != 0, get::<u32>(o + at::HOSTILE) & 1 != 0, get::<i32>(o + at::DOES));
+    format!("{} of {} hit points{}{}, at {does}", get::<f32>(o + at::POINTS), get::<f32>(o + 0xc10), if hostile { ", hostile" } else { "" }, if there { "" } else { ", not in the world" })
+}
+/// Whether she keeps her hit points and her neon whatever happens, in a fight or not.
+pub static ALIVE: AtomicBool = AtomicBool::new(false);
+fn stay_alive(hero: usize) {
+    put(hero + at::POINTS, get::<f32>(hero + 0xc10));
+    let states: usize = get(host::at(0x1f2a240));
+    if states != 0 {
+        put(states + 0x1a308, get::<f32>(states + 0x1a310));
+    }
+}
+/// The most hit points an enemy has (the bits of a float; 0: as they are).
+static MOST: AtomicU32 = AtomicU32::new(0);
+pub fn weaken(points: f32) {
+    MOST.store(points.to_bits(), Relaxed);
+}
+/// Turns the view at a place with the mouse.
+pub fn face(place: [f32; 3]) -> Result<(), String> {
+    for _ in 0..8 {
+        let (eye, ahead) = crate::warp::there(crate::between::looks)?.ok_or("the camera isn't known")?;
+        let to: [f64; 3] = std::array::from_fn(|i| place[i] as f64 - eye[i]);
+        let across = turned(ahead[1].atan2(ahead[0]), to[1].atan2(to[0]));
+        let up = to[2].atan2(to[0].hypot(to[1])) - ahead[2].clamp(-1.0, 1.0).asin();
+        if across.hypot(up) < 0.004 {
+            break;
+        }
+        mouse::moved(-across / 0.0012, -up / 0.0012);
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// Fights for so many seconds of the game's; `goals`: and goes after the mission.
+pub fn fight(seconds: f32, alive: bool, goals: bool) {
     let mut f = FIGHT.lock().unwrap();
-    *f = Some(Fight { left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, went: Instant::now() });
+    *f = Some(Fight {
+        left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, went: Instant::now(), goals, goal: [0.0; 3], there: 0.0, held: 0.0, leaps: 0,
+    });
     let since = Instant::now();
     while f.is_some() && since.elapsed().as_secs_f32() < 60.0 + seconds * 30.0 {
         f = OVER.wait_timeout(f, std::time::Duration::from_secs(1)).unwrap().0;
@@ -91,6 +199,13 @@ fn turned(from: f64, to: f64) -> f64 {
 pub fn frame() {
     words();
     counters();
+    let most = f32::from_bits(MOST.load(Relaxed));
+    if most > 0.0 && steps::hero() != 0 {
+        enemies().iter().filter(|e| get::<f32>(e.0 + at::POINTS) > most).for_each(|e| put(e.0 + at::POINTS, most));
+    }
+    if ALIVE.load(Relaxed) && steps::hero() != 0 {
+        stay_alive(steps::hero() as usize);
+    }
     let mut g = FIGHT.lock().unwrap();
     let Some(f) = g.as_mut() else { return };
     let now = clock();
@@ -98,7 +213,7 @@ pub fn frame() {
     f.clock = now;
     f.left -= step;
     if f.left <= 0.0 {
-        say!("fight: over, {} down", f.downs);
+        say!("fight: over, {} down{}", f.downs, if f.goals { format!(", {} leaps to where the mission wanted her", f.leaps) } else { String::new() });
         *g = None;
         OVER.notify_all();
         return;
@@ -115,16 +230,17 @@ pub fn frame() {
         return;
     }
     if f.alive {
-        put(hero + at::POINTS, get::<f32>(hero + 0xc10));
-        let states: usize = get(host::at(0x1f2a240));
-        if states != 0 {
-            put(states + 0x1a308, get::<f32>(states + 0x1a310));
-        }
+        stay_alive(hero);
     }
     let when = || format!("(frame {}, clock {now})", crate::display::frames());
     let all = enemies();
     let Ok(me) = probe::in_world(hero) else { return };
     let far = |p: &[f32; 3]| p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+    if f.goals && !all.iter().any(|e| far(&e.1) < NEAR) {
+        f.at = 0;
+        *NOW.lock().unwrap() = f.on(hero, me, step);
+        return;
+    }
     // The one that is aimed at: hit, or down, or for too long without either.
     if f.at != 0 {
         match all.iter().find(|e| e.0 == f.at) {

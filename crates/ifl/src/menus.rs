@@ -324,10 +324,8 @@ for_game! {
             // SAFETY: as above.
             note(unsafe { *part });
         }
-        if crate::pads::shown() != crate::pads::Hand::PlayStation {
-            // SAFETY: as above.
-            other_prompt(unsafe { *part });
-        }
+        // SAFETY: as above.
+        prompts(unsafe { *part });
         // SAFETY: as above.
         crate::marks::shapes(material, unsafe { *part });
         own::shapes()(material, part)
@@ -393,6 +391,9 @@ fn takes(entry: usize) -> Rect {
 const PROMPT: u64 = 0x9c32_3e2f_0e40_22c4;
 /// The one at the places where missions, races, drones and graffiti start: the directional buttons with the upper one lit, over what starts there.
 const STARTS: u64 = 0x7270_bfe9_5bda_495f;
+/// The one that wants a finger drawn over the touchpad ("OPEN DOOR", "PULL LEVER"): its label, and on it the arrow. (Found in another port of the author's.)
+const STROKE: u64 = 0xa5a2_ce95_74dd_af62;
+const ARROW: u64 = 0x002c_f6f9_f0df_904b;
 /// The picture of the console's controller being turned about, beside the words that say how graffiti is aimed.
 const TURNED: u64 = 0xaea9_5333_da4c_3ae1;
 /// The prompt that was drawn in this frame: where its text begins, how strong the picture is drawn, and which sign belongs there.
@@ -402,9 +403,10 @@ static PROMPTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 pub fn prompts_thing() -> usize {
     PROMPTS.load(Relaxed)
 }
-/// With another thing in hand than the console's controller: the button's picture isn't drawn (its shapes are made as small as a point), and `prompt` puts the
-/// player's own key there.
-fn other_prompt([_, view, _, range]: [usize; 4]) {
+/// Tells what the prompts want of the touchpad (`hand`). With another thing in hand than the console's controller the button's picture isn't drawn (its shapes are made as small as a point), and
+/// `prompt` puts the player's own key there.
+fn prompts([_, view, _, range]: [usize; 4]) {
+    let as_theirs = crate::pads::shown() == crate::pads::Hand::PlayStation;
     let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
     for i in range as u32 as i32..(range >> 32) as i32 {
         let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
@@ -414,16 +416,35 @@ fn other_prompt([_, view, _, range]: [usize; 4]) {
         }
         // (An Xbox controller has the directional buttons as well.)
         let name = name_of(owner);
-        if name == TURNED {
+        if name == TURNED && !as_theirs {
             (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
         }
         let starts = name == STARTS && crate::pads::shown() == crate::pads::Hand::Keys;
-        if name != PROMPT && !starts {
+        let stroke = name == STROKE || name == ARROW;
+        if name != PROMPT && !starts && !stroke {
             continue;
         }
-        // (Its label is the wide one.)
+        let strong = theirs::strong()(owner, get(get::<usize>(entry + 0x10) + 0xec));
+        let button = if starts { crate::pads::button::UP } else if stroke { 0 } else { theirs::button_of()(get(owner + 0x5c8)) };
+        if strong > 0.3 {
+            match button {
+                _ if stroke => crate::hand::prompted(crate::hand::Wants::Stroke(None)),
+                0x20000 => crate::hand::prompted(crate::hand::Wants::BothThumbs),
+                0x10000 | 0x40000 => crate::hand::prompted(crate::hand::Wants::Press),
+                _ => {}
+            }
+            crate::hand::asks_for(if stroke || button >= 0x10000 { crate::pads::button::TOUCH } else { button });
+        }
+        if TELL.load(Relaxed) && stroke {
+            TOLD.lock().unwrap().push(format!("a stroke's: {name:016x} {:?} strong {strong}", get::<[f32; 16]>(entry + 0x40)));
+        }
+        if as_theirs {
+            continue;
+        }
+        // (The arrow goes with the prompt it is on. The label is the wide one.)
+        let owner = if name == ARROW { get(owner + at::ON) } else { owner };
         let r = takes(entry);
-        if r.right - r.left > (r.top - r.bottom) * 2.5 {
+        if owner == 0 || (name != ARROW && r.right - r.left > (r.top - r.bottom) * 2.5) {
             continue;
         }
         let Some(text) = texts_of(owner).into_iter().find(|t| get::<i32>(t + 0x170) > 0) else { continue };
@@ -434,9 +455,8 @@ fn other_prompt([_, view, _, range]: [usize; 4]) {
             1 => (get::<f32>(text + 0x214) + get::<f32>(text + 0x21c) - get::<f32>(text + 0x188)) * 0.5,
             _ => get::<f32>(text + 0x21c) - get::<f32>(text + 0x188),
         };
-        let strong = theirs::strong()(owner, get(get::<usize>(entry + 0x10) + 0xec));
         // (Nothing stands for the touchpad among the signs the engine gives buttons: a blank key does.)
-        let sign = match if starts { 0xf092 } else { theirs::sign_of()(theirs::button_of()(get(owner + 0x5c8))) as u32 & 0xffff } {
+        let sign = match if starts { 0xf092 } else if stroke { 0 } else { theirs::sign_of()(button) as u32 & 0xffff } {
             0 => 0xf098,
             s => s,
         };

@@ -15,10 +15,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// What the mouse moved since the camera last took it, in its own counts (right and down are more), and when that was. (While a scene plays the camera takes
-/// nothing: what the mouse did then is over, and doesn't turn it at once afterwards.)
-static MOVED: Mutex<(f64, f64, Option<Instant>)> = Mutex::new((0.0, 0.0, None));
-const OVER: Duration = Duration::from_millis(250);
+/// What the mouse moved since the camera last took it, in its own counts (right and down are more), and when that was, by the clock and in the game's frames.
+static MOVED: Mutex<(f64, f64, Option<(Instant, u64)>)> = Mutex::new((0.0, 0.0, None));
+/// While a menu is open or a scene plays the camera takes nothing: what the mouse did then is over, and doesn't turn it at once afterwards. That is so once both have gone by: by the time
+/// alone every movement during a frame that took longer was lost. (another port.)
+const OVER: (Duration, u64) = (Duration::from_millis(250), 3);
+fn over(time: Duration, frames: u64) -> bool {
+    time >= OVER.0 && frames >= OVER.1
+}
 /// The camera's object as the game last turned it (for tests: `camera` in a place).
 pub static CAMERA: AtomicU64 = AtomicU64::new(0);
 /// Radians a count of the mouse turns the camera, sideways and up and down; less than nought: the other way round. (The settings' 100 is 0.0012.)
@@ -41,9 +45,9 @@ pub fn moved(dx: f64, dy: f64) {
 /// What it moved since the last frame.
 fn since() -> (f64, f64) {
     let mut m = MOVED.lock().unwrap();
-    let now = Instant::now();
+    let now = (Instant::now(), crate::display::frames());
     let (dx, dy, last) = std::mem::replace(&mut *m, (0.0, 0.0, Some(now)));
-    if last.is_some_and(|t| now - t < OVER) { (dx, dy) } else { (0.0, 0.0) }
+    if last.is_some_and(|l| !over(now.0 - l.0, now.1 - l.1)) { (dx, dy) } else { (0.0, 0.0) }
 }
 
 ours! {
@@ -84,6 +88,13 @@ fn pitched(p: f32, by: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_long_frame_loses_nothing_but_a_menu_does() {
+        let s = Duration::from_millis;
+        // (A frame of half a second, two of them; a menu open for a moment at 240 frames a second, and for a while.)
+        assert!(!over(s(500), 1) && !over(s(900), 2));
+        assert!(!over(s(100), 24) && over(s(1000), 240));
+    }
     #[test]
     fn the_mouse_stops_at_the_pitchs_limits_and_pulls_nothing_back() {
         assert_eq!(pitched(0.0, 0.5), 0.5);

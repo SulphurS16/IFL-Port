@@ -46,7 +46,7 @@ pub mod button {
 pub static NOW: Mutex<Stand> = Mutex::new(Stand::REST);
 pub static BY_SCRIPT: AtomicBool = AtomicBool::new(false);
 /// How wide and high the touchpad is, in its steps.
-const TOUCH: [u16; 2] = [1920, 942];
+pub const TOUCH: [u16; 2] = [1920, 942];
 
 /// A controller's buttons as SDL has them (`sdl::Stand`), in the order `keys::PAD` names them; behind them come the triggers.
 const BUTTONS: usize = 21;
@@ -541,7 +541,9 @@ for_game! {
     }
     fn scePadReadState(_pad: i32, to: *mut State) -> i32 {
         let n = if BY_SCRIPT.load(Relaxed) || crate::window::TEST.load(Relaxed) { and_keyboard(*NOW.lock().unwrap()) } else { devices() };
-        let n = crate::pages::hands(and_taps(n));
+        let mut n = and_taps(n);
+        crate::hand::thumb(&mut n);
+        let n = crate::pages::hands(n);
         let time = clib::time::running().as_micros() as u64;
         unsafe {
             let touch = |i: usize| n.fingers[i].map_or([0; 2], |(x, y)| [x as u32 | (y as u32) << 16, i as u32 + 1]);
