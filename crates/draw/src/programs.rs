@@ -1020,8 +1020,13 @@ impl Programs {
                 gpu::say(0, &format!("program {} with formats {:x?}: {with}; read while running: {}", v.name, self.format_values(formats[0]), st(0)));
             }
         }
-        let r = if self.g.caps.parts {
-            self.join(&d, (vertex, pixel), formats)
+        // (Of parts where the device can. One that can't be joined is made in one piece.)
+        let joined = self.g.caps.parts.then(|| self.join(&d, (vertex, pixel), formats));
+        if let Some(Err(e)) = &joined {
+            gpu::say(1, &format!("{} with {}: {e}. It is made in one piece", v.name, p.map_or("no pixel program", |p| &p.name)));
+        }
+        let r = if let Some(Ok(x)) = joined {
+            Ok(x)
         } else {
             (d.vertex_constants, d.pixel_constants) = (&vc, &pc);
             let name = {

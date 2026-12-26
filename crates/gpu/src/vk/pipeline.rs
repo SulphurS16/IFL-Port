@@ -288,8 +288,13 @@ impl Gpu {
         let raw = parts.each_ref().map(|p| p.raw);
         let mut l = vk::PipelineLibraryCreateInfoKHR::default().libraries(&raw);
         let info = [vk::GraphicsPipelineCreateInfo::default().layout(self.layout).flags(self.capture()).push_next(&mut l)];
+        // (Nothing is compiled here, but a driver can crash in it all the same: NVIDIA's 621.40 did on 2026-12-26 under Vulkan's deep check, a test run.)
         // SAFETY: plain object creation.
-        let p = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }.map_err(|e| format!("joined pipeline: {}", e.1))?;
+        let made = crate::guard::call(|| {
+            crate::guard::may_break();
+            unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &info, None) }
+        });
+        let p = made.ok_or("joined pipeline: the driver crashes in it")?.map_err(|e| format!("joined pipeline: {}", e.1))?;
         Ok(Pipeline { gpu: self, raw: p[0], compute: false, parts: parts.into(), key: None })
     }
 
