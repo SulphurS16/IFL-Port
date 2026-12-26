@@ -19,6 +19,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const FILE: &str = "trophies.txt";
 /// Room for flags in the game's object.
 const ROOM: usize = 26;
+/// Where the one object of that layer stands (0x103120 to 0x103150 hand it on).
+const OBJECT: u32 = 0x81f9c38;
 /// Of its object: it can't be used; the console knows of it; the flags; the flags are known.
 const FAILED: usize = 0;
 const READY: usize = 0x78;
@@ -163,18 +165,21 @@ for_game! {
         *EARNED.lock().unwrap() = l;
     }
     /// What the engine's thread was asked for: 1, a trophy is earned (else only to look at them again, or to end).
-    fn ask(o: *mut u8, what: u64, which: u64) {
+    ///
+    /// (`_o` isn't the object: the engine's own never looks at it, so who calls leaves whatever is there. Until 2026-12-26 the flag was set by it: a byte somewhere else in the engine's data,
+    /// and in another build of the port the end of the game at the first trophy. `tools/re/unread.py` finds such.)
+    fn ask(_o: usize, what: u64, which: u64) {
         if what as u32 == 1 && which < ROOM as u64 {
             earn(which as u32, now());
-            // SAFETY: as above.
-            EARNED.lock().unwrap().keys().for_each(|n| unsafe { *o.add(FLAGS + *n as usize) = 1 });
+            // SAFETY: as above; there is one, and this is where it stands.
+            EARNED.lock().unwrap().keys().for_each(|n| unsafe { *((host::at(OBJECT) + FLAGS + *n as usize) as *mut u8) = 1 });
         }
     }
     fn end(_o: *mut u8) {}
 }
 ours! {
     start: 0x62d840, fn(*mut u8), start;
-    ask: 0x62d970, fn(*mut u8, u64, u64), ask;
+    ask: 0x62d970, fn(usize, u64, u64), ask;
     end: 0x62da60, fn(*mut u8), end;
 }
 
