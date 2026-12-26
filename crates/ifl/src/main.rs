@@ -223,6 +223,19 @@ pub fn leave(code: u8) -> ! {
         watching::finish();
     }
     tell_the_player(code);
+    over(code)
+}
+/// The program's end, once all is said. (In the build that counts what it does most, `tools/package.py --count`, the counts are written first: Rust's own end goes past the step of the C library that would.)
+fn over(code: u8) -> ! {
+    #[cfg(ifl_counted)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: the counters' own function, which is in every program built with them.
+        let r = unsafe { __llvm_profile_write_file() };
+        println!("counts written ({r})");
+    }
     std::process::exit(code as i32)
 }
 fn missing(name: &str) -> ! {
@@ -340,7 +353,7 @@ fn asked() -> Option<u8> {
             }
         }
         ["--check-game", folder] | ["--check-game", folder, "--whole"] => {
-            let l = game::check(Path::new(folder), (a.len() == 3).then_some(&|_, _| true)).unwrap_or_default();
+            let l = game::check(Path::new(folder), a.len() == 3, &|_, _| true).unwrap_or_default();
             game::lines(&l).iter().for_each(|l| println!("{l}"));
             return Some(game::code(&l));
         }
@@ -377,7 +390,7 @@ fn asked() -> Option<u8> {
 fn main() {
     sys::console();
     if let Some(code) = asked() {
-        std::process::exit(code as i32);
+        over(code);
     }
     config::texts::read_in(language);
     let test = std::env::args().any(|a| a == "--test");
@@ -439,7 +452,7 @@ fn main() {
         cant_start(exit::NO_GAME, exit::says(exit::NO_GAME as u32));
     }
     let t = Instant::now();
-    let wrong = game::check(&folder, None).unwrap_or_default();
+    let wrong = game::check(&folder, false, &|_, _| true).unwrap_or_default();
     let add_ons = places::find_add_ons(&folder);
     say!(
         "the game's files: {} in {} folders; {} Add-ons: {} ({:.0} ms)",
@@ -554,6 +567,9 @@ fn main() {
     });
     say!("the program lies at {:#x}; {} functions of ours in it, {} calls, {} swaps and {} ticks, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), calls.len(), swaps.len(), sinces.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
 
+    if let n @ 1.. = host::WITHOUT_SSE4A.load(std::sync::atomic::Ordering::Relaxed) {
+        say!("{n} of its functions go without AMD's own instructions (SSE4a), as on Intel's processors");
+    }
     if let Some(t) = host::kinship() {
         say!("this isn't the program the port was made after, but nearly: {t}");
     }

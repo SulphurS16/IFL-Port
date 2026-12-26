@@ -245,6 +245,7 @@ impl<'a> Writer<'a> {
             let at = self.put(&c)?;
             self.jump(from as usize, 5, at)?;
         }
+        crate::WITHOUT_SSE4A.store(functions.len(), SeqCst);
         Ok(())
     }
 }

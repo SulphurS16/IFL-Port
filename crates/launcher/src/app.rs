@@ -143,6 +143,8 @@ pub struct App {
     wrong: Option<Vec<Wrong>>,
     /// How far reading all of them is, and that they were found whole.
     checking: Option<f32>,
+    /// The same for the quick look, and since when: said only where that takes its time, as on a slow disk.
+    looking: Option<(f32, Instant)>,
     whole: bool,
     /// The game's program looks at this PC; and what it finds to suit it is to be set.
     measuring: bool,
@@ -193,6 +195,7 @@ impl App {
             turned: false,
             wrong: None,
             checking: None,
+            looking: None,
             whole: false,
             measuring: false,
             suit: first,
@@ -286,6 +289,7 @@ impl App {
     fn look_at_game(&mut self, whole: bool) {
         self.whole = false;
         self.checking = whole.then_some(0.0);
+        self.looking = (!whole).then(|| (0.0, Instant::now()));
         if !whole {
             self.wrong = None;
             self.here.languages = config::game::languages(&config::game::find(&self.game()));
@@ -352,14 +356,14 @@ impl App {
             Told::Picked(For::Import, Some(p)) => self.import(&p),
             // (Of a folder that isn't the chosen one any more.)
             Told::Checked { dir, .. } if dir != self.game() => {}
-            Told::Checked { wrong: None, .. } => self.checking = None,
+            Told::Checked { wrong: None, .. } => (self.checking, self.looking) = (None, None),
             Told::Checked { wrong: Some(l), whole, .. } => {
-                self.checking = None;
+                (self.checking, self.looking) = (None, None);
                 self.whole = whole && l.is_empty();
                 self.wrong = Some(l);
                 self.prepare();
             }
-            Told::Checking(f) => self.checking = self.checking.map(|_| f),
+            Told::Checking(f) => (self.checking, self.looking) = (self.checking.map(|_| f), self.looking.map(|l| (f, l.1))),
             Told::Measured(r) => {
                 self.measuring = false;
                 self.this_pc_is_known(r);
@@ -577,7 +581,8 @@ impl App {
         if let Some(h) = hint {
             return (h.clone(), DIM);
         }
-        let goes = match (&self.release, self.dlss, self.checking, self.prepared()) {
+        let looking = self.looking.filter(|l| l.1.elapsed() > Duration::from_millis(800)).map(|l| l.0);
+        let goes = match (&self.release, self.dlss, self.checking.or(looking), self.prepared()) {
             (Release::Fetching(v, f), ..) => fill("Downloading version {}, {} %", &[v, &percent(*f)]),
             (Release::Installing, ..) => say("Installing...").into(),
             (_, Some(f), ..) => fill("Downloading DLSS, {} %", &[&percent(f)]),

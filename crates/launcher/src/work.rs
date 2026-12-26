@@ -108,7 +108,7 @@ impl Work {
                 }
                 !stop.load(Relaxed)
             };
-            let wrong = game::check(&dir, whole.then_some(&told as game::Told));
+            let wrong = game::check(&dir, whole, &told);
             t.tell(Told::Checked { dir, wrong, whole });
         });
     }

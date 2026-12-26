@@ -312,6 +312,8 @@ pub fn rest_wide() {
 }
 
 static MISSING: OnceLock<fn(&str) -> !> = OnceLock::new();
+/// How many functions of the program go without the instructions only AMD's processors have: none on those, unless a test asks for it.
+pub static WITHOUT_SSE4A: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 for_game! {
     fn called_nobody(i: u32) {
         MISSING.get().expect("set before the program runs")(&program().missing[i as usize])

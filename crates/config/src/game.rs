@@ -231,12 +231,12 @@ fn there(folders: &[PathBuf]) -> HashMap<String, (PathBuf, u64)> {
     l
 }
 
-/// How far `check` is: bytes read of so many; false ends it.
+/// How far `check` is: files looked at, or bytes read, of so many; false ends it.
 pub type Told<'a> = &'a (dyn Fn(u64, u64) -> bool + Sync);
 
 /// Looks at the game in the folder the player chose, and says what is wrong with it (nothing: it can be played). Quick: which it is, whether its program is the right
-/// one, whether what belongs together is there and each file as long as it says. With `whole` every file is read to its end too; None then: that was ended before it was through.
-pub fn check(dir: &Path, whole: Option<Told>) -> Option<Vec<Wrong>> {
+/// one, whether what belongs together is there and each file as long as it says. With `whole` every file is read to its end too. None: it was ended before it was through.
+pub fn check(dir: &Path, whole: bool, told: Told) -> Option<Vec<Wrong>> {
     if dir.as_os_str().is_empty() {
         return Some(vec![Wrong { code: exit::NO_GAME, says: say("Choose the folder that holds the game and its update.").into() }]);
     }
@@ -265,9 +265,9 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Option<Vec<Wrong>> {
         Err(Unusable::Missing) => wrong(exit::GAME_UNUSABLE, fill("{} is missing.", &[&name])),
     }
     let there = there(&folders);
-    let mut bad: Vec<String> = there.iter().filter(|(_, (path, n))| *n == 0 || long(path).is_some_and(|l| l != *n)).map(|x| x.0.clone()).collect();
+    let mut bad = short(&there, &|n, of| whole || told(n, of))?;
     let missing = if there.keys().filter(|p| p.ends_with(".xpps")).count() < PACKAGES && !there.is_empty() { vec!["art/cache".to_string()] } else { lacks(&there) };
-    if let Some(told) = whole {
+    if whole {
         bad.extend(read(&there, told)?);
     }
     bad.sort();
@@ -280,6 +280,29 @@ pub fn check(dir: &Path, whole: Option<Told>) -> Option<Vec<Wrong>> {
         }
     }
     Some(l)
+}
+/// Those that aren't as long as they say themselves. (By several at a time: right after the PC's start each of the thousand has to come from the disk, and one after the other that took seven seconds.)
+fn short(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<String>> {
+    let all: Vec<(&String, &(PathBuf, u64))> = there.iter().collect();
+    let (next, stop, bad) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while let Some((name, (path, n))) = all.get(next.fetch_add(1, Relaxed)) {
+                    if *n == 0 || long(path).is_some_and(|l| l != *n) {
+                        bad.lock().unwrap().push(name.to_string());
+                    }
+                    if !told(next.load(Relaxed).min(all.len()) as u64, all.len() as u64) {
+                        stop.store(true, Relaxed);
+                    }
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (!stop.load(Relaxed)).then(|| bad.into_inner().unwrap())
 }
 /// Reads every file to its end: those that can't be read. None: it was ended.
 fn read(there: &HashMap<String, (PathBuf, u64)>, told: Told) -> Option<Vec<String>> {
@@ -391,7 +414,7 @@ mod tests {
     #[test]
     fn what_is_wrong_is_said() {
         let d = folder("says");
-        let of = |d: &Path| check(d, None).unwrap();
+        let of = |d: &Path| check(d, false, &|_, _| true).unwrap();
         assert_eq!((code(&of(&d)), of(&d).len()), (exit::NO_GAME, 1));
         assert_eq!(lines(&of(Path::new(""))), ["Choose the folder that holds the game and its update."]);
         dump(&d.join("a"), "CUSA00001", "01.00", "gd");
@@ -426,7 +449,7 @@ mod tests {
         let (game, update) = (d.join("game"), d.join("update"));
         dump(&game, "CUSA00897", "01.00", "gd");
         dump(&d.join("other"), "CUSA00004", "01.00", "gd");
-        let of = |d: &Path| check(d, None).unwrap();
+        let of = |d: &Path| check(d, false, &|_, _| true).unwrap();
         assert_eq!(lines(&of(&d))[0], "The update 1.04 is missing. It goes in a folder named CUSA00897-patch.");
         dump(&update, "CUSA00897", "01.04", "gp");
         assert_eq!((find(&d), release(&find(&d))), (vec![update.clone(), game.clone()], "CUSA00897 (Europe) 1.04".to_string()));
@@ -455,7 +478,7 @@ mod tests {
         let d = PathBuf::from(std::env::var("IFL_GAME").unwrap());
         for whole in [false, true] {
             let t = std::time::Instant::now();
-            let l = check(&d, whole.then_some(&|_, _| true)).unwrap();
+            let l = check(&d, whole, &|_, _| true).unwrap();
             println!("{} in {:.0} ms: {}", code(&l), t.elapsed().as_secs_f64() * 1e3, lines(&l).join(" "));
             assert_eq!(l, []);
         }

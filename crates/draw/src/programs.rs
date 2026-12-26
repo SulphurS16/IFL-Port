@@ -763,17 +763,52 @@ impl Programs {
     }
     /// A compute program's pipeline; waits for it if it isn't done.
     pub fn compute(&self, p: &'static Program) -> Option<&'static Pipeline> {
-        p.compute
-            .get_or_init(|| {
-                let lanes = if self.shader(p)?.wave64 { 64 } else { self.options.subgroup_size };
-                self.made.fetch_add(1, Relaxed);
-                let make = || {
-                    let m = self.g.module(&self.words(p)?).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()?;
-                    self.g.compute(&m, lanes).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()
-                };
-                self.known_or(&self.name(&Use::plain(p), COMPUTE, &[]), |k| self.g.compute_known(k, lanes), |x| x.key(), make)
-            })
-            .as_ref()
+        p.compute.get_or_init(|| self.make_compute(p)).as_ref()
+    }
+    fn make_compute(&self, p: &'static Program) -> Option<Pipeline> {
+        let lanes = if self.shader(p)?.wave64 { 64 } else { self.options.subgroup_size };
+        self.made.fetch_add(1, Relaxed);
+        let make = || {
+            let m = self.g.module(&self.words(p)?).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()?;
+            self.g.compute(&m, lanes).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()
+        };
+        self.known_or(&self.name(&Use::plain(p), COMPUTE, &[]), |k| self.g.compute_known(k, lanes), |x| x.key(), make)
+    }
+    /// Has a program made, so that the store has it, and lets go of it: for a first start, where all there are are made and none is drawn with. (Held, those made in a first start took 2.2 GB of the PC's memory
+    /// after about four fifths of them.) One the store has already is left alone. False: it can't be made.
+    pub fn keep(&self, p: &'static Program) -> bool {
+        let kind = match p.source.stage {
+            Stage::Compute => COMPUTE,
+            Stage::Pixel => PIXEL_PART,
+            _ => FRONT_PART,
+        };
+        let Some(s) = self.store.as_ref().filter(|_| kind == COMPUTE || self.g.caps.parts) else { return self.ready(p) };
+        let name = self.name(&Use::plain(p), kind, &self.format_values(0));
+        if s.has_key(&name) {
+            return true;
+        }
+        if kind == COMPUTE {
+            return self.make_compute(p).is_some();
+        }
+        let Some(m) = self.shader(p).and_then(|_| self.words(p)).and_then(|w| self.g.module(&w).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()) else { return false };
+        let d = PipelineDesc { samples: 1, clamp_depth: true, ..Default::default() };
+        let r = if kind == PIXEL_PART { self.g.part_pixel(&PipelineDesc { pixel: Some(&m), ..d }) } else { self.g.part_front(&PipelineDesc { vertex: Some(&m), ..d }) };
+        match r {
+            Ok(x) => {
+                if let Some(k) = x.key() {
+                    s.keep_key(&name, k);
+                }
+                true
+            }
+            Err(e) => {
+                gpu::say(2, &format!("program {}: {e}", p.name));
+                false
+            }
+        }
+    }
+    /// Whether play has shown other forms of it than the plain one (`ready_as_seen`).
+    pub fn is_seen(&self, p: &Program) -> bool {
+        self.seen.lock().formats.contains_key(&p.name)
     }
     /// A draw's pipeline with another pixel program than its own, one of the port's (its words).
     pub fn with_pixel(&self, x: &Planned, pixel: &[u32]) -> Result<Pipeline, String> {
@@ -830,6 +865,14 @@ impl Programs {
             self.more[1].notify_one();
         }
         p.many.get()?.as_ref()
+    }
+    /// Whether it reads its constants at places known beforehand, without which it isn't made for many runs. (For the examples.)
+    pub fn constants_known(&self, p: &'static Program) -> bool {
+        self.shader(p).is_some_and(|s| s.constants.iter().all(|c| c.bytes.is_some()))
+    }
+    /// Whether the driver takes a program for many runs, made at once. (For the examples: play asks for them with `many`.)
+    pub fn takes_many(&self, p: &'static Program) -> bool {
+        self.make_many(p).is_some()
     }
     fn make_many(&self, p: &'static Program) -> Option<Pipeline> {
         let s = self.shader(p)?;

@@ -54,7 +54,7 @@ def build(profile, count=False, counts=None):
     flags += ['-C', 'target-feature=+crt-static', '-C', 'link-arg=/PDBALTPATH:%_PDB%']
     config = tomllib.load(open(os.path.join(ROOT, '.cargo', 'config.toml'), 'rb'))
     any_, its = config['build']['rustflags'], config['target']['cfg(target_arch = "x86_64")']['rustflags']
-    if count: its = its + ['-Cprofile-generate=' + os.path.join(PGO, 'raw')]
+    if count: its = its + ['-Cprofile-generate=' + os.path.join(PGO, 'raw'), '--cfg', 'ifl_counted']
     if counts: its = its + ['-Cprofile-use=' + counts]
     made = {}
     for what, own, where in (('ifl', its, TARGET + ('-counted' if count else '')),) + ((('ifl-launcher', any_, TARGET + '-launcher'),) if not count else ()):

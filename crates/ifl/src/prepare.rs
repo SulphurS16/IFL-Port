@@ -167,8 +167,11 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
                 while let Some(x) = list.get(next.fetch_add(1, Relaxed)) {
                     if let Some(x) = x.lock().unwrap().take() {
                         let x = p.add(x);
-                        p.ready(x);
-                        p.ready_as_seen(x);
+                        p.keep(x);
+                        // (After another driver: what play has shown of it is made anew too.)
+                        if p.is_seen(x) {
+                            p.ready_as_seen(x);
+                        }
                     }
                     let n = done.fetch_add(1, Relaxed) + 1;
                     let mut t = told.lock().unwrap();
