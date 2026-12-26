@@ -217,7 +217,49 @@ unsafe extern "system" fn at_once(p: *mut EXCEPTION_POINTERS) -> i32 {
     }
     EXCEPTION_CONTINUE_SEARCH
 }
+/// Tells the system how the stack goes on through code it knows nothing of: every function there keeps its caller's frame in rbp, as the console's compiler makes them. When something faults in
+/// a library that code called (the graphics driver, the C library), the system looks for whoever handles it up the stack. It found no way past the game's code, and ended the program before it
+/// asked `nobody_else`: without a word in the log, and none for the player.
+#[cfg(target_arch = "x86_64")]
+pub fn follow_through(from: usize, to: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable};
+    // (Its description has to lie less than 4 GB from the code, both behind one address: a page of its own in front of it.)
+    // SAFETY: free memory of ours, or none.
+    let Some(page) = (1..0x4000).filter_map(|k| from.checked_sub(k << 16)).find_map(|at| {
+        let p = unsafe { VirtualAlloc((at & !0xffff) as *const c_void, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        (p != 0).then_some(p)
+    }) else {
+        return false;
+    };
+    if to - page >= 1 << 32 {
+        return false;
+    }
+    // `push rbp`, `mov rbp, rsp`: version 1, four bytes of prologue, two notes, rbp as the frame, then the notes, the last first.
+    const HOW: [u8; 8] = [1, 4, 2, 5, 4, 3, 1, 5 << 4];
+    // SAFETY: the page just taken, which stays; the entry names the code and the note beside it.
+    unsafe {
+        let mut e: IMAGE_RUNTIME_FUNCTION_ENTRY = std::mem::zeroed();
+        (e.BeginAddress, e.EndAddress, e.Anonymous.UnwindInfoAddress) = ((from - page) as u32, (to - page) as u32, 64);
+        ((page + 64) as *mut [u8; 8]).write(HOW);
+        (page as *mut IMAGE_RUNTIME_FUNCTION_ENTRY).write(e);
+        RtlAddFunctionTable(page as *const IMAGE_RUNTIME_FUNCTION_ENTRY, 1, page as u64)
+    }
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn follow_through(_from: usize, _to: usize) -> bool {
+    false
+}
 unsafe extern "system" fn nobody_else(p: *const EXCEPTION_POINTERS) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as the system gives it; what is changed there holds when the thread goes on.
+    unsafe {
+        let (r, c) = (&*(*p).ExceptionRecord, &mut *(*p).ContextRecord);
+        let kind = matches!(r.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_PRIV_INSTRUCTION | EXCEPTION_INT_DIVIDE_BY_ZERO);
+        if let Some((stack, at)) = crate::fault::BACK.get().filter(|_| kind).and_then(|f| f(r.ExceptionCode as u32, r.ExceptionAddress as u64)) {
+            (c.Rsp, c.Rip, c.EFlags) = (stack, at, c.EFlags & !0x400);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
     told(p);
     EXCEPTION_CONTINUE_SEARCH
 }
@@ -248,7 +290,7 @@ fn told(p: *const EXCEPTION_POINTERS) {
         [0; 16]
     };
     if let Some(tell) = TELL.get() {
-        tell(&Fault { kind, at: r.ExceptionAddress as u64, registers, way: way_from(c, 32) });
+        tell(&Fault { kind, at: r.ExceptionAddress as u64, registers, way: way_from(c, stack_end() as u64, 32) });
     }
 }
 
@@ -258,40 +300,149 @@ pub fn way(most: usize) -> Vec<u64> {
     // SAFETY: filled with where this thread is.
     let mut c = unsafe { std::mem::zeroed::<Aligned>() };
     unsafe { RtlCaptureContext(&mut c.0) };
-    way_from(&c.0, most)
+    way_from(&c.0, stack_end() as u64, most)
 }
-/// Functions of ours and of the system's have tables that say how to get back from them; the game's keep frames.
+/// Where every other thread of this program is, by its name, with the calls that led it there: for the log, when something has stood still too long.
 #[cfg(target_arch = "x86_64")]
-fn way_from(c: &CONTEXT, most: usize) -> Vec<u64> {
-    let mut c = Aligned(*c);
-    let end = stack_end() as u64;
+pub fn ways(most: usize) -> Vec<(String, Vec<u64>)> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     let mut l = Vec::new();
-    while l.len() < most {
-        let before = c.0.Rsp;
-        let mut base = 0;
-        // SAFETY: the system's tables; what is read of the stack lies in it.
-        unsafe {
-            let f = RtlLookupFunctionEntry(c.0.Rip, &mut base, std::ptr::null_mut());
-            if !f.is_null() {
-                let (mut data, mut frame) = (std::ptr::null_mut(), 0);
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.0.Rip, f, &mut c.0, &mut data, &mut frame, std::ptr::null_mut());
-            } else {
-                let at = c.0.Rbp;
-                if at & 7 != 0 || at < before || at + 16 > end {
-                    break;
+    // SAFETY: threads of this program, each held only while its registers and its stack are copied, and nothing is asked of the system's heap meanwhile.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        let mut t: THREADENTRY32 = std::mem::zeroed();
+        t.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(all, &mut t);
+        while more != 0 {
+            if t.th32OwnerProcessID == GetCurrentProcessId() && t.th32ThreadID != GetCurrentThreadId() {
+                let h = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME, 0, t.th32ThreadID);
+                if !h.is_null() {
+                    let mut name = std::ptr::null_mut();
+                    GetThreadDescription(h, &mut name);
+                    let mut n = 0;
+                    while !name.is_null() && *name.add(n) != 0 {
+                        n += 1;
+                    }
+                    let name = if name.is_null() { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(name, n)) };
+                    let mut c = std::mem::zeroed::<Aligned>();
+                    c.0.ContextFlags = CONTEXT_FULL_AMD64;
+                    let mut stack = None;
+                    SuspendThread(h);
+                    if GetThreadContext(h, &mut c.0) != 0 {
+                        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                        VirtualQuery(c.0.Rsp as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>());
+                        stack = (m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0).then(|| Copied::of(c.0.Rsp, m.BaseAddress as u64 + m.RegionSize as u64)).flatten();
+                    }
+                    ResumeThread(h);
+                    if let Some(s) = stack {
+                        l.push((name, std::iter::once(c.0.Rip).chain(s.way(&c.0, most)).collect()));
+                    }
+                    CloseHandle(h);
                 }
-                (c.0.Rbp, c.0.Rip, c.0.Rsp) = ((at as *const u64).read_volatile(), (at as *const u64).add(1).read_volatile(), at + 16);
             }
+            more = Thread32Next(all, &mut t);
         }
-        if c.0.Rip == 0 || c.0.Rsp <= before || c.0.Rsp > end {
-            break;
-        }
-        l.push(c.0.Rip);
+        CloseHandle(all);
     }
     l
 }
 #[cfg(not(target_arch = "x86_64"))]
-fn way_from(_c: &CONTEXT, _most: usize) -> Vec<u64> {
+pub fn ways(_most: usize) -> Vec<(String, Vec<u64>)> {
+    Vec::new()
+}
+#[cfg(target_arch = "x86_64")]
+fn way_from(c: &CONTEXT, end: u64, most: usize) -> Vec<u64> {
+    // SAFETY: the calling thread's own stack, from where it stands up to its end.
+    unsafe {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(c.Rsp as *const c_void, &mut m, size_of::<MEMORY_BASIC_INFORMATION>());
+        let whole = m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && end <= m.BaseAddress as u64 + m.RegionSize as u64;
+        if whole { Copied::of(c.Rsp, end).map_or(Vec::new(), |s| s.way(c, most)) } else { Vec::new() }
+    }
+}
+/// A stack as it was at one moment, from where its thread stood to its end: the way back is looked for in that. In the stack itself it can't be: its thread goes on meanwhile, and a call's record read
+/// half new sends the search anywhere (it ended a run that way, a test run).
+#[cfg(target_arch = "x86_64")]
+struct Copied {
+    from: u64,
+    size: u64,
+    at: u64,
+}
+#[cfg(target_arch = "x86_64")]
+impl Drop for Copied {
+    fn drop(&mut self) {
+        // SAFETY: taken in `of`.
+        unsafe { VirtualFree(self.at as *mut c_void, 0, MEM_RELEASE) };
+    }
+}
+#[cfg(target_arch = "x86_64")]
+impl Copied {
+    /// Zeroes behind the end, for what goes beyond.
+    const BEYOND: u64 = 1 << 20;
+    /// # Safety
+    /// All of it can be read. (Asks nothing of the heap.)
+    unsafe fn of(from: u64, end: u64) -> Option<Copied> {
+        let size = end.checked_sub(from).filter(|n| (8..64 << 20).contains(n))?;
+        // SAFETY: new memory, as large.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), (size + Copied::BEYOND) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if at.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(from as *const u8, at.cast(), size as usize);
+            Some(Copied { from, size, at: at as u64 })
+        }
+    }
+    /// The calls, innermost first. Functions of ours and of the system's have tables that say how to get back from them, or touch no stack; the game's keep frames.
+    fn way(&self, c: &CONTEXT, most: usize) -> Vec<u64> {
+        let mut c = Aligned(*c);
+        let end = self.at + self.size;
+        let inside = |v: u64| v & 7 == 0 && v >= self.at && v + 16 <= end;
+        c.0.Rsp = self.at;
+        let mut l = Vec::new();
+        while l.len() < most {
+            // (What points into the stack points into the copy.)
+            let r = &mut c.0;
+            for v in [&mut r.Rbx, &mut r.Rbp, &mut r.Rsi, &mut r.Rdi, &mut r.R12, &mut r.R13, &mut r.R14, &mut r.R15] {
+                if (self.from..self.from + self.size).contains(v) {
+                    *v = *v - self.from + self.at;
+                }
+            }
+            let before = c.0.Rsp;
+            let mut base = 0;
+            // SAFETY: the system's tables; whatever is read of a stack lies in the copy or shortly behind it.
+            unsafe {
+                let f = RtlLookupFunctionEntry(c.0.Rip, &mut base, std::ptr::null_mut());
+                if !f.is_null() {
+                    // (A function that finds its record by a register: that has to lie in the copy.)
+                    let r = &c.0;
+                    let by = [0, r.Rcx, r.Rdx, r.Rbx, r.Rsp, r.Rbp, r.Rsi, r.Rdi, r.R8, r.R9, r.R10, r.R11, r.R12, r.R13, r.R14, r.R15];
+                    let which = *((base + (*f).Anonymous.UnwindData as u64 + 3) as *const u8) & 15;
+                    if which != 0 && !inside(by[which as usize] & !7) {
+                        break;
+                    }
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.0.Rip, f, &mut c.0, &mut data, &mut frame, std::ptr::null_mut());
+                } else if !RtlPcToFileHeader(c.0.Rip as *const c_void, &mut std::ptr::null_mut()).is_null() {
+                    (c.0.Rip, c.0.Rsp) = ((before as *const u64).read(), before + 8);
+                } else {
+                    let at = c.0.Rbp;
+                    if at < before || !inside(at) {
+                        break;
+                    }
+                    (c.0.Rbp, c.0.Rip, c.0.Rsp) = ((at as *const u64).read(), (at as *const u64).add(1).read(), at + 16);
+                }
+            }
+            if c.0.Rip == 0 || c.0.Rsp <= before || c.0.Rsp > end {
+                break;
+            }
+            l.push(c.0.Rip);
+        }
+        l
+    }
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn way_from(_c: &CONTEXT, _end: u64, _most: usize) -> Vec<u64> {
     Vec::new()
 }
 
@@ -345,7 +496,7 @@ fn word_written(p: *mut EXCEPTION_POINTERS) -> bool {
     c.Dr6 = 0;
     let w = *WORD.lock().unwrap();
     if let Some((word, tell)) = w {
-        tell(c.Rip, word, &way_from(c, 24));
+        tell(c.Rip, word, &way_from(c, stack_end() as u64, 24));
     }
     true
 }

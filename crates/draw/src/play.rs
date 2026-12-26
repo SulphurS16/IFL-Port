@@ -179,6 +179,9 @@ pub struct Player {
     pub trail: Vec<(u32, String)>,
     /// Where a step of the port's own comes in the place of some of the frame's (`instead`), and the recording up to there once it was met.
     known: Option<std::sync::Arc<Known>>,
+    /// The frame's motion and depth, for the motion blur's steps; while those are under way: the picture of the port's own they look at.
+    moves: Option<crate::blur::Moves>,
+    blurs: Option<std::sync::Arc<crate::blur::Ours>>,
     cut: Option<usize>,
     /// Where rays come in the place of a step of the frame's (`rays`).
     casts: Option<std::sync::Arc<crate::rays::Casts>>,
@@ -261,7 +264,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, moves: None, blurs: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
     }
     /// For the trail: when the card comes to this recording, all it waits for behind it.
     pub(crate) fn begins(&mut self) {
@@ -274,6 +277,10 @@ impl Player {
     /// Leaves out the steps a step of the port's own takes the place of, and cuts the recording there (`Played::cut`).
     pub(crate) fn instead(&mut self, known: Option<&std::sync::Arc<Known>>) {
         self.known = known.cloned();
+    }
+    /// For the motion blur's steps (`blur`).
+    pub(crate) fn blurs(&mut self, m: Option<crate::blur::Moves>) {
+        self.moves = m;
     }
     /// The place of a step of the port's own.
     fn cut(&mut self) {
@@ -535,7 +542,7 @@ impl Player {
         for (i, op) in m.ops.iter().enumerate() {
             // (Marks and the like in between go with either.)
             if let Some(o) = &self.alone
-                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Collect { .. } | Op::Layers { .. } | Op::Seen { .. })
+                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Collect { .. } | Op::Layers { .. } | Op::Seen { .. } | Op::Blur { .. })
             {
                 let when = if o.contains(&(list, i)) { When::Once } else { When::Always };
                 self.turn(when);
@@ -584,6 +591,8 @@ impl Player {
                 Op::Gather { table, parts, to, places, words } => self.gather(table, parts, to, places, words),
                 Op::Collect { table, n, to, which } => self.collect(table, n, to, which),
                 Op::Layers { table, n } => self.layers(m, table, n),
+                Op::Blur { at: 0 } => self.blurs = None,
+                Op::Blur { at } => self.blur(at),
                 Op::Seen { at, end: false } => self.counting = Some(Counting { at, asked: Vec::new(), open: None }),
                 Op::Seen { end: true, .. } => {
                     self.count(false);
@@ -758,6 +767,33 @@ impl Player {
         self.wait(Access::All, Access::All);
         self.c.barriers();
         self.step_done(|_| format!("layers {n}"));
+    }
+    /// What the motion blur is to look at is worked out, in front of its steps (`own/blur.comp`).
+    fn blur(&mut self, at: usize) {
+        let k = self.k;
+        let there = self.moves.zip(k.address(at)).filter(|(m, _)| (m.motion.image.desc.width, m.motion.image.desc.height) == (m.depth.image.desc.width, m.depth.image.desc.height));
+        let Some((m, block)) = there.filter(|_| self.lane == gpu::Lane::Main) else {
+            k.blurred[1].fetch_add(1, Relaxed);
+            return;
+        };
+        let d = m.motion.image.desc;
+        let ours = match k.own_moves(d.width, d.height) {
+            Ok(o) => o,
+            Err(e) => return k.strange(0, &format!("the motion blur's own step: {e}")),
+        };
+        let [depth, motion] = m.entries;
+        self.outside();
+        self.wait_all();
+        self.c.barriers();
+        self.c.pipeline(&k.own.blur);
+        self.told.runs_anew();
+        self.c.words(0, &[block as u32, (block >> 32) as u32, d.width, d.height, depth, motion, ours.slots.first]);
+        self.c.dispatch(d.width.div_ceil(8), d.height.div_ceil(8), 1);
+        self.wait(Access::All, Access::All);
+        self.c.barriers();
+        self.step_done(|_| "the blur's own movement".into());
+        self.blurs = Some(ours);
+        k.blurred[0].fetch_add(1, Relaxed);
     }
     /// Two numbers of each of many records, for the processor (`own/collect.comp`): after all that was handed over before.
     fn collect(&mut self, table: usize, n: u32, to: usize, which: [u32; 2]) {
@@ -1044,6 +1080,16 @@ impl Player {
                     let r = &m.uniforms[t.uniforms.0 as usize];
                     // SAFETY: the stage's record, which the processor wrote for this frame alone; the card reads it once this is handed over.
                     unsafe { ((r.piece.from + r.at as usize) as *mut u32).add(i.word as usize).write_volatile(x.to.entry) };
+                }
+            }
+        }
+        // (Its steps look at the port's own picture in the place of the engine's motion.)
+        if let (Some(o), Some(x)) = (&self.blurs, self.moves) {
+            for t in sets.iter().flatten() {
+                for i in m.images[t.images.0 as usize..t.images.1 as usize].iter().filter(|i| std::ptr::eq(i.held, x.motion) && !i.writes) {
+                    let r = &m.uniforms[t.uniforms.0 as usize];
+                    // SAFETY: as above.
+                    unsafe { ((r.piece.from + r.at as usize) as *mut u32).add(i.word as usize).write_volatile(o.slots.first) };
                 }
             }
         }

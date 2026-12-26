@@ -14,6 +14,12 @@ opt-level = 1
 [profile.release]
 debug = "line-tables-only"
 
+# (For test builds: as `release`, but only what changed is compiled again; after another port of the author's.)
+[profile.quick]
+inherits = "release"
+incremental = true
+codegen-units = 256
+
 # What players get (`tools/package.py`): in one piece, with the lines of the code in a file of its own that stays here.
 [profile.dist]
 inherits = "release"

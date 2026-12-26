@@ -4,7 +4,7 @@ use crate::say;
 use host::for_game;
 use keys::{Bound, Held, Look};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// How a controller stands.
@@ -150,6 +150,14 @@ fn and_taps(mut s: Stand) -> Stand {
 static SIGNS: AtomicU32 = AtomicU32::new(0);
 pub fn show_always(whose: &str) {
     SIGNS.store(match whose { "keyboard" => 1, "xbox" => 2, "playstation" => 3, _ => 0 }, Relaxed);
+    name_buttons();
+}
+/// The controller used last: 4 and 5 for the PS4's and the PS5's, else 0.
+static KIND: AtomicU8 = AtomicU8::new(0);
+/// On the page of the controls its buttons have the names of those whose signs are shown.
+fn name_buttons() {
+    let kind = KIND.load(Relaxed);
+    config::caps::CONTROLLER.store(match SIGNS.load(Relaxed) { 2 => 0, 3 if kind == 0 => 5, _ => kind }, Relaxed);
 }
 pub fn shown() -> Hand {
     match SIGNS.load(Relaxed) {
@@ -159,41 +167,22 @@ pub fn shown() -> Hand {
         _ => hand(),
     }
 }
-/// What is written on a key's cap.
-fn written(name: &str) -> String {
-    let (with, last) = name.rsplit_once('+').map_or(("", name), |(w, l)| (w, l));
-    let last = match last {
-        "Mouse1" => "LMB",
-        "Mouse2" => "RMB",
-        "Mouse3" => "MMB",
-        "WheelUp" => "Wheel up",
-        "WheelDown" => "Wheel down",
-        "Escape" => "Esc",
-        "Backspace" => "Back",
-        "LeftShift" | "RightShift" => "Shift",
-        "LeftCtrl" | "RightCtrl" => "Ctrl",
-        "LeftAlt" | "RightAlt" => "Alt",
-        n => n,
-    };
-    if with.is_empty() { last.into() } else { format!("{with}+{last}") }
-}
 /// The key that presses one of the console's buttons, as it is written on its cap: in menus theirs, else the first of the player's own.
 pub fn key_for(b: u32, menu: bool) -> Option<String> {
-    let name = |i: keys::Input| written(&keys::Bound { with: 0, input: i }.to_string());
     if menu && let Some(m) = IN_MENUS.iter().find(|m| m.1 == b) {
-        return Some(name(m.0));
+        return Some(config::caps::cap(&keys::Bound { with: 0, input: m.0 }));
     }
     let l = layout();
     let n = CONTROLS.iter().position(|c| c.does == Does::Button(b))?;
-    Some(l.keys[n].first().map_or("-".into(), |k| written(&k.to_string())))
+    Some(l.keys[n].first().map_or("-".into(), config::caps::cap))
 }
 /// The four keys for moving, on one cap.
 pub fn moving() -> String {
     let l = layout();
-    let one = |n: usize| l.keys[n].first().map(|k| k.to_string()).unwrap_or_default();
+    let one = |n: usize| l.keys[n].first().map(config::caps::cap).unwrap_or_default();
     // (Forward, left, back, right: as they lie under the hand.)
     let four = [0, 2, 1, 3].map(one);
-    if four.iter().all(|k| k.chars().count() == 1) { four.concat() } else { "Move".into() }
+    if four.iter().all(|k| k.chars().count() == 1) { four.concat() } else { config::texts::say("Move").into() }
 }
 /// A page of the settings waits for a key, or for a controller's button: the next one is its, and nobody else hears it.
 #[derive(Clone, PartialEq, Debug)]
@@ -383,7 +372,11 @@ fn controller() -> Stand {
     }
     if stands.iter().any(|(_, s)| used(s)) {
         let kind = l.all.iter().find(|p| p.id == l.last).map(|p| p.kind);
-        HAND.store(if matches!(kind, Some(sdl::Kind::Ps4 | sdl::Kind::Ps5)) { 0 } else { 2 }, Relaxed);
+        let whose = match kind { Some(sdl::Kind::Ps4) => 4, Some(sdl::Kind::Ps5) => 5, _ => 0 };
+        HAND.store(if whose != 0 { 0 } else { 2 }, Relaxed);
+        if KIND.swap(whose, Relaxed) != whose {
+            name_buttons();
+        }
     }
     // (A trigger far in counts as pressed for whoever waits for a button.)
     if let Some(n) = stands.iter().find_map(|(_, s)| [4, 5].into_iter().find(|a| s.axes[*a] > 20_000)) {

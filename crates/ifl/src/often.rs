@@ -6,8 +6,15 @@
 //! another car in the way). So streets filled up as many times faster as there were more frames. Found on 2026-12-25 by counting who throws the game's dice (`dice.rs`). In the frames
 //! between, the engine's own hold on new cars (+0x3ac: how many scripts want none) is one higher; all else it does there goes on.
 //!
-//! `IFL_OFTEN=0`: once a frame, as the engine has it (to compare).
+//! **What people and enemies make up their minds to do** (0xc0b00, for each of them once a frame, from 0x2f310): their behaviours stand in a tree, and which one is the right one now is worked out from
+//! its top each time, with all that each asks for. What they are doing goes on in each frame apart from that (0xc00d0 calls it right behind). At 240 frames a second they changed their minds up to 240
+//! times a second. Here each does so 60 times a second, as on a PS4 at its fastest, not all in the same frame; one that does nothing yet is asked every time. (Found in other ports of the author's
+//! port, `crates/iss/src/often.rs` there, 758e54e.)
+//!
+//! `IFL_OFTEN=0`: once a frame, as the engine has it (to compare); `switch minds off` in a list of steps: the minds alone.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
 
@@ -38,10 +45,63 @@ const FRAME: u32 = 0xf297b8;
 const HOLD: usize = 0x3ac;
 /// The people in the streets: so many places for them at +0x2290, each 0x40 bytes with its person at +0x2c8.
 const CROWD: u32 = 0x7fa2ec0;
+/// A sixtieth of a second in ticks, and the time of the clock slow motion doesn't slow.
+const MIND: i32 = 24;
+const PLAIN: u32 = 0xf297b4;
+/// Of a tree of behaviours: the one that is on now.
+const IS_ON: usize = 0x108;
+pub static MINDFUL: AtomicBool = AtomicBool::new(true);
+/// When each mind is to be made up next.
+#[derive(Default)]
+struct Minds {
+    due: HashMap<usize, i32>,
+    looked: i32,
+}
+impl Minds {
+    /// Whether it is time for one.
+    fn now(&mut self, who: usize, now: i32) -> bool {
+        // (Those that are gone: nobody has asked for them for ten seconds.)
+        if (now - self.looked).abs() > 10 * 1440 {
+            self.looked = now;
+            self.due.retain(|_, due| (now - *due).abs() < 10 * 1440);
+        }
+        match self.due.get_mut(&who) {
+            Some(due) if now < *due && *due - now <= MIND => false,
+            Some(due) => {
+                // (On from when it was due, so that it comes out at sixty a second at any rate; late by more than one turn, from now on.)
+                *due = if (0..MIND).contains(&(now - *due)) { *due + MIND } else { now + MIND };
+                true
+            }
+            None => {
+                // (Those who come together don't think together.)
+                self.due.insert(who, now + 1 + (who >> 5) as i32 % MIND);
+                true
+            }
+        }
+    }
+}
+thread_local! {
+    static MINDS: RefCell<Minds> = RefCell::default();
+}
+/// How often minds were made up, and how often they stayed as they were, since this was last asked.
+static MADE_UP: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+pub fn told() -> Option<String> {
+    let [made, stayed] = MADE_UP.each_ref().map(|n| n.swap(0, Relaxed));
+    (made + stayed > 0).then(|| format!("  minds were made up {made} times and stayed as they were {stayed} times"))
+}
+
 /// For tests: each second how many cars and people are about (`about on|off` in a list of steps).
 pub static TOLD: AtomicBool = AtomicBool::new(false);
 
 host::for_game! {
+    fn mind(tree: usize) -> usize {
+        // SAFETY: the engine's tree and its clock, on the thread its people think on.
+        let (is_on, now) = unsafe { (*((tree + IS_ON) as *const usize), *(host::at(PLAIN) as *const i32)) };
+        let time = MINDS.with_borrow_mut(|m| m.now(tree, now));
+        let stays = is_on != 0 && !time && MINDFUL.load(Relaxed) && !*THEIRS;
+        MADE_UP[stays as usize].fetch_add(1, Relaxed);
+        if stays { is_on } else { own::mind()(tree) }
+    }
     fn cars(o: usize) {
         static PACE: Often = Often::new();
         // SAFETY: the game's clock; the engine's own object, on its main thread, which alone counts that hold up and down.
@@ -66,10 +126,34 @@ host::for_game! {
 }
 host::ours! {
     cars(also): 0x6172b0, fn(usize), cars;
+    mind(also): 0xc0b00, fn(usize) -> usize, mind;
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn minds_are_made_up_sixty_times_a_second() {
+        for rate in [30.0f64, 60.0, 90.0, 165.0, 240.0, 450.0] {
+            let mut m = Minds::default();
+            let who: Vec<usize> = (0..50).map(|i| 0x2000_0000 + i * 0x140).collect();
+            let (mut n, mut most) = (0, 0);
+            for f in 0..(10.0 * rate) as u32 {
+                let now = 5000 + (f as f64 * 1440.0 / rate) as i32;
+                let k = who.iter().filter(|w| m.now(**w, now)).count();
+                n += k;
+                if f > 100 {
+                    most = most.max(k);
+                }
+            }
+            let each = n as f64 / 50.0 / 10.0;
+            assert!((each - rate.min(60.0)).abs() < 1.0, "{rate}: {each} times a second");
+            // (Spread over the frames there are.)
+            assert!(rate < 200.0 || most < 30, "{rate}: {most} of 50 in one frame");
+        }
+        // The clock went back (another place), or stood still for long.
+        let mut m = Minds::default();
+        assert!(m.now(1, 100_000) && m.now(1, 50) && m.now(1, 51) && !m.now(1, 52) && m.now(1, 90_000));
+    }
     #[test]
     fn as_often_as_on_the_console() {
         for (rate, want) in [(20.0f32, 20.0), (30.0, 30.0), (40.0, 40.0), (45.0, 40.0), (60.0, 40.0), (90.0, 40.0), (144.0, 40.0), (240.0, 40.0), (450.0, 40.0), (1000.0, 40.0)] {

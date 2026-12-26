@@ -281,6 +281,11 @@ pub mod fault {
     pub fn way(most: usize) -> Vec<u64> {
         own::way(most)
     }
+    /// Where every other thread of this program is, by its name, with the calls that led it there where it stands: for the log, when something has stood still too long. (Nothing where the system
+    /// has no way to tell.)
+    pub fn ways(most: usize) -> Vec<(String, Vec<u64>)> {
+        own::ways(most)
+    }
 
     #[derive(Clone, Debug)]
     pub struct Fault {
@@ -301,9 +306,20 @@ pub mod fault {
             own::watch_faults();
         }
     }
-    /// The game's code, from where to where: faults in it are told at once. (Elsewhere a library may have its own way with them.)
+    /// The game's code, from where to where: faults in it are told at once. (Elsewhere a library may have its own way with them.) The system also learns how to follow the stack through it, so
+    /// that a fault nobody handles in a library it called is told as well. (Both after another port of the author's, `crates/sys` there, the author's own work.)
     pub fn code(from: u64, to: u64) {
-        let _ = CODE.set((from, to));
+        if CODE.set((from, to)).is_ok() {
+            own::follow_through(from as usize, to as usize);
+        }
+    }
+
+    /// Where a thread goes on that faulted in somebody else's library, by the fault's code and place: its stack pointer and the address. None: the program ends.
+    pub type WayBack = fn(u32, u64) -> Option<(u64, u64)>;
+    pub(crate) static BACK: OnceLock<WayBack> = OnceLock::new();
+    /// Before the program ends by a fault nobody handled, `back` is asked whether that thread has somewhere to go on (a driver that crashed while it compiled something).
+    pub fn sent_back(back: WayBack) {
+        _ = BACK.set(back);
     }
 }
 
@@ -437,6 +453,36 @@ mod tests {
         assert!(memory::give_back(at, n));
     }
 
+    /// Where threads are is found while they go on, over and over, and one that waits is seen to.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn threads_are_found_while_they_run() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        fn deep(n: u64) -> u64 {
+            let l = std::hint::black_box([n; 9]);
+            if n == 0 { l[3] } else { deep(n - 1).wrapping_mul(31) ^ l[(n % 9) as usize] }
+        }
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let over = &over;
+                std::thread::Builder::new().name(format!("runs {i}")).spawn_scoped(s, move || while !over.load(Relaxed) { std::hint::black_box(deep(200)); }).unwrap();
+            }
+            std::thread::Builder::new().name("waits".into()).spawn_scoped(s, || while !over.load(Relaxed) { std::thread::park_timeout(std::time::Duration::from_secs(5)) }).map(|w| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let mut longest = 0;
+                for _ in 0..60 {
+                    let l = crate::fault::ways(24);
+                    assert_eq!(l.iter().filter(|t| t.0.starts_with("runs ")).count(), 4);
+                    longest = longest.max(l.iter().filter(|t| t.0 == "waits").map(|t| t.1.len()).max().unwrap());
+                }
+                over.store(true, Relaxed);
+                w.thread().unpark();
+                assert!(longest > 4, "{longest}");
+            }).unwrap();
+        });
+        assert!(crate::fault::way(16).len() > 3);
+    }
     #[test]
     fn threads_use_all_of_their_stack_and_have_their_own_word() {
         thread::set_word(1);
@@ -467,6 +513,46 @@ mod tests {
             return v;
         }
         thread::word()
+    }
+
+    /// The system follows the stack through code of the game's kind once it knows how its frames chain. (Else a fault in a library that code called ends the program without a word.)
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn the_stack_goes_on_through_the_games_code() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
+        // (Step by step, as the system goes when something faults.)
+        extern "system" fn depth() -> usize {
+            #[repr(align(16))]
+            struct Aligned(CONTEXT);
+            // SAFETY: plain numbers, filled by the system; it follows its own tables up this thread's stack.
+            unsafe {
+                let mut c: Aligned = std::mem::zeroed();
+                RtlCaptureContext(&mut c.0);
+                for n in 0..60 {
+                    let (mut base, mut data, mut frame) = (0, std::ptr::null_mut(), 0);
+                    let e = RtlLookupFunctionEntry(c.0.Rip, &mut base, std::ptr::null_mut());
+                    if e.is_null() || c.0.Rip == 0 {
+                        return n;
+                    }
+                    RtlVirtualUnwind(0, base, c.0.Rip, e, &mut c.0, &mut data, &mut frame, std::ptr::null_mut());
+                }
+                60
+            }
+        }
+        // `push rbp`, `mov rbp, rsp`, `push rbx`, `sub rsp, 0x38`, `mov rax, rcx`, `call rax`, `add rsp, 0x38`, `pop rbx`, `pop rbp`, `ret`.
+        const CODE: [u8; 21] = [0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0xc8, 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x38, 0x5b, 0x5d, 0xc3];
+        let at = memory::take(0, memory::PAGE).unwrap();
+        assert!(memory::fill(at, memory::PAGE, Access::Write));
+        // SAFETY: the page just taken; then a function that calls the one it is given.
+        let through: extern "system" fn(extern "system" fn() -> usize) -> usize = unsafe {
+            (at as *mut [u8; 21]).write(CODE);
+            assert!(memory::fill(at, memory::PAGE, Access::Run));
+            std::mem::transmute(at)
+        };
+        let before = through(depth);
+        assert!(own::follow_through(at, at + memory::PAGE));
+        let after = through(depth);
+        assert!(after > before + 2, "{before} steps back before, {after} after");
     }
 
     #[test]

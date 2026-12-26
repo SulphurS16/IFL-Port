@@ -47,6 +47,25 @@ pub fn rate() -> Option<f64> {
     Some(RATE.load(Relaxed)).filter(|r| *r > 0).map(|r| r as f64 / 1e3)
 }
 
+/// What stands on each key of the player's keyboard, by its place: asked by the window's thread, when the window comes and whenever another keyboard is chosen.
+static ON_KEYS: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+fn read_keys() {
+    let l = match TEST.load(Relaxed) {
+        false => (0..256).map(sdl::sign).collect(),
+        // (Tests have an American one, or the signs they name by their places: `IFL_KEYS=26z,4q`.)
+        true => {
+            let named = std::env::var("IFL_KEYS").unwrap_or_default();
+            let one = |t: &str| t.trim_start_matches(|c: char| c.is_ascii_digit()).to_string();
+            (0..256).map(|p| named.split(',').find(|t| t.strip_suffix(&one(t)).and_then(|n| n.parse().ok()) == Some(p)).map(one)).collect()
+        }
+    };
+    *ON_KEYS.lock().unwrap() = l;
+}
+/// The sign on a key; none where the game's fonts can't write it.
+fn on_key(place: u16) -> Option<String> {
+    ON_KEYS.lock().unwrap().get(place as usize)?.clone().filter(|s| crate::paper::shows(&s.to_uppercase()))
+}
+
 fn size() -> (u32, u32) {
     WINDOW.get().map_or((0, 0), |w| w.size())
 }
@@ -72,6 +91,8 @@ pub fn open() -> Result<(), String> {
         return Ok(());
     }
     look_at_screens();
+    read_keys();
+    let _ = config::caps::SIGN.set(on_key);
     let w = sdl::Window::new("inFAMOUS First Light", 1920, 1080, test)?;
     let _ = WINDOW.set(w);
     let Some(k) = draw::card() else { return Ok(()) };
@@ -347,6 +368,7 @@ pub fn run(until: impl Fn() -> bool) {
                 say!("the window is closed");
                 return;
             }
+            Some(sdl::Event::Keyboard) => read_keys(),
             Some(sdl::Event::Focus(on)) => {
                 IN_FRONT.store(on, Relaxed);
                 say!("the window is {}", if on { "in front" } else { "not in front any more" });

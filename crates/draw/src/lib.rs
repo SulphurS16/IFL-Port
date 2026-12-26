@@ -4,6 +4,7 @@
 //! commands of the lists in their order (`play`) and hands them to the card; another tells the processor what the card has finished.
 
 pub mod again;
+pub mod blur;
 pub mod ahead;
 pub mod crew;
 pub mod formats;
@@ -189,6 +190,10 @@ pub struct Card {
     pub instead_on: AtomicBool,
     instead: Mutex<Option<(instead::Places, Box<dyn instead::Instead>)>>,
     instead_next: Mutex<Option<instead::Next>>,
+    /// What the motion blur looks at in the place of the engine's motion (`blur`).
+    moves: Mutex<Option<Arc<blur::Ours>>>,
+    /// How often that was worked out, and how often it couldn't be.
+    pub blurred: [AtomicU64; 2],
     /// Rays in the place of one of the frame's steps, and what the frame under way has for them (`rays`).
     rays_on: AtomicBool,
     rays: Mutex<Option<rays::Rays>>,
@@ -206,12 +211,13 @@ struct Own {
     gather: gpu::Pipeline,
     collect: gpu::Pipeline,
     strands: gpu::Pipeline,
+    blur: gpu::Pipeline,
 }
 impl Own {
     fn new(g: &'static Gpu) -> Result<Own, String> {
         let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
         let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
-        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))?, collect: one(include_bytes!("own/collect.comp.spv"))?, strands: one(include_bytes!("own/strands.comp.spv"))? })
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))?, collect: one(include_bytes!("own/collect.comp.spv"))?, strands: one(include_bytes!("own/strands.comp.spv"))?, blur: one(include_bytes!("own/blur.comp.spv"))? })
     }
 }
 
@@ -550,6 +556,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         instead_on: AtomicBool::new(false),
         instead: Mutex::default(),
         instead_next: Mutex::default(),
+        moves: Mutex::default(), blurred: Default::default(),
         going: Mutex::default(),
         ending: AtomicBool::new(false),
     }));
@@ -979,6 +986,7 @@ impl Card {
     pub fn close(&self) {
         let most = std::time::Duration::from_secs(3);
         self.ending.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.g.ended();
         let quiet = self.programs.stop(most);
         self.written.done(std::time::Duration::from_secs(10));
         match self.going.try_lock_for(most).zip(self.apart_going.try_write_for(most)) {
@@ -1046,6 +1054,7 @@ impl Card {
                         }
                     };
                     p.instead(known);
+                    p.blurs(self.moves_in(&j.lists));
                     if let Some((a, _)) = times {
                         p.commands().note_time(a);
                     }
@@ -1497,12 +1506,14 @@ impl Card {
         let slots = STRETCHES;
         let taken = Mutex::new(j.taken.take());
         let (lists, id, then) = (&j.lists, j.id, *nows);
+        let moves = self.moves_in(lists);
         // (On the threads that wait for it, the card's own included: each stretch is taken by whoever is free.)
         let made: Vec<Mutex<Option<Result<play::Played, String>>>> = parts.iter().map(|_| Mutex::new(None)).collect();
         self.crew.run(parts.len(), &|i| {
             let make = || -> Result<play::Played, String> {
                 let mut p = Player::new(self, then[slots[i]], gpu::Lane::Main, id, slots[i])?;
                 p.instead(known);
+                p.blurs(moves);
                 p.again(once);
                 let c = p.commands();
                 if let Some((a, _)) = times.filter(|_| i == 0) {

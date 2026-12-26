@@ -180,8 +180,26 @@ impl View {
         let back: M3 = std::array::from_fn(|r| std::array::from_fn(|c| back[r][c]));
         Some(mul3(&mul3(&mul3(&turned(&self.axes), &flat(self)), &back), &to.axes))
     }
+    /// From a point of the picture and its depth to where it was in `then`'s: three rows, as the engine gives them to its step for all that stands still.
+    pub fn since(&self, then: &View) -> Option<[f32; 12]> {
+        let m = mul(&mul(&PLACE, &mul(&inverse(&self.plain)?, &then.from(self.origin).plain)), &inverse(&PLACE)?);
+        Some(std::array::from_fn(|i| m[i % 4][[0, 1, 3][i / 4]] as f32))
+    }
+    /// The same camera, so far from there.
+    pub fn put_by(&self, by: V3) -> View {
+        View { eye: std::array::from_fn(|i| self.eye[i] + by[i]), plain: mul(&moved(by.map(|x| -x)), &self.plain), ..*self }
+    }
+    /// For tests: a camera at a place, turned so far round the axis up (radians), as the game's own are.
+    #[cfg(test)]
+    pub fn plain_one(place: V3, round: f64) -> View {
+        let (s, c) = round.sin_cos();
+        let axes = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]];
+        // (Ahead, left, up: across the picture to the right, up, the depth 10 over the way ahead.)
+        let lens = [[0.0, 0.0, 0.0, 1.0], [-1.43, 0.0, 0.0, 0.0], [0.0, 2.54, 0.0, 0.0], [0.0, 0.0, 10.0, 0.0]];
+        View { axes, eye: place, origin: place, plain: mul(&four(&turned(&axes)), &lens), shift: ONE }
+    }
     /// A part `f` of the way from here to `next`, its places still given from this one's origin.
-    fn toward(&self, next: &View, f: f64) -> View {
+    pub fn toward(&self, next: &View, f: f64) -> View {
         let step = mul3(&turned(&self.axes), &next.axes);
         let mut v = self.at(&mul3(&self.axes, &part(&step, f)), std::array::from_fn(|i| self.eye[i] + f * (next.eye[i] - self.eye[i])));
         // (How much it sees changes while aiming.)
@@ -518,6 +536,8 @@ struct Part {
     planes: Vec<(u64, [f32; 4])>,
     /// Where the lights' step reads which of the lamps' lists: the words that say so, and where those are on the card.
     lists: Vec<(u64, usize, [u32; 4])>,
+    /// Where the card reads what the motion blur's own step works with (`shutter`).
+    blurs: Vec<u64>,
     seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<draw::quick::Quick>>,
     /// Bytes carried along: from where in the game's memory, by where they went.
     from: QuickMap<usize, usize>,
@@ -537,6 +557,7 @@ impl Part {
         self.glares.clear();
         self.planes.clear();
         self.lists.clear();
+        self.blurs.clear();
     }
 }
 
@@ -608,7 +629,7 @@ fn images(name: &str, shown: usize) -> Vec<Wanted> {
     l
 }
 
-fn on() -> bool {
+pub fn on() -> bool {
     draw::card().is_some_and(|k| k.between_on.load(Relaxed))
 }
 
@@ -654,8 +675,10 @@ host::for_game! {
     /// The world has been updated: every camera gets its place, the scene's view with it.
     fn cameras_(o: usize) {
         own::cameras()(o);
+        let view = scene_view();
+        // SAFETY: the program's own data: the step of clock 1.
+        crate::shutter::seen(View::read(&view).as_ref(), view.get(CUT).is_none_or(|c| *c != 0), unsafe { *((host::at(0xf297a0) + 0x18) as *const f32) });
         if on() {
-            let view = scene_view();
             let mut n = NEXT.lock().unwrap();
             *WIDER.lock().unwrap() = if looks_wider() { wider(&n.view, &view) } else { [0.0; 2] };
             (n.of, n.view) = (n.handed + 1, view);
@@ -1354,6 +1377,9 @@ struct Between {
 fn gather(k: &'static Card, m: &Made, scene: &Scene, rules: &[Rule], p: &mut Part) {
     p.seen.clear();
     p.from.clear();
+    if m.blurs {
+        p.blurs.extend(m.ops.iter().filter_map(|o| if let gnm::record::Op::Blur { at: at @ 1.. } = o { k.address(*at) } else { None }));
+    }
     // (Bytes carried along: where the game has them.)
     p.from.extend(m.carried.iter().map(|c| (c.1, c.0)));
     for s in &m.sets {
@@ -2373,6 +2399,10 @@ impl Follow for Between {
             }
         }
         let parts: Vec<_> = self.parts.iter().map(|p| p.lock().unwrap()).collect();
+        for at in parts.iter().flat_map(|p| &p.blurs) {
+            let block = if p.test { crate::shutter::frames() } else { crate::shutter::between(&crate::shutter::Between { from: &to, part: f, before: &before, past }) };
+            out.rows.add(*at, &block, None, false);
+        }
         for b in parts.iter().flat_map(|p| &p.blocks) {
             let mut w = b.was.clone();
             let mut put = |at: usize, m: &M4, rows: usize| (0..rows).for_each(|r| (0..4).for_each(|c| w[at + 4 * r + c] = m[r][c] as f32));

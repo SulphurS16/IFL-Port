@@ -183,6 +183,13 @@ pub fn word() -> usize {
     WORD.get()
 }
 
+/// (A signal comes to `told` wherever the fault was.)
+pub fn follow_through(_from: usize, _to: usize) -> bool {
+    false
+}
+pub fn ways(_most: usize) -> Vec<(String, Vec<u64>)> {
+    Vec::new()
+}
 pub fn watch_faults() {
     for s in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGTRAP] {
         // SAFETY: `told` only looks at what it is given. (On the thread's other stack where it has one.)

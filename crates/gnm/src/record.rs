@@ -149,6 +149,8 @@ pub enum Op {
     Layers { table: usize, n: u32 },
     /// How many samples passed the depth test so far, at the beginning and at the end of what is counted.
     Seen { at: usize, end: bool },
+    /// The motion blur's steps begin (`at`: numbers in the frame's memory for a step of the port's own in front of them, `draw::blur`) or are over (0).
+    Blur { at: usize },
     /// Compute work: what comes after needs what came before (the engine says so where it does).
     Barrier,
     /// Drawing: what was drawn into these targets (bit 6 on: colour targets 0 to 7, bit 14 the depth target) within these bytes of
@@ -209,6 +211,8 @@ pub struct Context {
     pub told: [New; 4],
     /// Whether textures are put together in this list (`Op::Layers`).
     pub layered: bool,
+    /// Whether the motion blur's steps are in this list, with a step of the port's own (`Op::Blur`).
+    pub blurs: bool,
     pub ops: Vec<Op>,
     piece: Piece,
     arena: &'static Arena,
@@ -216,14 +220,14 @@ pub struct Context {
 
 impl Context {
     pub fn new(arena: &'static Arena) -> Context {
-        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], stale: [false; 3], told: [New::Anything; 4], layered: false, ops: Vec::new(), piece: Piece::default(), arena }
+        Context { state: State::FRESH, stages: [Slots::NONE, Slots::NONE, Slots::NONE], stale: [false; 3], told: [New::Anything; 4], layered: false, blurs: false, ops: Vec::new(), piece: Piece::default(), arena }
     }
     /// As if new, with its list empty; the list keeps its memory.
     pub fn reset(&mut self) {
         self.state = State::FRESH;
         self.stale = [true; 3];
         self.told = [New::Anything; 4];
-        self.layered = false;
+        (self.layered, self.blurs) = (false, false);
         self.ops.clear();
     }
     /// Memory until the card has done this frame.
@@ -344,6 +348,19 @@ impl Context {
         unsafe { std::ptr::copy_nonoverlapping(l.as_ptr(), table as *mut Piecework, l.len()) };
         self.ops.push(Op::Layers { table: table as usize, n: l.len() as u32 });
         self.layered = true;
+    }
+    /// The motion blur's steps come now, up to `blur_over`, with a step of the port's own in front that works with `block`.
+    pub fn blur<const N: usize>(&mut self, block: &[[f32; 4]; N]) {
+        let at = self.memory(size_of_val(block), 16);
+        if !at.is_null() {
+            // SAFETY: memory just taken, of that size.
+            unsafe { (at as *mut [[f32; 4]; N]).write_unaligned(*block) };
+            self.ops.push(Op::Blur { at: at as usize });
+            self.blurs = true;
+        }
+    }
+    pub fn blur_over(&mut self) {
+        self.ops.push(Op::Blur { at: 0 });
     }
     pub fn fill(&mut self, to: Place, value: u32, size: u32) {
         if size > 0 {

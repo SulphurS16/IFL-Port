@@ -8,6 +8,11 @@ use parking_lot::Mutex;
 const BLOCK: u64 = 128 << 20;
 /// The same in the PC's memory, where little is kept for long: what is on its way to the card, and what comes back from there.
 const SMALL: u64 = 32 << 20;
+/// The same on cards with little memory (`SPARING`), and from how many bytes on a piece lies alone, for images and for plain data.
+const SPARED: [(u64, u64); 2] = [(16 << 20, 2 << 20), (32 << 20, 8 << 20)];
+/// The card has little memory: small pieces lie in small blocks, large ones alone, so that what goes leaves no holes. (More calls into the driver, which larger cards needn't pay. After the
+/// other ports of the author's, and another port: 46 MB empty there instead of 311 after seven places.)
+pub static SPARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long a block with nothing in it rests before the system gets it back: a call into the driver for one takes milliseconds, whoever needs memory waits meanwhile, and while it lasts the
 /// driver holds up everything else that is asked of it, the display's signals too. (Until 2026-12-24 empty blocks went back at once, and in plain play some were made anew every few seconds.)
 const REST: [std::time::Duration; 3] = [std::time::Duration::from_secs(20), std::time::Duration::from_secs(10), std::time::Duration::from_secs(3)];
@@ -126,6 +131,11 @@ impl Allocator {
         let i = (0..heaps.len()).filter(|&i| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| heaps[i].size)?;
         self.heap_budget(i as u32)
     }
+    /// How much memory the card has: its largest heap.
+    pub fn card(&self) -> u64 {
+        let l = self.props.memory_heaps[..self.props.memory_heap_count as usize].iter();
+        l.filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0)
+    }
     fn on_card(&self, ty: u32) -> bool {
         let t = self.props.memory_types[ty as usize];
         self.props.memory_heaps[t.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
@@ -201,8 +211,9 @@ impl Allocator {
     fn alloc_from(&self, dev: &ash::Device, req: vk::MemoryRequirements, ty: u32, linear: bool, spill: bool) -> Result<Option<Memory>, String> {
         let align = req.alignment.max(1);
         let size = req.size.next_multiple_of(align.min(4096));
-        let block = if self.on_card(ty) { BLOCK } else { SMALL };
-        let big = size > block / 4;
+        let sparing = self.on_card(ty) && SPARING.load(std::sync::atomic::Ordering::Relaxed);
+        let (block, alone) = if !self.on_card(ty) { (SMALL, SMALL / 4 + 1) } else if sparing { SPARED[linear as usize] } else { (BLOCK, BLOCK / 4 + 1) };
+        let big = size >= alone;
         let mut blocks = self.blocks.lock();
         if big {
             // One of about that size that rests: the smallest.
@@ -215,17 +226,18 @@ impl Allocator {
                 return Ok(Some(Memory { raw: x.raw, offset: 0, size, ptr: x.ptr, block: i as u32 }));
             }
         } else {
-            // The smallest hole that fits.
-            let mut best: Option<(u64, usize, usize, u64)> = None;
+            // The smallest hole that fits; where holes count, one in the fullest block, so that the others empty.
+            let mut best: Option<((u64, u64), usize, usize, u64)> = None;
             for (b, x) in blocks.iter().enumerate() {
                 let Some(x) = x else { continue };
                 if x.ty != ty || x.linear != linear || x.whole {
                     continue;
                 }
+                let free = if sparing { x.holes.iter().map(|h| h.1).sum() } else { 0 };
                 for (h, &(o, n)) in x.holes.iter().enumerate() {
                     let at = o.next_multiple_of(align);
-                    if at + size <= o + n && best.is_none_or(|y| n < y.0) {
-                        best = Some((n, b, h, at));
+                    if at + size <= o + n && best.is_none_or(|y| (free, n) < y.0) {
+                        best = Some(((free, n), b, h, at));
                     }
                 }
             }

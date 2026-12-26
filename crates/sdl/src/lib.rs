@@ -96,6 +96,8 @@ functions! {
     sound_name = "SDL_GetAudioDeviceName", fn(u32) -> *const c_char;
     free = "SDL_free", fn(Thing);
     locales = "SDL_GetPreferredLocales", fn(*mut i32) -> *mut *const [*const c_char; 2];
+    key_there = "SDL_GetKeyFromScancode", fn(i32, u16, bool) -> u32;
+    key_called = "SDL_GetKeyName", fn(u32) -> *const c_char;
 }
 static DOORS: OnceLock<Result<Doors, String>> = OnceLock::new();
 fn sdl() -> &'static Doors {
@@ -424,7 +426,7 @@ impl Window {
         if unsafe { (sdl().surface)(self.0, instance as Thing, std::ptr::null(), &mut s) } { Ok(s) } else { Err(why()) }
     }
 }
-/// The languages the player's system is set to, the first one first, as `en`, `fr`, `pt`.
+/// The languages the player's system is set to, the first one first, as `en`, `fr-ca`, `pt-br`.
 pub fn languages() -> Vec<String> {
     let mut n = 0;
     // SAFETY: SDL's list, copied and given back.
@@ -433,9 +435,19 @@ pub fn languages() -> Vec<String> {
         if l.is_null() {
             return Vec::new();
         }
-        let out = (0..n.max(0) as usize).map(|i| (**l.add(i))[0]).filter(|t| !t.is_null()).map(|t| CStr::from_ptr(t).to_string_lossy().to_lowercase()).collect();
+        let out = (0..n.max(0) as usize).map(|i| **l.add(i)).filter(|t| !t[0].is_null()).map(|t| t.iter().filter(|p| !p.is_null()).map(|p| CStr::from_ptr(*p).to_string_lossy().to_lowercase()).collect::<Vec<_>>().join("-")).collect();
         (sdl().free)(l.cast());
         out
+    }
+}
+/// What stands on a key of the player's keyboard, by its place (USB's number; on the thread that has the window). As SDL's own events have it: a digit where a French keyboard gives one only with Shift,
+/// the Latin letter on one that has others beside them.
+pub fn sign(place: u16) -> Option<String> {
+    // SAFETY: plain questions; SDL's own text, copied at once.
+    unsafe {
+        let key = (sdl().key_there)(place as i32, 0, true);
+        let name = (sdl().key_called)(key);
+        (key != 0 && !name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy().into_owned()).filter(|n| !n.is_empty())
     }
 }
 /// A picture of ours as one of SDL's for the time of `f`.
@@ -511,6 +523,8 @@ pub enum Event {
     Key { code: u32, mods: u16, down: bool, again: bool },
     /// Letters that were typed (`Window::typing`).
     Text(String),
+    /// Another keyboard was chosen: other signs stand on its keys (`sign`).
+    Keyboard,
     /// Screens came, went or were set otherwise.
     Displays,
     /// The mouse: where it is, and how far it moved.
@@ -539,6 +553,7 @@ pub fn next(wait: i32) -> Option<Event> {
         0x20e => Event::Focus(true),
         0x20f => Event::Focus(false),
         k @ (0x300 | 0x301) => Event::Key { code: e.get(24), mods: e.get(32), down: k == 0x300, again: e.get::<u8>(37) != 0 },
+        0x304 => Event::Keyboard,
         0x303 => Event::Text(match e.get::<*const c_char>(24) {
             p if p.is_null() => String::new(),
             // SAFETY: SDL's own text, copied before the next event.

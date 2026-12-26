@@ -66,14 +66,48 @@ for_game! {
     fn nothing_to_do() -> i32 {
         0
     }
-    /// Whether the player has something that is sold apart. The game itself: yes, it is their copy. Anything else: not known here, so no.
-    fn sceAppContentGetAddcontInfo(_shop: u32, label: *const u8, to: *mut [u32; 6]) -> i32 {
+    /// Whether the player has something that is sold or given apart (its state 4: installed). The first the game asks for is itself: yes, it is their copy. An add-on: where it lies beside the
+    /// game (`places::Places::add_ons`).
+    fn sceAppContentGetAddcontInfo(_shop: u32, label: *const u8, to: *mut [u8; 24]) -> i32 {
         let label = unsafe { clib::string(label) };
         if label != "UNLOCKAPPLICATIO" {
-            say!("the game asks for an extra: {label}");
-            return 0x80D9_0005u32 as i32;
+            let there = crate::places::get().add_ons.contains(&label);
+            say!("the game asks for the add-on {label}: {}", if there { "the player has it" } else { "it isn't there" });
+            if !there {
+                return 0x80D9_0005u32 as i32;
+            }
         }
-        unsafe { *to = [0; 6] };
+        let a = unsafe { &mut *to };
+        *a = [0; 24];
+        let n = label.len().min(16);
+        a[..n].copy_from_slice(&label.as_bytes()[..n]);
+        a[20] = 4;
+        0
+    }
+
+    // How far the game is installed, part by part: wholly. (The engine reads which parts there are in `playgo.pgm`, and with them who this copy was made for: its region, its languages. Until
+    // 2026-12-26 ours stood in the place of all that, and every copy counted as the American one. After another port of the author's.)
+    fn scePlayGoOpen(to: *mut i32, _about: usize) -> i32 {
+        unsafe { *to = 1 };
+        0
+    }
+    /// Where each of `n` parts lies: on the fastest disk.
+    fn scePlayGoGetLocus(_of: i32, _parts: *const u16, n: u32, to: *mut i8) -> i32 {
+        (0..n as usize).for_each(|i| unsafe { *to.add(i) = 3 });
+        0
+    }
+    /// How much of them is there, of how much.
+    fn scePlayGoGetProgress(_of: i32, _parts: *const u16, _n: u32, to: *mut [u64; 2]) -> i32 {
+        unsafe { *to = [1, 1] };
+        0
+    }
+    fn scePlayGoGetEta(_of: i32, _parts: *const u16, _n: u32, to: *mut i64) -> i32 {
+        unsafe { *to = 0 };
+        0
+    }
+    /// What is still to be fetched, and in which order: nothing.
+    fn scePlayGoGetToDoList(_of: i32, _to: usize, _room: u32, n: *mut u32) -> i32 {
+        unsafe { *n = 0 };
         0
     }
 
@@ -85,17 +119,6 @@ for_game! {
         nanoseconds
     }
 
-    /// How far the game is installed: wholly. (The object: where the engine looks up parts of the game by number; without any it
-    /// takes all of them to be there.)
-    fn start_installation(o: *mut u8) -> bool {
-        unsafe {
-            *o.add(0x130) = 1;
-            *o.add(0x132) = 1;
-        }
-        let languages_known: host::game_fn!(fn(usize)) = unsafe { std::mem::transmute(host::at(0x142810)) };
-        languages_known(host::at(0xf281e0));
-        true
-    }
     /// Online accounts, leaderboards, the web: not there, and the engine is told so by never hearing of them.
     fn nothing_online() {}
     /// This PC's name and address, for folders on the developers' network: none. (The engine's empty text, which it shares.)
@@ -128,7 +151,6 @@ for_game! {
     }
 }
 ours! {
-    start_installation: 0x4514d0, fn(*mut u8) -> bool, start_installation;
     start_network: 0x6cf8b0, fn(), nothing_online;
     end_network: 0x6cfb90, fn(), nothing_online;
     name_on_the_network: 0x6e0080, fn(*mut usize) -> *mut usize, no_address;
@@ -146,6 +168,12 @@ ours! {
 system! {
     sceSystemServiceParamGetInt, sceSystemServiceParamGetString, sceUserServiceGetInitialUser, sceUserServiceGetLoginUserIdList,
     sceUserServiceGetEvent, sceSystemServiceGetStatus, sceSystemServiceGetDisplaySafeAreaInfo, sceAppContentGetAddcontInfo,
+    scePlayGoOpen, scePlayGoGetLocus, scePlayGoGetProgress, scePlayGoGetEta, scePlayGoGetToDoList,
+    scePlayGoInitialize = nothing_to_do as *const () as usize,
+    scePlayGoTerminate = nothing_to_do as *const () as usize,
+    scePlayGoClose = nothing_to_do as *const () as usize,
+    scePlayGoSetToDoList = nothing_to_do as *const () as usize,
+    scePlayGoSetLanguageMask = nothing_to_do as *const () as usize,
     sceUserServiceInitialize = nothing_to_do as *const () as usize,
     sceUserServiceTerminate = nothing_to_do as *const () as usize,
     sceCommonDialogInitialize = nothing_to_do as *const () as usize,

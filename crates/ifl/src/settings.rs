@@ -189,16 +189,8 @@ fn put(key: &str) {
             Ok(())
         }
         "game.language" => {
-            // (The console's numbers for them.)
-            let one = |w: &str| match w {
-                "english" | "en" => Some(1),
-                "french" | "fr" => Some(2),
-                "spanish" | "es" => Some(20),
-                "portuguese" | "pt" => Some(17),
-                _ => None,
-            };
-            let n = one(&s.get(key)).or_else(|| if sdl::loaded() && !crate::window::TEST.load(Relaxed) { sdl::languages().iter().find_map(|l| one(l)) } else { None });
-            crate::system::LANGUAGE.store(n.unwrap_or(1), Relaxed);
+            let systems = if sdl::loaded() && !crate::window::TEST.load(Relaxed) { sdl::languages() } else { Vec::new() };
+            crate::system::LANGUAGE.store(config::texts::chosen(&s.get(key), &systems, crate::places::languages()) as i32, Relaxed);
             Ok(())
         }
         "game.prompts" => {

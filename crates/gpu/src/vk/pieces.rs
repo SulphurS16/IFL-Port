@@ -107,6 +107,53 @@ pub(crate) struct Pieces {
     /// Pipelines made of kept pieces; made anew and kept; kept ones the driver didn't take; made anew and not kept.
     pub counts: [AtomicUsize; 4],
     told: AtomicUsize,
+    /// How often a piece was asked for again, as the driver was at another pipeline.
+    pub again: AtomicUsize,
+}
+
+/// How a pipeline is asked for: of kept pieces, compiled so that its pieces can be kept, or compiled with the driver's own cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum How {
+    Pieces,
+    Kept,
+    Cached,
+}
+
+/// Pipelines being compiled right now, and how many were done so far.
+///
+/// NVIDIA's driver (621.40) takes no kept pipeline while a program of it is being compiled in another one (VK_PIPELINE_COMPILE_REQUIRED), and takes it a moment later. So who is refused while
+/// something is being compiled asks again once that is over, instead of compiling it anew. (Found in another port of the author's, 2026-12-24, and in their ports of another port and
+/// another port, where one place had 13 programs made anew so, single frames up to 116 ms.)
+#[derive(Default)]
+pub(crate) struct Compiling {
+    now: Mutex<(u32, u64)>,
+    less: parking_lot::Condvar,
+}
+impl Compiling {
+    /// While what comes back lives, one more is.
+    pub fn begin(&self) -> impl Drop + '_ {
+        struct End<'a>(&'a Compiling);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.now.lock();
+                *g = (g.0 - 1, g.1 + 1);
+                drop(g);
+                self.0.less.notify_all();
+            }
+        }
+        self.now.lock().0 += 1;
+        End(self)
+    }
+    /// How many were done so far, and whether any is under way.
+    fn seen(&self) -> (u64, bool) {
+        let g = self.now.lock();
+        (g.1, g.0 > 0)
+    }
+    /// Until one more than `done` is done, or none is under way, or it has taken too long.
+    fn wait(&self, done: u64, end: std::time::Instant) {
+        let mut g = self.now.lock();
+        while g.1 == done && g.0 > 0 && !self.less.wait_until(&mut g, end).timed_out() {}
+    }
 }
 
 impl Pieces {
@@ -128,6 +175,7 @@ impl Pieces {
                 dictionaries: Mutex::default(),
                 counts: Default::default(),
                 told: AtomicUsize::new(0),
+                again: AtomicUsize::new(0),
             })
         }
     }
@@ -176,10 +224,28 @@ impl Pieces {
         self.handles(&c, Some(1)).inspect_err(|e| self.refused(&format!("a piece of {} bytes: {e}", b.len()))).ok()?.first().copied()
     }
     /// Has a pipeline made of kept pieces. None: they aren't all there, or the driver doesn't take them.
-    fn from(&self, keys: &[Vec<u8>], k: &dyn Keeper, make: &dyn Fn(*mut c_void, bool) -> Result<vk::Pipeline, String>) -> Option<vk::Pipeline> {
+    fn from(&self, keys: &[Vec<u8>], k: &dyn Keeper, compiling: &Compiling, make: Make) -> Option<vk::Pipeline> {
         let mut h: Vec<u64> = keys.iter().map_while(|key| self.handle(key, k)).collect();
         let mut of = Handles { ty: MADE_OF, next: std::ptr::null_mut(), count: h.len() as u32, at: h.as_mut_ptr() };
-        let r = if h.len() == keys.len() { make(&raw mut of as *mut c_void, false).inspect_err(|e| self.refused(e)).ok() } else { None };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let r = loop {
+            if h.len() != keys.len() {
+                break None;
+            }
+            let before = compiling.seen();
+            match make(&raw mut of as *mut c_void, How::Pieces) {
+                Ok(p) => break Some(p),
+                // (`Compiling`: refused because of another one, perhaps.)
+                Err(_) if (before.1 || compiling.seen().0 != before.0) && std::time::Instant::now() < end => {
+                    self.again.fetch_add(1, Relaxed);
+                    compiling.wait(before.0, end);
+                }
+                Err(e) => {
+                    self.refused(&e);
+                    break None;
+                }
+            }
+        };
         self.drop_all(&h);
         r
     }
@@ -290,7 +356,7 @@ fn framed(d: &[u8]) -> Option<Vec<u8>> {
     Some(o)
 }
 
-type Make<'a> = &'a dyn Fn(*mut c_void, bool) -> Result<vk::Pipeline, String>;
+type Make<'a> = &'a dyn Fn(*mut c_void, How) -> Result<vk::Pipeline, String>;
 impl Gpu {
     /// Names what kept pieces hold for: this device with this driver. None: it doesn't give any, or keeps them better itself.
     pub fn pieces_hold_for(&self) -> Option<&str> {
@@ -308,7 +374,7 @@ impl Gpu {
     /// doesn't take them.
     pub(crate) fn known(&self, key: &[u8], make: Make) -> Option<vk::Pipeline> {
         let (p, k) = self.pieces.as_ref().zip(self.keeper.get())?;
-        let x = p.from(&k.of(key)?, &**k, make);
+        let x = p.from(&k.of(key)?, &**k, &self.compiling, make);
         p.counts[if x.is_some() { 0 } else { 2 }].fetch_add(1, Relaxed);
         if x.is_none() {
             k.forget(key);
@@ -318,13 +384,13 @@ impl Gpu {
     /// Has a pipeline made, of kept pieces where there are some; with the key they are kept by (None: they aren't). `info`: what it is made from; `flags`: its
     /// flags; `make` makes it, with one more structure in front of those that hang on `info` (null: none), and with a cache of the driver's own or not.
     pub(crate) fn kept(&self, info: *const c_void, flags: vk::PipelineCreateFlags, make: Make) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
-        let (Some(p), Some(k)) = (&self.pieces, self.keeper.get()) else { return make(std::ptr::null_mut(), true).map(|x| (x, None)) };
-        let Some(key) = p.key_of(info) else { return make(std::ptr::null_mut(), true).map(|x| (x, None)) };
+        let (Some(p), Some(k)) = (&self.pieces, self.keeper.get()) else { return make(std::ptr::null_mut(), How::Cached).map(|x| (x, None)) };
+        let Some(key) = p.key_of(info) else { return make(std::ptr::null_mut(), How::Cached).map(|x| (x, None)) };
         if let Some(x) = self.known(&key, make) {
             return Ok((x, Some(key)));
         }
         let mut f = One { ty: FLAGS, next: std::ptr::null_mut(), of: flags.as_raw() as u64 | CAPTURE };
-        let x = make(&raw mut f as *mut c_void, false)?;
+        let x = make(&raw mut f as *mut c_void, How::Kept)?;
         let kept = p.give(x, &key, &**k);
         p.counts[if kept.is_ok() { 1 } else { 3 }].fetch_add(1, Relaxed);
         if let Err(e) = &kept

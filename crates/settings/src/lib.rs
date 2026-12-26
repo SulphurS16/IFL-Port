@@ -125,7 +125,8 @@ fn briefly(k: Kind) -> String {
     let with = |l: &[&str], last: String| l.iter().map(|w| w.to_string()).chain([last]).collect::<Vec<_>>().join(", ");
     match k {
         Kind::Switch => "on, off".into(),
-        Kind::Choice(l) => l.join(", "),
+        // (A long list by its beginning: a line of the file is short.)
+        Kind::Choice(l) => l.iter().scan(0, |n, w| { *n += w.len() + 2; (*n < 60).then_some(*w) }).chain((l.iter().map(|w| w.len() + 2).sum::<usize>() >= 60).then_some("...")).collect::<Vec<_>>().join(", "),
         Kind::Number(l, from, to) => with(l, format!("{from} to {to}")),
         Kind::Size(l) => with(l, "a size such as 2560x1440".into()),
         Kind::Checked(_) | Kind::Text => String::new(),

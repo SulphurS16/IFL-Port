@@ -392,13 +392,7 @@ for_game! {
     /// large textures, whose bytes the console's card copied, tile by tile. Here no pixels stay in the game's memory once the card has them: the squares go from picture to picture.
     /// (Until 2026-12-24 the bytes were copied: into memory nobody made a picture from any more, or out of memory whose pixels had left.)
     fn looks_of_particles(o: usize, c: usize) {
-        // SAFETY: the engine's object of particles, here and below. Where its large textures lie, all in one piece of 32 MB.
-        let room = unsafe { *((o + 0x220) as *const usize) };
-        if let Some(k) = draw::card().filter(|_| room != 0) {
-            // (What was there is another set.)
-            k.forget(room, room + (32 << 20));
-        }
-        let (at, l) = Puzzle::of(|| own::looks_of_particles()(o, c));
+        let (at, l) = Puzzle::of(|| crate::looks::run(o, || own::looks_of_particles()(o, c)));
         if let Some(k) = draw::card() {
             let mut places: Vec<usize> = l.iter().map(|x| Texture(x.to).place()).collect();
             places.sort_unstable();
@@ -408,6 +402,7 @@ for_game! {
         if at != 0 {
             of(at).layers(&l);
         }
+        // SAFETY: the engine's object of particles.
         let (table, kinds) = unsafe { (*((o + 0x190) as *const usize), *((o + 0x188) as *const i32)) };
         if table != 0 {
             wrote(table, kinds.max(0) as usize * 0x34);

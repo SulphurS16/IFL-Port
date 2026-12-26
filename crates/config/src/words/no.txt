@@ -1,0 +1,391 @@
+PC Settings	PC-innstillinger
+Settings	Innstillinger
+Game	Spill
+Display	Visning
+Graphics	Grafikk
+Image	Bilde
+Effects	Effekter
+Controls	Kontroller
+Keys and Buttons	Taster og knapper
+General	Generelt
+Saves	Lagringer
+Trophies	Trofeer
+Frame rate, resolution, screen and window.	Bildefrekvens, oppløsning, skjerm og vindu.
+Quality, ray tracing and the camera.	Kvalitet, strålesporing og kameraet.
+Anti-aliasing, upscaling, HUD and menus.	Kantutjevning, oppskalering, HUD og menyer.
+Blur, glow and other effects.	Uskarphet, glød og andre effekter.
+Mouse, button prompts, keys and buttons.	Mus, knappesymboler, taster og knapper.
+Sound, language and more.	Lyd, språk og mer.
+Save folder, backups and PS4 saves.	Lagringsmappe, sikkerhetskopier og PS4-lagringer.
+{} of {} trophies earned.	{} av {} trofeer oppnådd.
+Window Mode	Vindusmodus
+Alt+Enter switches between a window and the whole screen.	Alt+Enter bytter mellom vindu og hele skjermen.
+Monitor	Skjerm
+The screen the game is on.	Skjermen spillet vises på.
+Resolution	Oppløsning
+The size of the picture.	Bildets størrelse.
+Refresh Rate	Oppdateringsfrekvens
+The screen's rate in fullscreen.	Skjermens frekvens i fullskjerm.
+Frame Rate Limit	Grense for bildefrekvens
+The most frames per second.	Flest bilder per sekund.
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	Stopper riving. Av gir minst forsinkelse.
+Low Latency	Lav forsinkelse
+Starts each frame as late as possible for faster response.	Starter hvert bilde så sent som mulig for raskere respons.
+Frames In Between	Mellombilder
+Draws more frames for smoother motion when the card has time.	Tegner flere bilder for jevnere bevegelse når kortet har tid.
+Performance Overlay	Ytelsesvisning
+Shows the frame rate and more in the corner.	Viser bildefrekvens og mer i hjørnet.
+HDR Brightness	HDR-lysstyrke
+How bright white is in HDR.	Hvor lys hvitfargen er i HDR.
+Quality Preset	Kvalitetsoppsett
+Sets filtering, shadows and detail together.	Stiller filtrering, skygger og detaljer samlet.
+Texture Filtering	Teksturfiltrering
+Keeps textures sharp at an angle.	Holder teksturer skarpe på skrå.
+Texture Quality	Teksturkvalitet
+Low needs less graphics memory.	Lav krever mindre grafikkminne.
+Shadow Quality	Skyggekvalitet
+How sharp shadows are.	Hvor skarpe skyggene er.
+Shadow Distance	Skyggeavstand
+How far shadows reach.	Hvor langt skyggene rekker.
+Detail Distance	Detaljavstand
+How far away models keep their detail.	Hvor langt unna modeller beholder detaljene.
+Ray-Traced AO	AO med strålesporing
+Truer shading in corners.	Riktigere skygge i hjørner.
+Ray-Traced Shadows	Skygger med strålesporing
+Truer shadows of the sun.	Riktigere skygger fra solen.
+This graphics card has no ray tracing.	Dette skjermkortet har ikke strålesporing.
+Field of View	Synsfelt
+How much you see at once.	Hvor mye du ser samtidig.
+Camera Distance	Kameraavstand
+How far the camera stays behind you.	Hvor langt kameraet holder seg bak deg.
+Anti-Aliasing	Kantutjevning
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	Jevner ut kanter. DLSS, FSR og XeSS oppskalerer også ved lavere renderingsskala.
+Render Scale	Renderingsskala
+Lower is faster. Higher is smoother.	Lavere er raskere. Høyere er jevnere.
+Sharpening	Oppskarping
+Makes the picture crisper.	Gjør bildet skarpere.
+HUD Size	HUD-størrelse
+The size of the HUD.	Størrelsen på HUD.
+HUD Edge Distance	HUD-avstand fra kanten
+How far the HUD stays from the screen's edges.	Hvor langt HUD holdes fra skjermkantene.
+HUD Width	HUD-bredde
+Where the HUD sits on wide screens.	Hvor HUD ligger på brede skjermer.
+Menu Size	Menystørrelse
+The size of the menus.	Størrelsen på menyene.
+Motion Blur	Bevegelsesuskarphet
+Blurs fast movement.	Gjør rask bevegelse uskarp.
+Depth of Field	Dybdeskarphet
+Blurs what is out of focus.	Gjør det uskarpt som er ute av fokus.
+Bloom	Bloom
+A glow around bright lights.	En glød rundt sterke lys.
+Lens Flares	Linserefleks
+Reflections of bright lights in the lens.	Gjenskinn av sterke lys i linsen.
+Vignette	Vignettering
+Darker corners of the picture.	Mørkere hjørner i bildet.
+Film Grain	Filmkorn
+Fine noise over the picture.	Fin støy over bildet.
+Mouse Sensitivity	Musefølsomhet
+How fast the mouse turns the camera.	Hvor raskt musen dreier kameraet.
+Vertical Sensitivity	Vertikal følsomhet
+How fast the mouse turns the camera up and down.	Hvor raskt musen dreier kameraet opp og ned.
+Invert Mouse X	Inverter mus X
+Moving the mouse right looks left.	Mus mot høyre ser til venstre.
+Invert Mouse Y	Inverter mus Y
+Moving the mouse forward looks down.	Mus fremover ser ned.
+Button Prompts	Knappesymboler
+The buttons the game shows. Automatic follows the last device used.	Knappene spillet viser. Automatisk følger enheten som ble brukt sist.
+Rebind Keys	Endre taster
+Choose an action, then press its new key or mouse button.	Velg en handling, og trykk ny tast eller museknapp.
+Rebind Controller	Endre kontrollerknapper
+Choose an action, then press its new controller button.	Velg en handling, og trykk ny kontrollerknapp.
+Reset Bindings	Tilbakestill tildelinger
+Puts all keys and mouse buttons back to default.	Setter alle taster og museknapper tilbake til standard.
+Puts all controller buttons back to default.	Setter alle kontrollerknapper tilbake til standard.
+Controller	Kontroller
+Move Forward	Gå fremover
+Move Back	Gå bakover
+Move Left	Gå til venstre
+Move Right	Gå til høyre
+Main Attack	Hovedangrep
+Zoom	Zoom
+Heavy Attack	Tungt angrep
+Stasis Attack	Staseangrep
+Jump	Hopp
+Dash	Byks
+Melee	Nærkamp
+Melee Finisher	Nærkampavslutning
+Interact	Bruk
+Neon Singularity	Neonsingularitet
+Ping	Peiling
+Pause Menu	Pausemeny
+D-pad Up	Retningsknapp opp
+D-pad Left	Retningsknapp venstre
+D-pad Right	Retningsknapp høyre
+Right Stick (Press)	Høyre stikke (trykk)
+Walks, runs and climbs.	Går, løper og klatrer.
+Shoots where you aim.	Skyter dit du sikter.
+Aims closer while held.	Sikter nærmere mens den holdes.
+Fires a strong shot.	Avfyrer et kraftig skudd.
+Holds enemies in the air.	Holder fiender i luften.
+Jumps. Hold it in the air to glide.	Hopper. Hold den i luften for å sveve.
+Dashes. Hold it for light speed.	Spurter. Hold den for lysets hastighet.
+Strikes who is near.	Slår den som er nær.
+Finishes a fight up close.	Avslutter en nærkamp.
+Drains neon and does the touchpad's part.	Tapper neon og gjør jobben til berøringsflaten.
+The strongest power once it is charged.	Den sterkeste kraften når den er ladet.
+Shows what is near and where to go.	Viser hva som er nær og hvor du skal.
+Map, upgrades, challenges and options.	Kart, oppgraderinger, utfordringer og innstillinger.
+Starts missions, races and graffiti.	Starter oppdrag, løp og graffiti.
+Used where the game asks for it.	Brukes der spillet ber om det.
+Speaker Setup	Høyttaleroppsett
+Automatic follows the audio device.	Automatisk følger lydenheten.
+Audio Device	Lydenhet
+The device that plays the sound.	Enheten som spiller lyden.
+Volume	Volum
+How loud the game is.	Hvor høyt spillet låter.
+Controller Sounds	Kontrollerlyder
+Plays the sounds of the PS4 controller's speaker.	Spiller lydene fra høyttaleren i PS4-kontrolleren.
+Mute in Background	Demp i bakgrunnen
+Mutes the game while another window is in front.	Demper spillet når et annet vindu er forrest.
+Pause in Background	Pause i bakgrunnen
+Pauses the game while another window is in front.	Pauser spillet når et annet vindu er forrest.
+Skip Intro Logos	Hopp over intrologoer
+Starts at the title screen.	Starter på tittelskjermen.
+Language	Språk
+The language of voices and texts.	Språket for stemmer og tekster.
+Needs a restart.	Krever omstart.
+Save Folder	Lagringsmappe
+Where saves are kept.	Hvor lagringene ligger.
+Save Backups	Sikkerhetskopier
+How many backups to keep.	Hvor mange kopier som beholdes.
+Restore a Backup	Gjenopprett en kopi
+Puts your saves back as they were.	Setter lagringene dine tilbake slik de var.
+Restore this backup?	Gjenopprette denne kopien?
+Your saves of now are backed up first.	De nåværende lagringene kopieres først.
+Restored the backup of {}.	Kopien fra {} er gjenopprettet.
+The backup can't be put back. Nothing was changed. {}	Kopien kan ikke hentes tilbake. Ingenting ble endret. {}
+There is no backup yet.	Ingen sikkerhetskopi ennå.
+Import PS4 Save	Importer PS4-lagring
+Put decrypted PS4 saves in {}.	Legg dekrypterte PS4-lagringer i {}.
+There is no PS4 save in {}.	Ingen PS4-lagring i {}.
+{} is imported.	{} er importert.
+{} saves are imported.	{} lagringer er importert.
+The save can't be imported. {}	Lagringen kan ikke importeres. {}
+It is still encrypted or from another game.	Den er fortsatt kryptert eller fra et annet spill.
+All ten save slots are full.	Alle ti lagringsplassene er fulle.
+Save Game	Lagre spill
+Load Game	Last spill
+Delete a Save	Slett en lagring
+New Save	Ny lagring
+Keeps the saves that are there.	Beholder lagringene som er der.
+Saved by the game at a checkpoint.	Lagret av spillet ved et kontrollpunkt.
+Saved by you.	Lagret av deg.
+There is no save.	Det finnes ingen lagring.
+Is this the one?	Er det denne?
+Write over this save?	Skrive over denne lagringen?
+The disk is too full to save.	Disken er for full til å lagre.
+This save is damaged.	Denne lagringen er skadet.
+Something is wrong with the saves.	Noe er galt med lagringene.
+{} (0x{})	{} (0x{})
+Hidden Trophy	Skjult trofé
+Its name shows once you earn it.	Navnet vises når du får det.
+Trophy Earned	Trofé oppnådd
+{} of {}	{} av {}
+Quit Game	Avslutt spillet
+Ends the game. The last moments may not be saved.	Avslutter spillet. De siste øyeblikkene lagres kanskje ikke.
+Keep Playing	Fortsett å spille
+Quit to Desktop	Avslutt til skrivebordet
+Yes	Ja
+No	Nei
+OK	OK
+Select	Velg
+Change	Endre
+Back	Tilbake
+Default	Standard
+Press a key	Trykk en tast
+Press a button	Trykk en knapp
+On	På
+Off	Av
+Small	Liten
+Full	Full
+Fast	Rask
+Low	Lav
+High	Høy
+Max	Maks
+Custom	Egendefinert
+Custom...	Egendefinert...
+Enter a number from 20 to 1000.	Skriv et tall fra 20 til 1000.
+{} (Custom)	{} (egendefinert)
+Same	Samme
+Automatic	Automatisk
+Automatic ({})	Automatisk ({})
+Unlimited	Ubegrenset
+Display ({})	Skjermens ({})
+Windowed	I vindu
+Borderless	Uten ramme
+Fullscreen	Fullskjerm
+Same as Desktop	Som skrivebordet
+Centred	Midtstilt
+Full Width	Full bredde
+{} (Ultrawide)	{} (ultrabred)
+{} (Super Ultrawide)	{} (superultrabred)
+{} % (Supersampling)	{} % (supersampling)
+{} % (Native)	{} % (opprinnelig)
+{} % (Ultra Quality)	{} % (ultrakvalitet)
+{} % (Quality)	{} % (kvalitet)
+{} % (Balanced)	{} % (balansert)
+{} % (Performance)	{} % (ytelse)
+{} % (Ultra Performance)	{} % (ultraytelse)
+Game's Filter	Spillets filter
+Keyboard & Mouse	Tastatur og mus
+Stereo	Stereo
+Surround	Surround
+System Folder	Systemmappe
+Play	Spill
+Open Logs	Åpne logger
+Join the Discord	Bli med på Discord
+Uninstall	Avinstaller
+Uninstall...	Avinstaller...
+Update	Oppdater
+Undo Update	Angre oppdatering
+Reset	Tilbakestill
+Reset Settings...	Tilbakestill innstillinger...
+Game Folder	Spillmappe
+The folder that holds the game and its update.	Mappen med spillet og oppdateringen.
+Choose...	Velg...
+Open	Åpne
+Check Files	Sjekk filene
+Stop	Stopp
+Checking the game's files, {} %	Sjekker spillets filer, {} %
+Every file is undamaged.	Ingen filer er skadet.
+The game's files are fine.	Spillets filer er i orden.
+Choose the folder that holds the game and its update.	Velg mappen med spillet og oppdateringen.
+The game isn't in this folder.	Spillet er ikke i denne mappen.
+The update {} is missing. It goes in a folder named {}.	Oppdateringen {} mangler. Den skal i en mappe med navnet {}.
+{} is missing.	{} mangler.
+{} is still encrypted. The port needs decrypted files.	{} er fortsatt kryptert. Porten trenger dekrypterte filer.
+{} is damaged.	{} er skadet.
+{} files are missing. The first is {}.	{} filer mangler. Den første er {}.
+{} files are damaged. The first is {}.	{} filer er skadet. Den første er {}.
+{} was changed. The port needs the original file.	{} er endret. Porten trenger originalfilen.
+It holds {}. The port needs inFAMOUS First Light.	Den inneholder {}. Porten trenger inFAMOUS First Light.
+This release has a program the port doesn't know. Please report it as {}.	Denne utgaven har et program porten ikke kjenner. Meld det som {}.
+The update is version {}. The port needs {}.	Oppdateringen er versjon {}. Porten krever {}.
+Safe Mode	Sikker modus
+Starts once in a window with default settings.	Starter én gang i et vindu med standardinnstillinger.
+Desktop Shortcut	Skrivebordssnarvei
+Start Menu Shortcut	Start-menysnarvei
+Menu Entry	Menyoppføring
+Check for Updates	Se etter oppdateringer
+Looks for a new version at every start.	Ser etter ny versjon ved hver oppstart.
+Restore	Gjenopprett
+Cancel	Avbryt
+Close	Lukk
+Up	Opp
+Down	Ned
+Backup of {}	Sikkerhetskopi fra {}
+No Backup	Ingen kopi
+There is no PS4 save in that folder.	Ingen PS4-lagring i den mappen.
+Press the new key for {}. Escape keeps {}.	Trykk den nye tasten for {}. Escape beholder {}.
+Press the new button for {}. Escape keeps {}.	Trykk den nye knappen for {}. Escape beholder {}.
+All keys and buttons are back to default.	Alle taster og knapper er satt tilbake til standard.
+Put all settings back to default?	Sette alle innstillinger tilbake til standard?
+All settings are back to default.	Alle innstillinger er satt tilbake til standard.
+The settings can't be read now.	Innstillingene kan ikke leses nå.
+The settings can't be written. {}	Kan ikke skrive innstillingene. {}
+Remove the port from this PC? The game's files stay.	Fjerne porten fra denne PC-en? Spillets filer blir værende.
+Delete saves too	Slett også lagringer
+The port is removed.	Porten er fjernet.
+The port is removed. Delete what is left by hand. {}	Porten er fjernet. Slett resten for hånd. {}
+Settings are chosen for {}.	Innstillingene er valgt for {}.
+Choosing settings for this PC...	Velger innstillinger for denne PC-en...
+Preparing for your graphics card, {} %	Forbereder skjermkortet ditt, {} %
+Play now? The game may stutter until your graphics card is prepared.	Spille nå? Spillet kan hakke til skjermkortet er forberedt.
+Play Now	Spill nå
+Wait	Vent
+The game starts when your graphics card is prepared, {} %	Spillet starter når skjermkortet er forberedt, {} %
+Settings and saves came along from {}.	Innstillinger og lagringer kommer fra {}.
+Settings and saves didn't all come along. {}	Ikke alle innstillinger og lagringer ble med. {}
+The shortcut can't be changed. {}	Snarveien kan ikke endres. {}
+Version {} is out.	Versjon {} er ute.
+Downloading version {}, {} %	Laster ned versjon {}, {} %
+Installing...	Installerer...
+Version {} is installed.	Versjon {} er installert.
+The update was interrupted. The old version is back.	Oppdateringen ble avbrutt. Den gamle versjonen er tilbake.
+The new version didn't start. The old one is back.	Den nye versjonen startet ikke. Den gamle er tilbake.
+Close the game first.	Lukk spillet først.
+The download stopped. {}	Nedlastingen stoppet. {}
+The download isn't right. Nothing was changed.	Nedlastingen er feil. Ingenting ble endret.
+The disk can't take the update. {}	Disken tar ikke oppdateringen. {}
+Download DLSS	Last ned DLSS
+Download	Last ned
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	Laste ned DLSS fra NVIDIA? Dermed godtar du lisensen til NVIDIA.
+License	Lisens
+Downloading DLSS, {} %	Laster ned DLSS, {} %
+DLSS is ready.	DLSS er klar.
+There are no logs yet.	Det finnes ingen logger ennå.
+The game is running.	Spillet kjører.
+The game can't be started. {}	Spillet kan ikke startes. {}
+The game didn't end properly last time. Safe Mode may help.	Spillet ble ikke avsluttet riktig sist. Sikker modus kan hjelpe.
+The game was ended from outside.	Spillet ble avsluttet utenfra.
+The game was started in a way it doesn't know.	Spillet ble startet på en måte det ikke kjenner.
+The graphics card stopped answering. A current driver may help.	Skjermkortet sluttet å svare. En oppdatert driver kan hjelpe.
+The game is already running.	Spillet kjører allerede.
+The game's files weren't found.	Spillets filer ble ikke funnet.
+The game's files aren't right.	Spillets filer er ikke i orden.
+The port needs inFAMOUS First Light with update 1.04.	Porten trenger inFAMOUS First Light med oppdatering 1.04.
+The game needs Vulkan 1.3. A current graphics driver may help.	Spillet trenger Vulkan 1.3. En nyere grafikkdriver kan hjelpe.
+The port can't write to its folder. The disk may be full.	Porten kan ikke skrive til mappen sin. Disken kan være full.
+Another program is in the way of the game. Close overlays and try again.	Et annet program er i veien for spillet. Lukk overlegg og prøv igjen.
+This PC's processor is too old for the game.	Prosessoren i denne PC-en er for gammel for spillet.
+The PC ran out of memory. Close other programs and try again.	PC-en gikk tom for minne. Lukk andre programmer og prøv igjen.
+The game couldn't start. The logs show what happened.	Spillet kunne ikke starte. Loggene viser hva som skjedde.
+The game stopped because of a fault. The logs show what happened.	Spillet stoppet på grunn av en feil. Loggene viser hva som skjedde.
+The game crashed. The logs show what happened.	Spillet krasjet. Loggene viser hva som skjedde.
+Space	Mellomrom
+Enter	Enter
+Backspace	Backspace
+Esc	Esc
+Caps Lock	Caps Lock
+Print Screen	Print Screen
+Scroll Lock	Scroll Lock
+Insert	Insert
+Home	Home
+Page Up	Page Up
+Delete	Delete
+End	End
+Page Down	Page Down
+Right Arrow	Pil høyre
+Left Arrow	Pil venstre
+Down Arrow	Pil ned
+Up Arrow	Pil opp
+Num Lock	Num Lock
+Menu Key	Menytast
+Left Ctrl	Venstre Ctrl
+Left Shift	Venstre Shift
+Left Alt	Venstre Alt
+Right Ctrl	Høyre Ctrl
+Right Shift	Høyre Shift
+Right Alt	Høyre Alt
+Shift	Shift
+Ctrl	Ctrl
+Alt	Alt
+Left Mouse Button	Venstre museknapp
+Right Mouse Button	Høyre museknapp
+Middle Mouse Button	Midtre museknapp
+Mouse Button 4	Museknapp 4
+Mouse Button 5	Museknapp 5
+Wheel Up	Musehjul opp
+Wheel Down	Musehjul ned
+LMB	Venstreklikk
+RMB	Høyreklikk
+MMB	Midtklikk
+Numpad {}	Numerisk {}
+D-pad Down	Retningsknapp ned
+Cross	Kryss
+Circle	Sirkel
+Square	Firkant
+Triangle	Trekant
+Mouse	Mus
+Move	Gå

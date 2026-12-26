@@ -11,7 +11,7 @@ const fn later(key: &'static str, label: &'static str, kind: Kind, default: &'st
     Setting { next_start: true, ..now(key, label, kind, default, help) }
 }
 // (Labels and help are short, without colons and semicolons (the author, 2026-12-24), and called as the same settings of another port of the author's are; in the
-// player's language they come from `words.txt`.)
+// player's language they come from `words/`.)
 #[rustfmt::skip]
 static ALL: [Setting; 48] = [
     now("display.window", "Window Mode", Kind::Choice(&["windowed", "borderless", "exclusive"]), "borderless", "Alt+Enter switches between a window and the whole screen."),
@@ -52,8 +52,11 @@ static ALL: [Setting; 48] = [
     now("sound.volume", "Volume", Kind::Number(&[], 0, 100), "100", "How loud the game is."),
     now("sound.controller", "Controller Sounds", Kind::Switch, "on", "Plays the sounds of the PS4 controller's speaker."),
     now("sound.mute_behind", "Mute in Background", Kind::Switch, "on", "Mutes the game while another window is in front."),
-    later("game.folder", "Game Folder", Kind::Text, "", "The folder that holds CUSA00575 and CUSA00575-patch."),
-    later("game.language", "Language", Kind::Choice(&["auto", "english", "french", "spanish", "portuguese"]), "auto", "The language of voices and texts."),
+    later("game.folder", "Game Folder", Kind::Text, "", "The folder that holds the game and its update."),
+    later("game.language", "Language", Kind::Choice(&[
+        "auto", "english", "british", "french", "quebecois", "german", "italian", "spanish", "latino", "portuguese", "brazilian", "dutch", "danish", "finnish", "norwegian", "swedish", "polish", "russian", "turkish", "japanese", "korean",
+        "chinese", "chinese_s", "arabic",
+    ]), "auto", "The language of voices and texts."),
     now("game.prompts", "Button Prompts", Kind::Choice(&["auto", "keyboard", "xbox", "playstation"]), "auto", "The buttons the game shows. Automatic follows the last device used."),
     now("game.menu_size", "Menu Size", Kind::Number(&[], 70, 100), "100", "The size of the menus."),
     now("game.hud_size", "HUD Size", Kind::Number(&[], 50, 150), "100", "The size of the HUD."),

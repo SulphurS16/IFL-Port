@@ -325,6 +325,10 @@ impl Programs {
         }
         seen.used = known.used.iter().map(|n| n.to_string()).chain(read(USED).lines().map(str::to_string)).collect();
         let mark = [shaders::TRANSLATOR, gpu::MADE_BY, &format!("{c:?} {options:?}")].iter().flat_map(|s| s.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        if let Some(f) = folder {
+            _ = std::fs::create_dir_all(f);
+            g.guard_in(f);
+        }
         let store = match folder.map(|f| Store::open(g, f, mark)) {
             Some(Ok(Some(s))) => {
                 let (pipelines, said) = s.count();

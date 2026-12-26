@@ -62,17 +62,11 @@ pub fn best() -> Box<dyn Words> {
     }
 }
 
-static LANGUAGE: AtomicUsize = AtomicUsize::new(0);
-/// The language the settings choose: one by its name, or the first of the system's that there is.
+static LANGUAGE: AtomicUsize = AtomicUsize::new(config::texts::ENGLISH);
+/// The language the settings choose: one by its name, or the first of the system's. (Whatever the player's copy has: the launcher has them all.)
 pub fn choose(setting: &str) {
     config::texts::read_in(|| LANGUAGE.load(Relaxed));
-    let one = |l: &str| match l {
-        "english" | "en" => Some(0),
-        "french" | "fr" => Some(1),
-        "spanish" | "es" => Some(2),
-        "portuguese" | "pt" => Some(3),
-        _ => None,
-    };
-    let systems = || if sdl::loaded() { sdl::languages().iter().find_map(|l| one(l)) } else { None };
-    LANGUAGE.store(one(setting).or_else(systems).unwrap_or(0), Relaxed);
+    let _ = config::caps::SIGN.set(|p| if sdl::loaded() { sdl::sign(p) } else { None });
+    let systems = if sdl::loaded() { sdl::languages() } else { Vec::new() };
+    LANGUAGE.store(config::texts::chosen(setting, &systems, &[]), Relaxed);
 }

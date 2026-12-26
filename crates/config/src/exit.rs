@@ -46,7 +46,7 @@ pub fn says(code: u32) -> &'static str {
         RUNNING => "The game is already running.",
         NO_GAME => "The game's files weren't found.",
         GAME_UNUSABLE => "The game's files aren't right.",
-        GAME_VERSION => "The port needs the American release CUSA00575 with update 1.04.",
+        GAME_VERSION => "The port needs inFAMOUS First Light with update 1.04.",
         GRAPHICS => "The game needs Vulkan 1.3. A current graphics driver may help.",
         FOLDER => "The port can't write to its folder. The disk may be full.",
         ADDRESSES => "Another program is in the way of the game. Close overlays and try again.",

@@ -465,6 +465,9 @@ impl config::shown::Here for Device {
     fn sounds(&self) -> Vec<String> {
         sdl::sounds().into_iter().map(|d| d.1).collect()
     }
+    fn languages(&self) -> Vec<String> {
+        crate::places::languages().to_vec()
+    }
     fn own_size(&self) -> Option<[u32; 2]> {
         crate::window::own_size()
     }

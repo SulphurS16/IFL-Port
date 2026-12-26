@@ -1,0 +1,391 @@
+PC Settings	PC設定
+Settings	設定
+Game	ゲーム
+Display	表示
+Graphics	グラフィック
+Image	映像
+Effects	エフェクト
+Controls	操作
+Keys and Buttons	キーとボタン
+General	全般
+Saves	セーブ
+Trophies	トロフィー
+Frame rate, resolution, screen and window.	フレームレート、解像度、画面とウィンドウ
+Quality, ray tracing and the camera.	画質、レイトレーシング、カメラ
+Anti-aliasing, upscaling, HUD and menus.	アンチエイリアス、アップスケーリング、HUDとメニュー
+Blur, glow and other effects.	ブラー、輝きなどのエフェクト
+Mouse, button prompts, keys and buttons.	マウス、ボタン表示、キーとボタン
+Sound, language and more.	サウンド、言語など
+Save folder, backups and PS4 saves.	セーブフォルダー、バックアップ、PS4のセーブ
+{} of {} trophies earned.	トロフィー {} / {} 獲得
+Window Mode	ウィンドウモード
+Alt+Enter switches between a window and the whole screen.	Alt+Enterでウィンドウと全画面を切り替えます
+Monitor	モニター
+The screen the game is on.	ゲームを表示する画面
+Resolution	解像度
+The size of the picture.	映像の解像度。
+Refresh Rate	リフレッシュレート
+The screen's rate in fullscreen.	フルスクリーン時の画面の周波数
+Frame Rate Limit	フレームレート上限
+The most frames per second.	毎秒の最大フレーム数。
+V-Sync	V-Sync
+Stops tearing. Off has the least delay.	ティアリングを防ぎます。OFFは遅延が最小です
+Low Latency	低遅延
+Starts each frame as late as possible for faster response.	各フレームの開始をできるだけ遅らせ、反応を速くします
+Frames In Between	中間フレーム
+Draws more frames for smoother motion when the card has time.	GPUに余裕があるとき、追加のフレームを描画して動きを滑らかにします
+Performance Overlay	パフォーマンス表示
+Shows the frame rate and more in the corner.	隅にフレームレートなどを表示します
+HDR Brightness	HDRの輝度
+How bright white is in HDR.	HDRでの白の明るさ
+Quality Preset	画質プリセット
+Sets filtering, shadows and detail together.	フィルタリング、影、細部をまとめて設定します
+Texture Filtering	テクスチャフィルタリング
+Keeps textures sharp at an angle.	斜めのテクスチャも鮮明に保ちます
+Texture Quality	テクスチャ品質
+Low needs less graphics memory.	低はグラフィックメモリの使用が減ります
+Shadow Quality	影の品質
+How sharp shadows are.	影の鮮明さ
+Shadow Distance	影の描画距離
+How far shadows reach.	影が届く距離
+Detail Distance	ディテール距離
+How far away models keep their detail.	モデルが細部を保つ距離
+Ray-Traced AO	レイトレースAO
+Truer shading in corners.	隅の陰影がよりリアルになります
+Ray-Traced Shadows	レイトレースシャドウ
+Truer shadows of the sun.	太陽の影がよりリアルになります
+This graphics card has no ray tracing.	このグラフィックカードはレイトレーシングに対応していません
+Field of View	視野角
+How much you see at once.	一度に見える範囲
+Camera Distance	カメラ距離
+How far the camera stays behind you.	カメラが後ろに離れる距離
+Anti-Aliasing	アンチエイリアス
+Smooths edges. DLSS, FSR and XeSS also upscale at a lower Render Scale.	輪郭を滑らかにします。DLSS、FSR、XeSSは低いレンダースケールから拡大もします
+Render Scale	レンダースケール
+Lower is faster. Higher is smoother.	低いと高速、高いと滑らか
+Sharpening	シャープネス
+Makes the picture crisper.	映像をくっきりさせます
+HUD Size	HUDのサイズ
+The size of the HUD.	HUDの大きさ
+HUD Edge Distance	HUDの端からの距離
+How far the HUD stays from the screen's edges.	HUDを画面の端から離す量
+HUD Width	HUDの幅
+Where the HUD sits on wide screens.	横長の画面でのHUDの位置
+Menu Size	メニューのサイズ
+The size of the menus.	メニューの大きさ
+Motion Blur	モーションブラー
+Blurs fast movement.	速い動きをぼかします
+Depth of Field	被写界深度
+Blurs what is out of focus.	ピントの外をぼかします
+Bloom	ブルーム
+A glow around bright lights.	明るい光のまわりの輝き
+Lens Flares	レンズフレア
+Reflections of bright lights in the lens.	明るい光がレンズに映る効果
+Vignette	ビネット
+Darker corners of the picture.	映像の四隅を暗くします
+Film Grain	フィルム粒子
+Fine noise over the picture.	映像に細かいノイズを加えます。
+Mouse Sensitivity	マウス感度
+How fast the mouse turns the camera.	マウスでカメラが回る速さ
+Vertical Sensitivity	上下の感度
+How fast the mouse turns the camera up and down.	マウスでカメラが上下する速さ
+Invert Mouse X	マウス左右反転
+Moving the mouse right looks left.	マウスを右に動かすと左を向きます
+Invert Mouse Y	マウス上下反転
+Moving the mouse forward looks down.	マウスを前に動かすと下を向きます
+Button Prompts	ボタン表示
+The buttons the game shows. Automatic follows the last device used.	ゲームが表示するボタン。自動は最後に使った機器に合わせます
+Rebind Keys	キー設定の変更
+Choose an action, then press its new key or mouse button.	操作を選び、新しいキーかマウスボタンを押します
+Rebind Controller	コントローラ設定の変更
+Choose an action, then press its new controller button.	操作を選び、新しいコントローラーボタンを押してください
+Reset Bindings	操作設定の初期化
+Puts all keys and mouse buttons back to default.	すべてのキーとマウスボタンを初期設定に戻します
+Puts all controller buttons back to default.	すべてのコントローラーボタンを初期設定に戻します
+Controller	コントローラ
+Move Forward	前進
+Move Back	後退
+Move Left	左移動
+Move Right	右移動
+Main Attack	メイン攻撃
+Zoom	ズーム
+Heavy Attack	強攻撃
+Stasis Attack	ステイシス攻撃
+Jump	ジャンプ
+Dash	ダッシュ
+Melee	近接攻撃
+Melee Finisher	近接フィニッシュ
+Interact	アクション
+Neon Singularity	ネオンシンギュラリティ
+Ping	探知
+Pause Menu	ポーズメニュー
+D-pad Up	方向キー上
+D-pad Left	方向キー左
+D-pad Right	方向キー右
+Right Stick (Press)	右スティック（押し込み）
+Walks, runs and climbs.	歩く、走る、登る
+Shoots where you aim.	狙った場所を撃ちます
+Aims closer while held.	押している間、拡大して狙います
+Fires a strong shot.	強力な一撃を放ちます
+Holds enemies in the air.	敵を空中に留めます
+Jumps. Hold it in the air to glide.	ジャンプ。空中で押し続けると滑空します
+Dashes. Hold it for light speed.	ダッシュ。押し続けると光速になります
+Strikes who is near.	近くの相手を攻撃します
+Finishes a fight up close.	接近戦にとどめを刺します
+Drains neon and does the touchpad's part.	ネオンを吸収し、タッチパッドの代わりもします
+The strongest power once it is charged.	チャージ後に使える最強の力
+Shows what is near and where to go.	近くにあるものと行き先を示します
+Map, upgrades, challenges and options.	マップ、アップグレード、チャレンジ、オプション
+Starts missions, races and graffiti.	ミッション、レース、グラフィティを始めます
+Used where the game asks for it.	ゲームが求めたときに使います
+Speaker Setup	スピーカー構成
+Automatic follows the audio device.	自動は音声機器の設定に合わせます
+Audio Device	音声デバイス
+The device that plays the sound.	音を出力する機器
+Volume	音量
+How loud the game is.	ゲームの音量
+Controller Sounds	コントローラーの音
+Plays the sounds of the PS4 controller's speaker.	PS4コントローラーのスピーカー音を再生します
+Mute in Background	非アクティブ時に消音
+Mutes the game while another window is in front.	別のウィンドウが前面にある間はゲームを消音します
+Pause in Background	非アクティブ時に一時停止
+Pauses the game while another window is in front.	別のウィンドウが前面にある間はゲームを一時停止します
+Skip Intro Logos	起動ロゴをスキップ
+Starts at the title screen.	タイトル画面から始めます
+Language	言語
+The language of voices and texts.	音声とテキストの言語
+Needs a restart.	再起動が必要です
+Save Folder	セーブ先フォルダ
+Where saves are kept.	セーブを保存する場所
+Save Backups	セーブのバックアップ
+How many backups to keep.	残すバックアップの数
+Restore a Backup	バックアップを復元
+Puts your saves back as they were.	セーブを以前の状態に戻します
+Restore this backup?	このバックアップを復元しますか？
+Your saves of now are backed up first.	現在のセーブは先にバックアップされます
+Restored the backup of {}.	{}のバックアップを復元しました
+The backup can't be put back. Nothing was changed. {}	バックアップを復元できません。何も変更していません。{}
+There is no backup yet.	バックアップはまだありません
+Import PS4 Save	PS4セーブを取り込む
+Put decrypted PS4 saves in {}.	復号したPS4のセーブを{}に置いてください
+There is no PS4 save in {}.	{}にPS4のセーブはありません
+{} is imported.	{}を読み込みました
+{} saves are imported.	{}個のセーブを読み込みました
+The save can't be imported. {}	セーブを読み込めません。{}
+It is still encrypted or from another game.	まだ暗号化されているか、別のゲームのものです
+All ten save slots are full.	10個のセーブ枠がすべて埋まっています
+Save Game	ゲームをセーブ
+Load Game	ゲームをロード
+Delete a Save	セーブを削除
+New Save	新しいセーブ
+Keeps the saves that are there.	今あるセーブを残します
+Saved by the game at a checkpoint.	チェックポイントでゲームが保存しました
+Saved by you.	あなたが保存しました
+There is no save.	セーブがありません
+Is this the one?	これでよろしいですか？
+Write over this save?	このセーブに上書きしますか？
+The disk is too full to save.	ディスクの空きが足りず保存できません
+This save is damaged.	このセーブは破損しています
+Something is wrong with the saves.	セーブに問題があります
+{} (0x{})	{} (0x{})
+Hidden Trophy	隠しトロフィー
+Its name shows once you earn it.	獲得すると名前が表示されます
+Trophy Earned	トロフィー獲得
+{} of {}	{} / {}
+Quit Game	ゲームの終了
+Ends the game. The last moments may not be saved.	ゲームを終了します。直前の内容は保存されないことがあります
+Keep Playing	ゲームを続ける
+Quit to Desktop	終了してデスクトップへ
+Yes	はい
+No	いいえ
+OK	OK
+Select	決定
+Change	変更
+Back	戻る
+Default	標準
+Press a key	キーを押してください
+Press a button	ボタンを押してください
+On	ON
+Off	OFF
+Small	小
+Full	フル
+Fast	高速
+Low	低
+High	高
+Max	最高
+Custom	カスタム
+Custom...	指定...
+Enter a number from 20 to 1000.	20から1000の数値を入力してください。
+{} (Custom)	{}（指定値）
+Same	左右と同じ
+Automatic	自動
+Automatic ({})	自動（{}）
+Unlimited	無制限
+Display ({})	画面に合わせる（{}）
+Windowed	ウィンドウ
+Borderless	ボーダーレス
+Fullscreen	フルスクリーン
+Same as Desktop	デスクトップと同じ
+Centred	中央
+Full Width	画面全幅
+{} (Ultrawide)	{}（ウルトラワイド）
+{} (Super Ultrawide)	{}（スーパーワイド）
+{} % (Supersampling)	{} %（スーパーサンプリング）
+{} % (Native)	{} %（ネイティブ）
+{} % (Ultra Quality)	{} %（最高品質）
+{} % (Quality)	{} %（品質）
+{} % (Balanced)	{} %（バランス）
+{} % (Performance)	{} %（パフォーマンス）
+{} % (Ultra Performance)	{} %（最高パフォーマンス）
+Game's Filter	ゲーム標準フィルター
+Keyboard & Mouse	キーボードとマウス
+Stereo	ステレオ
+Surround	サラウンド
+System Folder	システムフォルダー
+Play	プレイ
+Open Logs	ログを開く
+Join the Discord	Discordに参加
+Uninstall	アンインストール
+Uninstall...	アンインストール...
+Update	更新
+Undo Update	更新を取り消す
+Reset	初期化
+Reset Settings...	設定をリセット...
+Game Folder	ゲームのフォルダ
+The folder that holds the game and its update.	ゲームとアップデートが入ったフォルダー
+Choose...	選択...
+Open	開く
+Check Files	ファイルを確認
+Stop	中止
+Checking the game's files, {} %	ゲームのファイルを確認中、{} %
+Every file is undamaged.	すべてのファイルは正常です
+The game's files are fine.	ゲームのファイルは正常です
+Choose the folder that holds the game and its update.	ゲームとアップデートが入ったフォルダーを選んでください
+The game isn't in this folder.	このフォルダーにゲームがありません
+The update {} is missing. It goes in a folder named {}.	アップデート{}がありません。{}という名前のフォルダーに入れてください
+{} is missing.	{}がありません
+{} is still encrypted. The port needs decrypted files.	{}は暗号化されたままです。移植版には復号済みファイルが必要です
+{} is damaged.	{}が破損しています
+{} files are missing. The first is {}.	{}個のファイルがありません。最初は{}です
+{} files are damaged. The first is {}.	{}個のファイルが破損しています。最初は{}です
+{} was changed. The port needs the original file.	{}は変更されています。元のファイルが必要です
+It holds {}. The port needs inFAMOUS First Light.	中身は{}です。inFAMOUS First Lightが必要です
+This release has a program the port doesn't know. Please report it as {}.	この版のプログラムは未対応です。{}としてご報告ください
+The update is version {}. The port needs {}.	更新データのバージョンは{}です。移植版には{}が必要です
+Safe Mode	セーフモード
+Starts once in a window with default settings.	初期設定のウィンドウで一度だけ起動します
+Desktop Shortcut	デスクトップショートカット
+Start Menu Shortcut	スタートメニューに追加
+Menu Entry	メニュー項目
+Check for Updates	更新を確認
+Looks for a new version at every start.	起動のたびに新しい版を確認します
+Restore	復元
+Cancel	キャンセル
+Close	閉じる
+Up	上へ
+Down	下へ
+Backup of {}	{}のバックアップ
+No Backup	バックアップなし
+There is no PS4 save in that folder.	そのフォルダにPS4のセーブはありません
+Press the new key for {}. Escape keeps {}.	{}に割り当てる新しいキーを押してください。Escで{}のままにします
+Press the new button for {}. Escape keeps {}.	{}に割り当てる新しいボタンを押してください。Escで{}のままにします
+All keys and buttons are back to default.	すべてのキーとボタンを初期状態に戻しました
+Put all settings back to default?	すべての設定を初期状態に戻しますか？
+All settings are back to default.	すべての設定を初期状態に戻しました
+The settings can't be read now.	今は設定を読み込めません
+The settings can't be written. {}	設定を保存できません。{}
+Remove the port from this PC? The game's files stay.	このPCから移植版を削除しますか？ゲームのファイルは残ります。
+Delete saves too	セーブも削除
+The port is removed.	移植版を削除しました
+The port is removed. Delete what is left by hand. {}	移植版を削除しました。残りは手動で削除してください。{}
+Settings are chosen for {}.	{}向けの設定になっています
+Choosing settings for this PC...	このPC向けの設定を選んでいます...
+Preparing for your graphics card, {} %	グラフィックカード用に準備中、{} %
+Play now? The game may stutter until your graphics card is prepared.	今すぐ遊びますか？準備が終わるまで動きが途切れることがあります
+Play Now	今すぐプレイ
+Wait	待つ
+The game starts when your graphics card is prepared, {} %	グラフィックカードの準備が終わると始まります、{} %
+Settings and saves came along from {}.	{}から設定とセーブを引き継ぎました
+Settings and saves didn't all come along. {}	一部の設定とセーブを引き継げませんでした。{}
+The shortcut can't be changed. {}	ショートカットを変更できません。{}
+Version {} is out.	バージョン{}が公開されています
+Downloading version {}, {} %	バージョン{}をダウンロード中、{} %
+Installing...	インストールしています...
+Version {} is installed.	バージョン{}をインストールしました
+The update was interrupted. The old version is back.	更新が中断されました。元の版に戻しました
+The new version didn't start. The old one is back.	新しい版が起動しないため、元の版に戻しました
+Close the game first.	先にゲームを終了してください
+The download stopped. {}	ダウンロードが中断しました。{}
+The download isn't right. Nothing was changed.	ダウンロードが正しくありません。何も変更していません
+The disk can't take the update. {}	ディスクに更新を書き込めません。{}
+Download DLSS	DLSSをダウンロード
+Download	ダウンロード
+Download DLSS from NVIDIA? By doing so you accept NVIDIA's license.	DLSSをNVIDIAからダウンロードしますか？これによりNVIDIAのライセンスに同意したことになります
+License	ライセンス
+Downloading DLSS, {} %	DLSSをダウンロード中、{} %
+DLSS is ready.	DLSSの準備ができました
+There are no logs yet.	ログはまだありません
+The game is running.	ゲームは実行中です
+The game can't be started. {}	ゲームを起動できません。{}
+The game didn't end properly last time. Safe Mode may help.	前回正常に終了しませんでした。セーフモードをお試しください
+The game was ended from outside.	ゲームが外部から強制終了されました。
+The game was started in a way it doesn't know.	ゲームが不明な方法で起動されました
+The graphics card stopped answering. A current driver may help.	グラフィックカードが応答しなくなりました。最新ドライバーをお試しください
+The game is already running.	ゲームはすでに実行中です
+The game's files weren't found.	ゲームのファイルが見つかりません。
+The game's files aren't right.	ゲームのファイルが正しくありません
+The port needs inFAMOUS First Light with update 1.04.	inFAMOUS First Lightとアップデート1.04が必要です
+The game needs Vulkan 1.3. A current graphics driver may help.	Vulkan 1.3が必要です。最新のグラフィックドライバーで直ることがあります
+The port can't write to its folder. The disk may be full.	移植版のフォルダに書き込めません。ディスクの空き容量がない可能性があります。
+Another program is in the way of the game. Close overlays and try again.	他のプログラムがゲームを妨げています。オーバーレイを閉じて再試行してください
+This PC's processor is too old for the game.	このPCのプロセッサは古すぎて、このゲームを動かせません
+The PC ran out of memory. Close other programs and try again.	メモリが不足しました。他のプログラムを閉じて再試行してください
+The game couldn't start. The logs show what happened.	ゲームを起動できませんでした。ログに原因があります
+The game stopped because of a fault. The logs show what happened.	エラーでゲームが止まりました。ログに原因があります
+The game crashed. The logs show what happened.	ゲームがクラッシュしました。ログに原因があります
+Space	スペース
+Enter	Enter
+Backspace	Backspace
+Esc	Esc
+Caps Lock	Caps Lock
+Print Screen	Print Screen
+Scroll Lock	Scroll Lock
+Insert	Insert
+Home	Home
+Page Up	Page Up
+Delete	Delete
+End	End
+Page Down	Page Down
+Right Arrow	右矢印キー
+Left Arrow	左矢印キー
+Down Arrow	下矢印キー
+Up Arrow	上矢印キー
+Num Lock	Num Lock
+Menu Key	メニューキー
+Left Ctrl	左Ctrl
+Left Shift	左Shift
+Left Alt	左Alt
+Right Ctrl	右Ctrl
+Right Shift	右Shift
+Right Alt	右Alt
+Shift	Shift
+Ctrl	Ctrl
+Alt	Alt
+Left Mouse Button	マウス左ボタン
+Right Mouse Button	マウス右ボタン
+Middle Mouse Button	マウス中央ボタン
+Mouse Button 4	マウスボタン4
+Mouse Button 5	マウスボタン5
+Wheel Up	ホイール上
+Wheel Down	ホイール下
+LMB	左クリック
+RMB	右クリック
+MMB	中クリック
+Numpad {}	テンキー{}
+D-pad Down	方向キー下
+Cross	×ボタン
+Circle	○ボタン
+Square	□ボタン
+Triangle	△ボタン
+Mouse	マウス
+Move	移動

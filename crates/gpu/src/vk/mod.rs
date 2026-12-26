@@ -15,7 +15,7 @@ mod swapchain;
 mod wide;
 
 pub use commands::{Commands, Pass, Submission};
-pub use memory::{MappedRange, Memory};
+pub use memory::{MappedRange, Memory, SPARING};
 pub use pipeline::{Module, Part, Pipeline};
 pub use pieces::Keeper;
 pub use query::Query;
@@ -78,6 +78,8 @@ pub struct Gpu {
     pub(crate) waits: Mutex<VecDeque<(Lane, u64, u64, u64)>>,
     /// Recordings begun ahead by the cleaner.
     ready_commands: Mutex<Vec<commands::Recorder>>,
+    /// How often `make_ready` looked.
+    looks: AtomicU64,
     /// Recordings of the main queue are begun so that they can be submitted more than once (`Submission::keep`).
     pub for_more: AtomicBool,
     /// Asks the cleaner to look what the device is done with.
@@ -93,6 +95,9 @@ pub struct Gpu {
     /// Pipelines in pieces that can be kept, and who keeps them.
     pub(crate) pieces: Option<pieces::Pieces>,
     pub(crate) keeper: std::sync::OnceLock<Box<dyn Keeper>>,
+    /// Pipelines being compiled now, and what the driver crashed on (`guard_in`).
+    pub(crate) compiling: pieces::Compiling,
+    pub(crate) guard: std::sync::OnceLock<crate::guard::Guard>,
     /// To give a draw its uniform buffers.
     pub(crate) push: khr::push_descriptor::Device,
     /// For development (GPU_STATISTICS=1): what the driver says it made of each program.
@@ -795,6 +800,8 @@ impl Gpu {
                 queries,
                 pieces: if pieces { pieces::Pieces::new(&instance_again, device_again, holds_for) } else { None },
                 keeper: Default::default(),
+                compiling: Default::default(),
+                guard: Default::default(),
                 timeline,
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
@@ -803,6 +810,7 @@ impl Gpu {
                 free_commands: Mutex::new(Vec::new()),
                 waits: Mutex::new(VecDeque::new()),
                 ready_commands: Mutex::new(Vec::new()),
+                looks: AtomicU64::new(0),
                 for_more: AtomicBool::new(false),
                 clean: (Mutex::new(false), Condvar::new()),
                 fault,
@@ -834,6 +842,10 @@ impl Gpu {
     /// How much of the card's memory the system leaves this program, and how much it uses, where the driver tells.
     pub fn memory_budget(&self) -> Option<(u64, u64)> {
         self.memory.card_budget()
+    }
+    /// How much memory the card has.
+    pub fn memory_of_the_card(&self) -> u64 {
+        self.memory.card()
     }
     /// What the device's memory in use is made of, for the log.
     pub fn memory_told(&self) -> String {

@@ -32,6 +32,12 @@ pub fn line(way: &[u64]) -> String {
     let (base, size) = (host::base() as u64, if host::base() != 0 { host::program().code.1 as u64 } else { 0 });
     way.iter().map(|a| if size != 0 && (base..base + size).contains(a) { format!("{:x}", a - base) } else { place(*a) }).collect::<Vec<_>>().join(" ")
 }
+/// Where every thread of the program stands, a line each: for something that has stood still too long.
+pub fn threads() {
+    for (name, way) in sys::fault::ways(14) {
+        crate::say!("  {}: {}", if name.is_empty() { "a thread without a name" } else { &name }, line(&way));
+    }
+}
 /// The calls the calling thread's stack holds from `sp` on, innermost first: words that point behind a call in the game's code. (Some may be left from earlier.)
 pub fn callers(sp: u64, most: usize) -> Vec<u64> {
     let Some(base) = (host::base() != 0).then(|| host::base() as u64) else { return Vec::new() };

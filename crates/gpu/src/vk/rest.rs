@@ -7,7 +7,7 @@
 //! submissions more on each queue, which go by in less than two frames where pictures between are shown.)
 
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// A recording that isn't sent for this long holds nothing back any more.
@@ -17,10 +17,9 @@ type Two = [u64; 2];
 
 pub(crate) struct Rest<G>(Mutex<Inner<G>>);
 struct Inner<G> {
-    /// Recordings begun, counted; those that will still be sent; the oldest of them, and since when it is.
+    /// Recordings begun, counted; those that will still be sent, and since when they are there.
     begun: u64,
-    open: BTreeSet<u64>,
-    oldest: Option<(u64, Instant)>,
+    open: BTreeMap<u64, Instant>,
     /// Dropped while some of the first so many recordings were open; the submissions it stays for at least.
     waits: VecDeque<(u64, Two, G)>,
     /// None of those is open: it goes once the device is done with these submissions.
@@ -29,14 +28,14 @@ struct Inner<G> {
 
 impl<G> Rest<G> {
     pub fn new() -> Rest<G> {
-        Rest(Mutex::new(Inner { begun: 0, open: BTreeSet::new(), oldest: None, waits: VecDeque::new(), goes: VecDeque::new() }))
+        Rest(Mutex::new(Inner { begun: 0, open: BTreeMap::new(), waits: VecDeque::new(), goes: VecDeque::new() }))
     }
     /// A recording is begun: its number.
     pub fn begin(&self) -> u64 {
         let mut i = self.0.lock();
         i.begun += 1;
         let n = i.begun;
-        i.open.insert(n);
+        i.open.insert(n, Instant::now());
         n
     }
     /// It was sent for the last time (that submission is counted by now), or thrown away.
@@ -54,19 +53,16 @@ impl<G> Rest<G> {
     pub fn due(&self, submitted: impl FnOnce() -> Two, finished: Two, now: Instant) -> (Vec<G>, Option<u64>) {
         let mut guard = self.0.lock();
         let i = &mut *guard;
+        // (All that are too old at once. One after another, half a minute each, the fifty of one frame held everything back for 25 minutes. After another port of the author's, db0dec4.)
         let mut lost = None;
-        let mut first = i.open.first().copied();
-        match (first, i.oldest) {
-            (Some(n), Some((o, since))) if n == o => {
-                if !i.waits.is_empty() && now.duration_since(since) > LOST {
-                    i.open.remove(&n);
-                    lost = Some(n);
-                    first = i.open.first().copied();
-                    i.oldest = first.map(|n| (n, now));
-                }
-            }
-            (n, _) => i.oldest = n.map(|n| (n, now)),
+        while !i.waits.is_empty()
+            && let Some((&n, &since)) = i.open.first_key_value()
+            && now.duration_since(since) > LOST
+        {
+            i.open.remove(&n);
+            lost = Some(n);
         }
+        let first = i.open.first_key_value().map(|x| *x.0);
         // (Asked behind `open`: what isn't there any more has its submission counted by now.)
         let sent = submitted();
         while i.waits.front().is_some_and(|w| first.is_none_or(|n| w.0 < n)) {
@@ -117,5 +113,12 @@ mod tests {
         assert_eq!(r.due(|| [5, 0], [100, 0], t), (vec![], None));
         assert_eq!(r.due(|| [5, 0], [100, 0], t + Duration::from_secs(20)), (vec![], None));
         assert_eq!(r.due(|| [5, 0], [100, 0], t + Duration::from_secs(31)), (vec!['x'], Some(a)));
+    }
+    #[test]
+    fn a_whole_frame_never_sent_is_given_up_at_once() {
+        let (r, t) = (Rest::new(), Instant::now());
+        let all: Vec<_> = (0..50).map(|_| r.begin()).collect();
+        r.put('x', [6, 0]);
+        assert_eq!(r.due(|| [5, 0], [100, 0], t + Duration::from_secs(31)), (vec!['x'], all.last().copied()));
     }
 }

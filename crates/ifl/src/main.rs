@@ -33,6 +33,7 @@ mod audio;
 mod ahead;
 mod begins;
 mod between;
+mod boom;
 mod upscaler;
 mod cloth;
 mod compute;
@@ -55,6 +56,7 @@ mod keeping;
 mod lens;
 mod log;
 mod look;
+mod looks;
 mod marks;
 mod memory;
 mod menus;
@@ -82,8 +84,10 @@ mod scenes;
 mod script;
 mod settings;
 mod shake;
+mod shutter;
 mod side;
 mod signs;
+mod sorts;
 mod sounds;
 mod steps;
 mod system;
@@ -103,7 +107,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// The game's program: American version, update 1.04.
+/// The game's program, update 1.04: one for all releases.
 const PROGRAM: host::Known = host::Known {
     identity: config::game::PROGRAM,
     thread_reads: 3674,
@@ -236,20 +240,15 @@ pub fn tell_the_player(code: u8) {
         }
     }
 }
-/// Which of the four languages the port's own words are in: the one the engine has for its texts, before there is an engine the player's choice or the system's.
+/// Which language the port's own words are in, by the console's number: the one the engine has for its texts, before there is an engine the player's choice or the system's. English where the
+/// game's own letters lack some of that language's (`paper::writes`).
 fn language() -> usize {
-    // (The console's numbers.)
     let n = match host::base() {
-        0 => system::LANGUAGE.load(std::sync::atomic::Ordering::Relaxed) as i32,
+        0 => system::LANGUAGE.load(std::sync::atomic::Ordering::Relaxed),
         // SAFETY: the engine's word for it.
         _ => unsafe { *(host::at(0xf2d4c8) as *const i32) },
     };
-    match n {
-        2 | 22 => 1,
-        3 | 20 => 2,
-        7 | 17 => 3,
-        _ => 0,
-    }
+    usize::try_from(n).ok().filter(|n| paper::writes(*n)).unwrap_or(config::texts::ENGLISH)
 }
 
 /// The graphics card, for all that is drawn.
@@ -257,6 +256,12 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     gpu::set_log(|level, text| say!("card: {}{text}", ["", "", "FAULT: "][level.min(2) as usize]));
     // (The upscalers' libraries want some things of the device from the start; without them, or where they can't be, nothing changes.)
     let g = gpu::Gpu::new(&[], w.check_card, if w.safe { None } else { upscaler::extras(places::made()) })?;
+    // (Cards of 8 GB and less leave little memory lying empty between pictures. Larger ones take it in large pieces, which the driver is asked for less often. `IFL_SPARING=0|1`.)
+    let sparing = std::env::var("IFL_SPARING").map_or(g.memory_of_the_card() <= 9 << 30, |v| v != "0");
+    gpu::SPARING.store(sparing, std::sync::atomic::Ordering::Relaxed);
+    if sparing {
+        say!("  sparing with the card's memory");
+    }
     let helpers = w.helpers.unwrap_or_else(|| (sys::cores::count() / 2).clamp(1, 8));
     let mut l = memory::layout();
     if let Some(p) = &w.programs {
@@ -302,7 +307,7 @@ fn asked() -> Option<u8> {
         // (For tests: whether a list of steps can be read, before a run is begun with it.)
         ["--check-steps", file] => {
             // (Some steps name files they write into the run's folder: here nothing is written.)
-            places::set(places::Places { game: Vec::new(), own: PathBuf::new(), made: PathBuf::new() });
+            places::set(places::Places { game: Vec::new(), add_ons: Vec::new(), own: PathBuf::new(), made: PathBuf::new() });
             if let Err(e) = script::check(Path::new(file)) {
                 println!("{e}");
                 return Some(exit::ARGUMENTS);
@@ -387,6 +392,7 @@ fn main() {
         cant_start(exit::PROCESSOR, &format!("the processor has no {}", lacks.join(", ")));
     }
     sys::fault::tell(report::fault);
+    sys::fault::sent_back(gpu::guard::way_back);
     // (Before anything of other makers' is loaded: there are few places for the game threads' word, and drivers take some.)
     sys::thread::word_place();
     clib::say_with(log::games);
@@ -408,12 +414,20 @@ fn main() {
     }
     let t = Instant::now();
     let wrong = game::check(&folder, None).unwrap_or_default();
-    say!("the game's files: {} folders; {} ({:.0} ms)", folders.len(), game::lines(&wrong).join(" "), t.elapsed().as_secs_f64() * 1e3);
+    let add_ons = places::find_add_ons(&folder);
+    say!(
+        "the game's files: {} in {} folders; {} Add-ons: {} ({:.0} ms)",
+        game::release(&folders),
+        folders.len(),
+        game::lines(&wrong).join(" "),
+        if add_ons.is_empty() { "none".into() } else { add_ons.join(", ") },
+        t.elapsed().as_secs_f64() * 1e3
+    );
     if !wrong.is_empty() {
         cant_start(game::code(&wrong), &game::lines(&wrong).join(" "));
     }
     let program = std::fs::read(folders[0].join("eboot.bin")).unwrap_or_else(|e| cant_start(exit::GAME_UNUSABLE, &format!("The game's program can't be read: {e}")));
-    places::set(places::Places { game: folders, own: paths.user, made: paths.made });
+    places::set(places::Places { game: folders, add_ons, own: paths.user, made: paths.made });
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) && settings::get().first() {
         // (Tests are alike whatever the screen, but where they bring settings of their own.)
         for (key, to) in [("display.resolution", "1920x1080"), ("display.frame_limit", "60")] {
@@ -466,7 +480,7 @@ fn main() {
 
     let t = Instant::now();
     let imports = [audio::imports(), clib::imports(), files::imports(), memory::imports(), pads::imports(), saves::imports(), system::imports()].concat();
-    let mut table = [begins::table(), between::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+    let mut table = [begins::table(), between::table(), boom::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), graphics::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
     // (`IFL_POOLS=0`: the game's own, for comparing.)
     if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
         table.extend(pools::table());
@@ -489,12 +503,15 @@ fn main() {
         table.extend(ahead::table());
     }
     let mut calls = moves::calls();
+    calls.extend(looks::calls());
     if window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
         calls.extend(warp::calls());
         calls.extend(probe::calls());
     }
-    let swaps = ticks::swaps();
-    let p = host::load(program, &PROGRAM, &PLACES, &imports, &table, &calls, &swaps, missing).unwrap_or_else(|e| {
+    let (swaps, sinces) = (ticks::swaps(), ticks::sinces());
+    // (The same code in another file, or with other constants, is known by its own sum.)
+    let known = host::Known { identity: game::fits(&program).map_or(PROGRAM.identity, |i| String::leak(i)), ..PROGRAM };
+    let p = host::load(program, &known, &PLACES, &imports, &table, &calls, &swaps, &sinces, missing).unwrap_or_else(|e| {
         let code = match &e {
             host::Error::Unreadable(_) => exit::GAME_UNUSABLE,
             host::Error::Unknown(_) => exit::GAME_VERSION,
@@ -502,7 +519,7 @@ fn main() {
         };
         cant_start(code, &e.to_string())
     });
-    say!("the program lies at {:#x}; {} functions of ours in it, {} calls and {} swaps, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), calls.len(), swaps.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
+    say!("the program lies at {:#x}; {} functions of ours in it, {} calls, {} swaps and {} ticks, {} of the system's nobody answers; {:.0} ms", p.base, table.len(), calls.len(), swaps.len(), sinces.len(), p.missing.len(), t.elapsed().as_secs_f64() * 1e3);
 
     // What the program gets to start with: how many words, and the words.
     static WORDS: [usize; 4] = [1, 0, 0, 0];

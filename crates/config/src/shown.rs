@@ -21,6 +21,10 @@ pub trait Here {
     fn sounds(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The languages of the player's copy (`game::languages`; none: not known yet).
+    fn languages(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// How large the picture is where the player leaves it to the port.
     fn own_size(&self) -> Option<[u32; 2]> {
         None
@@ -64,6 +68,11 @@ pub fn offered(s: &Setting, now: &str, here: &dyn Here) -> Vec<String> {
         (Kind::Switch, k) if k.starts_with("graphics.ray_traced") && !here.can("rays") => words(&["off"]),
         (Kind::Switch, _) => words(&["off", "on"]),
         (Kind::Choice(l), "display.low_latency" | "graphics.smoothing") => words(l).into_iter().filter(|w| !["boost", "dlss", "fsr", "xess"].contains(&w.as_str()) || here.can(w)).collect(),
+        // (Those the player's copy has.)
+        (Kind::Choice(l), "game.language") => {
+            let have = here.languages();
+            words(l).into_iter().filter(|w| w == "auto" || have.is_empty() || have.contains(w)).collect()
+        }
         (Kind::Choice(l), _) => words(l),
         (Kind::Size(w), _) => {
             // (What the screen can show, but for the smallest, and the usual ones: a picture may be larger than its screen, or of another shape.)
@@ -157,10 +166,7 @@ pub fn called(s: &Setting, value: &str, here: &dyn Here) -> String {
         ("game.prompts", "xbox") => "Xbox".into(),
         ("game.prompts", "playstation") => "PlayStation".into(),
         // (Each in its own words.)
-        ("game.language", "english") => "English".into(),
-        ("game.language", "french") => "Français".into(),
-        ("game.language", "spanish") => "Español".into(),
-        ("game.language", "portuguese") => "Português".into(),
+        ("game.language", l) if crate::texts::number(l).is_some() => crate::texts::LANGUAGES[crate::texts::number(l).unwrap_or_default()].1.into(),
         ("saves.folder", "") => words("Default"),
         ("saves.folder", v) if crate::keeping::systems().is_some_and(|p| p.display().to_string() == v) => words("System Folder"),
         ("saves.folder", v) => v.into(),
@@ -190,7 +196,7 @@ pub fn help(s: &Setting, here: &dyn Here) -> String {
 /// A setting as a row, as it is now.
 pub fn row(s: &Setting, now: String, here: &dyn Here) -> Row {
     let what = match s.kind {
-        Kind::Checked(_) => What::Keys(if now.is_empty() { "-".into() } else { now }),
+        Kind::Checked(_) => What::Keys(if now.is_empty() { "-".into() } else { crate::caps::of(s.key, &now) }),
         Kind::Number(_, from, to) if is_bar(s) => {
             let full = now.parse::<i32>().map_or(0.0, |n| (n - from) as f32 / (to - from) as f32);
             What::Bar { full, text: called(s, &now, here) }

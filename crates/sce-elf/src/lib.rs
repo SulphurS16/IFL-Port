@@ -351,6 +351,11 @@ impl Module {
         Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
+    /// The part of it that runs, as it is loaded: its code, and the constants behind that.
+    pub fn code(&self) -> Option<&[u8]> {
+        self.segment_data(self.phdrs.iter().position(|p| p.p_type == PT_LOAD && p.p_flags & 1 != 0 && p.p_filesz > 0)?)
+    }
+
     pub fn find_phdr(&self, p_type: u32) -> Option<usize> {
         self.phdrs.iter().position(|p| p.p_type == p_type)
     }

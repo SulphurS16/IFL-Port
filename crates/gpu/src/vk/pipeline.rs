@@ -1,6 +1,6 @@
 //! Programs and pipelines.
 
-use super::pieces::in_front;
+use super::pieces::{How, in_front};
 use super::layout::{compare, vk_format};
 use super::{Garbage, Gpu, err};
 use crate::{Blend, Format, FormatClass, PipelineDesc, Topology};
@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub struct Module {
     gpu: &'static Gpu,
     pub(crate) raw: vk::ShaderModule,
+    /// A number of its words: the same in every run.
+    number: u64,
 }
 
 impl Drop for Module {
@@ -135,6 +137,7 @@ impl Gpu {
         // tool made them, nothing else).
         static COLD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
         let cold = COLD.get_or_init(|| std::env::var("GPU_COLD").is_ok_and(|v| v == "1").then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_secs() as u32)));
+        let number = number(spirv.iter().map(|w| *w as u64));
         let mut marked = Vec::new();
         let spirv = match cold {
             Some(n) if spirv.len() > 5 => {
@@ -146,12 +149,12 @@ impl Gpu {
         };
         // SAFETY: the words come from this port's own translators, checked by the validator in development.
         let raw = err("program", unsafe { self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None) })?;
-        Ok(Module { gpu: self, raw })
+        Ok(Module { gpu: self, raw, number })
     }
 
     /// Stands for a program that isn't there, where a pipeline is made of kept pieces.
     pub fn no_module(&'static self) -> Module {
-        Module { gpu: self, raw: vk::ShaderModule::null() }
+        Module { gpu: self, raw: vk::ShaderModule::null(), number: 0 }
     }
 
     /// `lanes`: how many have to run together (0: whatever the device likes).
@@ -169,22 +172,47 @@ impl Gpu {
             stage = stage.push_next(&mut size);
         }
         let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout).flags(self.capture());
-        let make = |extra: *mut c_void, cached: bool| {
+        let ours = number([m.number, 1, lanes as u64]);
+        let make = |extra: *mut c_void, how: How| {
             let mut i = info;
             // SAFETY: plain object creation.
-            unsafe {
+            let ask = || unsafe {
                 i.p_next = in_front(extra, info.p_next);
-                self.dev.create_compute_pipelines(if cached { self.cache } else { vk::PipelineCache::null() }, &[i], None)
-            }
-            .map(|p| p[0])
-            .map_err(|e| format!("compute pipeline: {}", e.1))
+                self.dev.create_compute_pipelines(if how == How::Cached { self.cache } else { vk::PipelineCache::null() }, &[i], None).map(|p| p[0]).map_err(|e| e.1)
+            };
+            self.asked(ours, how, ask).map_err(|e| format!("compute pipeline: {e}"))
         };
         let (raw, key) = self.kept_or_known(&raw const info as *const c_void, info.flags, known, &make)?;
         Ok(Pipeline { gpu: self, raw, compute: true, parts: vec![], key })
     }
 
+    /// `ask` has the driver make the pipeline the port knows by `ours`. One it crashes in is left out, now and from the next start on (`guard`).
+    fn asked(&self, ours: u64, how: How, ask: impl FnOnce() -> Result<vk::Pipeline, vk::Result>) -> Result<vk::Pipeline, String> {
+        if how == How::Pieces {
+            return ask().map_err(|e| e.to_string());
+        }
+        let _under_way = self.compiling.begin();
+        let r = match self.guard.get() {
+            Some(g) => g.run(ours, ask),
+            None => ask().map_err(crate::guard::Broken::Refused),
+        };
+        r.map_err(|b| match b {
+            crate::guard::Broken::Refused(e) => e.to_string(),
+            crate::guard::Broken::Crashed => "the driver crashes in it".into(),
+        })
+    }
+    /// From now on what the driver crashes in is noted in this folder, and left out at the next starts.
+    pub fn guard_in(&self, folder: &std::path::Path) {
+        let driver: String = format!("{} {}", self.caps.name, self.caps.driver).chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect();
+        _ = self.guard.set(crate::guard::Guard::new(Some(folder.join("driver")), &driver));
+    }
+    /// The program ends as it should: what is being compiled now is no sign of a crash.
+    pub fn ended(&self) {
+        self.guard.get().into_iter().for_each(|g| g.ended());
+    }
+
     /// `known`: only from the pieces kept by this key.
-    fn kept_or_known(&self, info: *const c_void, flags: vk::PipelineCreateFlags, known: Option<&[u8]>, make: &dyn Fn(*mut c_void, bool) -> Result<vk::Pipeline, String>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
+    fn kept_or_known(&self, info: *const c_void, flags: vk::PipelineCreateFlags, known: Option<&[u8]>, make: &dyn Fn(*mut c_void, How) -> Result<vk::Pipeline, String>) -> Result<(vk::Pipeline, Option<Vec<u8>>), String> {
         match known {
             Some(k) => self.known(k, make).map(|p| (p, Some(k.to_vec()))).ok_or_else(|| "its pieces aren't there".into()),
             None => self.kept(info, flags, make),
@@ -353,18 +381,18 @@ impl Gpu {
             // (Joined without link-time optimization only: nothing more is kept for it.)
             info = info.flags(vk::PipelineCreateFlags::LIBRARY_KHR | flags).push_next(&mut lib);
         }
-        let make = |extra: *mut c_void, cached: bool| {
+        let ours = of_a_pipeline(d, part);
+        let make = |extra: *mut c_void, how: How| {
             let mut i = info;
             // SAFETY: plain object creation.
-            unsafe {
+            let ask = || unsafe {
                 i.p_next = in_front(extra, info.p_next);
-                self.dev.create_graphics_pipelines(if cached { self.cache } else { vk::PipelineCache::null() }, &[i], None)
-            }
-            .map(|p| p[0])
-            .map_err(|e| format!("{}: {}", if part.is_some() { "part of a pipeline" } else { "pipeline" }, e.1))
+                self.dev.create_graphics_pipelines(if how == How::Cached { self.cache } else { vk::PipelineCache::null() }, &[i], None).map(|p| p[0]).map_err(|e| e.1)
+            };
+            self.asked(ours, how, ask).map_err(|e| format!("{}: {e}", if part.is_some() { "part of a pipeline" } else { "pipeline" }))
         };
-        // (Parts without a program take no time, and there is nothing in them worth keeping.)
-        if stages.is_empty() { make(std::ptr::null_mut(), true).map(|p| (p, None)) } else { self.kept_or_known(&raw const info as *const c_void, info.flags, known, &make) }
+        // (Parts without a program take no time, and there is nothing in them worth keeping, nor for a compiler to stumble over.)
+        if stages.is_empty() { make(std::ptr::null_mut(), How::Pieces).map(|p| (p, None)) } else { self.kept_or_known(&raw const info as *const c_void, info.flags, known, &make) }
     }
 
     /// That a pipeline's draws may read what they draw to, where they can't be told one by one.
@@ -375,6 +403,30 @@ impl Gpu {
             vk::PipelineCreateFlags::empty()
         }
     }
+}
+
+/// One number for many, the same in every run.
+fn number(l: impl IntoIterator<Item = u64>) -> u64 {
+    l.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, w| (h ^ w).wrapping_mul(0x100_0000_01b3))
+}
+/// Of a pipeline, or a part of one: its programs and all of its state that part has to do with.
+fn of_a_pipeline(d: &PipelineDesc, part: Option<Lib>) -> u64 {
+    let has = |l: Lib| part.is_none_or(|p| p == l);
+    let mut w = vec![2, part.map_or(0, |p| p.as_raw() as u64), d.samples as u64, d.alpha_to_coverage as u64];
+    if has(Lib::PRE_RASTERIZATION_SHADERS) {
+        w.extend([d.vertex.map_or(0, |m| m.number), d.wireframe as u64 | (d.clamp_depth as u64) << 1 | (d.undrawn as u64) << 2, topology(d.topology).as_raw() as u64]);
+        w.extend(d.vertex_constants.iter().map(|x| *x as u64));
+    }
+    if has(Lib::FRAGMENT_SHADER) {
+        w.push(d.pixel.map_or(0, |m| m.number));
+        w.extend(d.pixel_constants.iter().map(|x| *x as u64));
+    }
+    if part.is_none() {
+        w.push(d.depth.0 as u64);
+        w.extend(d.colors.iter().map(|f| f.0 as u64));
+        w.extend(format!("{:?}", d.blend).bytes().map(|b| b as u64));
+    }
+    number(w)
 }
 
 pub(crate) fn stencil_op(o: u8) -> vk::StencilOp {

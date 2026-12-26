@@ -22,6 +22,8 @@ theirs! {
     in_memory: 0x6d0e20, fn(usize, i32, *mut usize) -> usize;
     // Gives the memory of a package's segment back.
     give_back: 0x38b350, fn(usize, usize, usize);
+    // Takes a thing out of the world, with what hangs on it.
+    remove: 0x2ddbd0, fn(usize);
     // The loading screen's package goes.
     let_go: 0x494020, fn();
     // A name's number, and whether two names differ.
@@ -81,6 +83,9 @@ unsafe fn screens_package_is_there() -> bool {
 mod at {
     pub const WORLD: usize = 0x8187ec0;
     pub const NEWS: usize = 0x1f7c190;
+    pub const UNDER_WAY: usize = 0x1f7b790;
+    /// The number of the frame.
+    pub const FRAME: usize = 0x1f642a4;
     /// Whoever goes through the list below stands in a list of its own, so that a package taken out moves them on.
     pub const WALKERS: usize = 0x1f7b838;
     /// Of the packages under way: the first of them, until when their work goes on this frame (on the processor's counter; read by what a
@@ -95,6 +100,15 @@ mod at {
     pub const HEAD: usize = 0x80;
     pub const OF_KIND_6: usize = 0x90;
     pub const REQUEST: usize = 0xe0;
+    /// The first of its things in the world (their list: the next one, then the thing itself), and the frame its step began in.
+    pub const THINGS: usize = 0x110;
+    pub const STEP_SINCE: usize = 0xc8;
+}
+/// Things that left the world with a part of the city, and in how many frames, since this was last asked.
+static LEFT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+pub fn told() -> Option<String> {
+    let [things, frames] = LEFT.each_ref().map(|n| n.swap(0, Relaxed));
+    (things > 0).then(|| format!("  {things} things left the world with their parts of the city, in {frames} pieces"))
 }
 /// Microseconds a frame while a load holds the game (0: as the game has it, for comparing: `slice <milliseconds>` in a list of steps).
 pub static SLICE: AtomicU32 = AtomicU32::new(4_000);
@@ -284,6 +298,33 @@ for_game! {
             }
         }
         own::loading_screen()(s)
+    }
+    /// Step 0x14 of a package: what it brought leaves the world. When a part of the city goes, the engine takes all that stood in it out within one frame: a tenth of one of the console's, 2 to 5 ms,
+    /// which here is a whole one. So it goes on for as long as this frame's share of the loading lasts and comes back in the next, as the engine itself does where things are made (step 0x12); where
+    /// the game waits for all of it (0x388240), that share has no end. (After another port of the author's, `crates/iss/src/packages.rs` there, 758e54e.)
+    fn leaves(package: usize) {
+        // SAFETY: the engine's package, which this thread takes through its steps; the list is as its own loop reads it.
+        unsafe {
+            let first = || *((package + at::THINGS) as *const usize);
+            if first() != 0 && SLICE.load(Relaxed) != 0 {
+                let until = *((host::at(at::UNDER_WAY as u32) + at::UNTIL) as *const u64);
+                let _s = sys::spans::span("things leave", 0);
+                loop {
+                    theirs::remove()(*((first() + 8) as *const usize));
+                    LEFT[0].fetch_add(1, Relaxed);
+                    if first() == 0 || sys::counter() >= until {
+                        break;
+                    }
+                }
+                LEFT[1].fetch_add(1, Relaxed);
+                // (The engine goes on in a later frame than the step began in: what has just gone is given back at the end of this one.)
+                *((package + at::STEP_SINCE) as *mut i32) = *(host::at(at::FRAME as u32) as *const i32);
+                if first() != 0 {
+                    return;
+                }
+            }
+        }
+        own::leaves()(package)
     }
     /// Whether a change of place may go on to its next steps, and on it goes: once a frame. (What the last frame left to be taken in is taken in first: here a whole place goes.)
     fn may_go_on(change: usize) -> i32 {
@@ -548,6 +589,7 @@ ours! {
     may_go_on (also): 0x5d5210, fn(usize) -> i32, may_go_on;
     stream: 0x387420, fn(usize), stream;
     closing (also): 0x392ac0, fn(usize), closing;
+    leaves (also): 0x393260, fn(usize), leaves;
     put_right (also): 0x38e260, fn(usize, *const i32), put_right;
     all_back (also): 0x3936b0, fn(usize), all_back;
 }

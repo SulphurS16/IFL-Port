@@ -4,7 +4,7 @@
 //! A place is the program's offset in hex (or an address, where it is too large for one), then steps: `+2dc`, `-8`, and `*` for "what
 //! stands there is the next address": `1f2a240*+1a308` is what the code reads as `*(*(base + 0x1f2a240) + 0x1a308)`. A name may stand
 //! first: `hero` (the hero's object), `player` (the object of the hero's states: the neon reserve at +0x1a308 and as much as it can
-//! hold at +0x1a310, the recovery after a hit), `source<n>` (the nth nearest power source of the last `sources`), `object<n>` (the nth
+//! hold at +0x1a310, the recovery after a hit), `boom` (what the camera's boom came to in the last frame: `boom.rs`), `source<n>` (the nth nearest power source of the last `sources`), `object<n>` (the nth
 //! nearest object of the last `objects`), `camera` (the player camera's object: its heading and pitch at +0x330, their speeds at +0x340).
 //!
 //! After another port of the author's (`crates/iss/src/probe.rs` there, the author's own work), made to fit this game's places.
@@ -55,6 +55,8 @@ pub fn place(text: &str) -> Result<usize, String> {
             return Err("the camera hasn't turned yet".into());
         }
         rest = r;
+    } else if let Some(r) = rest.strip_prefix("boom") {
+        (at, rest) = (crate::boom::TOLD.as_ptr() as usize, r);
     } else if let Some(r) = rest.strip_prefix("hero") {
         at = crate::steps::hero() as usize;
         if at == 0 {
@@ -860,6 +862,25 @@ pub fn put(hero: usize, to: [f32; 3]) -> Result<(), String> {
         std::mem::transmute::<usize, game_fn!(fn(u64, u32))>(set)(hero as u64, 1);
     }
     Ok(())
+}
+/// Puts the hero at a place of the world, turned so far round (radians), and the player's camera, too, with its pitch (`put <x> <y> <z> [<heading> [<pitch>]]`).
+pub fn put_at(to: [f32; 3], turned: Option<[f32; 2]>) -> Result<(), String> {
+    there(move || -> Result<(), String> {
+        let hero = crate::steps::hero() as usize;
+        if hero == 0 {
+            return Err("the hero isn't in the world".into());
+        }
+        put(hero, to)?;
+        if let Some(t) = turned {
+            let camera = place("camera+330")?;
+            // SAFETY: as in `goto`; the camera's object is there with the hero.
+            unsafe {
+                std::mem::transmute::<usize, game_fn!(fn(u64, f32))>(host::at(0x68e480))(hero as u64, t[0]);
+                (camera as *mut [f32; 2]).write_unaligned(t);
+            }
+        }
+        Ok(())
+    })?
 }
 /// Places in the world by names of a list's own (`mark`), read off the open map.
 static MARKS: Mutex<Vec<(String, [f32; 2])>> = Mutex::new(Vec::new());

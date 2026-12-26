@@ -150,6 +150,11 @@ mod system {
     pub const RESULTS: usize = 0xf0;
     pub const LIGHTS: [usize; 2] = [0x110, 0x118];
 }
+/// The class of all systems (its table of functions), for the check; since the start, how many went between a frame and the taking in of its numbers, and how many places
+/// were taken for one that weren't.
+const SYSTEM: u32 = 0xe5d720;
+static GONE: AtomicU64 = AtomicU64::new(0);
+static NOT_THERE: AtomicU64 = AtomicU64::new(0);
 /// The lights of one system, if it may have any.
 fn lights_of(s: usize) -> Option<(usize, u32)> {
     let results: usize = get(s + system::RESULTS);
@@ -226,6 +231,10 @@ fn check(t: &Taking, counts: usize, systems: usize) {
     told[2] += wrong as u64;
     told[3] += systems as u64;
     told[4] += counts as u64;
+    let [gone, not] = [&GONE, &NOT_THERE].map(|n| n.load(Relaxed));
+    if told[0] == 240 {
+        say!("systems that went before their numbers were taken in: {gone}; places in memory taken for one that is none: {not}");
+    }
     if wrong > 0 && told[2] == wrong as u64 || told[0] == 240 {
         say!("the particles' lights: {} in {} frames, {} of them (or of the empty places) not as they should be; numbers of {} systems, {} of them wrong", told[1], told[0], told[2], told[3], told[4]);
         if told[0] == 240 {
@@ -264,15 +273,17 @@ pub fn settle(late: bool) {
             rest(50);
         }
     });
-    let (waits, turn) = {
-        let mut t = TAKING.lock().unwrap();
-        t.at = At::End;
-        (std::mem::take(&mut t.waits), t.turn)
-    };
-    let (mut lights, mut hits) = (0, Vec::with_capacity(waits.len()));
     let checked = CHECKED.load(Relaxed);
-    let mut wrong = 0;
-    for (i, &s) in waits.iter().enumerate().filter(|x| *x.1 != 0) {
+    let (mut lights, mut hits, mut wrong) = (0, Vec::new(), 0);
+    // (Held while they are gone through: whoever lets one go meanwhile waits for that, `system_gone`. Not while the jobs below run, which may do so themselves.)
+    let mut t = TAKING.lock().unwrap();
+    t.at = At::End;
+    let (turn, systems) = (t.turn, t.waits.len());
+    for (i, &s) in t.waits.iter().enumerate().filter(|x| *x.1 != 0) {
+        if checked && get::<usize>(s) != host::at(SYSTEM) {
+            NOT_THERE.fetch_add(1, Relaxed);
+            continue;
+        }
         let (counts, results): (usize, usize) = (get(s + system::COUNTS), get(s + system::RESULTS));
         let [live, shine]: [u32; 2] = match k {
             _ if results == 0 => [0, 0],
@@ -289,6 +300,8 @@ pub fn settle(late: bool) {
             hits.push(s);
         }
     }
+    t.waits.clear();
+    drop(t);
     look_through(particles, &hits);
     if late {
         looked_through(particles);
@@ -299,11 +312,8 @@ pub fn settle(late: bool) {
     t.at = At::Elsewhere;
     t.lights = lights;
     if checked && t.places > 0 {
-        check(&t, wrong, waits.len());
+        check(&t, wrong, systems);
     }
-    // (Its memory again next time.)
-    t.waits = waits;
-    t.waits.clear();
     WAITED[3].fetch_add(t.lights as u64, Relaxed);
     WAITED[4].fetch_add(t.lights.saturating_sub(t.places) as u64, Relaxed);
     t.lately = (t.lights as f32).max(t.lately * 0.97);
@@ -379,11 +389,13 @@ for_game! {
         hand_on(k, host::at(QUEUE));
         TAKING.lock().unwrap().particles = particles;
     }
-    /// A system goes: what the card found out about it is nobody's any more. (They are not held until then: a change of place frees all of them at once, whoever holds them. Until this was
-    /// here, for an hour on 2026-12-25, one run ended right behind a load at an address made of vertices, a test run.)
+    /// A system goes: what the card found out about it is nobody's any more. (They are not held until then: a change of place frees all of them at once, whoever holds them. Until 2026-12-26
+    /// this stood at the end of a whole effect, 0x48b8c0, which has systems but is none, so that nothing was ever found here: one that went between two frames was written into where it had been,
+    /// a test run.)
     fn system_gone(s: usize) {
         if let Some(x) = TAKING.lock().unwrap().waits.iter_mut().find(|x| **x == s) {
             *x = 0;
+            GONE.fetch_add(1, Relaxed);
         }
         own::system_gone()(s)
     }
@@ -497,7 +509,7 @@ ours! {
     wait (also): 0x18de50, fn(usize, usize), wait;
     take_in (also): 0x4809a0, fn(usize), take_in;
     take_in_one (also): 0x486ff0, fn(usize), take_in_one;
-    system_gone (also): 0x48b8c0, fn(usize), system_gone;
+    system_gone (also): 0x485f50, fn(usize), system_gone;
     ends (also): 0x480f20, fn(usize), ends;
     rest: 0x60bb40, fn(u32), rest;
     create: 0x18d3e0, fn(usize, u32, u32), create;

@@ -14,6 +14,8 @@ pub(crate) struct Recorder {
     pub raw: vk::CommandBuffer,
     /// Begun so that it can be submitted more than once (`Gpu::for_more`).
     pub more: bool,
+    /// When it was begun ahead (`Gpu::looks`).
+    pub since: u64,
 }
 
 /// A recording's number among those begun, until it is sent for the last time or thrown away (`rest`).
@@ -210,12 +212,26 @@ impl Gpu {
             // (Recordings of the other family are begun again by whoever wants one.)
             let over = x.1 <= done[x.0 as usize] && !(other && x.0 == Lane::Apart);
             if over {
-                free.push(Recorder { pool: x.2.pool, raw: x.2.raw, more: false });
+                free.push(Recorder { pool: x.2.pool, raw: x.2.raw, more: false, since: 0 });
             }
             !over
         });
-        let l: Vec<_> = free.into_iter().filter_map(|r| self.begin(Some(r)).map_err(|e| crate::say(2, &e)).ok()).collect();
-        self.ready_commands.lock().extend(l);
+        // (Whoever wants one takes the last. So those nobody has wanted for long stand in front: they go, a few at a time. A driver keeps the memory of a pool's largest recording for good, found in the
+        // other ports of the author's: 800 MB there.)
+        const IDLE: u64 = 2000;
+        let look = self.looks.fetch_add(1, Relaxed);
+        let l = free.into_iter().filter_map(|r| self.begin(Some(r)).map_err(|e| crate::say(2, &e)).ok()).map(|r| Recorder { since: look, ..r }).collect::<Vec<_>>();
+        let over: Vec<_> = {
+            let mut g = self.ready_commands.lock();
+            let n = g.iter().take(4).take_while(|r| r.since + IDLE < look).count();
+            let over = g.drain(..n).collect();
+            g.extend(l);
+            over
+        };
+        for r in over {
+            // SAFETY: the device is done with it, and nobody else has it.
+            unsafe { self.dev.destroy_command_pool(r.pool, None) };
+        }
     }
 
     /// A recording begun: one the device is done with, or a new one.
@@ -234,7 +250,7 @@ impl Gpu {
                 None => {
                     let pool = err("command pool", self.dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT), None))?;
                     let raw = err("commands", self.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)))?[0];
-                    Recorder { pool, raw, more }
+                    Recorder { pool, raw, more, since: 0 }
                 }
             };
             r.more = more;

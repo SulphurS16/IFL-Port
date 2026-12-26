@@ -78,6 +78,8 @@ fn hold(k: &'static draw::Card, frame: u64) {
     let t = Instant::now();
     if !k.wait_for(frame) {
         k.tell_where();
+        // (Nothing of the driver's or of the system's said why, 2026-12-26 at 01:40: the card's thread stood somewhere, and nobody saw where.)
+        crate::report::threads();
         crate::stop(config::exit::CARD_LOST, Err("the graphics card doesn't answer any more"));
     }
     crate::display::waited_for_the_card(t);

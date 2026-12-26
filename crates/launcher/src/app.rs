@@ -96,6 +96,8 @@ pub struct Here {
     /// In thousandths of a picture a second.
     pub rate: u32,
     pub sounds: Vec<String>,
+    /// The languages of the player's copy.
+    pub languages: Vec<String>,
     /// What the game found that the card can do.
     pub can: Can,
 }
@@ -111,6 +113,9 @@ impl shown::Here for Here {
     }
     fn sounds(&self) -> Vec<String> {
         self.sounds.clone()
+    }
+    fn languages(&self) -> Vec<String> {
+        self.languages.clone()
     }
     fn own_size(&self) -> Option<[u32; 2]> {
         self.size
@@ -283,6 +288,7 @@ impl App {
         self.checking = whole.then_some(0.0);
         if !whole {
             self.wrong = None;
+            self.here.languages = config::game::languages(&config::game::find(&self.game()));
         }
         self.work.check(self.game(), whole);
     }
@@ -553,6 +559,7 @@ impl App {
         if let Some(k) = &self.catching {
             let name = k.split_once('.').and_then(|k| controls::names().find(|c| c.0 == k.1)).map_or("", |c| c.1);
             let now = Some(self.settings.get(k)).filter(|n| !n.is_empty()).unwrap_or("-".into());
+            let now = config::caps::of(k, &now);
             let ask = if k.starts_with("controller.") { "Press the new button for {}. Escape keeps {}." } else { "Press the new key for {}. Escape keeps {}." };
             return (fill(ask, &[say(name), &now]), TEXT);
         }
@@ -937,7 +944,7 @@ impl App {
     fn keys_page(&mut self, ui: &mut Ui) {
         let l: Vec<(&str, &str)> = controls::names().collect();
         let key = |c: &str, column: usize| Some(format!("{}.{c}", if column == 2 { "controller" } else { "keys" })).filter(|k| self.settings.about(k).is_some());
-        let of = |c: &str, column: usize| key(c, column).map_or(String::new(), |k| self.settings.get(&k));
+        let of = |c: &str, column: usize| key(c, column).map_or(String::new(), |k| config::caps::of(&k, &self.settings.get(&k)));
         let rows: Vec<Vec<String>> = l.iter().map(|(c, label)| vec![say(label).to_string(), of(c, 1), of(c, 2)]).collect();
         let heads = [(String::new(), 220.0), (say("Keyboard & Mouse").to_string(), 290.0), (say("Controller").to_string(), 200.0)];
         let table = ui.table(id("keys"), (LEFT, 58.0, WIDE, 402.0), &heads, &rows, None);

@@ -97,6 +97,8 @@ pub struct Run {
 pub struct Made {
     /// Whether textures are put together in it (`Op::Layers`), and the pictures each such step names, from and into, as they were when the list was handed over (by where its table lies).
     pub layered: bool,
+    /// Whether the motion blur's steps are in it, with a step of the port's own (`Op::Blur`).
+    pub blurs: bool,
     pub pieces: Vec<(usize, Vec<[Option<&'static Held>; 2]>)>,
     pub ops: Vec<Op>,
     pub draws: Vec<Draw>,
@@ -138,7 +140,7 @@ impl Made {
         self.carried.clear();
         self.spare.append(&mut self.records);
         self.across = [0; 5];
-        self.layered = false;
+        (self.layered, self.blurs) = (false, false);
         self.pieces.clear();
     }
 }
@@ -449,6 +451,7 @@ impl List {
         empty.clear();
         let mut m = std::mem::replace(&mut self.made, empty);
         m.layered = std::mem::take(&mut self.c.layered);
+        m.blurs = std::mem::take(&mut self.c.blurs);
         m.across[4] += std::mem::take(&mut self.along.copied);
         m.ops = std::mem::replace(&mut self.c.ops, std::mem::take(&mut self.made.ops));
         self.forget();

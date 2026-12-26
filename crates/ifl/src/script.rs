@@ -28,6 +28,8 @@
 //!   find start|fell|rose|same|changed|near [%<within>] <number>...   (a number found by how it changes: into the log)
 //!   writes <place> [<frames>]      (who writes four bytes there: into the log; a place in the program as +<offset>, an address in hex, or `object0+120`)
 //!   track <place> <frames>         (how far the float there goes a frame and a second of the game's: into the log)
+//!   spoken                         (which languages the game's own letters are enough for: into the log)
+//!   where                          (where every thread of the program stands: into the log)
 //!   clock                          (the clock's factors that aren't 1 and its pulse of slow motion: into the log)
 //!   upgrade <name>|0x<number> [<flags>]   (gives the hero an upgrade through the game's own setter: its flags and 7, or those given)
 //!   peek <place> [x|q|d|f|b|s] [<how many>]     poke <place> <kind> <values>...     call <function> <arguments>...
@@ -48,6 +50,7 @@
 //!   mark <name> <x> <y>            (the open map: the place in the world under that point of a 1920x1080 picture gets a name)
 //!   land <name> [<cm up>]          (the hero put over it, 6000 cm above the world's zero if not said, to come down by herself)
 //!   goto <place> [<ahead> [<up>]]  (the hero put so many cm in front of it, facing it)
+//!   put <x> <y> <z> [<heading> [<pitch>]]  (the hero put there; both the hero and the camera turned so, in radians)
 //!   moving [<metres>] [<frames>] [<table>]  (what moves near the hero, seen twice so many frames apart, the farthest first: `object<n>` in a place)
 //!   stand <table> [<metres>]  (the hero put where the nearest thing of a class is, by its table as `near` tells it: +e6fc10 the signs where races and the like start)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
@@ -88,7 +91,7 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 7] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 14] = [
     ("strands", &draw::play::STRANDS_ON),
     ("cuts_runs", &display::CUTS_RUNS),
     ("even_steps", &crate::evenly::ON),
@@ -96,6 +99,13 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 7] = [
     ("loads_wait", &display::WAITS_FOR_LOADS),
     ("signs_go", &crate::marks::ON),
     ("steady", &gpu::STEADY),
+    ("places_by_blocks", &crate::sounds::BY_BLOCKS),
+    ("sounds_timed", &crate::sounds::TIMED),
+    ("whole_time", &crate::ticks::WHOLE),
+    ("boom", &crate::boom::ON),
+    ("looks_stay", &crate::looks::KEEP),
+    ("shutter", &crate::shutter::ON),
+    ("minds", &crate::often::MINDFUL),
 ];
 enum Step {
     Wait(f64),
@@ -134,6 +144,12 @@ enum Step {
     /// How many further threads help with the game's jobs, with its own and beside them (`jobs::help`).
     Helpers([u32; 2]),
     /// One of the port's own ways of doing something, on or off, to compare (`SWITCHES`).
+    /// Places of `IFL_SINCE` (`ticks::since`).
+    Since(Vec<String>),
+    /// Where every thread stands, into the log.
+    Where,
+    /// Which languages the game's own letters are enough for, into the log.
+    Spoken,
     Switch(&'static std::sync::atomic::AtomicBool, bool),
     NamesAll(bool),
     Apart(u8),
@@ -201,6 +217,7 @@ enum Step {
     Stand(String, f32),
     Moving(f32, u32, Option<u64>),
     Goto(String, f32, f32),
+    Put([f32; 3], Option<[f32; 2]>),
     Film(String, u32, u32, u32),
     Watch(bool),
     Slice(f64),
@@ -267,6 +284,9 @@ fn step(line: &str) -> Result<Step, String> {
                 (n, _) => return Err(format!("no switch {n}: waits_name_all, {}", SWITCHES.map(|s| s.0).join(", "))),
             }
         }
+        "where" => Step::Where,
+        "spoken" => Step::Spoken,
+        "since" => Step::Since(w[1..].iter().map(|x| x.to_string()).collect()),
         "early" => Step::Early(match word(1)? { "on" => true, "off" => false, w => return Err(format!("early on or off, not {w}")) }),
         "ahead" => Step::Ahead(number(1, None)? as u32),
         "helpers" => Step::Helpers(crate::jobs::many(word(1)?).ok_or("helpers <n>+<m>, 8 of each at most")?),
@@ -382,6 +402,7 @@ fn step(line: &str) -> Result<Step, String> {
             w.get(3).map(|t| u64::from_str_radix(t.trim_start_matches('+'), 16).map_err(|_| format!("{t} isn't a table"))).transpose()?,
         ),
         "stand" => Step::Stand(word(1)?.into(), number(2, Some(60.0))? as f32),
+        "put" => Step::Put([number(1, None)? as f32, number(2, None)? as f32, number(3, None)? as f32], if w.len() > 4 { Some([number(4, None)? as f32, number(5, Some(0.0))? as f32]) } else { None }),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
         "lost" => Step::Lost,
@@ -680,6 +701,9 @@ fn play(line: &str, s: Step) {
         Step::Apart(m) => drop(draw::card().map(|k| k.apart_mode.store(m, std::sync::atomic::Ordering::Relaxed))),
         Step::Programs(which) => draw::programs::LEAVE.store(which, std::sync::atomic::Ordering::Relaxed),
         Step::Switch(s, on) => s.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Since(ref w) => crate::ticks::since(w),
+        Step::Where => crate::report::threads(),
+        Step::Spoken => say!("the game's letters are enough for {}", (0..config::texts::LANGUAGES.len()).filter(|n| crate::paper::writes(*n)).map(|n| config::texts::LANGUAGES[n].0).collect::<Vec<_>>().join(", ")),
         Step::NamesAll(on) => drop(draw::card().map(|k| k.names_all.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Early(on) => crate::begins::EARLY.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Ahead(n) => crate::ahead::LEFT.store(n, std::sync::atomic::Ordering::Relaxed),
@@ -838,6 +862,11 @@ fn play(line: &str, s: Step) {
         Step::Stand(table, metres) => {
             if let Err(e) = crate::steps::stand(&table, metres) {
                 say!("stand: {e}");
+            }
+        }
+        Step::Put(to, turned) => {
+            if let Err(e) = crate::probe::put_at(to, turned) {
+                say!("put: {e}");
             }
         }
         Step::Goto(at, ahead, up) => {

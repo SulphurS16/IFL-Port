@@ -147,6 +147,11 @@ impl Font {
         self.part([left, up, left + w * size, up - h * size], [u, v, u + w, v + h], colour, l.channels)
     }
     /// A part of the font's picture (left, top, right, bottom, in its points) laid over a place (the same way round).
+    fn has(self, code: u32) -> bool {
+        let (l, n): (usize, i32) = (get(self.0 + at::LETTERS), get(self.0 + at::COUNT));
+        // SAFETY: the font's own table.
+        unsafe { std::slice::from_raw_parts(l as *const Letter, n.max(0) as usize) }.binary_search_by_key(&code, |x| x.code as u32).is_ok()
+    }
     fn part(self, to: [f32; 4], from: [f32; 4], colour: u32, channels: u32) -> [Corner; 4] {
         let by: [f32; 2] = get(self.0 + at::ONE_BY_SIZE);
         let one = |x: usize, y: usize| Corner { at: [to[x], to[y], 0.0], on: [from[x] * by[0], 1.0 - from[y] * by[1]], colour, channels };
@@ -155,6 +160,30 @@ impl Font {
     fn wide(self, text: &str, size: f32) -> f32 {
         text.chars().filter_map(|c| self.letter(c as u32)).map(|l| self.on(&l, 0)).sum::<f32>() * size * LETTER
     }
+}
+/// Whether the game's font for rows has every letter of a text. (Yes as long as there is none yet.)
+pub fn shows(text: &str) -> bool {
+    host::base() == 0 || Font::of(0, false).is_none_or(|f| text.chars().all(|c| f.has(c as u32)))
+}
+/// Whether the game's fonts for rows and headings have every letter of the port's texts in a language (by the console's number). Yes as long as there are no fonts yet.
+pub fn writes(language: usize) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static KNOWN: [AtomicU8; config::texts::LANGUAGES.len()] = [const { AtomicU8::new(0) }; config::texts::LANGUAGES.len()];
+    let Some(known) = KNOWN.get(language) else { return false };
+    if host::base() == 0 {
+        return true;
+    }
+    if known.load(Relaxed) == 0 {
+        let [Some(rows), Some(headings)] = [0, 1].map(|k| Font::of(k, false)) else { return true };
+        let all: std::collections::BTreeSet<char> = config::texts::all_of(language).flat_map(|t| t.chars().chain(t.chars().flat_map(char::to_uppercase))).filter(|c| !c.is_whitespace()).collect();
+        let none: String = all.iter().filter(|c| !rows.has(**c as u32) || !headings.has(**c as u32)).collect();
+        // (Said before anybody else asks: a line of the log may ask for a text, too.)
+        known.store(1 + !none.is_empty() as u8, Relaxed);
+        if !none.is_empty() {
+            crate::say!("the game's fonts lack {} of the {} letters the port's texts need in {}: they are in English. {}", none.chars().count(), all.len(), config::texts::LANGUAGES[language].0, none.chars().take(60).collect::<String>());
+        }
+    }
+    known.load(Relaxed) == 1
 }
 /// The blank key among the signs, and the four round ones: laid over each other they are a round button with nothing on it.
 const BLANK: u32 = 0xf098;
