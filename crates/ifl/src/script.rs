@@ -127,6 +127,7 @@ enum Step {
     Trophy(u32),
     Mark(String, f32, f32),
     Land(String, f32),
+    Drop(f32),
     Alone(f64),
     StillAlone,
     Until(String, f64),
@@ -181,6 +182,7 @@ enum Step {
     Sway(f32),
     MaskTell(String),
     World(u32),
+    Solids,
     Cloth(Vec<String>),
     Between(Vec<String>),
     Cores(sys::cores::Plan),
@@ -248,6 +250,7 @@ enum Step {
     Hdr(String),
     Lost,
     Mouse(f64, f64),
+    Hand(f64, f64, u64),
     More,
     End,
 }
@@ -339,6 +342,7 @@ fn step(line: &str) -> Result<Step, String> {
             Step::Bench(word(1)?.into(), w[2..].iter().filter_map(|x| x.split_once(':')).filter_map(|(a, b)| Some((hex(a)?, hex(b)?))).collect())
         }
         "about" => Step::About(word(1)? == "on"),
+        "solids" => Step::Solids,
         "world" if w.get(1) == Some(&"mark") => Step::World(u32::MAX),
         "world" => Step::World(number(1, None)? as u32),
         "between" => Step::Between(w[1..].iter().map(|x| x.to_string()).collect()),
@@ -428,6 +432,7 @@ fn step(line: &str) -> Result<Step, String> {
         }
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "mark" => Step::Mark(word(1)?.into(), number(2, None)? as f32, number(3, None)? as f32),
+        "drop" => Step::Drop(number(1, None)? as f32 * 100.0),
         "land" => Step::Land(word(1)?.into(), number(2, Some(6000.0))? as f32),
         "moving" => Step::Moving(
             number(1, Some(60.0))? as f32,
@@ -437,6 +442,7 @@ fn step(line: &str) -> Result<Step, String> {
         "stand" => Step::Stand(word(1)?.into(), number(2, Some(60.0))? as f32),
         "put" => Step::Put([number(1, None)? as f32, number(2, None)? as f32, number(3, None)? as f32], if w.len() > 4 { Some([number(4, None)? as f32, number(5, Some(0.0))? as f32]) } else { None }),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
+        "hand" => Step::Hand(number(1, None)?, number(2, Some(1.0))?, number(3, Some(1.0))? as u64),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
         "lost" => Step::Lost,
         "slice" => Step::Slice(number(1, None)?),
@@ -694,6 +700,7 @@ fn play(line: &str, s: Step) {
                 say!("  {line}: {e}");
             }
         }
+        Step::Solids => crate::blasts::LOOK.store(true, std::sync::atomic::Ordering::Relaxed),
         Step::World(u32::MAX) => crate::physics::MARK.store(true, std::sync::atomic::Ordering::Relaxed),
         Step::World(n) => crate::physics::TOLD.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::MaskTell(name) => {
@@ -899,6 +906,11 @@ fn play(line: &str, s: Step) {
                 say!("mark: {e}");
             }
         }
+        Step::Drop(up) => {
+            if let Err(e) = crate::probe::drop_from(up) {
+                say!("drop: {e}");
+            }
+        }
         Step::Land(name, up) => {
             if let Err(e) = crate::probe::land(&name, up) {
                 say!("land: {e}");
@@ -966,6 +978,7 @@ fn play(line: &str, s: Step) {
         Step::Slice(ms) => crate::packages::SLICE.store((ms * 1e3) as u32, std::sync::atomic::Ordering::Relaxed),
         Step::Watch(on) => crate::watching::set(on),
         Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),
+        Step::Hand(seconds, strong, which) => crate::mouse::by_hand(seconds, strong, which),
         Step::Mouse(dx, dy) => crate::mouse::moved(dx, dy),
         Step::More => {}
         Step::End => {

@@ -40,6 +40,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 /// The device. Made once and kept for the program's life, so everything holds a plain reference to it.
 pub struct Gpu {
     _entry: ash::Entry,
+    same: String,
+    /// The driver can be told whether it may take the screen for a window's pictures alone.
+    pub(crate) exclusive: bool,
     pub(crate) instance: ash::Instance,
     pub(crate) pdev: vk::PhysicalDevice,
     pub(crate) dev: ash::Device,
@@ -240,9 +243,16 @@ unsafe fn without_loader(file: &std::ffi::OsStr) -> Result<ash::Entry, String> {
         Ok(ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: *get }))
     }
 }
-/// Extras this run does without (`GPU_WITHOUT=geometry,robust,...`), to try the fallbacks on a device that has them.
+/// Extras this run does without (`GPU_WITHOUT=robust,parts,...`), to try the fallbacks on a device that has them. `all`: whatever a device may lack, at once, as on the barest card the port takes
+/// (`all,-parts`: all but that one). What nothing goes without is off only when it is named (`import`: the port says then that the card won't do).
 fn without(what: &str) -> bool {
-    std::env::var("GPU_WITHOUT").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
+    std::env::var("GPU_WITHOUT").is_ok_and(|v| goes_without(&v, what))
+}
+/// (Between the names stands a comma, a plus or a space.)
+fn goes_without(list: &str, what: &str) -> bool {
+    let names = || list.split([',', '+', ' ']);
+    let has = |w: &str| names().any(|x| x == w);
+    has(what) || has("all") && what != "import" && !names().any(|x| x.strip_prefix('-') == Some(what))
 }
 
 impl Gpu {
@@ -260,7 +270,7 @@ impl Gpu {
             let have: Vec<vk::ExtensionProperties> = entry.enumerate_instance_extension_properties(None).unwrap_or_default();
             let has = |n: &CStr| have.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
             let mut exts: Vec<*const c_char> = Vec::new();
-            for n in [khr::surface::NAME, khr::win32_surface::NAME, khr::xlib_surface::NAME, khr::wayland_surface::NAME, ash::ext::metal_surface::NAME, ash::ext::swapchain_colorspace::NAME] {
+            for n in [khr::surface::NAME, khr::win32_surface::NAME, khr::xlib_surface::NAME, khr::wayland_surface::NAME, ash::ext::metal_surface::NAME, ash::ext::swapchain_colorspace::NAME, khr::get_surface_capabilities2::NAME] {
                 if has(n) {
                     exts.push(n.as_ptr());
                 }
@@ -383,6 +393,7 @@ impl Gpu {
             if corners {
                 f2 = f2.push_next(&mut f_corners);
             }
+            let exclusive = has(khr::get_surface_capabilities2::NAME) && dhas(ash::ext::full_screen_exclusive::NAME) && !without("exclusive");
             let present_wait = dhas(khr::present_id::NAME) && dhas(khr::present_wait::NAME) && !without("present_wait");
             let reflexes = present_wait && dhas(ash::nv::low_latency2::NAME) && !without("reflex");
             let mut f_lag = anti_lag::Features::new(false);
@@ -705,6 +716,9 @@ impl Gpu {
                 }
                 info = info.push_next(&mut w_numbers).push_next(&mut w_waits);
             }
+            if exclusive {
+                names.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
+            }
             let mut w_lag = anti_lag::Features::new(true);
             if caps.anti_lag && !anti_lag::pretended() {
                 names.push(anti_lag::NAME.as_ptr());
@@ -790,6 +804,33 @@ impl Gpu {
                 Err(_) => err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?,
             };
             gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
+            // (By the names `GPU_WITHOUT` takes: with this line of somebody's log their card's way through the port can be gone on another one.)
+            let has = [
+                ("parts", caps.parts),
+                ("pieces", pieces),
+                ("dynamic", caps.dynamic_clamp),
+                ("layout", caps.one_layout),
+                ("loops", caps.loops),
+                ("loops_told", caps.loops_told),
+                ("robust", caps.robust),
+                ("nan", caps.keeps_nan),
+                ("border", caps.custom_border),
+                ("dual_source", caps.dual_source),
+                ("depth_bounds", caps.depth_bounds),
+                ("corners", caps.barycentric),
+                ("quads", caps.quads),
+                ("reconverge", caps.reconverge),
+                ("sparse", caps.sparse),
+                ("direct", caps.direct_memory > 0),
+                ("apart", apart.is_some()),
+                ("show_queue", shows.is_some()),
+                ("present_wait", caps.present_wait),
+                ("exclusive", exclusive),
+                ("budget", budget),
+                ("rays", caps.rays),
+            ];
+            let lacks: Vec<&str> = has.iter().filter(|x| !x.1).map(|x| x.0).collect();
+            gpu_log!(0, "the card's lanes {} to {}, usually {}; it does without {}", caps.lanes.0, caps.lanes.1, caps.usual_lanes, if lacks.is_empty() { "nothing".to_string() } else { lacks.join(",") });
             let (instance_again, device_again) = (instance.clone(), dev.handle());
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),
@@ -821,7 +862,9 @@ impl Gpu {
                 layout,
                 cache,
                 queries,
-                pieces: if pieces { pieces::Pieces::new(&instance_again, device_again, holds_for) } else { None },
+                pieces: if pieces { pieces::Pieces::new(&instance_again, device_again, holds_for.clone()) } else { None },
+                same: holds_for,
+                exclusive,
                 keeper: Default::default(),
                 compiling: Default::default(),
                 guard: Default::default(),
@@ -856,7 +899,11 @@ impl Gpu {
         Raw { instance: &self.instance, physical: self.pdev, device: &self.dev }
     }
 
-    /// The pipeline cache, to keep for the next run.
+    /// Names this card with this driver, whatever it can keep.
+    pub fn same(&self) -> &str {
+        &self.same
+    }
+    /// The pipeline cache, to keep for the next run where the driver gives no pieces (`pieces_hold_for`).
     pub fn cache_data(&self) -> Vec<u8> {
         // SAFETY: the device's own cache.
         unsafe { self.dev.get_pipeline_cache_data(self.cache) }.unwrap_or_default()

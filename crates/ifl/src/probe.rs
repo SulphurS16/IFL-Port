@@ -994,6 +994,18 @@ pub fn put_at(to: [f32; 3], turned: Option<[f32; 2]>) -> Result<(), String> {
         turned.map_or(Ok(()), |t| turn(hero, t))
     })?
 }
+/// Puts the hero so far above where she is now (centimetres), to come down by herself (`drop <metres>`).
+pub fn drop_from(up: f32) -> Result<(), String> {
+    there(move || -> Result<(), String> {
+        let hero = crate::steps::hero() as usize;
+        if hero == 0 {
+            return Err("the hero isn't in the world".into());
+        }
+        // SAFETY: as in `goto`.
+        let at = unsafe { ((hero + 0x120) as *const [f32; 3]).read_unaligned() };
+        put(hero, [at[0], at[1], at[2] + up])
+    })?
+}
 /// Turns the hero and the player's camera so far round, and the camera up or down. For the main thread, between two frames.
 fn turn(hero: usize, to: [f32; 2]) -> Result<(), String> {
     let camera = place("camera+330")?;

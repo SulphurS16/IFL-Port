@@ -904,11 +904,17 @@ impl Card {
     pub fn given(&self, frame: u64) -> u64 {
         self.given[frame as usize % 8].load(std::sync::atomic::Ordering::Relaxed)
     }
-    /// Waits until a frame is drawn. False: the card doesn't answer.
+    /// Waits until a frame is drawn. False: the card doesn't answer. (While a draw waits for the driver to make its program or pipeline the card has nothing to answer: some take the driver longer than
+    /// 15 s where it lacks what makes them short and the processor is busy, and until 2026-12-26 that ended the game as if the card were lost, a test run. Five minutes are too long for that too.)
     pub fn wait_for(&self, frame: u64) -> bool {
         let mut f = self.frames.lock();
+        let (from, mut quiet) = (std::time::Instant::now(), std::time::Instant::now());
         while *f < frame {
-            if self.frame_done.wait_for(&mut f, std::time::Duration::from_secs(15)).timed_out() {
+            self.frame_done.wait_for(&mut f, std::time::Duration::from_secs(1));
+            if self.programs.are_waited_for() && from.elapsed().as_secs() < 300 {
+                quiet = std::time::Instant::now();
+            }
+            if *f < frame && quiet.elapsed().as_secs() >= 15 {
                 return false;
             }
         }

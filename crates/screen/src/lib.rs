@@ -3,6 +3,7 @@
 
 pub mod even;
 pub mod line;
+pub mod moments;
 pub mod window;
 
 use gpu::{Commands, Filter, Format, Gpu, Load, Module, Pass, Pipeline, PipelineDesc, Rect, SamplerDesc, Topology, View, Viewport, Wrap};

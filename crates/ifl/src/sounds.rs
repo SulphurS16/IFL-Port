@@ -3,6 +3,8 @@
 //! A sound that comes from nowhere in the world is started by its number (the hash of its name): 0x530b10, as the engine's menus do it; scripts go through
 //! 0x530bf0 (such a one) and 0x530ff0 (one of an object's). Which one belongs to what was heard with `sounds on` in a list of steps (`TELL`).
 
+#![allow(improper_ctypes_definitions)]
+use crate::moves::Four;
 use crate::say;
 use host::{for_game, ours, theirs};
 use std::sync::Mutex;
@@ -138,17 +140,18 @@ for_game! {
         }
         own::plain()(out, a, b, heard(number))
     }
-    // (`loud` goes in a register of its own, whatever it is to the engine.)
-    fn of_one(loud: f64, out: usize, who: usize, a: usize, number: u64, b: usize, c: u32) -> usize {
+    // (`from`: where on its thing it sounds, four numbers in one register. Until 2026-12-26 it was taken for one number, and only by the compiler's luck did its height come through. Found by the
+    // other ports of the author's.)
+    fn of_one(from: Four, out: usize, who: usize, a: usize, number: u64, b: usize, c: u32) -> usize {
         if TELL.load(Relaxed) {
             say!("sound {number:016x} of {who:x}");
         }
-        own::of_one()(loud, out, who, a, heard(number), b, c)
+        own::of_one()(from, out, who, a, heard(number), b, c)
     }
 }
 ours! {
     places (also): 0x534f90, fn(*const usize), places;
     message (also): 0x8e5d90, fn(usize, *const u16, u32) -> u32, message;
     plain (also): 0x530bf0, fn(usize, usize, usize, u64) -> usize, plain;
-    of_one (also): 0x530ff0, fn(f64, usize, usize, usize, u64, usize, u32) -> usize, of_one;
+    of_one (also): 0x530ff0, fn(Four, usize, usize, usize, u64, usize, u32) -> usize, of_one;
 }

@@ -286,11 +286,18 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Microseconds the game waited for frames before (counted anew for each of the log's lines), and in all.
 static WAITED: AtomicU64 = AtomicU64::new(0);
 static WAITED_ALL: AtomicU64 = AtomicU64::new(0);
+/// Of all: for the card.
+static WAITED_CARD: AtomicU64 = AtomicU64::new(0);
 /// So long the game waited for the card.
 pub fn waited_for_the_card(from: Instant) {
     let us = from.elapsed().as_micros() as u64;
     WAITED.fetch_add(us, Relaxed);
     WAITED_ALL.fetch_add(us, Relaxed);
+    WAITED_CARD.fetch_add(us, Relaxed);
+}
+/// Microseconds the game waited in all, and how much of that for the card. (The rest: for the limit, for the display, to begin late.)
+pub fn waits() -> (u64, u64) {
+    (WAITED_ALL.load(Relaxed), WAITED_CARD.load(Relaxed))
 }
 /// Microseconds the game waited in all for the card, the frame limit and the display, and how many frames there were.
 pub fn waited() -> (u64, u64) {
@@ -899,7 +906,8 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
     };
     let shown = k.window.lock().as_ref().map_or(String::new(), |w| {
         let (a, b, late, uneven) = w.shown();
-        format!(", {a} frames and {b} of them shown ({late} late), {:.2} ms uneven", uneven as f64 / 1e3)
+        let off = crate::window::uneven().map_or(String::new(), |(n, ms, seen)| format!(", {ms:.2} ms off their moments, {seen} of {n} by more than 2.5"));
+        format!(", {a} frames and {b} of them shown ({late} late), {:.2} ms uneven{off}", uneven as f64 / 1e3)
     });
     format!("; {:.2} pictures between frames ({made} in all), each {:.2} ms on the card, {:.2} ms a frame to make them ({:.2} gathering, {:.2} waiting for the camera{off}); without: {late} no camera, {cut} cut, {still} still{foreseen}{shown}", pictures as f64 / of as f64, ms(card, pictures as u64), ms(following, of), ms(gathered, of), ms(waited, of))
 }

@@ -278,6 +278,10 @@ impl Window {
     pub fn hide(self) {
         unsafe { (sdl().hide)(self.0) };
     }
+    /// In front, if the system lets it.
+    pub fn front(self) {
+        unsafe { (sdl().raise)(self.0) };
+    }
     /// Shown again, and in front.
     pub fn raise(self) {
         unsafe {

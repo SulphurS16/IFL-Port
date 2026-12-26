@@ -33,6 +33,8 @@ const FIRST: f32 = 62.0;
 
 /// The setting beside which a number of the player's own can be written, and how many digits it has.
 const LIMIT: &str = "display.frame_limit";
+/// As long as it may stay open how much there is to prepare for the graphics card. (With everything there it is over by then.)
+const A_MOMENT: Duration = Duration::from_millis(2500);
 /// The switch for the check for a new version: this file in the player's folder.
 const NO_CHECK: &str = "no-update-check.txt";
 
@@ -156,6 +158,8 @@ pub struct App {
     preparing: Option<f32>,
     since: Instant,
     waits: bool,
+    /// When Play was pressed before it was known how much there is to prepare.
+    pressed: Option<Instant>,
     running: bool,
     safe: bool,
     custom_rate: bool,
@@ -205,6 +209,7 @@ impl App {
             preparing: None,
             since: Instant::now(),
             waits: false,
+            pressed: None,
             running: false,
             safe: false,
             custom_rate: false,
@@ -311,7 +316,7 @@ impl App {
     }
     /// How far that is, if it takes its time. (With everything there it is over at once.)
     fn prepared(&self) -> Option<f32> {
-        self.preparing.filter(|p| *p < 1.0 && (self.waits || self.since.elapsed() > Duration::from_millis(2500)))
+        self.preparing.filter(|p| *p < 1.0 && (self.waits || self.pressed.is_some() || self.since.elapsed() > A_MOMENT))
     }
     /// Another language: what is wrong with the game's files is said anew in it.
     fn speak(&mut self) {
@@ -379,7 +384,7 @@ impl App {
             Told::Preparing(f) => self.preparing = self.preparing.map(|_| f),
             Told::Prepared => {
                 self.preparing = Some(1.0);
-                if std::mem::take(&mut self.waits) {
+                if std::mem::take(&mut self.waits) | self.pressed.take().is_some() {
                     self.play();
                 }
             }
@@ -476,6 +481,9 @@ impl App {
             self.look_at_game(false);
             return self.fail(text);
         }
+        // (After a fault too: what is there already is known in a moment, and whoever plays again needn't wait for what isn't.)
+        self.preparing = None;
+        self.prepare();
         let logs = matches!(code, exit::CRASH | exit::GAVE_UP | exit::START | exit::CARD_LOST) || text.contains(say("The game stopped because of a fault. The logs show what happened."));
         self.ask = asks(text.into(), if logs { &["Open Logs", "Close"] } else { &["Close"] }, if logs { Then::Logs } else { Then::Nothing });
     }
@@ -485,19 +493,24 @@ impl App {
         if !self.can_play() {
             return;
         }
-        // (Close to its end it isn't worth a question.)
-        if self.prepared().is_some_and(|p| p < 0.98) {
-            self.ask = asks(say("Play now? The game may stutter until your graphics card is prepared.").into(), &["Wait", "Play Now", "Cancel"], Then::PlayNow);
-            return;
+        match self.preparing {
+            Some(p) if p >= 1.0 => self.start(),
+            // (Close to its end it isn't worth a question: the game waits for the rest.)
+            Some(p) if p >= 0.98 => self.wait_for_it(),
+            // (Right after the launcher opened nobody knows yet how much there is to do. With everything there that is over in a moment, and the game starts; else the player is asked.)
+            p if (p.is_none() || self.since.elapsed() <= A_MOMENT) && self.pressed.get_or_insert_with(Instant::now).elapsed() <= A_MOMENT => {}
+            _ => {
+                self.pressed = None;
+                self.ask = asks(say("Play now? The game may stutter until your graphics card is prepared.").into(), &["Wait", "Play Now", "Cancel"], Then::PlayNow);
+            }
         }
-        self.start();
     }
     fn wait_for_it(&mut self) {
         self.waits = true;
         self.say("");
     }
     fn start(&mut self) {
-        (self.waits, self.preparing) = (false, None);
+        (self.waits, self.preparing, self.pressed) = (false, None, None);
         self.work.stop_checking();
         // (The game's program is made for processors with all that the game needs, and can't say so itself on another.)
         if !sys::lacks().is_empty() {
@@ -530,7 +543,7 @@ impl App {
     }
     /// Something moves by itself: another picture is wanted soon.
     pub fn busy(&self) -> bool {
-        self.preparing.is_some_and(|p| p < 1.0) && self.since.elapsed() < Duration::from_secs(3)
+        self.pressed.is_some() || self.preparing.is_some_and(|p| p < 1.0) && self.since.elapsed() < Duration::from_secs(3)
     }
 
     // ---- A new key or button ---------------------------------------------------------------------------------------------------------------------------------
@@ -554,6 +567,10 @@ impl App {
 
     /// Draws the window's picture and does what the player did in it. Whether another picture has to follow at once.
     pub fn draw(&mut self, mut ui: Ui) -> bool {
+        // (Pressed before it was known what there is to prepare.)
+        if self.pressed.is_some() {
+            if self.can_play() { self.play() } else { self.pressed = None }
+        }
         ui.deaf = self.ask.is_some() || self.catching.is_some();
         let names: Vec<String> = TABS.iter().map(|n| say(n).to_string()).collect();
         if let Some(n) = ui.tabs((12.0, 10.0, 756.0, 30.0), &names, self.tab) {

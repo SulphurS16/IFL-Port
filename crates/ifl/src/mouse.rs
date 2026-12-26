@@ -39,6 +39,58 @@ pub fn sensitivity(shares: [f64; 2]) {
 /// -83.2 to 87.5 degrees, `tools/mouse.py`).
 const PITCH: [f32; 2] = [-1.4526, 1.5277];
 
+/// How far the mouse has turned the view since somebody last asked, in radians (for the blur, `shutter.rs`).
+pub fn has_turned() -> f64 {
+    f64::from_bits(TURNED.swap(0, Relaxed))
+}
+static TURNED: AtomicU64 = AtomicU64::new(0);
+/// For tests (`hand <seconds> [<how strongly>] [<which>]`): a hand that looks about as players do, a thousand times a second: quick, uneven turns of a tenth to a third of a second, some back at once,
+/// a little up and down with each, rests between them, and the small shake every hand has. In menus it goes about with the pointer. (After another port of the author's,
+/// `crates/runtime/src/window.rs` there, `inject_hand`.)
+pub fn by_hand(seconds: f64, strong: f64, which: u64) {
+    let run = move || {
+        let mut seed = which.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut dice = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let start = Instant::now();
+        // Where the hand goes from, by how much, from when on, for how long (milliseconds); what was told of it; where the pointer is.
+        let (mut from, mut by, mut at, mut long) = ([0f64; 2], [0f64; 2], 0.0, 1.0);
+        let (mut told, mut pointer) = ([0f64; 2], [0f64; 2]);
+        while start.elapsed().as_secs_f64() < seconds {
+            let t = start.elapsed().as_secs_f64() * 1e3;
+            if t >= at + long {
+                (0..2).for_each(|i| from[i] += by[i]);
+                let back = by[0] != 0.0 && dice() < 0.35;
+                let far = (150.0 + 1900.0 * dice() * dice()) * strong;
+                let side = if back { -by[0].signum() } else if dice() < 0.5 { -1.0 } else { 1.0 };
+                by = [side * far, (dice() - 0.5) * 0.5 * far];
+                // (A long way goes quicker, but takes longer.)
+                long = 80.0 + 60.0 * dice() + 160.0 * (far / 2000.0).sqrt();
+                at = t + if dice() < 0.4 { 0.0 } else { 160.0 * dice() };
+            }
+            let p = ((t - at) / long).clamp(0.0, 1.0);
+            let way = p * p * p * (10.0 - 15.0 * p + 6.0 * p * p);
+            let shake = |k: f64| if p > 0.0 && p < 1.0 { 1.5 * (t * 0.0628 * k).sin() } else { 0.0 };
+            let to: [f64; 2] = [0, 1].map(|i| (from[i] + by[i] * way + shake(1.0 + 0.3 * i as f64)).round());
+            let d = [to[0] - told[0], to[1] - told[1]];
+            if d != [0.0; 2] {
+                told = to;
+                if crate::menus::at_hand() {
+                    pointer = [(pointer[0] + d[0] * 0.7).clamp(-940.0, 940.0), (pointer[1] - d[1] * 1.2).clamp(-520.0, 520.0)];
+                    crate::pointer::point(Some(pointer.map(|v| v as f32)));
+                } else {
+                    moved(d[0], d[1]);
+                }
+            }
+            std::thread::sleep(Duration::from_micros(900));
+        }
+    };
+    let _ = std::thread::Builder::new().name("a hand".into()).spawn(run);
+}
 /// The mouse moved so many counts (from the window, or from a list of steps in test runs).
 pub fn moved(dx: f64, dy: f64) {
     let [sideways, up] = *RADIANS.lock().unwrap();
@@ -125,6 +177,7 @@ fn turn(camera: u64, a: u64, b: u64, c: u64, angles: *mut [f32; 2], speeds: *mut
     if (dx == 0.0 && dy == 0.0) || angles.is_null() {
         return;
     }
+    TURNED.store((f64::from_bits(TURNED.load(Relaxed)) + (dx * sideways).hypot(dy * up)).to_bits(), Relaxed);
     // SAFETY: where the one caller of 0x171410 takes the angles from, just written by the game's own function.
     let a = unsafe { &mut *angles };
     // (Right turns the heading down, as the stick does; up, less on the mouse's axis, looks up, less on the camera's.)

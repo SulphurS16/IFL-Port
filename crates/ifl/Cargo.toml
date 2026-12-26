@@ -11,6 +11,7 @@ atrac9 = { path = "../atrac9" }
 canvas = { path = "../canvas" }
 clib = { path = "../clib" }
 config = { path = "../config" }
+files-kept = { path = "../files", package = "files" }
 draw = { path = "../draw" }
 gnm = { path = "../gnm" }
 gpu = { path = "../gpu" }

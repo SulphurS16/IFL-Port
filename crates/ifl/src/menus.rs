@@ -108,6 +108,11 @@ static LEFT: LazyLock<Mutex<HashMap<usize, Vec<u32>>>> = LazyLock::new(Default::
 
 /// Whether the title is on, with its words after "new game" and until the city's scene begins. (The kind of world, 0x5cba40, doesn't tell: the city's is 3
 /// too.)
+/// Whether keys work menus now: the game's, or a page or question of the port's, in play too. (Until 2026-12-26 only the game's counted, so that Enter and Escape did nothing in a question that came in play.
+/// Found by another port of the author's, ae802fd.)
+pub fn at_hand() -> bool {
+    open() || crate::pages::open()
+}
 /// Whether a menu is open: there is one on top of their stack.
 pub fn open() -> bool {
     get::<usize>(host::at(at::TOP)) != 0

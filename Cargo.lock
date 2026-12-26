@@ -182,6 +182,7 @@ dependencies = [
  "clib",
  "config",
  "draw",
+ "files",
  "gnm",
  "gpu",
  "host",

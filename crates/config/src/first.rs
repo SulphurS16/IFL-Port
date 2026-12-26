@@ -26,6 +26,11 @@ pub struct Device {
 const STEP: f64 = 0.17;
 /// A frame there as on the PS4, at the heaviest places known: millions of points of the scene, and milliseconds.
 const FRAMES: [(f64, f64); 3] = [(0.52, 3.0), (2.07, 4.5), (8.29, 9.5)];
+/// What of such a frame is work that takes a slower card longer: a part of its own and one by the points. The rest of a frame on that fast card is what lies between one piece of work and the next, and
+/// no slower card takes more of it. (Told by the consoles, which draw the same with the same programs: by its arithmetic a PS4 is a forty-fifth of that card and draws this game's 1080 lines in 20 to
+/// 30 ms; this says 53, twice as much, for whatever a PC does worse. Until 2026-12-26 the whole frame counted as work: 200 ms, and an RTX 3060 would have been given a third of 1080 lines. After the
+/// other ports of the author's, whose two numbers these are.)
+const WORK: (f64, f64) = (0.3, 0.39);
 /// How many times as long it takes at each step of quality (`list::QUALITY`).
 const LONGER: [f64; 3] = [0.85, 1.0, 1.25];
 /// What such a frame may take, so that 60 a second stay where more goes on.
@@ -37,7 +42,8 @@ fn takes(d: &Device, points: f64, quality: usize) -> Option<f64> {
     let m = points / 1e6;
     let i = FRAMES.iter().position(|f| m <= f.0).unwrap_or(FRAMES.len() - 1).max(1);
     let ((x0, y0), (x1, y1)) = (FRAMES[i - 1], FRAMES[i]);
-    Some((y0 + (m - x0) * (y1 - y0) / (x1 - x0)).max(0.5 * FRAMES[0].1) * slower * LONGER[quality])
+    let there = (y0 + (m - x0) * (y1 - y0) / (x1 - x0)).max(0.5 * FRAMES[0].1);
+    Some((there * slower.min(1.0) + (slower - 1.0).max(0.0) * (WORK.0 + WORK.1 * m)) * LONGER[quality])
 }
 
 /// 0: graphics in the processor, or a small PC; 1: an old or small card; 2: one in the middle; 3: a large one.
@@ -134,6 +140,8 @@ mod tests {
             assert!(l.windows(2).all(|w| w[1] <= w[0]), "{l:?}");
             assert_eq!((l[0], l[59]), (100, 33));
         }
+        // An RTX 3060 (about four times as slow) draws 1080 lines as they are, an RTX 4070 1440, an RTX 2070 1080; a GTX 1060 brings them up from two thirds.
+        assert_eq!([of(4.0, [1920, 1080]).0, of(2.0, [2560, 1440]).0, of(6.0, [1920, 1080]).0, of(14.0, [1920, 1080]).0], [100, 100, 100, 67]);
         // A small memory still means coarser textures and no finer shadows, however quick the card.
         let l = choose(&Device { step: Some(STEP), ..device(true, 4000, 12, 16_384, [1920, 1080]) });
         assert_eq!(l, [("graphics.texture_detail", "reduced".to_string())]);

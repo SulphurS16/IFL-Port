@@ -4,10 +4,13 @@
 //! seconds wherever something is seen for the first time (measured 2026-12-24 with nothing kept, a test run). What was made is kept (`draw::store`), so this
 //! is needed once, and again after an update of the graphics driver or of the port that changes them; with everything there it is over in a moment.
 //!
-//! **Which of them play uses was noted in test runs**: `known/places.txt` has their names (a hash of each one's code), in the order a new player meets them, and where each lies in the American
-//! release's packages; `known/formats.txt` what the driver has to make of them for the draws they are used in (`draw::programs::FORMATS`). Names, numbers and places: nothing of a program can be made
-//! from them. (`crates/shaders/examples/known.rs` makes the lists.) That is half of the 11,000 the packages have. The rest, which no run ever used, is made when all that is done, for as long as whoever
-//! started this leaves it at it: the launcher, until Play is pressed or it is closed. In play one of those is made only when something asks for it (`Programs::soon`).
+//! **All of them are made before anybody plays**: the 11,000 different ones the packages have, with every form one may turn out to have (`Programs::keep_others`), some 12,000 in all. Which of them play
+//! uses was noted in test runs, and they come first, in the order a new player meets them: `known/places.txt` has their names (a hash of each one's code) and where each lies in the American release's
+//! packages; `known/formats.txt` what the driver has to make of them for the draws they are used in (`draw::programs::FORMATS`). Names, numbers and places: nothing of a program can be made from them.
+//! (`crates/shaders/examples/known.rs` makes the lists.) That is half. Until 2026-12-26 only that half was made first and the rest behind "ready", and in the sixth minute of the author's play an effect
+//! no test run had met made four of the rest in one frame, which took 169 ms.
+//!
+//! Whoever started this may end it at any time by closing its standard input: what is made by then is kept, and what the driver is at then doesn't count as something it crashed in (`gpu::guard`).
 //!
 //! In another release they may lie elsewhere: what isn't where the list says is looked for in all packages (`find`).
 
@@ -170,15 +173,35 @@ fn find(files: &BTreeMap<String, PathBuf>) -> Vec<shaders::Program> {
     l.into_iter().map(|x| x.1.0).collect()
 }
 
-/// Makes everything on the list that isn't kept yet. Says how far it is on the standard output, `<done> <of>`, a line at a time; the last one is `ready`. Then it goes on with the rest and says
-/// nothing more. Who started it may end it at any time: what is made by then is kept.
-pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
+/// How many different programs the American release has: said as long as those of the player's copy aren't counted.
+const ALL: usize = 10_977;
+/// Where the driver's own words for what it made are kept, if it gives nothing smaller (`Gpu::pieces_hold_for`), and what they were at the start.
+pub fn cache_file(made: &Path) -> PathBuf {
+    made.join("programs").join("cache.bin")
+}
+pub fn cache(made: &Path) -> Vec<u8> {
+    std::fs::read(cache_file(made)).unwrap_or_default()
+}
+/// Keeps them, where nothing else does.
+pub fn keep_cache(g: &gpu::Gpu, p: &Programs, made: &Path) {
+    if g.pieces_hold_for().is_some() || p.keeps() {
+        return;
+    }
+    let b = g.cache_data();
+    if let Err(e) = files_kept::replace(&cache_file(made), &b) {
+        gpu::say(1, &format!("what the driver made can't be kept: {e}"));
+    }
+}
+
+/// Makes everything that isn't kept yet. Says how far it is on the standard output, `<done> <of>`, a line at a time; the last one is `ready`. Ends when that is done, or when its standard input is
+/// closed (`listens`: there is somebody who may).
+pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) -> u8 {
     let folders = game::find(folder);
     if folders.is_empty() {
         return exit::NO_GAME;
     }
     // (A card that isn't good enough says so before the game does.)
-    let g = match gpu::Gpu::new(&[], false, upscaler::extras(&paths.made)) {
+    let g = match gpu::Gpu::new(&cache(&paths.made), false, upscaler::extras(&paths.made)) {
         Ok(g) => g,
         Err(e) => {
             println!("{e}");
@@ -186,41 +209,48 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
         }
     };
     let p = Programs::new(g, 0, Some(&paths.made.join("programs")), Some(memory::MOVES), &tiles::NUMBERS, known());
-    let (ready, there) = (p.is_prepared(), packages(&folders));
     let say_so = || {
         println!("ready");
         let _ = std::io::stdout().flush();
     };
-    if ready {
+    if p.is_prepared() {
         say_so();
-        if p.is_all_made() {
-            return exit::FINE;
-        }
+        return exit::FINE;
     }
+    if listens {
+        let made = paths.made.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            // (What the driver is at isn't waited for: some programs take it seconds. Threads in the middle of its code don't bear a program that ends in order.)
+            g.ended();
+            keep_cache(g, p, &made);
+            sys::fault::leave(exit::FINE as i32);
+        });
+    }
+    let there = packages(&folders);
     let (names, list) = places();
     let files: Vec<Option<Package>> = names.iter().map(|n| Package::open(there.get(&n.to_lowercase())?)).collect();
     // (Two thirds of the processor, and behind everything else: the PC stays its owner's. More than a dozen at once does drivers no good.)
     let threads = threads.unwrap_or(sys::cores::count() * 2 / 3).clamp(1, 12);
-    let (done, told) = (AtomicUsize::new(0), Mutex::new(Instant::now()));
+    let (done, all, told) = (AtomicUsize::new(0), AtomicUsize::new(ALL), Mutex::new(Instant::now()));
     let make = |x: shaders::Program| {
         let x = p.add(x);
-        // (What play has shown of it, no more; of the few that draw and were never met, what they may turn out to be.)
-        if p.is_seen(x) {
-            p.keep_as_seen(x);
-        } else {
-            p.keep(x);
-            p.keep_others(x);
+        // (What play has shown of it, and whatever else it may turn out to be.)
+        p.keep_as_seen(x);
+        p.keep_others(x);
+        if g.caps.rays {
+            p.keep_corners(x);
         }
         let n = done.fetch_add(1, Relaxed) + 1;
         let mut t = told.lock().unwrap();
-        if n <= list.len() && t.elapsed() >= Duration::from_millis(100) {
+        if t.elapsed() >= Duration::from_millis(100) {
             *t = Instant::now();
-            println!("{n} {}", list.len());
+            println!("{n} {}", all.load(Relaxed).max(n));
             let _ = std::io::stdout().flush();
         }
     };
     // `f` for each number up to `n`, by so many threads. (Translating goes deep.)
-    let all = |n: usize, threads: usize, f: &(dyn Fn(usize) + Sync)| {
+    let each = |n: usize, f: &(dyn Fn(usize) + Sync)| {
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for i in 0..threads {
@@ -234,31 +264,51 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
             }
         });
     };
-    if !ready {
-        let lost = Mutex::new(HashSet::new());
-        all(list.len(), threads, &|i| {
+    // Those play is known to use, where the list says; then all that the packages have and that weren't there.
+    let had: Mutex<HashSet<String>> = Mutex::default();
+    let rest = std::thread::scope(|s| {
+        let all_there = s.spawn(|| find(&there));
+        each(list.len(), &|i| {
             let (name, file, at) = list[i];
-            match files.get(file).and_then(Option::as_ref).and_then(|f| f.program(name, at)) {
-                Some(x) => make(x),
-                None => _ = lost.lock().unwrap().insert(name),
+            if had.lock().unwrap().contains(name) {
+                return;
+            }
+            if let Some(x) = files.get(file).and_then(Option::as_ref).and_then(|f| f.program(name, at)) {
+                had.lock().unwrap().insert(name.to_string());
+                make(x);
             }
         });
-        let lost = lost.into_inner().unwrap();
-        if !lost.is_empty() {
-            let t = Instant::now();
-            let l: Vec<_> = find(&there).into_iter().filter(|x| lost.contains(&name_of(x)[..])).map(|x| Mutex::new(Some(x))).collect();
-            gpu::say(1, &format!("{} programs don't lie where they do in the American release; {} of them found elsewhere in {:.1} s", lost.len(), l.len(), t.elapsed().as_secs_f64()));
-            all(l.len(), threads, &|i| _ = l[i].lock().unwrap().take().map(make));
-        }
-        p.set_prepared();
-        say_so();
+        all_there.join().unwrap_or_default()
+    });
+    let had = had.into_inner().unwrap();
+    all.store(rest.len().max(done.load(Relaxed)), Relaxed);
+    let lost = rest.len().saturating_sub(ALL).max(ALL.saturating_sub(rest.len()));
+    if lost > 0 {
+        gpu::say(1, &format!("this copy has {} programs, the American release {ALL}", rest.len()));
     }
-    // The rest. Nobody waits for it: half as many threads.
-    done.store(list.len(), Relaxed);
     let known: HashSet<&str> = list.iter().map(|x| x.0).collect();
-    let rest: Vec<_> = find(&there).into_iter().filter(|x| !known.contains(&name_of(x)[..])).map(|x| Mutex::new(Some(x))).collect();
-    all(rest.len(), threads.div_ceil(2), &|i| _ = rest[i].lock().unwrap().take().map(make));
-    p.set_all_made();
+    let mut rest: Vec<_> = rest.into_iter().filter(|x| !had.contains(&name_of(x))).collect();
+    // (What play uses lies elsewhere in another release: it still comes first.)
+    rest.sort_by_key(|x| !known.contains(&name_of(x)[..]));
+    let rest: Vec<_> = rest.into_iter().map(|x| Mutex::new(Some(x))).collect();
+    each(rest.len(), &|i| _ = rest[i].lock().unwrap().take().map(make));
+    // (A card that joins nothing from parts: whole, as test runs saw them.)
+    let whole = p.drawn();
+    all.fetch_add(whole.len(), Relaxed);
+    each(whole.len(), &|i| {
+        p.keep_drawn(&whole[i]);
+        let n = done.fetch_add(1, Relaxed) + 1;
+        let mut t = told.lock().unwrap();
+        if t.elapsed() >= Duration::from_millis(100) {
+            *t = Instant::now();
+            println!("{n} {}", all.load(Relaxed).max(n));
+            let _ = std::io::stdout().flush();
+        }
+    });
+    p.set_prepared();
+    keep_cache(g, p, &paths.made);
+    g.ended();
+    say_so();
     exit::FINE
 }
 /// The game was started by itself, and hasn't been prepared for this card yet: the launcher does that first and then starts it. False: it can't.

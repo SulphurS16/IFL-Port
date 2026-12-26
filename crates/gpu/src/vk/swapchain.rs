@@ -48,6 +48,8 @@ pub struct Swapchain {
     pub mode: Present,
     /// Images beyond the usual number (for pictures between frames, which wait for their moment).
     pub more: u32,
+    /// The player wants the screen for the game alone (exclusive fullscreen); elsewhere the driver mustn't take it.
+    pub alone: bool,
 }
 
 impl Gpu {
@@ -68,7 +70,7 @@ impl Gpu {
     pub fn swapchain(&'static self, surface: Surface, size: (u32, u32), mode: Present, hdr: bool) -> Result<Swapchain, String> {
         // SAFETY: a plain fence.
         let given = err("fence", unsafe { self.dev.create_fence(&Default::default(), None) })?;
-        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], given, asked: None, version: 0, width: 0, height: 0, mode, reflex: Default::default(), more: 0 };
+        let mut s = Swapchain { gpu: self, surface, raw: vk::SwapchainKHR::null(), images: vec![], views: vec![], hdr: None, ready: vec![], given, asked: None, version: 0, width: 0, height: 0, mode, reflex: Default::default(), more: 0, alone: false };
         s.resize(size, mode, hdr)?;
         Ok(s)
     }
@@ -152,6 +154,8 @@ impl Swapchain {
             let f = wide.map(|w| w.0).or(formats.iter().filter(plain).find(|f| f.format == vk::Format::B8G8R8A8_UNORM)).or(formats.iter().filter(plain).find(|f| f.format == vk::Format::R8G8B8A8_UNORM)).or(formats.first()).ok_or("the window has no format")?;
             let modes = g.surface.get_physical_device_surface_present_modes(g.pdev, self.surface.raw).unwrap_or_default();
             let want = match mode {
+                // (A pretended display takes its pictures by itself: `screen::PRETENDS`.)
+                Present::Wait if std::env::var_os("SCREEN_PRETENDS").is_some() => vk::PresentModeKHR::MAILBOX,
                 Present::Wait => vk::PresentModeKHR::FIFO,
                 Present::Newest => vk::PresentModeKHR::MAILBOX,
                 Present::Immediate => vk::PresentModeKHR::IMMEDIATE,
@@ -175,6 +179,10 @@ impl Swapchain {
                 .old_swapchain(self.raw);
             let mut late = vk::SwapchainLatencyCreateInfoNV::default().latency_mode_enable(true);
             let info = if g.caps.reflex { info.push_next(&mut late) } else { info };
+            // (A window over the whole screen: a driver may take the screen for itself then and change its mode, as NVIDIA's does, only where the player wants the screen for the game alone.)
+            let alone = if self.alone { vk::FullScreenExclusiveEXT::DEFAULT } else { vk::FullScreenExclusiveEXT::DISALLOWED };
+            let mut alone = vk::SurfaceFullScreenExclusiveInfoEXT::default().full_screen_exclusive(alone);
+            let info = if g.exclusive { info.push_next(&mut alone) } else { info };
             self.quiet();
             let made = err("swapchain", g.swap.create_swapchain(&info, None));
             // (Retired by the attempt, whether it came to anything or not.)
@@ -276,11 +284,14 @@ impl Swapchain {
 pub enum Refusal {
     /// It changed: `Swapchain::resize` first.
     Changed,
+    /// The driver has lost what stands for the window: `Swapchain::resurface` first.
+    Lost,
     Other(String),
 }
 fn refusal(e: vk::Result, what: &str) -> Refusal {
     match e {
-        vk::Result::ERROR_OUT_OF_DATE_KHR => Refusal::Changed,
+        vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT => Refusal::Changed,
+        vk::Result::ERROR_SURFACE_LOST_KHR => Refusal::Lost,
         e => Refusal::Other(format!("{what}: {e}")),
     }
 }

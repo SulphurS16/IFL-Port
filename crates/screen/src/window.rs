@@ -28,6 +28,7 @@ pub struct Window {
     /// When it was last asked for that.
     asked_hdr: Instant,
     more: u32,
+    alone: bool,
     /// The images are of another size than the window, or wrong otherwise.
     stale: bool,
     /// The display took no picture for so long that nobody waits for it any more.
@@ -57,6 +58,9 @@ struct Shared {
     drawn: Mutex<VecDeque<(u64, usize, Instant, Place)>>,
     more: Condvar,
     stale: AtomicBool,
+    /// The driver has lost the window's surface; the system has the display set to HDR.
+    lost: AtomicBool,
+    hdr_there: AtomicBool,
     /// Pictures refused as they were handed over, since one was taken.
     refused: AtomicU32,
     /// Pictures shown (the frames, those between), those between that came late (their moment had passed by a millisecond when they were
@@ -78,6 +82,9 @@ struct Shared {
 pub fn number_of((frame, between): Place) -> u64 {
     frame * 16 + between as u64
 }
+/// For tests, which show their window behind all others, where the system takes few of its pictures (`SCREEN_PRETENDS=<rate>`): with V-Sync a display that isn't there takes one at each of its steps,
+/// in line as a real one would, while the window itself waits for nothing.
+static PRETENDS: std::sync::LazyLock<Option<f64>> = std::sync::LazyLock::new(|| std::env::var("SCREEN_PRETENDS").ok()?.parse().ok().filter(|r| *r > 1.0));
 /// So long nobody hears of a picture on its way before the display counts as taking none.
 const SILENCE: Duration = Duration::from_millis(250);
 
@@ -97,6 +104,21 @@ impl Shared {
                 Err(_) if Instant::now() >= until => return None,
                 Err(_) => std::thread::sleep(Duration::from_micros(100)),
             }
+        }
+    }
+    /// The pretended display: at each of its steps the first picture in line comes onto it.
+    fn pretend(&self, rate: f64) {
+        let step = Duration::from_secs_f64(1.0 / rate);
+        let mut next = Instant::now();
+        loop {
+            next = (next + step).max(Instant::now() - step);
+            while let Some(left) = next.checked_duration_since(Instant::now()).filter(|l| !l.is_zero()) {
+                if left > Duration::from_micros(1500) { std::thread::sleep(left - Duration::from_millis(1)) } else { std::thread::yield_now() }
+            }
+            let mut l = self.line.0.lock().unwrap();
+            l.came(next, step);
+            drop(l);
+            self.line.1.notify_all();
         }
     }
     /// Asks for each picture on its way whether it is on the screen, one after the other. (One thread alone: the driver tells a second one only at the next
@@ -130,7 +152,7 @@ impl Shared {
             self.line.1.notify_all();
         }
     }
-    /// Hands the pictures over, each at its moment. (One whose moment is still to come goes at once when the next frame's picture is there.)
+    /// Hands the pictures over, each at its moment. (One whose moment is still to come goes at once when three more wait.)
     fn run(&self) {
         let mut number = 0;
         loop {
@@ -142,7 +164,8 @@ impl Shared {
                         continue;
                     };
                     let left = when.saturating_duration_since(Instant::now());
-                    if left.is_zero() || q.iter().skip(1).any(|x| x.3.1 == 0) {
+                    // (Not for longer than there are images for others.)
+                    if left.is_zero() || q.len() > 3 {
                         break q.pop_front().unwrap();
                     }
                     // (The system's sleep is good to half a millisecond or so; the rest is waited for awake.)
@@ -189,6 +212,10 @@ impl Shared {
                     }
                     Ok(()) => self.took.store(0, Relaxed),
                     Err(Refusal::Changed) => self.stale.store(true, Relaxed),
+                    Err(Refusal::Lost) => {
+                        self.lost.store(true, Relaxed);
+                        self.stale.store(true, Relaxed);
+                    }
                     Err(Refusal::Other(e)) => {
                         if self.refused.fetch_add(1, Relaxed) < ROW {
                             gpu::say(1, &format!("the window: {e}"));
@@ -232,7 +259,7 @@ impl Shows {
         let until = Instant::now() + step * 3 + Duration::from_millis(5);
         let mut l = self.0.line.0.lock().unwrap();
         let before = l.before(frame, pictures);
-        while !l.quiet && l.seen < before {
+        while !l.quiet && (l.seen < before || l.is_full()) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 l.quiet = true;
@@ -264,6 +291,14 @@ impl Shows {
         self.0.g.anti_lag(n.map(|n| (LagStep::Input, n)));
         self.0.lag.store(n.unwrap_or(0), Relaxed);
     }
+    /// How many pictures a second the display really takes from this window, where that is what holds them up (`Line::takes`).
+    pub fn takes(&self) -> Option<f64> {
+        if self.paces() { self.0.line.0.lock().unwrap().takes() } else { None }
+    }
+    /// Since this was last asked, with V-Sync: pictures that came onto the screen, those that came late, the longest time between two in microseconds.
+    pub fn told(&self) -> (u32, u32, u32) {
+        std::mem::take(&mut self.0.line.0.lock().unwrap().told)
+    }
     /// The game's own frames that came onto the screen since this was last asked, and when.
     pub fn came(&self) -> Vec<(u64, Instant)> {
         std::mem::take(&mut self.0.line.0.lock().unwrap().came)
@@ -274,15 +309,15 @@ impl Window {
     /// `surface` makes one for the window, now and again whenever the driver has lost it.
     pub fn new(g: &'static Gpu, surface: Box<dyn Fn() -> Result<Surface, String> + Send>, size: fn() -> (u32, u32), mode: Present, hdr: bool) -> Result<Window, String> {
         let s = surface()?;
-        let shared = Arc::new(Shared { g, marks: AtomicBool::new(false), lag: AtomicU64::new(0), images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), refused: AtomicU32::new(0), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
+        let shared = Arc::new(Shared { g, marks: AtomicBool::new(false), lag: AtomicU64::new(0), images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), lost: AtomicBool::new(false), hdr_there: AtomicBool::new(false), refused: AtomicU32::new(0), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
         let to = shared.clone();
         std::thread::Builder::new().name("shows".into()).spawn(move || to.run()).map_err(|e| e.to_string())?;
         if g.caps.present_wait {
             let of = shared.clone();
-            std::thread::Builder::new().name("on the screen".into()).spawn(move || of.ask()).map_err(|e| e.to_string())?;
+            std::thread::Builder::new().name("on the screen".into()).spawn(move || match *PRETENDS { Some(rate) => of.pretend(rate), None => of.ask() }).map_err(|e| e.to_string())?;
         }
         let offers_hdr = shared.images.lock().unwrap().offers_hdr();
-        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, offers_hdr, asked_hdr: Instant::now(), more: 0, stale: false, rests: false, trouble: Trouble::default(), surface })
+        Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, offers_hdr, asked_hdr: Instant::now(), more: 0, alone: false, stale: false, rests: false, trouble: Trouble::default(), surface })
     }
     /// Whether the last picture went to a display that is set to HDR.
     pub fn takes_hdr(&self) -> bool {
@@ -293,9 +328,11 @@ impl Window {
         self.offers_hdr
     }
     /// How frames wait for the display from now on, whether an HDR display gets HDR, how many pictures between two frames there may be.
-    pub fn set(&mut self, mode: Present, hdr: bool, more: u32) {
-        self.stale |= (mode, hdr, more) != (self.mode, self.hdr, self.more);
-        (self.mode, self.hdr, self.more) = (mode, hdr, more);
+    /// `alone`: the player wants the screen for the game alone. `hdr_there`: the system has the display set to HDR.
+    pub fn set(&mut self, mode: Present, hdr: bool, more: u32, alone: bool, hdr_there: bool) {
+        self.stale |= (mode, hdr, more, alone) != (self.mode, self.hdr, self.more, self.alone);
+        (self.mode, self.hdr, self.more, self.alone) = (mode, hdr, more, alone);
+        self.shared.hdr_there.store(hdr_there, Relaxed);
     }
     /// When pictures are on the screen, for whoever begins the frames.
     pub fn shows(&self) -> Shows {
@@ -340,7 +377,7 @@ impl Window {
         if r.is_err() && row >= ROW { Ok(false) } else { r }
     }
     /// Shows a picture that was drawn by what the device already has to do, at a moment. `of`: its place among all pictures (one between two
-    /// frames is left out where no image is free). False: there is nothing to show it on (minimized, or the display takes nothing).
+    /// frames is left out where no image comes free in time). False: there is nothing to show it on (minimized, or the display takes nothing).
     fn show_now(&mut self, p: &Shown, look: &Look, when: Instant, of: Place) -> Result<bool, String> {
         let between = of.1 != 0;
         let size = (self.size)();
@@ -348,31 +385,45 @@ impl Window {
             return Ok(false);
         }
         self.stale |= self.shared.stale.swap(false, Relaxed);
-        let until = Instant::now() + if between || self.rests { Duration::ZERO } else { PATIENCE };
+        let mut lost = self.shared.lost.swap(false, Relaxed);
+        // (One between two frames is worth waiting for until a step of the display's behind its moment: the thread that shows holds the images for as long as the display takes to accept one. Until
+        // 2026-12-26 it was left out at once, and three of four were made for nothing.)
+        let step = Duration::from_nanos(self.shared.step.load(Relaxed));
+        let until = if self.rests { Instant::now() } else if between { when.max(Instant::now()) + step } else { Instant::now() + PATIENCE };
         let shared = self.shared.clone();
         let (images, next) = loop {
             let Some(mut images) = shared.images(until) else { return self.nothing(between) };
             self.stale |= size != (images.width, images.height);
-            // (HDR is wished for, but the display wasn't set to it, or isn't any more: looked at again every two seconds.)
-            if self.asked_hdr.elapsed() > Duration::from_secs(2) {
+            // (HDR is wished for, but the display wasn't set to it, or isn't any more: looked at again every two seconds, but only while the system says that the display is set to HDR. A driver may take
+            // its time over the answer, up to 10 s where it hangs, and the picture waits: found by another port of the author's, f8526f1.)
+            if self.shared.hdr_there.load(Relaxed) != self.offers_hdr && self.asked_hdr.elapsed() > Duration::from_secs(2) {
                 self.asked_hdr = Instant::now();
                 self.offers_hdr = images.offers_hdr();
+                self.offers_hdr &= self.shared.hdr_there.load(Relaxed);
                 self.stale |= self.hdr && self.offers_hdr != images.hdr.is_some();
+            }
+            // (The driver has lost its surface, as when another program takes the screen for itself or the driver starts anew: another one at once. Two seconds went by until 2026-12-26.)
+            if std::mem::take(&mut lost) {
+                gpu::say(1, "the window's surface is lost: another one is made");
+                images.resurface((self.surface)()?);
             }
             if self.stale {
                 // (What was drawn into the old images goes with them.)
                 shared.drawn.lock().unwrap().clear();
                 shared.line.0.lock().unwrap().given_up();
-                images.more = self.more;
+                (images.more, images.alone) = (self.more, self.alone);
                 if !images.resize(size, self.mode, self.hdr)? {
                     return Ok(false);
                 }
                 self.stale = false;
             }
-            match if ASLEEP.load(Relaxed) { Ok(None) } else { images.take() } {
+            // (A pretended display has no more room than a real one: its line and what is drawn for it take the images.)
+            let full = PRETENDS.is_some() && images.mode == Present::Wait && shared.line.0.lock().unwrap().on_the_way.len() + shared.drawn.lock().unwrap().len() + 2 > images.images.len();
+            match if ASLEEP.load(Relaxed) || full { Ok(None) } else { images.take() } {
                 Ok(Some(i)) => break (images, i),
                 Ok(None) => {}
                 Err(Refusal::Changed) => self.stale = true,
+                Err(Refusal::Lost) => (lost, self.stale) = (true, true),
                 Err(Refusal::Other(e)) => return Err(e),
             }
             // (The thread that shows needs them meanwhile: it is what gives images back.)

@@ -10,8 +10,9 @@
 //!   (`ui_cursor`: the upgrades and the challenges).
 //! * A click on the chosen one confirms it; on a value it takes the next one, on a bar it sets it.
 //!
-//! The mark takes a moment to slide to where it belongs: nothing new is chosen before it has come to rest. Everything here runs on the game's main thread, before
-//! the engine works its menu.
+//! The scripts do at once what they are told, but their mark takes 0.15 to 0.2 s to slide to where it belongs. So what the pointer chose last is remembered (`Chosen`), and the mark is put there right
+//! away (`placed`): the choice follows the pointer from frame to frame. (Until 2026-12-26 nothing new was chosen before the mark had come to rest, and the author saw it trail behind the mouse.) Only
+//! where somebody else chose, by keys or a controller, does the mark itself say which one it is. Everything here runs on the game's main thread, before the engine works its menu.
 
 use crate::pads;
 use crate::{menus, sounds};
@@ -98,6 +99,7 @@ struct Pointer {
     /// The mark at the last look, and how many looks it has stood still.
     mark: [f32; 2],
     still: u32,
+    chosen: Option<Chosen>,
     /// The bar that is being pulled (its row's thing), and the step it was set to last.
     pulls: Option<(usize, i32)>,
     /// The map: the place in the world that was taken hold of, where the pointer was then, and whether it has moved since (else it is a click).
@@ -106,7 +108,87 @@ struct Pointer {
     goes: Option<[f32; 2]>,
 }
 static POINTER: Mutex<Pointer> =
-    Mutex::new(Pointer { at: None, moved: false, click: false, held: false, mark: [0.0; 2], still: 0, pulls: None, grabs: None, goes: None });
+    Mutex::new(Pointer { at: None, moved: false, click: false, held: false, mark: [0.0; 2], still: 0, chosen: None, pulls: None, grabs: None, goes: None });
+/// What the scripts were told to choose last, for the pointer: on which page, among how many, which one (from the top), and when.
+#[derive(Clone, Copy, Debug)]
+struct Chosen {
+    page: usize,
+    of: usize,
+    row: usize,
+    since: std::time::Instant,
+}
+/// So long the mark may still be on its way after that. (In rest somewhere else later on, it was somebody else, or the script didn't do it.)
+const SLIDES: std::time::Duration = std::time::Duration::from_millis(400);
+impl Chosen {
+    /// Which row is the chosen one: as it was told, unless the mark, by itself, has come to rest at another one since. None: that can't be said now.
+    fn row(this: &mut Option<Chosen>, page: usize, of: usize, rests_at: Option<usize>) -> Option<usize> {
+        if let Some(c) = this
+            && (c.page, c.of) == (page, of)
+            && (c.since.elapsed() < SLIDES || rests_at.is_none_or(|r| r == c.row))
+        {
+            return Some(c.row);
+        }
+        *this = None;
+        rests_at
+    }
+}
+/// The thing that is the mark on the page that is open, and the row it is to be at while the pointer chooses.
+#[derive(Clone, Copy)]
+struct Mark {
+    thing: usize,
+    row: usize,
+    /// Where that row was when it was last brought up to date, and in which frame. (Nobody looks at the row by itself: it may be gone.)
+    at: [f32; 2],
+    frame: u64,
+    /// It is the cut-out over the row (its lower and its upper edge, in parts of half the screen's height); else it stands where the row does.
+    cut: bool,
+    /// Where the script had it last, and what was put there instead.
+    wants: [f32; 2],
+    put: [f32; 2],
+}
+static MARKS: Mutex<Option<Mark>> = Mutex::new(None);
+impl Mark {
+    /// Where those two numbers stand: of the cut-out in the thing itself, else in its first joint, which the engine has just worked out and draws it by.
+    fn field(thing: usize, cut: bool) -> [usize; 2] {
+        let joints: usize = get(thing + 0x288);
+        match cut {
+            true => [thing + 0x514, thing + 0x51c],
+            false if joints != 0 && get::<i32>(thing + 0x290) > 0 => [joints + 48, joints + 52],
+            false => [thing + 0x190, thing + 0x194],
+        }
+    }
+    /// It has been brought up to date: what the script wants is remembered, and it stands at its row.
+    fn placed(&mut self) {
+        let at = Mark::field(self.thing, self.cut);
+        let now = at.map(get::<f32>);
+        if (0..2).any(|k| now[k].to_bits() != self.put[k].to_bits()) {
+            self.wants = now;
+        }
+        let row = self.at;
+        self.put = if self.cut {
+            let half = (self.wants[1] - self.wants[0]) * 0.5;
+            [row[1] / 540.0 - half, row[1] / 540.0 + half]
+        } else {
+            // (On challenges it stands beside its row, on upgrades on it: as far to the side as the script has it.)
+            [if (self.wants[0] - row[0]).abs() > 100.0 { self.wants[0] } else { row[0] }, row[1]]
+        };
+        // (All of its joints go along.)
+        let joints = if self.cut { 0 } else { get::<i32>(self.thing + 0x290).clamp(0, 64) as usize };
+        let by: [f32; 2] = std::array::from_fn(|k| self.put[k] - now[k]);
+        for j in 1..joints {
+            (0..2).for_each(|k| put(at[k] + j * 64, get::<f32>(at[k] + j * 64) + by[k]));
+        }
+        (0..2).for_each(|k| put(at[k], self.put[k]));
+    }
+    /// Where the script has the mark: its own, where another place was put in there.
+    fn wanted(thing: usize, cut: bool) -> [f32; 2] {
+        let now = Mark::field(thing, cut).map(get::<f32>);
+        match &*MARKS.lock().unwrap() {
+            Some(m) if m.thing == thing && (0..2).all(|k| now[k].to_bits() == m.put[k].to_bits()) => m.wants,
+            _ => now,
+        }
+    }
+}
 pub fn point(at: Option<[f32; 2]>) {
     let mut p = POINTER.lock().unwrap();
     p.moved |= at.is_some() && at != p.at;
@@ -270,6 +352,19 @@ fn wanted(now: f32, kept: &mut [f32; 2]) -> f32 {
 }
 /// An object of the menus has been brought up to date (every one of them, each frame): the list and the mark at its side are put where the pointer wants them.
 pub fn placed(o: usize) {
+    {
+        let mut l = MARKS.lock().unwrap();
+        let now = crate::display::frames();
+        if let Some(m) = &mut *l {
+            if m.row == o {
+                (m.at, m.frame) = (get(o + 0x190), now);
+            }
+            if m.thing == o {
+                // (Another page: the row isn't there any more.)
+                if now > m.frame + 3 { *l = None } else { m.placed() }
+            }
+        }
+    }
     let mut s = SCROLL.lock().unwrap();
     let name = menus::name_of(o);
     let joint = |n: usize| get::<usize>(o + 0x288) + n * 64 + 52;
@@ -310,9 +405,13 @@ pub fn wheel(by: f32) {
         s.mine = Some((m - by * 92.0).clamp(0.0, s.most));
     }
 }
-/// Keys or a controller choose another row: the list is the script's again.
+/// Keys or a controller choose another row: the list is the script's again, and so is the mark.
 pub fn let_go() {
     SCROLL.lock().unwrap().mine = None;
+    *MARKS.lock().unwrap() = None;
+    if let Ok(mut p) = POINTER.try_lock() {
+        p.chosen = None;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -530,6 +629,8 @@ pub fn look(menu: usize) {
     }
     // Which rows there are, which is marked, and which one is under the pointer.
     let (mut rows, mut mark, mut kinds): (Vec<[f32; 2]>, Option<[f32; 2]>, Vec<(usize, Kind)>) = (Vec::new(), None, Vec::new());
+    // (The things that are the rows, the one that is the mark, and what they are all on.)
+    let (mut things, mut mark_is, mut all_on): (Vec<usize>, Option<(usize, bool)>, usize) = (Vec::new(), None, menu);
     // (How far from a row's middle the pointer may be.)
     let mut half = [60.0f32, 23.0];
     let mut fields = false;
@@ -540,6 +641,7 @@ pub fn look(menu: usize) {
                     for o in on(*m, name) {
                         rows.push([place_of(o)[0], place_of(o)[1]]);
                         kinds.push((o, kind));
+                        things.push(o);
                     }
                 }
                 // (From here on the list is the pointer's; its last row comes up to 340 below the middle, as the script has it.)
@@ -552,19 +654,26 @@ pub fn look(menu: usize) {
                     s.most = (-lowest - 340.0).max(0.0);
                 }
                 // (The cut-out, in parts of the screen's height from its middle.)
-                let [_, low, _, high]: [f32; 4] = get(*m + 0x510);
+                let [low, high] = Mark::wanted(*m, true);
                 mark = Some([rows.first().map_or(0.0, |r| r[0]), (low + high) * 270.0 / size]);
+                (mark_is, all_on) = (Some((*m, true)), page);
                 half = [430.0, 23.0];
             }
         } else if let Some(page) = here(POWERS) {
-            rows = on(page, FIELD).into_iter().map(place_of).collect();
-            mark = on(page, MARK).first().map(|o| place_of(*o));
+            things = on(page, FIELD);
+            rows = things.iter().map(|o| place_of(*o)).collect();
+            mark_is = on(page, MARK).first().map(|o| (*o, false));
+            mark = mark_is.map(|m| Mark::wanted(m.0, false).map(|v| v / size));
+            all_on = page;
             half = [40.0, 50.0];
             fields = true;
         } else if let Some(page) = here(CHALLENGES) {
             let unknown = |o: usize| menus::texts_of(o).iter().any(|t| get::<u64>(*t + 0x1a0) == UNKNOWN);
-            rows = on(page, PLACE).into_iter().filter(|o| !unknown(*o)).map(place_of).collect();
-            mark = on(page, MARK).first().map(|o| place_of(*o)).map(|m| [rows.first().map_or(m[0], |r| r[0]), m[1]]);
+            things = on(page, PLACE).into_iter().filter(|o| !unknown(*o)).collect();
+            rows = things.iter().map(|o| place_of(*o)).collect();
+            mark_is = on(page, MARK).first().map(|o| (*o, false));
+            mark = mark_is.map(|m| Mark::wanted(m.0, false).map(|v| v / size)).map(|m| [rows.first().map_or(m[0], |r| r[0]), m[1]]);
+            all_on = page;
             half = [130.0, 22.0];
         } else if here(MAP).is_some() {
             map_goes(&mut p, at, click);
@@ -594,8 +703,11 @@ pub fn look(menu: usize) {
         if !kinds.is_empty() {
             kinds = order.iter().map(|i| kinds[*i]).collect();
         }
+        if !things.is_empty() {
+            things = order.iter().map(|i| things[*i]).collect();
+        }
     }
-    // (It slides: only at rest it says which one is chosen.)
+    // (It slides: only at rest it says by itself which one is chosen.)
     p.still = if (0..2).all(|k| (p.mark[k] - mark[k]).abs() < 0.6) { p.still + 1 } else { 0 };
     p.mark = mark;
     let nearest = |q: [f32; 2], most: [f32; 2]| {
@@ -618,10 +730,12 @@ pub fn look(menu: usize) {
         }
     }
     if tells {
-        crate::say!("pointer at {at:?}: mark {mark:?} still {}, rows {rows:?}, on {:?}, under {:?}", p.still, nearest(mark, [30.0, 4.0]), nearest(at, half));
+        crate::say!("pointer at {at:?}: mark {mark:?} still {}, rows {rows:?}, on {:?}, under {:?}, chosen {:?}", p.still, nearest(mark, [30.0, 4.0]), nearest(at, half), p.chosen.map(|c| c.row));
     }
-    let (Some(now), under) = (nearest(mark, [30.0, 4.0]), nearest(at, half)) else {
-        // (Still on its way: the click waits for it.)
+    let rests_at = if p.still >= 2 { nearest(mark, [30.0, 4.0]) } else { None };
+    let under = nearest(at, half);
+    let Some(now) = Chosen::row(&mut p.chosen, all_on, rows.len(), rests_at) else {
+        // (On its way for somebody else: the click waits for it.)
         p.click = click;
         return;
     };
@@ -634,14 +748,22 @@ pub fn look(menu: usize) {
         p.moved = false;
         return;
     }
-    if p.still < 2 {
-        p.click = click;
-        return;
-    }
     if to != now && (p.moved || click) {
         p.moved = false;
-        p.still = 0;
         p.click = click;
+        p.chosen = Some(Chosen { page: all_on, of: rows.len(), row: to, since: std::time::Instant::now() });
+        // (The mark goes there at once.)
+        if let Some((thing, cut)) = mark_is && let Some(&row) = things.get(to) {
+            let mut l = MARKS.lock().unwrap();
+            let (at, frame) = (get(row + 0x190), crate::display::frames());
+            match &mut *l {
+                Some(m) if m.thing == thing => (m.row, m.at, m.frame) = (row, at, frame),
+                l => {
+                    let is = Mark::field(thing, cut).map(get::<f32>);
+                    *l = Some(Mark { thing, row, at, frame, cut, wants: is, put: is });
+                }
+            }
+        }
         let l = if fields { way(&rows, now, to).unwrap_or_default() } else { steps(now, to) };
         if kinds.is_empty() { press(menu, &l) } else { tap(&l) }
         return;

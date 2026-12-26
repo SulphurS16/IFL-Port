@@ -175,7 +175,10 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
     let size = ((SIZE.0 * k) as i32, (SIZE.1 * k) as i32);
     w.resize(size.0, size.1);
     w.at_least(size.0, size.1);
-    w.icon(&icon::picture(64), 64, 64);
+    // (On Windows the window has the program's own, which has each size drawn for itself.)
+    if cfg!(not(windows)) {
+        w.icon(&icon::picture(128), 128, 128);
+    }
     sys::light_frame(w.handle());
     let mut work = Work::new(Arc::new(sdl::wake));
     work.test = quiet;
@@ -194,6 +197,8 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
     let mut pads: Vec<sdl::Pad> = Vec::new();
     let mut last_pad = 0;
     let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
+    // Since when the window is to go: once the game's is in front. (Gone before that, another program's would be, and the game's comes up behind it.)
+    let mut leaves = None::<Instant>;
     let (mut catch, mut shift, mut ctrl) = (None::<Catch>, false, false);
     let mut before = 0u32;
     // When a direction held on a controller goes on.
@@ -270,7 +275,13 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
                     app.read_again();
                     sys::light_frame(w.handle());
                 }
-                Event::Focus(false) => (shift, ctrl) = (false, false),
+                Event::Focus(false) => {
+                    (shift, ctrl) = (false, false);
+                    if leaves.take().is_some() {
+                        hidden = true;
+                        w.hide();
+                    }
+                }
                 Event::PadCame(id) => pads.extend(sdl::Pad::open(id).ok()),
                 Event::PadWent(id) => pads.retain(|p| p.id != id),
                 Event::Keyboard => dirty = true,
@@ -328,6 +339,10 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
             dirty = true;
         }
         dirty |= app.busy();
+        if leaves.is_some_and(|l| l.elapsed() > Duration::from_secs(10)) {
+            (leaves, hidden) = (None, true);
+            w.hide();
+        }
         if !dirty && !hidden {
             continue;
         }
@@ -368,10 +383,13 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
         for a in std::mem::take(&mut app.acts) {
             match a {
                 Act::Close => return Ok(()),
-                Act::Hide => {
+                // (A test's window is never in front.)
+                Act::Hide if quiet => {
                     hidden = true;
                     w.hide();
                 }
+                Act::Hide => leaves = Some(Instant::now()),
+                Act::Show if leaves.take().is_some() && !hidden => {}
                 Act::Show if hidden => {
                     (hidden, dirty) = (false, true);
                     if quiet {

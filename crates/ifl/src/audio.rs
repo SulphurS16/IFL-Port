@@ -5,7 +5,7 @@ use crate::say;
 use atrac9::Decoder;
 use host::for_game;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,7 @@ fn device() -> Option<usize> {
     let has = sdl::channels(id).unwrap_or(2);
     let channels = speakers(&wish.1, has);
     WAITING.lock().unwrap().clear();
+    CHANNELS.store(channels, Relaxed);
     let sound = match sdl::Sound::open(id, channels as u32, 48_000, give) {
         Ok(s) => {
             say!("sound: {} with {has} channels gets {channels}", named.map_or("the system's own choice".into(), |d| format!("\"{}\"", d.1)));
@@ -108,15 +109,79 @@ fn speakers(wish: &str, has: u32) -> usize {
         _ => if has >= 6 { 8 } else { 2 },
     }
 }
-/// The device's thread asks for its next samples. (Too late: silence.)
+/// The device's channels, for the thread that gives it its samples.
+static CHANNELS: AtomicUsize = AtomicUsize::new(2);
+/// So many moments are kept ready for the device: one piece, as on the console, and more once that didn't do.
+static AHEAD: AtomicUsize = AtomicUsize::new(SAMPLES);
+/// The device's thread asks for its next samples.
 fn give(to: &mut [f32]) {
-    let mut w = WAITING.lock().unwrap();
+    static LEVEL: Mutex<Level> = Mutex::new(Level { last: [0.0; 8], there: 0.0, loud: 1.0, held: 1.0 });
+    let n = CHANNELS.load(Relaxed).clamp(1, 8);
     let loud = if UNHEARD.load(Relaxed) || MUTE_BEHIND.load(Relaxed) && crate::window::behind() { 0.0 } else { VOLUME.load(Relaxed) as f32 / 100.0 };
-    for t in to {
-        *t = w.pop_front().unwrap_or(0.0) * loud;
-    }
-    drop(w);
+    let mut l = LEVEL.lock().unwrap();
+    let lacked = l.fill(&mut WAITING.lock().unwrap(), to, n, loud);
     TAKEN.notify_one();
+    l.keep(to, n);
+    drop(l);
+    // (Not while the game is held in the background.)
+    let ahead = AHEAD.load(Relaxed);
+    if lacked && ahead < 3 * SAMPLES && !crate::window::held() {
+        AHEAD.store(ahead + SAMPLES / 4, Relaxed);
+        say!("sound: the device ran dry; {} moments are kept ready from now on", ahead + SAMPLES / 4);
+    }
+}
+/// How the sound comes, goes and keeps within what the device can play. (After another port of the author's, `crates/runtime/src/audio.rs` there. Until 2026-12-26 a gap, Mute in Background and another
+/// volume broke the sound off from one sample to the next, which clicks, and many sounds at once were cut off at the top, which rattles.)
+struct Level {
+    /// What was heard last, in each channel; whether there is something to be heard (1) or not, or on the way.
+    last: [f32; 8],
+    there: f32,
+    /// The volume, on its way to what it is set to; what all is turned down by where it would be louder than the device can play.
+    loud: f32,
+    held: f32,
+}
+/// Moments over which a sound comes or goes that would else break off: 2.7 ms.
+const FADE: f32 = 128.0;
+impl Level {
+    /// The next samples in `n` channels, from what waits. Whether something was lacking that had been playing until then.
+    fn fill(&mut self, waits: &mut VecDeque<f32>, to: &mut [f32], n: usize, loud: f32) -> bool {
+        let mut lacked = false;
+        for f in to.chunks_exact_mut(n) {
+            self.loud += (loud - self.loud).clamp(-1.0 / FADE, 1.0 / FADE);
+            if waits.len() >= n {
+                self.there = (self.there + 1.0 / FADE).min(1.0);
+                for (i, v) in waits.drain(..n).enumerate() {
+                    self.last[i] = v;
+                }
+            } else {
+                // (What was heard last dies away.)
+                lacked |= self.there == 1.0;
+                self.there = (self.there - 1.0 / FADE).max(0.0);
+            }
+            f.iter_mut().zip(&self.last).for_each(|(v, l)| *v = l * self.there * self.loud);
+        }
+        lacked
+    }
+    /// Keeps the peaks of many sounds at once below what the device can play: turned down just before one, and back up over a fifth of a second.
+    fn keep(&mut self, out: &mut [f32], n: usize) {
+        const PART: usize = 32;
+        const MOST: f32 = 0.985;
+        let need: Vec<f32> = out.chunks(PART * n).map(|p| MOST / p.iter().fold(MOST, |m, v| m.max(v.abs()))).collect();
+        for (i, p) in out.chunks_mut(PART * n).enumerate() {
+            let next = need[i].min(need.get(i + 1).copied().unwrap_or(1.0));
+            let (from, to) = (self.held, next.min(self.held + PART as f32 / 9600.0).min(1.0));
+            self.held = to;
+            if from == 1.0 && to == 1.0 {
+                continue;
+            }
+            let k = (p.len() / n).max(1);
+            for (j, f) in p.chunks_exact_mut(n).enumerate() {
+                let g = from + (to - from) * (j + 1) as f32 / k as f32;
+                f.iter_mut().for_each(|v| *v *= g);
+            }
+        }
+        out.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0));
+    }
 }
 /// Both fronts at once are heard as loudly as one alone at this part of it each.
 const PART: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -129,7 +194,8 @@ fn put(s: &[f32], has: usize, wants: usize, hand: &[f32]) {
         match (has, wants) {
             (8, 2) => {
                 // (Centre and sides go to both fronts at equal loudness; the deep channel is left out, as the standard says.)
-                let side = |i: usize| (f[i] + PART * (f[2] + f[4 + i] + f[6 + i])).clamp(-1.0, 1.0);
+                // (Louder than one: `Level::keep` sees to that.)
+                let side = |i: usize| f[i] + PART * (f[2] + f[4 + i] + f[6 + i]);
                 w.extend([side(0), side(1)]);
             }
             (h, n) if h == n => w.extend(f),
@@ -138,7 +204,7 @@ fn put(s: &[f32], has: usize, wants: usize, hand: &[f32]) {
         if let Some(x) = hand.get(k).filter(|x| **x != 0.0) {
             let to = if wants > 2 { 2..3 } else { 0..wants };
             let part = if to.len() == 2 { PART } else { 1.0 };
-            to.for_each(|i| w[from + i] = (w[from + i] + x * part).clamp(-1.0, 1.0));
+            to.for_each(|i| w[from + i] += x * part);
         }
     }
 }
@@ -248,12 +314,13 @@ for_game! {
             }
             o.pieces += 1;
             if let Some(n) = heard {
-                // One piece stays ahead of the device, as on the console. (A device that stops asking doesn't stop the game.)
+                // One piece stays ahead of the device, as on the console, or as many moments as it has shown to need. (A device that stops asking doesn't stop the game.)
                 drop(o);
                 let most = Duration::from_millis(200);
                 let w = WAITING.lock().unwrap();
-                let mut w = TAKEN.wait_timeout_while(w, most, |w| w.len() > SAMPLES * n).unwrap().0;
-                if w.len() > 4 * SAMPLES * n {
+                let ahead = AHEAD.load(Relaxed);
+                let mut w = TAKEN.wait_timeout_while(w, most, |w| w.len() > ahead * n).unwrap().0;
+                if w.len() > (3 * SAMPLES + ahead) * n {
                     w.clear();
                 }
                 return 0;
@@ -445,15 +512,34 @@ crate::system! {
 mod tests {
     use super::*;
     #[test]
+    fn a_gap_and_another_volume_come_softly_and_peaks_stay_whole() {
+        let mut l = Level { last: [0.0; 8], there: 0.0, loud: 1.0, held: 1.0 };
+        let step = |o: &[f32], from: f32| o.chunks_exact(2).fold((from, 0f32), |(b, m), f| (f[0], m.max((f[0] - b).abs()))).1;
+        let mut out = vec![0.0; 2048];
+        // It begins, goes on, breaks off after 300 moments: no step larger than a fade's.
+        let mut w: VecDeque<f32> = std::iter::repeat_n(0.8, 2 * 1324).collect();
+        assert!(!l.fill(&mut w, &mut out, 2, 1.0) && step(&out, 0.0) < 0.01 && out[2047] == 0.8);
+        assert!(l.fill(&mut w, &mut out, 2, 1.0) && step(&out, 0.8) < 0.01 && out[2047] == 0.0);
+        // Muted while it plays.
+        w.extend(std::iter::repeat_n(0.8, 4096));
+        l.fill(&mut w, &mut out, 2, 1.0);
+        l.fill(&mut w, &mut out, 2, 0.0);
+        assert!(step(&out, 0.8) < 0.01 && out[2047] == 0.0);
+        // A peak twice as loud as can be played keeps its shape: nothing is cut off, and it is turned down before it comes.
+        let mut out: Vec<f32> = (0..2048).map(|i| ((i / 2) as f32 * 0.1).sin() * if (800..1200).contains(&i) { 2.0 } else { 0.4 }).collect();
+        l.keep(&mut out, 2);
+        assert!(out.iter().all(|v| v.abs() <= 0.986) && out.iter().filter(|v| v.abs() > 0.98).count() < 40);
+    }
+    #[test]
     fn a_device_is_found_by_its_name() {
         let l = [(1, "Speakers (Realtek)".to_string()), (2, "Headphones".to_string()), (3, "Headphones (2)".to_string())];
         assert_eq!(named("headphones", &l).map(|d| d.0), Some(2));
         assert_eq!(named("realtek", &l).map(|d| d.0), Some(1));
         assert_eq!((named("", &l), named("tv", &l)), (None, None));
-        // The speaker in the hand: heard from the middle, by two speakers or the centre one, and never beyond the loudest.
+        // The speaker in the hand: heard from the middle, by two speakers or the centre one. (What is louder than can be played `Level::keep` turns down.)
         put(&[0.5; 16], 8, 2, &[0.2]);
         let w: Vec<f32> = WAITING.lock().unwrap().drain(..).collect();
-        assert!((w[0] - w[2] - 0.0).abs() < 1e-6 && w[0] == 1.0, "{w:?}");
+        assert!((w[0] - w[2] - 0.2 * PART).abs() < 1e-6 && (w[0] - 0.5 - PART * 1.7).abs() < 1e-6, "{w:?}");
         put(&[0.1; 16], 8, 8, &[0.2]);
         let w: Vec<f32> = WAITING.lock().unwrap().drain(..).collect();
         assert_eq!((w[1], w[2], w[10]), (0.1, 0.1 + 0.2, 0.1));

@@ -255,6 +255,10 @@ pub enum Topology {
     TriangleStrip,
     TriangleFan,
 }
+impl Topology {
+    /// All of them, by their numbers.
+    pub const ALL: [Topology; 6] = [Topology::Points, Topology::Lines, Topology::LineStrip, Topology::Triangles, Topology::TriangleStrip, Topology::TriangleFan];
+}
 
 /// All that is fixed in a pipeline. What isn't here is set while recording: viewport, scissor, culling, winding, depth and
 /// stencil tests, depth bias, blend constants, the topology within its class.

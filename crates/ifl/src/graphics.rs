@@ -199,8 +199,9 @@ for_game! {
     fn texture_format(t: *const Texture) -> Format {
         unsafe { (*t).format() }
     }
-    fn texture_address(t: *const Texture) -> u32 {
-        unsafe { (*t).address() }
+    /// (The game looks at all eight bytes of what this and the two below give back.)
+    fn texture_address(t: *const Texture) -> u64 {
+        unsafe { (*t).address() as u64 }
     }
     /// From here on it is a texture of the card's: its last word is our number for it.
     fn texture_put(t: *mut Texture, a: u32) {
@@ -287,7 +288,7 @@ for_game! {
         unsafe { (*c).format() }
     }
     /// (The console's compressed forms of a target: ours have none.)
-    fn no_color_mask(_c: *const Color) -> u32 {
+    fn no_color_mask(_c: *const Color) -> u64 {
         0
     }
     fn no_color_mask_put(_c: *mut Color, _a: u32) {}
@@ -297,8 +298,8 @@ for_game! {
     fn depth_address(d: *const Depth) -> u32 {
         unsafe { (*d).address() }
     }
-    fn stencil_address(d: *const Depth) -> u32 {
-        unsafe { (*d).stencil_address() }
+    fn stencil_address(d: *const Depth) -> u64 {
+        unsafe { (*d).stencil_address() as u64 }
     }
     fn stencil_size(d: *const Depth) -> u32 {
         let d = unsafe { &*d };
@@ -699,7 +700,7 @@ ours! {
     texture_new: 0x71b3c0, fn(*mut Texture, *const TextureWish) -> i32, texture_new;
     texture_size: 0x71b940, fn(*const Texture) -> u64, texture_size;
     texture_format: 0x71bad0, fn(*const Texture) -> Format, texture_format;
-    texture_address: 0x71d180, fn(*const Texture) -> u32, texture_address;
+    texture_address: 0x71d180, fn(*const Texture) -> u64, texture_address;
     texture_put: 0x71c8c0, fn(*mut Texture, u32), texture_put;
     texture_levels: 0x71b8f0, fn(*mut Texture, u32, u32), texture_levels;
     texture_memory: 0x71d450, fn(*mut Texture, u32), texture_memory;
@@ -710,12 +711,12 @@ ours! {
     color_address: 0x719990, fn(*const Color) -> u32, color_address;
     color_put: 0x719860, fn(*mut Color, u32), color_put;
     color_format: 0x719700, fn(*const Color) -> Format, color_format;
-    color_mask: 0x719cd0, fn(*const Color) -> u32, no_color_mask;
+    color_mask: 0x719cd0, fn(*const Color) -> u64, no_color_mask;
     color_mask_put: 0x719bd0, fn(*mut Color, u32), no_color_mask_put;
     depth_address: 0x7031f0, fn(*const Depth) -> u32, depth_address;
     depth_address_to_write: 0x7034b0, fn(*const Depth) -> u32, depth_address;
-    depth_stencil: 0x703780, fn(*const Depth) -> u32, stencil_address;
-    depth_stencil_to_write: 0x703a80, fn(*const Depth) -> u32, stencil_address;
+    depth_stencil: 0x703780, fn(*const Depth) -> u64, stencil_address;
+    depth_stencil_to_write: 0x703a80, fn(*const Depth) -> u64, stencil_address;
     depth_stencil_size: 0x703cf0, fn(*const Depth) -> u32, stencil_size;
     depth_tiles: 0x7023d0, fn(*const Depth) -> u64, no_depth_tiles;
     larger_model: 0x71d8f0, fn() -> u32, no_larger_model;

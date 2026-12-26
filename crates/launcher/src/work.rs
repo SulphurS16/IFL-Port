@@ -132,14 +132,14 @@ impl Work {
             }))
         });
     }
-    /// Has the game's program get everything ready for this graphics card (`ifl --prepare`), unless it is at it already. With everything there that is over in a moment. Once it says so it goes on
-    /// with what play was never seen to need, and is left at that until the game begins or the launcher ends.
+    /// Has the game's program get everything ready for this graphics card (`ifl --prepare`), unless it is at it already. With everything there that is over in a moment.
     pub fn prepare(&self, program: &Path) {
         let mut l = self.prepares.lock().unwrap();
         if l.is_some() {
             return;
         }
-        let Ok(mut c) = start(program).arg("--prepare").stdout(Stdio::piped()).spawn() else { return };
+        // (It ends by itself once its standard input is closed, by us or as we end.)
+        let Ok(mut c) = start(program).args(["--prepare", "-", "--until-closed"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() else { return };
         let out = c.stdout.take();
         *l = Some(c);
         drop(l);
@@ -164,9 +164,16 @@ impl Work {
             }
         });
     }
-    /// Ends that, if it goes on: what it has made by then is kept.
+    /// Ends that, if it goes on: what it has made by then is kept. (In order: the graphics driver's programs that are being made just then would count as ones it crashed in, and be left out of the game.)
     fn leave_it(&self) {
         if let Some(mut c) = self.prepares.lock().unwrap().take() {
+            drop(c.stdin.take());
+            for _ in 0..500 {
+                if !matches!(c.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -181,6 +188,7 @@ impl Work {
             return Ok(());
         }
         let mut c = start(program).arg("--launcher").args(safe.then_some("--safe-mode")).args(more).spawn().map_err(|e| e.to_string())?;
+        sys::let_in_front(c.id());
         self.on(move |t| t.tell(Told::Ended(c.wait().ok().and_then(|s| s.code()).map_or(exit::CRASH as u32, |c| c as u32))));
         Ok(())
     }

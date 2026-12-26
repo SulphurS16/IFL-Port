@@ -374,7 +374,7 @@ fn with_keyboard(mut s: Stand, look: &Look, layout: &Layout, menu: bool) -> Stan
 /// The same for what is held now.
 fn and_keyboard(s: Stand) -> Stand {
     let mut look = HELD.lock().unwrap().look();
-    let menu = crate::menus::open();
+    let menu = crate::menus::at_hand();
     {
         let mut m = MENU.lock().unwrap();
         if m.0 != menu {
@@ -505,8 +505,9 @@ fn held_after(q: [f32; 4], turning: [f32; 3], pushed: [f32; 3], seconds: f32) ->
 fn in_space(n: &Stand) -> [f32; 4] {
     let mut h = IN_SPACE.lock().unwrap();
     let now = std::time::Instant::now();
-    // (One without such sensors, and the keyboard: `held.rs`.)
-    if n.turning == Stand::REST.turning && n.pushed == Stand::REST.pushed {
+    // (One without such sensors, and the keyboard: `held.rs`. Keys and mouse in hand count, whatever lies beside them: until 2026-12-26 the mouse couldn't aim a graffiti while a controller with
+    // sensors was connected. Found by another port of the author's.)
+    if hand() == Hand::Keys || n.turning == Stand::REST.turning && n.pushed == Stand::REST.pushed {
         *h = Held3 { q: [0.0, 0.0, 0.0, 1.0], last: None };
         return crate::held::stands(n.sticks);
     }

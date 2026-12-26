@@ -247,6 +247,11 @@ pub fn told() -> String {
     let n = c.frames.max(1) as f64;
     let (shown, all, longest) = std::mem::take(&mut s.screen);
     let screen = if shown > 0 { format!(", {:.1} to the screen (at most {longest:.0})", all / shown as f64) } else { String::new() };
+    // (Every step and a half of the display's without another picture counts as late.)
+    let screen = screen + &match window::SHOWS.get().map(|s| s.told()) {
+        Some((n, late, longest)) if n > 0 => format!(" with {late} of {n} pictures late there, the longest wait {:.1} ms", longest as f64 / 1e3),
+        _ => String::new(),
+    };
     let [begin, way] = WAITED.each_ref().map(|w| w.swap(0, Relaxed) as f64 / 1e3 / n);
     format!(
         "; from the controls {:.1} ms to the card's end (at most {:.0}){screen}: {begin:.2} waited to begin ({:.2} for the card), {way:.2} on its way ({} times to give memory back, {} pieces and {} places by the way), {:.2} in line, {} too late",

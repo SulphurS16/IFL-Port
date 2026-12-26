@@ -33,7 +33,9 @@ mod audio;
 mod ahead;
 mod begins;
 mod between;
+mod blasts;
 mod boom;
+mod buttons;
 mod upscaler;
 mod cloth;
 mod compute;
@@ -129,7 +131,7 @@ struct Takes {
 impl Takes {
     /// `things`: with what tells of things (`--tell-things`); `test`: with what only test runs need.
     fn new(things: bool, test: bool) -> Takes {
-        let mut table = [begins::table(), between::table(), boom::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+        let mut table = [begins::table(), between::table(), blasts::table(), boom::table(), buttons::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
         // (`IFL_POOLS=0`: the game's own, for comparing.)
         if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
             table.extend(pools::table());
@@ -260,6 +262,7 @@ pub fn leave(code: u8) -> ! {
     };
     let _ = std::thread::Builder::new().name("the end".into()).spawn(in_any_case);
     if let Some(k) = draw::card() {
+        prepare::keep_cache(k.g, k.programs, places::made());
         k.close();
         watching::finish();
     }
@@ -335,7 +338,7 @@ fn language() -> usize {
 fn open_card(w: &Wishes) -> Result<(), String> {
     gpu::set_log(|level, text| say!("card: {}{text}", ["", "", "FAULT: "][level.min(2) as usize]));
     // (The upscalers' libraries want some things of the device from the start; without them, or where they can't be, nothing changes.)
-    let g = gpu::Gpu::new(&[], w.check_card, if w.safe { None } else { upscaler::extras(places::made()) })?;
+    let g = gpu::Gpu::new(&prepare::cache(places::made()), w.check_card, if w.safe { None } else { upscaler::extras(places::made()) })?;
     // (Cards of 8 GB and less leave little memory lying empty between pictures. Larger ones take it in large pieces, which the driver is asked for less often. `IFL_SPARING=0|1`.)
     let sparing = std::env::var("IFL_SPARING").map_or(g.memory_of_the_card() <= 9 << 30, |v| v != "0");
     gpu::SPARING.store(sparing, std::sync::atomic::Ordering::Relaxed);
@@ -351,6 +354,7 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     // 2026-12-25; that took 0.55 GB more of the PC's memory in the city and made dashes through it no smoother, a test run. `IFL_LEAVE=all|used|asked`: to compare.)
     let which = std::env::var("IFL_LEAVE").ok().and_then(|v| ["all", "used", "asked"].iter().position(|w| *w == v));
     draw::programs::LEAVE.store(which.unwrap_or(2) as u8, std::sync::atomic::Ordering::Relaxed);
+    draw::programs::DRAWN.store(window::TEST.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     let k = draw::open(g, &l, helpers)?;
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
@@ -416,7 +420,7 @@ fn asked() -> Option<u8> {
             first::choose(&d).iter().for_each(|(k, v)| println!("{k} = {v}"));
         }
         // (`--prepare [<threads>]`)
-        ["--prepare"] | ["--prepare", _] => {
+        ["--prepare"] | ["--prepare", _] | ["--prepare", _, "--until-closed"] => {
             let paths = Paths::here();
             let folder = PathBuf::from(config::list::open(&paths.settings()).0.get("game.folder"));
             // (Not while the game is played: it does the same itself.)
@@ -424,7 +428,8 @@ fn asked() -> Option<u8> {
                 Ok(f) => f,
                 Err((code, _)) => return Some(code),
             };
-            return Some(prepare::run(&paths, &folder, a.get(1).and_then(|n| n.parse().ok())));
+            let listens = a.last().is_some_and(|w| *w == "--until-closed");
+            return Some(prepare::run(&paths, &folder, a.get(1).and_then(|n| n.parse().ok()), listens));
         }
         _ => return None,
     }

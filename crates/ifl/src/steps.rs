@@ -51,6 +51,7 @@ pub fn frame() {
     crate::fighter::frame();
     crate::cloth::frame();
     crate::physics::frame();
+    crate::blasts::frame();
     let every = FOLLOW.load(Relaxed);
     if every != 0 && crate::display::frames().is_multiple_of(every as u64) {
         let h = hero();

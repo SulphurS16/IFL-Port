@@ -216,9 +216,9 @@ impl View {
     fn step(&self, before: &View) -> (V3, f64) {
         (std::array::from_fn(|i| self.eye[i] - before.eye[i]), part_of(&mul3(&turned(&before.axes), &self.axes)).to_degrees())
     }
-    /// Whether the camera went on from `before` to here, and wasn't put somewhere else; `last`: its step before that one.
-    fn follows(&self, before: &View, last: Option<(V3, f64)>) -> bool {
-        goes_on(self.step(before), last)
+    /// Whether the camera went on from `before` to here, and wasn't put somewhere else; `last`: its step before that one; `hand`: how far the mouse turned it in this one (radians).
+    fn follows(&self, before: &View, last: Option<(V3, f64)>, hand: f64) -> bool {
+        goes_on(by_itself(self.step(before), hand), last)
     }
 }
 fn long(v: V3) -> f64 {
@@ -231,6 +231,13 @@ fn less(a: V3, b: V3) -> V3 {
 /// frames a second a quick turn with the mouse was one, and what flies at more than 45 metres a second hung in the air in every picture between. The rule: another port of the author's.)
 const FAR: f64 = 150.0;
 const TURNED: f64 = 20.0;
+/// A camera's step without what the player's hand did: a quick one turns it by thirty degrees from one frame to the next at 60 a second, and round whom it looks at it goes by metres then, up to 5 m off.
+/// That is no cut. (Until 2026-12-26 it was one, and in a flick a sixth of the frames at 60 a second and a third at 40 had nothing between them. another port of the author's found that.)
+fn by_itself(step: (V3, f64), hand: f64) -> (V3, f64) {
+    let far = long(step.0);
+    let share = if far > 0.0 { (1.0 - 1000.0 * (hand.min(3.0) / 2.0).sin() / far).max(0.0) } else { 0.0 };
+    (step.0.map(|x| x * share), (step.1 - hand.to_degrees()).max(0.0))
+}
 fn goes_on(step: (V3, f64), last: Option<(V3, f64)>) -> bool {
     let (way, turn) = last.unwrap_or(([0.0; 3], 0.0));
     let far = long(step.0) <= FAR.max(2.5 * long(way)) && step.1 <= TURNED.max(2.5 * turn);
@@ -644,6 +651,8 @@ struct Next {
     view: Vec<u8>,
     /// The last frames, and by how much the game's clock went on to each of them (seconds; slow motion is in it), and its second one, which the motion blur goes by.
     steps: [(u64, f32, f32); 4],
+    /// The last frames, and how far the mouse turned the camera in the step to each of them (radians).
+    hand: [(u64, f64); 4],
     /// The last frames, and what moved in the step to each of them.
     known: [Notes; 4],
 }
@@ -659,7 +668,7 @@ struct Notes {
     /// The HUD's signs that hang on something, and what of them is drawn.
     hud: crate::marks::Drawn,
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0, 0.0); 4], hand: [(0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
 static CAME: Condvar = Condvar::new();
 /// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
 const PATIENCE: Duration = Duration::from_millis(200);
@@ -679,14 +688,17 @@ host::for_game! {
         own::cameras()(o);
         let view = scene_view();
         // SAFETY: the program's own data: the step of clock 1.
-        crate::shutter::seen(View::read(&view).as_ref(), view.get(CUT).is_none_or(|c| *c != 0), unsafe { *((host::at(0xf297a0) + 0x18) as *const f32) });
+        let hand = crate::mouse::has_turned();
+        // SAFETY: as above.
+        crate::shutter::seen(View::read(&view).as_ref(), view.get(CUT).is_none_or(|c| *c != 0), unsafe { *((host::at(0xf297a0) + 0x18) as *const f32) }, hand);
         if on() {
             let mut n = NEXT.lock().unwrap();
-            *WIDER.lock().unwrap() = if looks_wider() { wider(&n.view, &view) } else { [0.0; 2] };
+            *WIDER.lock().unwrap() = if looks_wider() { wider(&n.view, &view, hand) } else { [0.0; 2] };
             (n.of, n.view) = (n.handed + 1, view);
+            let of = n.of;
+            n.hand[of as usize % 4] = (of, hand);
             // SAFETY: numbers of the program's own data: the steps of clocks 0 and 1 (`docs/ENGINE.md`, Time).
             let step = |clock: usize| unsafe { *((host::at(0xf297a0) + 0x10 * clock + 8) as *const f32) };
-            let of = n.of;
             n.steps[of as usize % 4] = (of, step(0), step(1));
             drop(n);
             CAME.notify_all();
@@ -964,11 +976,11 @@ static NO_EYE: AtomicU8 = AtomicU8::new(0);
 pub fn looks_wider() -> bool {
     share() > 1 || WIDE.load(Relaxed) > 0
 }
-fn wider(last: &[u8], now: &[u8]) -> [f32; 2] {
+fn wider(last: &[u8], now: &[u8], hand: f64) -> [f32; 2] {
     let (Some(l), Some(n)) = (View::read(last), View::read(now)) else { return [0.0; 2] };
     static LAST: Mutex<Option<(V3, f64)>> = Mutex::new(None);
     let before = LAST.lock().unwrap().replace(n.step(&l));
-    if !n.follows(&l, before) {
+    if !n.follows(&l, before, hand) {
         return [0.0; 2];
     }
     let far = (0..3).map(|i| (n.eye[i] - l.eye[i]).powi(2)).sum::<f64>().sqrt();
@@ -1131,6 +1143,11 @@ pub fn noted(frame: u64, shown: usize) -> (Vec<u8>, Vec<Wanted>) {
 /// How many pictures between two frames: 0 none, up to `MOST` that many, `AUTO` as many as there is room for.
 static MODE: AtomicU8 = AtomicU8::new(0);
 const AUTO: u8 = 9;
+/// Microseconds the card takes for one of the game's frames, and for a picture between.
+static TAKES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+pub fn takes(between: bool) -> Duration {
+    Duration::from_micros(TAKES[between as usize].load(Relaxed) as u64)
+}
 /// Pictures shown from one of the game's frames to the next, that one among them (1: none between).
 static SHARE: AtomicU32 = AtomicU32::new(1);
 pub fn share() -> u32 {
@@ -1154,14 +1171,16 @@ pub fn off() -> [f64; 2] {
 #[derive(Default)]
 struct Room {
     /// For each of the last frames: when it was handed over, what the card had worked on frames and on pictures between them by then
-    /// (nanoseconds), how many of these there were.
-    past: VecDeque<(Instant, u64, u64, u64)>,
+    /// (nanoseconds), how many of these there were; how long the game had waited in all, and how much of that for the card (microseconds).
+    past: VecDeque<(Instant, u64, u64, u64, (u64, u64))>,
     /// So many now, and since when another number would have been right.
     number: usize,
     other: Option<Instant>,
-    /// Milliseconds the game takes for a frame where the card doesn't hold it up; what the card takes for a frame, and for a picture between.
+    /// Milliseconds the game would take from one frame to the next with none between and no limit; what the card takes for a frame, and for a picture between.
     own: f64,
     work: (f64, f64),
+    /// By how much that is longer than what the game or the card works on a frame, the longer of the two: they don't work side by side all the time. Learned while there are none between.
+    over: f64,
     /// From one frame to the next.
     each: f64,
 }
@@ -1171,7 +1190,7 @@ impl Room {
     /// A frame was handed over: how many pictures after it.
     fn frame(&mut self, k: &Card) -> usize {
         let c = |i: usize| k.worked[i].load(Relaxed);
-        let now = (Instant::now(), c(0), c(1), c(3));
+        let now = (Instant::now(), c(0), c(1), c(3), crate::display::waits());
         // (Something was loaded, or it stood still: counted anew.)
         if self.past.back().is_some_and(|p| now.0 - p.0 > Duration::from_millis(100)) {
             self.past.clear();
@@ -1187,9 +1206,10 @@ impl Room {
         // (Where none was made lately: most of what the frame takes.)
         let made = now.3 - old.3;
         let more = if made > 4 { ms(now.2 - old.2) / made as f64 } else { card * 0.9 };
-        let busy = card + ms(now.2 - old.2) / PAST as f64;
         self.work = (card, more);
-        self.own = own_time(self.own, busy, self.each);
+        [card, more].iter().zip(&TAKES).for_each(|(ms, to)| to.store((ms * 1e3) as u32, Relaxed));
+        let waited = [now.4.0 - old.4.0, now.4.1 - old.4.1].map(|us| us as f64 / 1e3 / PAST as f64);
+        (self.own, self.over) = own_time(self.number == 0, self.over, self.each, waited, card);
         let right = room(self.number, self.own, self.work, limit());
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if right == self.number {
@@ -1200,17 +1220,19 @@ impl Room {
         self.number
     }
 }
-/// What the game takes for a frame by itself, from what was held for it so far: a frame came every `each` milliseconds with the card at work
-/// for `busy` of them. Told only while the card has room to spare: near its limit it is what holds the frames up, and the pictures between
-/// with it.
-fn own_time(own: f64, busy: f64, each: f64) -> f64 {
-    if own == 0.0 {
-        each
-    } else if busy < 0.7 * each {
-        own * 0.9 + each * 0.1
-    } else {
-        own.min(each)
+/// How long the game would take from one frame to the next by itself, without a limit and with none between, and how much longer that is than the work on one (`Room::over`). A frame came every
+/// `each` milliseconds, `waited` of them the game stood still (in all, and of that for the card), and the card worked `card` on it. While there are none between (`alone`) that is what a frame takes
+/// less what it was held for the limit and the display; with some it is held for them too, so there it goes by the work on it. (Until 2026-12-26 the time from frame to frame counted as the
+/// game's own, however long it was held in it: with one between and V-Sync a frame lasts two of the display's steps, so the one between was always found to be right, and a game that made 165 frames
+/// a second by itself stayed at 83 with one between them each.)
+fn own_time(alone: bool, over: f64, each: f64, waited: [f64; 2], card: f64) -> (f64, f64) {
+    let work = (each - waited[0]).max(card).max(0.05);
+    let mut over = if over == 0.0 { 1.15 } else { over };
+    if alone {
+        let took = each - (waited[0] - waited[1]);
+        over += ((took / work).clamp(1.0, 1.6) - over) * 0.1;
     }
+    (work * over, over)
 }
 /// The most pictures a second: the limit that is set, and the display's own rate where frames wait for it.
 fn limit() -> f64 {
@@ -1218,7 +1240,9 @@ fn limit() -> f64 {
         0 => f64::MAX,
         n => n as f64 / 1e3,
     };
-    set.min(crate::window::rate().unwrap_or(f64::MAX))
+    // (Behind other windows it may take far fewer than it shows.)
+    let takes = crate::window::SHOWS.get().and_then(|s| s.takes()).map_or(f64::MAX, |t| t * 1.02);
+    set.min(crate::window::rate().unwrap_or(f64::MAX)).min(takes)
 }
 /// How many pictures to put in between. The game takes `own` milliseconds for a frame by itself, the card `work` for it and for each one
 /// between, and no more than `limit` a second are shown. One more is right
@@ -2244,8 +2268,9 @@ fn small(m: &M4) -> draw::again::Matrix {
     m.map(|r| r.map(|x| x as f32))
 }
 
-impl Follow for Between {
-    fn frame(&mut self, k: &'static Card, lists: &[Made], f: &Frame, rows: &mut Rows, aside: &mut Rows) -> usize {
+impl Between {
+    /// Which pictures come behind a frame.
+    fn pictures_of(&mut self, k: &'static Card, lists: &[Made], f: &Frame, rows: &mut Rows, aside: &mut Rows) -> usize {
         let t = Instant::now();
         self.pictures.clear();
         (self.frame, self.view) = (f.number, View::read(&f.notes));
@@ -2260,7 +2285,6 @@ impl Follow for Between {
                 n as usize
             }
         };
-        SHARE.store(1 + n as u32, Relaxed);
         self.stood = std::mem::replace(&mut self.now, self.view.map(|v| (f.number, v)));
         let Some(view) = self.view else { return 0 };
         if let Some((_, told)) = self.told.take().filter(|t| t.0 == f.number) {
@@ -2312,7 +2336,8 @@ impl Follow for Between {
         let cut = i32::from_le_bytes(bytes[CUT..CUT + 4].try_into().unwrap()) != 0;
         // (Its step before this one, if the frame before was looked at too.)
         let last = self.stood.filter(|s| s.0 + 1 == f.number).map(|s| view.step(&s.1.from(view.origin)));
-        if cut || !next.follows(&view, last) {
+        let hand = Some(NEXT.lock().unwrap().hand[(f.number + 1) as usize % 4]).filter(|h| h.0 == f.number + 1).map_or(0.0, |h| h.1);
+        if cut || !next.follows(&view, last, hand) {
             COUNTS[2].fetch_add(1, Relaxed);
             return 0;
         }
@@ -2346,6 +2371,16 @@ impl Follow for Between {
             self.pictures.push(Planned { to: view.toward(&next, part), part, on: share_of_step(part, longer), name, test: false });
         }
         COUNTS[0].fetch_add(n as u64, Relaxed);
+        n
+    }
+}
+
+impl Follow for Between {
+    fn frame(&mut self, k: &'static Card, lists: &[Made], f: &Frame, rows: &mut Rows, aside: &mut Rows) -> usize {
+        let n = self.pictures_of(k, lists, f, rows, aside);
+        // (Those that are really made: where a scene is cut, a film plays or nothing moves there are none, and the next frame needn't leave room for any. Until 2026-12-26 it did, and films and
+        // menus came at half the display's rate with nothing between.)
+        SHARE.store(1 + n as u32, Relaxed);
         n
     }
 
@@ -2568,9 +2603,11 @@ impl Follow for Between {
         // (Only tests draw a frame twice for one camera.)
         i > 0 && self.pictures[i - 1].test
     }
+    /// (From the frame's beginning: its part of the way to the next one's.)
     fn moment(&self, i: usize) -> Duration {
-        // (The frame is seen when the card has drawn it, which was given to it only just before.)
-        self.pictures.get(i).filter(|p| !p.test).map_or(Duration::ZERO, |p| Duration::from_secs_f64((self.room.work.0 + p.part * self.room.each).clamp(0.0, 200.0) / 1e3))
+        let (from, to) = (crate::begins::began(self.frame), crate::begins::began(self.frame + 1));
+        let each = from.zip(to).map_or(Duration::from_secs_f64(self.room.each.clamp(0.0, 200.0) / 1e3), |(a, b)| b.saturating_duration_since(a).min(Duration::from_millis(200)));
+        self.pictures.get(i).filter(|p| !p.test).map_or(Duration::ZERO, |p| each.mul_f64(p.part.clamp(0.0, 1.0)))
     }
 }
 
@@ -2628,6 +2665,41 @@ mod tests {
         assert_eq!(room(0, 10.0, (1.3, 1.2), 165.0), 1);
         // On the way out nothing changes at once.
         assert_eq!(room(1, 7.5, (4.0, 3.9), f64::MAX), 1);
+    }
+    /// A game that works `game` milliseconds on a frame, beside the card's `card`, on a display that shows `rate` pictures a second and holds it: how many are put between after a while, begun with one.
+    fn settles(game: f64, card: f64, between: f64, rate: f64) -> (usize, usize) {
+        let (mut n, mut over, mut changes) = (1, 0.0, 0);
+        for _ in 0..400 {
+            // (By itself a frame takes a little longer than the longer of the two; one between holds the next frame up by the card's work on it.)
+            let alone = game.max(card) * 1.2;
+            let by_work = alone.max(card + n as f64 * between);
+            let each = by_work.max((n + 1) as f64 * 1e3 / rate);
+            let waits = [each - game, by_work - game].map(|w| w.max(0.0));
+            let (own, o) = own_time(n == 0, over, each, waits, card);
+            over = o;
+            let right = room(n, own, (card, between), rate);
+            changes += (right != n) as usize;
+            n = right;
+        }
+        (n, changes)
+    }
+    #[test]
+    fn a_game_that_is_fast_enough_by_itself_gets_none() {
+        // (What the author saw on 2026-12-26: 83 frames a second and as many between them where the game makes 165.)
+        assert_eq!(settles(4.5, 3.6, 3.0, 165.0), (0, 1));
+        assert_eq!(settles(2.0, 1.5, 1.2, 165.0), (0, 1));
+        assert_eq!(settles(5.0, 3.0, 2.5, 60.0), (0, 1));
+        // One that makes 80 by itself keeps one, and stays with it; the card's own limit counts too.
+        assert_eq!(settles(10.4, 4.0, 3.5, 165.0), (1, 0));
+        assert_eq!(settles(6.0, 13.0, 3.0, 165.0).0, 1);
+    }
+
+    #[test]
+    fn a_flick_of_the_hand_is_no_cut() {
+        // 40 degrees in a frame, round somebody 4.5 m ahead: by a hand it goes on, by itself it is a cut. A cut in the same frame as a small movement stays one.
+        let round = |degrees: f64| ([900.0 * (degrees.to_radians() / 2.0).sin(), 0.0, 0.0], degrees);
+        let goes = |step, hand: f64| goes_on(by_itself(step, hand.to_radians()), None);
+        assert!(goes(round(40.0), 40.0) && !goes(round(40.0), 0.0) && !goes(([0.0, 900.0, 0.0], 60.0), 3.0) && goes(round(5.0), 0.0));
     }
 
     fn close(a: &M4, b: &M4, by: f64) {

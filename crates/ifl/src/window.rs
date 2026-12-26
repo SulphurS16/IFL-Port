@@ -1,5 +1,6 @@
 //! The port's window: what is shown in it, and what the player does with it. Its events are the program's first thread's work.
 
+use screen::moments::{Evenly, Moments, Rate};
 use crate::{pads, say};
 use draw::images::Held;
 use draw::{Card, Show};
@@ -15,6 +16,8 @@ pub static TEST: AtomicBool = AtomicBool::new(false);
 pub static NONE: AtomicBool = AtomicBool::new(false);
 /// The system has the display the window is on set to HDR.
 static HDR_ON: AtomicBool = AtomicBool::new(false);
+/// The screen is the game's alone (exclusive fullscreen).
+static ALONE: AtomicBool = AtomicBool::new(false);
 /// The window has the keyboard.
 pub static IN_FRONT: AtomicBool = AtomicBool::new(false);
 static WINDOW: OnceLock<sdl::Window> = OnceLock::new();
@@ -98,7 +101,7 @@ pub fn open() -> Result<(), String> {
     let Some(k) = draw::card() else { return Ok(()) };
     let window = screen::Window::new(k.g, Box::new(move || k.g.surface(w.surface(k.g.instance())?)), size, Present::Wait, false)?;
     let _ = SHOWS.set(window.shows());
-    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now(), even: Default::default() }));
+    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now(), even: Default::default(), moments: Moments::new(), rate: Rate::new(), before: None, evenly: Evenly::new() }));
     if test {
         sys::window_behind(w.handle());
     } else {
@@ -107,6 +110,8 @@ pub fn open() -> Result<(), String> {
     w.show();
     if test {
         sys::window_behind(w.handle());
+    } else {
+        w.front();
     }
     Ok(())
 }
@@ -120,6 +125,16 @@ struct Frames {
     /// When the last frame was drawn.
     last: Instant,
     even: screen::even::Even,
+    /// With pictures between: when each is shown (`screen::moments`), how many go out a second, the moment the last one showed, how evenly they come.
+    moments: Moments,
+    rate: Rate,
+    before: Option<Instant>,
+    evenly: Evenly,
+}
+/// How evenly pictures came since the log last said so: how many, how far off in the mean (ms), how many by more than 2.5 ms.
+static UNEVEN: Mutex<Option<(u64, f64, u64)>> = Mutex::new(None);
+pub fn uneven() -> Option<(u64, f64, u64)> {
+    UNEVEN.lock().unwrap().take()
 }
 /// (To compare, `switch even_shown on|off` in a list of steps: whether frames are shown the same time after their beginning where there is a limit.)
 pub static EVENLY: AtomicBool = AtomicBool::new(true);
@@ -147,16 +162,36 @@ impl Frames {
 impl Show for Frames {
     fn show(&mut self, k: &'static Card, h: &'static Held, of: (u64, u32), after: Duration) {
         let d = h.image.desc;
-        self.window.set(*MODE.lock().unwrap(), crate::display::HDR_WANTED.load(Relaxed), if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 });
-        // (A picture between two frames has its moment after the frame's.)
-        if of.1 == 0 {
+        self.window.set(*MODE.lock().unwrap(), crate::display::HDR_WANTED.load(Relaxed), if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 }, ALONE.load(Relaxed), HDR_ON.load(Relaxed));
+        // (With pictures between, every one is shown the same time after the moment it shows, or at once where the display's own steps pace them.)
+        // (Between them are none where the game is quick enough by itself: then a frame is shown as soon as it is there.)
+        let with = k.between_on.load(Relaxed) && (of.1 != 0 || crate::between::share() > 1) && !crate::packages::HOLDS.load(Relaxed);
+        if of.1 == 0 && !with {
             // (With a limit each frame is shown the same time after it began: `screen::even`.)
             if EVENLY.load(Relaxed) && !crate::packages::HOLDS.load(Relaxed) && let Some(step) = crate::display::step_of() && let Some(began) = crate::begins::began(of.0) {
                 sys::time::sleep_until(began + self.even.turn(began.elapsed(), step));
             }
             self.last = Instant::now();
         }
-        let when = self.last + after;
+        let when = match crate::begins::began(of.0).filter(|_| with) {
+            None => self.last + after,
+            Some(began) => {
+                let (now, moment) = (Instant::now(), began + after);
+                let step = Duration::from_secs_f64(1.0 / rate().unwrap_or(60.0).max(20.0));
+                self.rate.picture(now);
+                let paced = *MODE.lock().unwrap() == Present::Wait && self.rate.fills(step);
+                // (It was only just given to the card, which needs so long for it.)
+                let needed = now.saturating_duration_since(moment) + crate::between::takes(of.1 != 0);
+                let apart = self.before.replace(moment).map_or(Duration::ZERO, |b| moment.saturating_duration_since(b));
+                let turn = self.moments.turn(needed, apart);
+                let when = if paced { now } else { moment + turn };
+                self.evenly.picture(moment, when.max(now));
+                if of.1 == 0 && of.0.is_multiple_of(60) {
+                    *UNEVEN.lock().unwrap() = self.evenly.told();
+                }
+                when
+            }
+        };
         crate::meter::picture(when);
         // (Ten bits a colour: the game's HDR, in HDR10's terms.)
         let coded = d.format.family().0 == 23;
@@ -282,6 +317,7 @@ fn place(w: sdl::Window) {
     if r.is_err() && how != sdl::How::Over && !test {
         let _ = w.put(&s, sdl::How::Over);
     }
+    ALONE.store(!test && r.is_ok() && matches!(how, sdl::How::Alone(_)), Relaxed);
     *last = Some((s, how));
 }
 /// Alt and Enter, F11: out of the whole screen, and back to it the way it was.
