@@ -6,7 +6,8 @@
 //!
 //! **Which of them play uses was noted in test runs**: `known/places.txt` has their names (a hash of each one's code), in the order a new player meets them, and where each lies in the American
 //! release's packages; `known/formats.txt` what the driver has to make of them for the draws they are used in (`draw::programs::FORMATS`). Names, numbers and places: nothing of a program can be made
-//! from them. (`crates/shaders/examples/known.rs` makes the lists.) That is half of the 11,000 the packages have. The rest the game makes behind everything else, as packages bring it.
+//! from them. (`crates/shaders/examples/known.rs` makes the lists.) That is half of the 11,000 the packages have. The rest, which no run ever used, is made when all that is done, for as long as whoever
+//! started this leaves it at it: the launcher, until Play is pressed or it is closed. In play one of those is made only when something asks for it (`Programs::soon`).
 //!
 //! In another release they may lie elsewhere: what isn't where the list says is looked for in all packages (`find`).
 
@@ -169,8 +170,8 @@ fn find(files: &BTreeMap<String, PathBuf>) -> Vec<shaders::Program> {
     l.into_iter().map(|x| x.1.0).collect()
 }
 
-/// Makes everything on the list that isn't kept yet. Says how far it is on the standard output, `<done> <of>`, a line at a time; the last one is `ready`. Who started it
-/// may end it at any time: what is made by then is kept.
+/// Makes everything on the list that isn't kept yet. Says how far it is on the standard output, `<done> <of>`, a line at a time; the last one is `ready`. Then it goes on with the rest and says
+/// nothing more. Who started it may end it at any time: what is made by then is kept.
 pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
     let folders = game::find(folder);
     if folders.is_empty() {
@@ -185,12 +186,18 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
         }
     };
     let p = Programs::new(g, 0, Some(&paths.made.join("programs")), Some(memory::MOVES), &tiles::NUMBERS, known());
-    if p.is_prepared() {
+    let (ready, there) = (p.is_prepared(), packages(&folders));
+    let say_so = || {
         println!("ready");
-        return exit::FINE;
+        let _ = std::io::stdout().flush();
+    };
+    if ready {
+        say_so();
+        if p.is_all_made() {
+            return exit::FINE;
+        }
     }
     let (names, list) = places();
-    let there = packages(&folders);
     let files: Vec<Option<Package>> = names.iter().map(|n| Package::open(there.get(&n.to_lowercase())?)).collect();
     // (Two thirds of the processor, and behind everything else: the PC stays its owner's. More than a dozen at once does drivers no good.)
     let threads = threads.unwrap_or(sys::cores::count() * 2 / 3).clamp(1, 12);
@@ -206,14 +213,14 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
         }
         let n = done.fetch_add(1, Relaxed) + 1;
         let mut t = told.lock().unwrap();
-        if t.elapsed() >= Duration::from_millis(100) {
+        if n <= list.len() && t.elapsed() >= Duration::from_millis(100) {
             *t = Instant::now();
             println!("{n} {}", list.len());
             let _ = std::io::stdout().flush();
         }
     };
-    // `f` for each number up to `n`, by all threads. (Translating goes deep.)
-    let all = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+    // `f` for each number up to `n`, by so many threads. (Translating goes deep.)
+    let all = |n: usize, threads: usize, f: &(dyn Fn(usize) + Sync)| {
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for i in 0..threads {
@@ -227,23 +234,31 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
             }
         });
     };
-    let lost = Mutex::new(HashSet::new());
-    all(list.len(), &|i| {
-        let (name, file, at) = list[i];
-        match files.get(file).and_then(Option::as_ref).and_then(|f| f.program(name, at)) {
-            Some(x) => make(x),
-            None => _ = lost.lock().unwrap().insert(name),
+    if !ready {
+        let lost = Mutex::new(HashSet::new());
+        all(list.len(), threads, &|i| {
+            let (name, file, at) = list[i];
+            match files.get(file).and_then(Option::as_ref).and_then(|f| f.program(name, at)) {
+                Some(x) => make(x),
+                None => _ = lost.lock().unwrap().insert(name),
+            }
+        });
+        let lost = lost.into_inner().unwrap();
+        if !lost.is_empty() {
+            let t = Instant::now();
+            let l: Vec<_> = find(&there).into_iter().filter(|x| lost.contains(&name_of(x)[..])).map(|x| Mutex::new(Some(x))).collect();
+            gpu::say(1, &format!("{} programs don't lie where they do in the American release; {} of them found elsewhere in {:.1} s", lost.len(), l.len(), t.elapsed().as_secs_f64()));
+            all(l.len(), threads, &|i| _ = l[i].lock().unwrap().take().map(make));
         }
-    });
-    let lost = lost.into_inner().unwrap();
-    if !lost.is_empty() {
-        let t = Instant::now();
-        let l: Vec<_> = find(&there).into_iter().filter(|x| lost.contains(&name_of(x)[..])).map(|x| Mutex::new(Some(x))).collect();
-        gpu::say(1, &format!("{} programs don't lie where they do in the American release; {} of them found elsewhere in {:.1} s", lost.len(), l.len(), t.elapsed().as_secs_f64()));
-        all(l.len(), &|i| _ = l[i].lock().unwrap().take().map(make));
+        p.set_prepared();
+        say_so();
     }
-    p.set_prepared();
-    println!("ready");
+    // The rest. Nobody waits for it: half as many threads.
+    done.store(list.len(), Relaxed);
+    let known: HashSet<&str> = list.iter().map(|x| x.0).collect();
+    let rest: Vec<_> = find(&there).into_iter().filter(|x| !known.contains(&name_of(x)[..])).map(|x| Mutex::new(Some(x))).collect();
+    all(rest.len(), threads.div_ceil(2), &|i| _ = rest[i].lock().unwrap().take().map(make));
+    p.set_all_made();
     exit::FINE
 }
 /// The game was started by itself, and hasn't been prepared for this card yet: the launcher does that first and then starts it. False: it can't.

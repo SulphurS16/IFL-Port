@@ -953,7 +953,7 @@ fn pace(_d: usize) {
         let w = crate::compute::waited();
         let ms = |i: usize| w[i] as f64 / 1e3 / of as f64;
         let left = draw::card().map_or(0, |k| k.programs.left_there.load(Relaxed));
-        say!("  at most {} of {} contexts in use; {left} programs of packages left on the disk until somebody asks", CONTEXTS.swap(0, Relaxed), OTHERS + BEYOND);
+        say!("  at most {} of {} contexts in use; {left} programs of packages left alone until somebody asks", CONTEXTS.swap(0, Relaxed), OTHERS + BEYOND);
         let soon = crate::jobs::WRONG.swap(0, Relaxed);
         if soon != 0 {
             say!("  {soon} times the draws' end would have been taken too soon, had what was begun been read before what is done");

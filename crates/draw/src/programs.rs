@@ -282,6 +282,8 @@ pub struct Programs {
     mark: u64,
     /// Lies there once everything play is known to use was made ready for this card, its driver and this translator.
     prepared: Option<std::path::PathBuf>,
+    /// A list of what play uses came along (`Known::used`).
+    listed: bool,
     /// Programs translated in this run.
     pub translated_now: AtomicUsize,
     /// What play was seen to use, by the programs' names: with a new driver, or after an update that changes the translator, it is made ahead
@@ -424,6 +426,7 @@ impl Programs {
             store,
             mark,
             prepared: folder.map(|f| f.join("prepared").join(format!("{:016x}", known.used.iter().copied().chain([known.formats]).flat_map(str::bytes).fold(mark, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))))),
+            listed: !known.used.is_empty(),
             translated_now: AtomicUsize::new(0),
             seen: Mutex::new(seen),
         }));
@@ -449,6 +452,15 @@ impl Programs {
     pub fn set_prepared(&self) {
         if let Some(p) = &self.prepared {
             let _ = std::fs::create_dir_all(p.parent().unwrap_or(p)).and_then(|_| std::fs::write(p, []));
+        }
+    }
+    /// The same of all others there are, which nobody was seen to use.
+    pub fn is_all_made(&self) -> bool {
+        self.prepared.as_ref().is_some_and(|p| p.with_extension("all").is_file())
+    }
+    pub fn set_all_made(&self) {
+        if let Some(p) = &self.prepared {
+            let _ = std::fs::write(p.with_extension("all"), []);
         }
     }
 
@@ -1077,9 +1089,12 @@ impl Programs {
     pub fn soon(&self, p: &'static Program) {
         if !p.asked.swap(true, Relaxed) {
             let used = self.seen.lock().used.contains(&p.name);
-            // (One nobody was ever seen to use, finished on the disk already, stays there until somebody asks: it is there in less than a millisecond then, and
-            // the driver keeps a quarter of a megabyte for each it has. A place in the city names some 4,000 such.)
-            if used && LEAVE.load(Relaxed) < 2 || !self.on_disk(p) {
+            let (leave, there) = (LEAVE.load(Relaxed), self.on_disk(p));
+            // (One finished on the disk stays there until somebody asks: it is there in less than a millisecond then, and the driver keeps a quarter of a megabyte for each it has. A place in the city
+            // names some 4,000 that nobody was ever seen to use. Those aren't made either as long as nobody asks, where a list says what play uses: while the driver makes others, one that is needed waits
+            // for it, up to a tenth of a second, and a first session made 1,400 of them during the opening film alone, 2026-12-26.)
+            let wanted = if used { leave < 2 || !there } else { !there && (leave == 0 || !self.listed) };
+            if wanted {
                 self.ask(Task::Program(p), if used { 1 } else { 2 });
             } else {
                 self.left_there.fetch_add(1, Relaxed);

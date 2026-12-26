@@ -132,7 +132,8 @@ impl Work {
             }))
         });
     }
-    /// Has the game's program get everything ready for this graphics card (`ifl --prepare`), unless it is at it already. With everything there that is over in a moment.
+    /// Has the game's program get everything ready for this graphics card (`ifl --prepare`), unless it is at it already. With everything there that is over in a moment. Once it says so it goes on
+    /// with what play was never seen to need, and is left at that until the game begins or the launcher ends.
     pub fn prepare(&self, program: &Path) {
         let mut l = self.prepares.lock().unwrap();
         if l.is_some() {
@@ -145,15 +146,21 @@ impl Work {
         let held = self.prepares.clone();
         self.on(move |t| {
             use std::io::BufRead;
+            let mut told = false;
             for l in out.into_iter().flat_map(|o| std::io::BufReader::new(o).lines()).map_while(Result::ok) {
-                if let Some((n, of)) = l.split_once(' ').and_then(|(n, of)| Some((n.parse::<f32>().ok()?, of.trim().parse::<f32>().ok()?))) {
+                if l.trim() == "ready" {
+                    told = true;
+                    t.tell(Told::Prepared);
+                } else if let Some((n, of)) = l.split_once(' ').and_then(|(n, of)| Some((n.parse::<f32>().ok()?, of.trim().parse::<f32>().ok()?))) {
                     t.tell(Told::Preparing(n / of.max(1.0)));
                 }
             }
             // (Nobody there any more: it was ended for the game to begin, and nothing is told.)
             if let Some(mut c) = held.lock().unwrap().take() {
                 let _ = c.wait();
-                t.tell(Told::Prepared);
+                if !told {
+                    t.tell(Told::Prepared);
+                }
             }
         });
     }

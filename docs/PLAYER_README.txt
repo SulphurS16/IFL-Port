@@ -13,7 +13,7 @@ To check your download, compare its SHA-256 with the one on the release page.
     certutil -hashfile IFL-Port-@VERSION@.zip SHA256
 
 The launcher first prepares the game's shaders for your graphics card, once, and
-again after a new graphics driver. That takes about five minutes on a fast PC
+again after a new graphics driver. That takes a few minutes on a fast PC
 and longer on others. You can play before it is done, but the game may stutter
 then.
 
