@@ -102,9 +102,12 @@ pub struct Variant {
     pub cut: bool,
     /// Vertex programs: made a compute program that leaves only where the corners of a draw's triangles come to lie, three floats each (`emit::corners`).
     pub corners: bool,
+    /// Compute programs: many small runs done as one (`emit::many`).
+    pub many: bool,
 }
 
 pub use emit::ImageUse;
+pub use emit::many::{WORDS as MANY_WORDS, row as many_row};
 
 /// A translated program.
 #[derive(Clone, Debug)]

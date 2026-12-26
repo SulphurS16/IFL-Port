@@ -40,7 +40,7 @@ pub struct Slots {
     pub counters: u32,
 }
 impl Slots {
-    const NONE: Slots = Slots { program: 0, fetch: 0, constants: [Buffer([0; 4]); 20], vertices: [Buffer([0; 4]); 32], read: [[0; 8]; 64], written: [[0; 8]; 16], samplers: [[0; 4]; 16], counters: 0 };
+    pub const NONE: Slots = Slots { program: 0, fetch: 0, constants: [Buffer([0; 4]); 20], vertices: [Buffer([0; 4]); 32], read: [[0; 8]; 64], written: [[0; 8]; 16], samplers: [[0; 4]; 16], counters: 0 };
 }
 
 /// How things stand for a draw, in the console's words.
@@ -132,6 +132,8 @@ pub enum Op {
     /// `made`: its number among those gathered for it.
     Draw { made: u32 },
     Run { made: u32 },
+    /// A run that a helper finds what it needs for: which of the lists beside this one it is in, and its number there.
+    Later { list: u32, run: u32 },
     /// A number goes into memory once all before it is done: someone may be waiting for it.
     Mark { at: usize, value: u64, bytes: u8 },
     /// The card's time goes into memory once all before it is done.

@@ -111,7 +111,12 @@ pub fn inputs(tr: &mut T) -> R<()> {
             let mut s = tr.spec.user_sgprs as u32;
             for k in 0..3 {
                 if r2 & (1 << (7 + k)) != 0 {
-                    let c = e(tr.b.composite_extract(u, None, w, [k]))?;
+                    // (Of many runs in one: the group's number in its own, which are all in a row.)
+                    let c = match tr.group {
+                        Some(g) if k == 0 => g,
+                        Some(_) => tr.u(0),
+                        None => e(tr.b.composite_extract(u, None, w, [k]))?,
+                    };
                     tr.set_sreg(s, c)?;
                     s += 1;
                 }

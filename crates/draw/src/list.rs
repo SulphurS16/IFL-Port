@@ -100,6 +100,8 @@ pub struct Made {
     /// Whether the motion blur's steps are in it, with a step of the port's own (`Op::Blur`).
     pub blurs: bool,
     pub pieces: Vec<(usize, Vec<[Option<&'static Held>; 2]>)>,
+    /// What helpers found for some of its runs (`Op::Later`): each a list of runs alone, one step for each.
+    pub later: Vec<Made>,
     pub ops: Vec<Op>,
     pub draws: Vec<Draw>,
     pub runs: Vec<Run>,
@@ -127,7 +129,12 @@ pub struct Stretch {
     pub bytes: Vec<u8>,
 }
 impl Made {
+    /// This one and those beside it.
+    pub fn all(&self) -> impl Iterator<Item = &Made> {
+        std::iter::once(self).chain(&self.later)
+    }
     pub fn clear(&mut self) {
+        self.later.clear();
         self.ops.clear();
         self.draws.clear();
         self.runs.clear();
@@ -456,6 +463,10 @@ impl List {
         m.ops = std::mem::replace(&mut self.c.ops, std::mem::take(&mut self.made.ops));
         self.forget();
         m
+    }
+    /// These lists go with it, for the runs it names in them.
+    pub fn beside(&mut self, later: impl Iterator<Item = Made>) {
+        self.made.later.extend(later);
     }
     fn lose(&mut self, what: &str, why: &str) {
         self.lost += 1;

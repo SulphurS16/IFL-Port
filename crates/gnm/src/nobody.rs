@@ -29,7 +29,7 @@ impl Nobody {
         for op in ops {
             match *op {
                 Op::Draw { .. } => self.draws += 1,
-                Op::Run { .. } => self.runs += 1,
+                Op::Run { .. } | Op::Later { .. } => self.runs += 1,
                 // SAFETY, for all of these: the caller's promise. Whoever waits for a mark reads it in one go.
                 Op::Mark { at, value, bytes: 8 } => unsafe { std::ptr::write_volatile(at as *mut u64, value) },
                 Op::Mark { at, value, .. } => unsafe { std::ptr::write_volatile(at as *mut u32, value as u32) },

@@ -420,7 +420,7 @@ impl Card {
         self.watch.notify_one();
         self.work.next();
         g.collect();
-        self.empty.lock().extend(j.lists);
+        self.give_back(j.lists.into_iter());
     }
 
     /// Copies of the histories: out of picture `i`'s (into them: `put`), in a submission of its own; and what is drawn from records so much

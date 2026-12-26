@@ -20,6 +20,8 @@ pub const CODE_BASE: u64 = 0x6C00_0000_0000;
 pub struct Memory {
     record: Word,
     constants: Vec<Word>,
+    /// Of a program that does many runs as one: the addresses of the record and of each constant buffer of the run this group belongs to (`many`).
+    pub places: Option<Vec<Word>>,
     /// Pointer types: to a run of words nothing in the program writes, to one that may be written, to a single word.
     read_ptr: Word,
     write_ptr: Word,
@@ -74,8 +76,11 @@ fn uniform(tr: &mut T, rows: u32, binding: u32) -> Word {
 pub fn declare(tr: &mut T) -> R<()> {
     let u = tr.t.u32;
     let rows = tr.map.words.div_ceil(4);
-    tr.mem.record = uniform(tr, rows, first_binding(tr.spec.stage));
-    for c in tr.map.constants.clone() {
+    let bound = !tr.variant.many;
+    if bound {
+        tr.mem.record = uniform(tr, rows, first_binding(tr.spec.stage));
+    }
+    for c in tr.map.constants.clone().into_iter().filter(|_| bound) {
         let rows = c.bytes.map_or(CONSTANT_BYTES, |b| b.min(CONSTANT_BYTES)).div_ceil(16).max(1);
         let v = uniform(tr, rows, c.binding);
         tr.mem.constants.push(v);
@@ -112,11 +117,18 @@ fn uniform_word(tr: &mut T, var: Word, at: u32) -> R<Word> {
 }
 /// A word of the stage's record.
 pub fn record(tr: &mut T, at: u32) -> R<Word> {
+    if let Some(a) = tr.mem.places.as_ref().map(|l| l[0]) {
+        return Ok(load(tr, a, at, 1, false)?[0]);
+    }
     let v = tr.mem.record;
     uniform_word(tr, v, at)
 }
+/// `n` words from word `first` on behind an address, which no program writes while this one runs.
+pub fn read(tr: &mut T, at: Word, first: u32, n: u32) -> R<Vec<Word>> {
+    load(tr, at, first, n, false)
+}
 /// Two words as a 64-bit number.
-fn two(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
+pub fn two(tr: &mut T, lo: Word, hi: Word) -> R<Word> {
     let v = e(tr.b.composite_construct(tr.t.v2u, None, [lo, hi]))?;
     e(tr.b.bitcast(tr.t.u64, None, v))
 }
@@ -191,7 +203,7 @@ pub fn beside(tr: &mut T, at: u32, index: Word, words: u32) -> R<Word> {
     offset(tr, base, by)
 }
 
-fn offset(tr: &mut T, at: Word, by: Word) -> R<Word> {
+pub fn offset(tr: &mut T, at: Word, by: Word) -> R<Word> {
     let b = e(tr.b.u_convert(tr.t.u64, None, by))?;
     e(tr.b.i_add(tr.t.u64, None, at, b))
 }
@@ -252,8 +264,15 @@ pub fn scalar(tr: &mut T, ins: &Inst) -> R<()> {
     let (bt, u) = (tr.t.bool_, tr.t.u32);
     // A constant buffer: by its binding. (Past its end the card gives zeros.)
     if let Some(k) = tr.plan.inst_res.get(&ins.pc).and_then(|r| tr.map.constants_of[r.0]) {
-        let var = tr.mem.constants[k];
+        let var = tr.mem.constants.get(k).copied().unwrap_or(0);
+        let place = tr.mem.places.as_ref().map(|l| l[1 + k]);
         match ins.smrd_const_offset() {
+            Some(b) if let Some(a) = place => {
+                for (j, v) in load(tr, a, b / 4, n, false)?.into_iter().enumerate() {
+                    tr.set_sreg(d + j as u32, v)?;
+                }
+            }
+            None if place.is_some() => return Err(format!("{:#x}: a computed place in the constants", ins.pc)),
             Some(b) => {
                 for j in 0..n {
                     let at = b / 4 + j;

@@ -210,6 +210,7 @@ struct Own {
     ways: gpu::Pipeline,
     gather: gpu::Pipeline,
     collect: gpu::Pipeline,
+    copies: gpu::Pipeline,
     strands: gpu::Pipeline,
     blur: gpu::Pipeline,
 }
@@ -217,7 +218,7 @@ impl Own {
     fn new(g: &'static Gpu) -> Result<Own, String> {
         let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>();
         let one = |b: &[u8]| g.compute(&g.module(&words(b))?, 0);
-        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))?, collect: one(include_bytes!("own/collect.comp.spv"))?, strands: one(include_bytes!("own/strands.comp.spv"))?, blur: one(include_bytes!("own/blur.comp.spv"))? })
+        Ok(Own { quads: one(include_bytes!("own/quads.comp.spv"))?, rows: one(include_bytes!("own/rows.comp.spv"))?, ways: one(include_bytes!("own/ways.comp.spv"))?, gather: one(include_bytes!("own/gather.comp.spv"))?, collect: one(include_bytes!("own/collect.comp.spv"))?, copies: one(include_bytes!("own/copies.comp.spv"))?, strands: one(include_bytes!("own/strands.comp.spv"))?, blur: one(include_bytes!("own/blur.comp.spv"))? })
     }
 }
 
@@ -684,6 +685,14 @@ impl Card {
     pub fn empty(&self) -> Made {
         self.empty.lock().pop().unwrap_or_default()
     }
+    /// Lists that are done with, and those beside them, for others to be written into.
+    fn give_back(&self, lists: impl Iterator<Item = Made>) {
+        let mut l = self.empty.lock();
+        for mut m in lists {
+            l.append(&mut m.later);
+            l.push(m);
+        }
+    }
     /// What the runs and copies of these lists touch, where that may meet what waits. None: nothing waits.
     fn needs(&self, lists: &[Made]) -> Option<work::Needs> {
         use gnm::record::{Op, Place};
@@ -723,7 +732,7 @@ impl Card {
             }
         };
         copied.into_iter().for_each(|x| touched(x.0, x.1));
-        for m in lists {
+        for m in lists.iter().flat_map(Made::all) {
             if waits.images {
                 n.images.extend(m.images.iter().map(|i| i.held.image as *const gpu::Image as usize));
             }
@@ -752,7 +761,7 @@ impl Card {
         const BIG: usize = 128 << 10;
         const AT_ONCE: usize = 64;
         // (The records first: what is carried stands apart from them.)
-        let records: Vec<&list::Stretch> = lists.iter().flat_map(|l| &l.records).collect();
+        let records: Vec<&list::Stretch> = lists.iter().flat_map(Made::all).flat_map(|l| &l.records).collect();
         // SAFETY: new memory of the frame's records, taken for as many bytes; only written here.
         let write = |r: &list::Stretch| unsafe { std::ptr::copy_nonoverlapping(r.bytes.as_ptr(), r.to as *mut u8, r.used) };
         if together && records.iter().map(|r| r.used).sum::<usize>() >= BIG {
@@ -761,7 +770,7 @@ impl Card {
         } else {
             records.iter().for_each(|r| write(r));
         }
-        let all: Vec<&(usize, usize, usize, bool)> = lists.iter().flat_map(|l| &l.carried).collect();
+        let all: Vec<&(usize, usize, usize, bool)> = lists.iter().flat_map(Made::all).flat_map(|l| &l.carried).collect();
         let one = |l: &[&(usize, usize, usize, bool)]| {
             for &&(from, to, n, sure) in l {
                 // (Bytes a program of the card's writes are never carried once that is known; were a copy made of them before, here it shows. People's bones may lie where a counter lay in some
@@ -797,6 +806,11 @@ impl Card {
     /// Lists to be drawn, after all before them. A frame takes what waits to be sent to the card as it is handed over, a list apart what it needs of that: what
     /// the game wrote before is seen by it, and by all handed over later, on either queue.
     pub fn hand_over(&self, lists: Vec<Made>, frame: Option<Frame>) {
+        let (draws, layered) = (lists.iter().map(|l| l.draws.len() as u32).sum(), lists.iter().any(|l| l.layered));
+        self.hand_over_known(lists, frame, draws, layered);
+    }
+    /// The same for whoever knows how many draws there are and whether textures are put together.
+    pub fn hand_over_known(&self, lists: Vec<Made>, frame: Option<Frame>, draws: u32, layered: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let (handed, ticks) = (std::time::Instant::now(), sys::time::ticks());
         let _one_at_a_time = self.handing.lock();
@@ -823,13 +837,13 @@ impl Card {
             }
         }
         if let Some(f) = &frame {
-            self.last_draws.store(lists.iter().map(|l| l.draws.len() as u32).sum(), Relaxed);
+            self.last_draws.store(draws, Relaxed);
             self.trace(|| format!("f {} {}", f.number, us(ticks)));
         }
         // Pictures that textures are put together from, and into, are settled now, as those of draws are. (Until 2026-12-25 the thread that makes the commands looked them up. While the game loads,
         // the engine makes such a texture anew twice in quick succession, at the same place: a frame behind, the thread found the newer one, whose first steps come with the next list.)
         let mut lists = lists;
-        for m in lists.iter_mut().filter(|m| m.layered) {
+        for m in lists.iter_mut().filter(|m| layered && m.layered) {
             for op in &m.ops {
                 if let gnm::record::Op::Layers { table, n } = *op {
                     // SAFETY: what `Context::layers` wrote, there until the card has done the frame.
@@ -1134,7 +1148,7 @@ impl Card {
                 self.work.next();
                 self.g.collect();
             }
-            self.empty.lock().extend(j.lists);
+            self.give_back(j.lists.into_iter());
         }
     }
 
@@ -1145,6 +1159,7 @@ impl Card {
         c.passes += counts.passes;
         c.waits += counts.waits;
         c.numbers += counts.numbers;
+        (c.joined, c.joins) = (c.joined + counts.joined, c.joins + counts.joins);
         c.lost += counts.lost;
         c.across.iter_mut().zip(counts.across).for_each(|(a, b)| *a += b);
     }
@@ -1287,6 +1302,7 @@ impl Card {
                         let mut c = self.counts.lock();
                         (c.runs, c.waits, c.lost) = (c.runs + p.counts.runs, c.waits + p.counts.waits, c.lost + p.counts.lost);
                         c.numbers += p.counts.numbers;
+                        (c.joined, c.joins) = (c.joined + p.counts.joined, c.joins + p.counts.joins);
                         c.across.iter_mut().zip(p.counts.across).for_each(|(a, b)| *a += b);
                     }
                     // What it needs that is still on its way on the main queue.
@@ -1415,7 +1431,7 @@ impl Card {
             c.apart_sent += run.iter().map(|u| u.handed.elapsed().as_micros() as u64).sum::<u64>();
             c.apart_submissions += 1;
         }
-        self.empty.lock().extend(run.into_iter().flat_map(|u| u.made));
+        self.give_back(run.into_iter().flat_map(|u| u.made));
     }
 
     /// A frame's lists made on several threads, each stretch in a recording that can be submitted again (`again`), what is done once in

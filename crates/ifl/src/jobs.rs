@@ -108,7 +108,8 @@ fn put(list: usize) {
 }
 fn is_fine(job: usize) -> bool {
     // SAFETY: a job of the engine's, as in `run`.
-    FINE.contains(&host::known(unsafe { *((job + 8) as *const usize) }))
+    let calls = unsafe { *((job + 8) as *const usize) };
+    crate::runs::is_one(calls) || FINE.contains(&host::known(calls))
 }
 fn call() {
     CALLS.fetch_add(1, SeqCst);
@@ -181,6 +182,88 @@ fn until(done: impl Fn() -> bool, of: Option<usize>) {
     }
 }
 
+// --- Work of the port's own, shared out ---------------------------------------------------------------------------------------------------
+// (From another port of the author's, `crates/iss/src/jobs.rs`.)
+
+/// Something cut into pieces, which whoever has nothing to do takes; it lies on the stack of the one who shares it out and goes on once all are done.
+struct Shared {
+    run: unsafe fn(*const (), usize),
+    with: *const (),
+    pieces: usize,
+    /// The next piece nobody has (under the lock of `SHARED`), and how many are done.
+    next: std::cell::Cell<usize>,
+    done: std::sync::atomic::AtomicUsize,
+}
+/// What is being shared out, by address, and how many pieces of it nobody has yet.
+static SHARED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static PIECES: AtomicU32 = AtomicU32::new(0);
+/// (`switch share off` in a list of steps: whoever has something does all of it.)
+pub static SHARES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Calls `f` with each number below `pieces`, on this thread and on those of the job queue that have nothing to do, and comes back when all are done. Pieces of a fiftieth of a millisecond and
+/// more pay. `f` may not wait for the queue.
+pub fn share(pieces: usize, f: impl Fn(usize) + Sync) {
+    if pieces < 2 || !SHARES.load(Relaxed) {
+        return (0..pieces).for_each(f);
+    }
+    let s = Shared { run: runs(&f), with: std::ptr::from_ref(&f).cast(), pieces, next: Default::default(), done: Default::default() };
+    let at = std::ptr::from_ref(&s) as usize;
+    SHARED.lock().unwrap().push(at);
+    PIECES.fetch_add(pieces as u32, SeqCst);
+    CALLS.fetch_add(1, SeqCst);
+    // (One who comes wakes the next, as with jobs.)
+    HELPERS.wake(1);
+    IDLE.wake(1);
+    while piece(Some(at)) {}
+    let mut looks = 0u32;
+    while s.done.load(Acquire) < pieces {
+        looks += 1;
+        if looks.is_multiple_of(2048) { std::thread::yield_now() } else { std::hint::spin_loop() }
+    }
+}
+/// What calls an `F` by its address.
+fn runs<F: Fn(usize)>(_: &F) -> unsafe fn(*const (), usize) {
+    unsafe fn call<F: Fn(usize)>(with: *const (), i: usize) {
+        // SAFETY: an `F` that stays until all pieces are done.
+        unsafe { (*with.cast::<F>())(i) }
+    }
+    call::<F>
+}
+/// Does a piece of `of`, or of whatever is shared out. False: there is none.
+fn piece(of: Option<usize>) -> bool {
+    if PIECES.load(Acquire) == 0 {
+        return false;
+    }
+    let (at, i, last) = {
+        let mut l = SHARED.lock().unwrap();
+        let Some(k) = l.iter().position(|a| of.is_none_or(|o| o == *a)) else { return false };
+        let at = l[k];
+        // SAFETY: who shares it out stays until all of its pieces are done, and this one isn't yet.
+        let s = unsafe { &*(at as *const Shared) };
+        let i = s.next.get();
+        s.next.set(i + 1);
+        if i + 1 == s.pieces {
+            l.remove(k);
+        }
+        (at, i, i + 1 == s.pieces)
+    };
+    PIECES.fetch_sub(1, SeqCst);
+    if of.is_none() && !last {
+        HELPERS.wake(1);
+        IDLE.wake(1);
+    }
+    let from = sys::spans::now();
+    // SAFETY: as above.
+    let s = unsafe { &*(at as *const Shared) };
+    unsafe { (s.run)(s.with, i) };
+    if from != 0 {
+        sys::spans::over("a shared piece", i as u64, from);
+    }
+    // (The last look at it: it may be gone right after.)
+    s.done.fetch_add(1, Release);
+    true
+}
+
 host::for_game! {
     fn add(_q: usize, list: usize) {
         put(list);
@@ -226,6 +309,10 @@ host::for_game! {
                 if RUNS.replace(side) != side {
                     sys::cores::mine(side);
                 }
+            }
+            // (Whoever shares something out waits for it already.)
+            if piece(None) {
+                continue;
             }
             if let Some(j) = take(None) {
                 // (While there is more, one more comes.)
@@ -316,4 +403,34 @@ host::ours! {
     wait: 0x29f9f0, fn(usize, usize), wait;
     drawn: 0x2398d0, fn(usize), drawn;
     make_workers (also): 0x29f200, fn(usize), make_workers;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_shared_out_is_done_once_and_whole() {
+        // Threads that look for pieces as the queue's own do, and two who share something out again and again.
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| while !over.load(Acquire) { if !piece(None) { std::thread::yield_now() } });
+            }
+            let two: Vec<_> = (0..2).map(|k| s.spawn(move || {
+                for round in 0..2000usize {
+                    let n = 1 + (round * 7 + k) % 40;
+                    let done: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(0)).collect();
+                    share(n, |i| {
+                        done[i].fetch_add(1, Relaxed);
+                    });
+                    assert!(done.iter().all(|d| d.load(Relaxed) == 1), "{round}");
+                }
+            })).collect();
+            let fine = two.into_iter().all(|t| t.join().is_ok());
+            over.store(true, Release);
+            assert!(fine);
+        });
+        assert!(PIECES.load(Relaxed) == 0 && SHARED.lock().unwrap().is_empty());
+    }
 }

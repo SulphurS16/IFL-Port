@@ -1,0 +1,19 @@
+// Many small copies as one run: a row of the table for each, where from, where to, how many words (four at most). An engine copies four bytes for each of some hundred things, one after the other,
+// and each such copy by itself costs the card most of a microsecond. None of them needs an order: whatever would wait for one waits before it comes here.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer From { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer To { uint w[]; };
+struct Row { uvec2 from, to; uint n, none; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table { Row row[]; };
+layout(push_constant) uniform Words { uvec2 table; uint n; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    Row r = Table(table).row[i];
+    From f = From(r.from);
+    To t = To(r.to);
+    for (uint k = 0; k < min(r.n, 4u); k++) t.w[k] = f.w[k];
+}

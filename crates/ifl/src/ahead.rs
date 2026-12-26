@@ -116,7 +116,7 @@ host::for_game! {
     // (For `spans`: the main loop's other long calls.)
     fn particles(o: usize, a: usize) {
         let _s = sys::spans::span("the particles' lists", 0);
-        own::particles()(o, a);
+        crate::runs::while_at(crate::compute::queue(), || own::particles()(o, a));
     }
     fn passes(o: usize) {
         let _s = sys::spans::span("the passes", 0);

@@ -83,6 +83,7 @@ mod probe;
 mod psarc;
 mod rays;
 mod report;
+mod runs;
 mod saves;
 mod scenes;
 mod script;
@@ -116,7 +117,7 @@ const PROGRAM: host::Known = host::Known {
     identity: config::game::PROGRAM,
     thread_reads: 3674,
     sse4a: &[(0x9748b0, 0x9769d0), (0x9775c0, 0x9793d0)],
-    kin: include_bytes!("../../../data/program-1.04.bin"),
+    kin: &[],
 };
 /// Where it lies in memory: always the same where that is free, so that addresses in reports mean the same.
 const PLACES: [usize; 4] = [0x10_0000_0000, 0x18_0000_0000, 0x60_0000_0000, 0x70_0000_0000];
@@ -531,8 +532,9 @@ fn main() {
         calls.extend(probe::calls());
     }
     let (swaps, sinces) = (ticks::swaps(), ticks::sinces());
-    // (The same code in another file, or with other constants, is known by its own sum.)
-    let known = host::Known { identity: game::fits(&program).map_or(PROGRAM.identity, |i| String::leak(i)), ..PROGRAM };
+    // (For development, `IFL_KIN=<file>`: where each of the known program's functions lies, by which one built otherwise is known again, `host::kin`. It is made from the game, so no player has it.)
+    let kin = std::env::var_os("IFL_KIN").and_then(|f| std::fs::read(f).ok()).map_or(&[][..], |b| Vec::leak(b));
+    let known = host::Known { kin, ..PROGRAM };
     let p = host::load(program, &known, &PLACES, &imports, &table, &calls, &swaps, &sinces, missing).unwrap_or_else(|e| {
         let code = match &e {
             host::Error::Unreadable(_) => exit::GAME_UNUSABLE,

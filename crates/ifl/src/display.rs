@@ -683,7 +683,9 @@ for_game! {
         crate::movies::frame_gone();
         match draw::card() {
             Some(k) => {
-                let lists: Vec<_> = all.iter().map(|c| of(c + 8)).filter(|l| !l.ops.is_empty()).map(|l| l.hand_over(k.empty())).collect();
+                let s = sys::spans::span("its lists taken", 0);
+                let (lists, draws, layered) = taken(k, &all, d);
+                drop(s);
                 let mut b = BEGINS.lock().unwrap();
                 *b = match b.take() {
                     Some((name, i, n, least)) if i > 0 || lists.iter().map(|l| l.draws.len()).sum::<usize>() >= least => {
@@ -694,7 +696,10 @@ for_game! {
                 };
                 drop(b);
                 let shown = unsafe { &*((d + at::SHOWN[get::<u32>(d + at::WHICH) as usize & 1]) as *const Targets) };
-                k.hand_over(lists, Some(frame_end(count, shown, flags & 4 != 0)));
+                {
+                    let _s = sys::spans::span("to the card's thread", 0);
+                    k.hand_over_known(lists, Some(frame_end(count, shown, flags & 4 != 0)), draws, layered);
+                }
                 // (What the next frame writes over is what the one before this was drawn from: some of it from its beginning on, most of it once it comes to its lists.)
                 crate::begins::handed(k, count);
             }
@@ -707,10 +712,15 @@ for_game! {
             put(d + at::WHICH, 1 - get::<u32>(d + at::WHICH));
         }
         let turns = if crate::begins::EARLY.load(Relaxed) { TURNS } else { 2 };
+        let s = sys::spans::span("what the next frame needs", 0);
         turn_parts(d, (PART.load(Relaxed) + 1) % turns as u32);
-        for c in jobs {
-            theirs::context_reset()(c);
-            clean(c);
+        drop(s);
+        // What others look through as soon as a context counts as taken (`passes_begin`) is as new from now on. The rest, all over its 57 KB, whoever takes it next does, on its own thread: for some
+        // hundred contexts that was a tenth of a millisecond of the main thread's. (Were all of it left to the taker, a pass could begin once more with what the last frame left there, for as
+        // long as that thread is held up between taking the number and emptying it: a test run, 2026-12-26.)
+        // (`taken` did it, as it had each in its hands.)
+        if draw::card().is_none() {
+            jobs.iter().for_each(|c| anew(d, *c));
         }
         put(d + at::OTHERS_USED, 0u32);
         put(d + at::IN_FRAME, 0u8);
@@ -769,6 +779,9 @@ fn context_next(d: usize) -> usize {
     let i = unsafe { &*((d + at::OTHERS_USED) as *const AtomicU32) }.fetch_add(1, Relaxed) as usize;
     assert!(i < OTHERS + BEYOND, "more drawing contexts than there are");
     let c = context(d, i);
+    if USED[i].swap(false, Acquire) {
+        theirs::context_reset()(c);
+    }
     // (Made when first wanted: each takes memory. Nobody else has this number now.)
     if i >= OTHERS && !BEYOND_READY[i - OTHERS].swap(true, Relaxed) {
         context_new(c);
@@ -793,6 +806,42 @@ fn is_context(d: usize, c: usize) -> bool {
     let within = |from: usize, n: usize| c >= from && c < from + n * at::OTHERS_SIZE && (c - from) % at::OTHERS_SIZE == 0;
     within(d + at::OTHERS, OTHERS) || within(BEYOND_AT.load(Relaxed), BEYOND) || [d + at::FIRST, d + at::LAST].contains(&c)
 }
+/// A context is as new for all that others look through; `context_next` does the rest.
+fn anew(d: usize, c: usize) {
+    clean(c);
+    let own = d + at::OTHERS;
+    let i = if (own..own + OTHERS * at::OTHERS_SIZE).contains(&c) { (c - own) / at::OTHERS_SIZE } else { OTHERS + (c - BEYOND_AT.load(Relaxed)) / at::OTHERS_SIZE };
+    USED[i].store(true, Release);
+}
+/// The frame's lists out of its contexts, in their order (those nothing was written into are empty), how many draws there are, whether textures are put together in any. Whoever has nothing to do
+/// helps: each lies all over memory another core wrote last, and for the main thread alone that was a quarter of a millisecond in a busy street (2026-12-26).
+fn taken(k: &'static draw::Card, all: &[usize], d: usize) -> (Vec<draw::list::Made>, u32, bool) {
+    const AT_ONCE: usize = 12;
+    let mut lists = Vec::with_capacity(all.len());
+    let (to, draws, layered) = (lists.spare_capacity_mut().as_mut_ptr() as usize, AtomicU32::new(0), AtomicBool::new(false));
+    let last = all.len() - 1;
+    crate::jobs::share(all.len().div_ceil(AT_ONCE), |piece| {
+        for i in piece * AT_ONCE..((piece + 1) * AT_ONCE).min(all.len()) {
+            let l = of(all[i] + 8);
+            let m = if l.ops.is_empty() { draw::list::Made::default() } else { l.hand_over(k.empty()) };
+            draws.fetch_add(m.draws.len() as u32, Relaxed);
+            if m.layered {
+                layered.store(true, Relaxed);
+            }
+            // SAFETY: each of them is written once, into memory for as many.
+            unsafe { (to as *mut draw::list::Made).add(i).write(m) };
+            // (The five for light, the first and the last are the engine's own to begin anew.)
+            if (6..last).contains(&i) {
+                anew(d, all[i]);
+            }
+        }
+    });
+    // SAFETY: all of them are written.
+    unsafe { lists.set_len(all.len()) };
+    (lists, draws.into_inner(), layered.into_inner())
+}
+/// Those that hold what an earlier frame left in them.
+static USED: [AtomicBool; OTHERS + BEYOND] = [const { AtomicBool::new(false) }; OTHERS + BEYOND];
 fn contexts_used() -> u32 {
     get(host::at(0x11362d0) + at::OTHERS_USED)
 }
@@ -895,7 +944,7 @@ fn pace(_d: usize) {
             let x = std::mem::take(&mut *k.counts.lock());
             (c.draws, c.runs) = (c.draws + x.draws as u64, c.runs + x.runs as u64);
             let (images, looks) = k.images.count();
-            format!(", {} passes, {} waits ({} for draws' numbers), {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers ({} went back), {} MB sent; {:?} programs and pipelines (in packages {} programs, {} textures and {} buffers, {} ms; buffers made ready {} ms while loading, {} ms when first drawn; still {} and {}; {}), waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms; the card {:.2} ms a frame and {:.2} ms apart; {:.1} lists apart a frame in {:.1} submissions, each {:.2} ms from hand-over to done ({:.2} ms making, sent after {:.2} ms, {} waited for a frame, {} took {} KB along){}", x.passes as u64 / of, x.waits as u64 / of, x.numbers as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.space.returned.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), crate::packages::SEEN[0].load(Relaxed), crate::packages::SEEN[1].load(Relaxed), crate::packages::SEEN[3].load(Relaxed), crate::packages::SEEN[2].load(Relaxed) / 1000, k.space.readied[0].load(Relaxed) / 1000, k.space.readied[1].load(Relaxed) / 1000, k.programs.left(), k.ahead.left(), { let [old, new, bad, lost] = k.g.kept_counts(); format!("{old} from disk, {} made ({lost} not kept), {bad} not taken, {} translated", new + lost, k.programs.translated_now.load(Relaxed)) }, k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64, x.card as f64 / 1e3 / x.card_frames.max(1) as f64, x.card_apart as f64 / 1e3 / x.card_frames.max(1) as f64, x.apart as f64 / of as f64, x.apart_submissions as f64 / of as f64, x.apart_done as f64 / 1e3 / x.apart.max(1) as f64, x.apart_making as f64 / 1e3 / x.apart.max(1) as f64, x.apart_sent as f64 / 1e3 / x.apart.max(1) as f64, x.apart_after, x.apart_took.0, x.apart_took.1 >> 10, if x.apart_hopped == 0 { String::new() } else { let h = x.apart_hops.map(|t| t as f64 / 1e3 / x.apart_hopped as f64); format!("; after hand-over: taken {:.2}, submitted {:.2}, begun on the card {:.2}, ended {:.2}, seen {:.2}, marks written {:.2} ms", h[0], h[1], h[2], h[3], h[4], h[5]) } + &format!("; memory put behind buffers {} times", { static LAST: AtomicU64 = AtomicU64::new(0); let n = k.g.binds_made(); n - LAST.swap(n, Relaxed) }) + &{ let a = x.across.map(|b| b / 1024 / of); between(x.between, x.pictures, x.following, of, k) + &format!("; read across the bus a frame: {} KB of indices, {} KB of vertices, {} KB of buffers, {} KB of constants; {} KB carried along instead", a[0], a[1], a[2], a[3], a[4]) })
+            format!(", {} small runs a frame as {}, {} passes, {} waits ({} for draws' numbers), {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers ({} went back), {} MB sent; {:?} programs and pipelines (in packages {} programs, {} textures and {} buffers, {} ms; buffers made ready {} ms while loading, {} ms when first drawn; still {} and {}; {}), waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms; the card {:.2} ms a frame and {:.2} ms apart; {:.1} lists apart a frame in {:.1} submissions, each {:.2} ms from hand-over to done ({:.2} ms making, sent after {:.2} ms, {} waited for a frame, {} took {} KB along){}", x.joined as u64 / of, x.joins as u64 / of, x.passes as u64 / of, x.waits as u64 / of, x.numbers as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.space.returned.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), crate::packages::SEEN[0].load(Relaxed), crate::packages::SEEN[1].load(Relaxed), crate::packages::SEEN[3].load(Relaxed), crate::packages::SEEN[2].load(Relaxed) / 1000, k.space.readied[0].load(Relaxed) / 1000, k.space.readied[1].load(Relaxed) / 1000, k.programs.left(), k.ahead.left(), { let [old, new, bad, lost] = k.g.kept_counts(); format!("{old} from disk, {} made ({lost} not kept), {bad} not taken, {} translated", new + lost, k.programs.translated_now.load(Relaxed)) }, k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64, x.card as f64 / 1e3 / x.card_frames.max(1) as f64, x.card_apart as f64 / 1e3 / x.card_frames.max(1) as f64, x.apart as f64 / of as f64, x.apart_submissions as f64 / of as f64, x.apart_done as f64 / 1e3 / x.apart.max(1) as f64, x.apart_making as f64 / 1e3 / x.apart.max(1) as f64, x.apart_sent as f64 / 1e3 / x.apart.max(1) as f64, x.apart_after, x.apart_took.0, x.apart_took.1 >> 10, if x.apart_hopped == 0 { String::new() } else { let h = x.apart_hops.map(|t| t as f64 / 1e3 / x.apart_hopped as f64); format!("; after hand-over: taken {:.2}, submitted {:.2}, begun on the card {:.2}, ended {:.2}, seen {:.2}, marks written {:.2} ms", h[0], h[1], h[2], h[3], h[4], h[5]) } + &format!("; memory put behind buffers {} times", { static LAST: AtomicU64 = AtomicU64::new(0); let n = k.g.binds_made(); n - LAST.swap(n, Relaxed) }) + &{ let a = x.across.map(|b| b / 1024 / of); between(x.between, x.pictures, x.following, of, k) + &format!("; read across the bus a frame: {} KB of indices, {} KB of vertices, {} KB of buffers, {} KB of constants; {} KB carried along instead", a[0], a[1], a[2], a[3], a[4]) })
         });
         say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records{more}{}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20, crate::begins::told());
         let w = crate::compute::waited();
@@ -921,7 +970,7 @@ fn pace(_d: usize) {
         if let Some(m) = crate::shake::report() {
             say!("{m}");
         }
-        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::flights::told(), crate::packages::told()].into_iter().flatten() {
+        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::cloth::told(), crate::flights::told(), crate::packages::told()].into_iter().flatten() {
             say!("{m}");
         }
         let (pieces, loudest) = crate::audio::played();

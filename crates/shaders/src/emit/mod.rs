@@ -11,6 +11,7 @@ mod alu;
 mod appended;
 mod cfg;
 mod corners;
+pub(crate) mod many;
 pub(crate) mod handed;
 mod images;
 mod lanes;
@@ -233,6 +234,8 @@ pub(crate) struct T<'a> {
     /// Never set here: kept for the shared control-flow code.
     pub wave_sync: bool,
     pub mem: memory::Memory,
+    /// Of a program that does many runs as one: this group's number in its own run (`many`).
+    pub group: Option<Word>,
     pub img: images::Images,
     pub shapes: shapes::Shapes,
     /// Of a program that moves things: what it notes of them.
@@ -1484,6 +1487,7 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
         exec_written: code.iter().any(may_write_exec),
         wave_sync: false,
         mem: memory::Memory::default(),
+        group: None,
         img: images::Images::default(),
         shapes: shapes::Shapes::of(code, plan, variant),
         moves: None,
@@ -1552,6 +1556,9 @@ fn translate_as(program: &Program, options: &Options, variant: &Variant, code: &
                 tr.lane_slots.insert((vgpr as u32, lane), v);
             }
         }
+    }
+    if variant.many && spec.stage == Stage::Compute {
+        many::begin(&mut tr)?;
     }
     // Initial state.
     let f = tr.bool_c(false);

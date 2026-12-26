@@ -158,9 +158,18 @@ struct Room {
     ways: Vec<Place>,
     y: Vec<f32>,
     c: Vec<f32>,
+    /// Which eights of points each body may meet: where its own begin in `near` (and the last one's end), found when the points were at `then`.
+    begins: Vec<u32>,
+    near: Vec<u16>,
+    then: [Vec<f32>; 3],
+    /// How often that was looked for (for tests).
+    looked: u32,
 }
 /// So many points at once.
 const WIDE: usize = 8;
+/// Bodies near a point are those it could meet within so many centimetres. (Of the 38 Fetch's cloth rests on each of its points is near two or three, and it looked at all of them twelve times a
+/// step: more than half of what a step costs.)
+const NEAR: f32 = 3.0;
 impl Room {
     /// `n` points in columns, filled up to whole eights by some that are nowhere.
     fn lay_out(&mut self, points: &[Point], skin: &[Place]) {
@@ -201,27 +210,97 @@ impl Room {
             }
         }
     }
-    /// None inside a body.
+    /// Which of these eight points lie less than so many of its own radii (squared) from a body's middle.
     #[inline(always)]
-    fn push_out(&mut self, b: &Body) {
+    fn within(&self, b: &Body, from: usize, far: f32) -> u32 {
         let m = &b.back;
-        for from in (0..self.x[0].len()).step_by(WIDE) {
-            let [x, y, z] = [0, 1, 2].map(|k| <&[f32; WIDE]>::try_from(&self.x[k][from..from + WIDE]).unwrap());
-            let mut deep = [0.0f32; WIDE];
+        let [x, y, z] = [0, 1, 2].map(|k| <&[f32; WIDE]>::try_from(&self.x[k][from..from + WIDE]).unwrap());
+        let mut deep = [0.0f32; WIDE];
+        for i in 0..WIDE {
+            let l: [f32; 3] = std::array::from_fn(|k| m[0][k] * x[i] + m[1][k] * y[i] + m[2][k] * z[i] + m[3][k]);
+            deep[i] = l[0] * l[0] + l[1] * l[1] + l[2] * l[2];
+        }
+        let mut inside = 0u32;
+        for (i, d) in deep.iter().enumerate() {
+            inside |= ((*d < far) as u32) << i;
+        }
+        inside
+    }
+    /// None of these eight inside a body. Whether one was put further from where it was when the bodies near it were found than those hold for.
+    #[inline(always)]
+    fn push_out(&mut self, b: &Body, from: usize) -> bool {
+        let mut inside = self.within(b, from, 1.0);
+        let mut strays = false;
+        while inside != 0 {
+            let i = from + inside.trailing_zeros() as usize;
+            inside &= inside - 1;
+            let mut p = self.at(i);
+            b.push_out(&mut p);
+            self.put(i, p);
+            let d = sub(p, [self.then[0][i], self.then[1][i], self.then[2][i], 0.0]);
+            strays |= !(dot(d, d) <= NEAR * NEAR);
+        }
+        strays
+    }
+    /// Which eights each body may meet as long as no point goes further than `NEAR` from where it is now. (In a body's own measure a way is at most as many times as long as all of its way back
+    /// into it taken together.)
+    #[inline(always)]
+    fn look_round(&mut self, bodies: &[Body]) {
+        for (t, x) in self.then.iter_mut().zip(&self.x) {
+            t.clone_from(x);
+        }
+        self.looked += 1;
+        (self.begins.clear(), self.near.clear());
+        for b in bodies {
+            self.begins.push(self.near.len() as u32);
+            let long = b.back[..3].iter().map(|r| dot(*r, *r)).sum::<f32>().sqrt();
+            // (A little more, for the rounding.)
+            let far = (1.001 + NEAR * 1.001 * long).powi(2);
+            for from in (0..self.x[0].len()).step_by(WIDE) {
+                // (What is no number is near.)
+                if self.within(b, from, far) != 0 || !far.is_finite() {
+                    self.near.push((from / WIDE) as u16);
+                }
+            }
+        }
+        self.begins.push(self.near.len() as u32);
+    }
+    /// Whether a point is further than `NEAR` from where it was at the last `look_round`.
+    #[inline(always)]
+    fn strays(&self) -> bool {
+        let ([x, y, z], [a, b, c]) = (&self.x, &self.then);
+        let l = x.chunks_exact(WIDE).zip(y.chunks_exact(WIDE)).zip(z.chunks_exact(WIDE));
+        let r = a.chunks_exact(WIDE).zip(b.chunks_exact(WIDE)).zip(c.chunks_exact(WIDE));
+        let mut out = false;
+        for (((x, y), z), ((a, b), c)) in l.zip(r) {
+            let mut near = true;
             for i in 0..WIDE {
-                let l: [f32; 3] = std::array::from_fn(|k| m[0][k] * x[i] + m[1][k] * y[i] + m[2][k] * z[i] + m[3][k]);
-                deep[i] = l[0] * l[0] + l[1] * l[1] + l[2] * l[2];
+                let (a, b, c) = (x[i] - a[i], y[i] - b[i], z[i] - c[i]);
+                // (Those that are nowhere, at the end, stay there.)
+                near &= a * a + b * b + c * c <= NEAR * NEAR || x[i] == f32::INFINITY;
             }
-            let mut inside = 0u32;
-            for (i, d) in deep.iter().enumerate() {
-                inside |= ((*d < 1.0) as u32) << i;
-            }
-            while inside != 0 {
-                let i = from + inside.trailing_zeros() as usize;
-                inside &= inside - 1;
-                let mut p = self.at(i);
-                b.push_out(&mut p);
-                self.put(i, p);
+            out |= !near;
+        }
+        out
+    }
+    /// No point inside a body, one body after the other: each looks at the eights near it alone, which leaves out nothing it could meet.
+    #[inline(always)]
+    fn push_all_out(&mut self, bodies: &[Body], known: &mut bool) {
+        if !*known || self.strays() {
+            self.look_round(bodies);
+            *known = true;
+        }
+        for (k, b) in bodies.iter().enumerate() {
+            if *known {
+                for n in self.begins[k]..self.begins[k + 1] {
+                    let from = self.near[n as usize] as usize * WIDE;
+                    *known &= !self.push_out(b, from);
+                }
+            } else {
+                // (One was put far away: the rest of the bodies look at all.)
+                for from in (0..self.x[0].len()).step_by(WIDE) {
+                    self.push_out(b, from);
+                }
             }
         }
     }
@@ -230,6 +309,7 @@ impl Room {
     fn turns(&mut self, turns: i32, weight: f32, made: &Made, bodies: &[Body]) {
         // SAFETY: the engine's own record of the cloth; its lists stay as long as the figure does.
         let (links, chains) = unsafe { (list(made.links, made.link_sets), list(made.chains, made.chain_count)) };
+        let mut known = false;
         for turn in 0..turns {
             // (Its weight comes in over the first four turns, for the whole step.)
             self.keep_near(if turn < 4 { weight } else { 0.0 });
@@ -254,11 +334,12 @@ impl Room {
                 let (order, long) = unsafe { (list(c.points, c.n), list(c.long, c.n - 1)) };
                 self.straighten(order, long, c.stiff);
             }
-            for b in bodies {
-                self.push_out(b);
-            }
+            self.push_all_out(bodies, &mut known);
         }
         self.keep_near(0.0);
+        TOLD[1].fetch_add(std::mem::take(&mut self.looked) as u64, Relaxed);
+        TOLD[2].fetch_add(self.near.len() as u64, Relaxed);
+        TOLD[3].fetch_add((bodies.len() * self.x[0].len().div_ceil(WIDE)) as u64, Relaxed);
     }
     /// The same with the processor's wide registers, which the game's own code can't do without either.
     #[cfg(target_arch = "x86_64")]
@@ -268,9 +349,18 @@ impl Room {
     }
 }
 
+/// Steps, how often bodies near were looked for in them, how many pairs of a body and eight points there were of all, nanoseconds, since last asked.
+static TOLD: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// For the log.
+pub fn told() -> Option<String> {
+    let [n, looked, near, all, took] = TOLD.each_ref().map(|t| t.swap(0, Relaxed) as f64);
+    (n > 0.0).then(|| format!("  cloth: {n:.0} steps of {:.0} us, bodies near looked for {:.1} times a step, {:.0} pairs of a body and eight points of {:.0}", took / n / 1e3, looked / n, near / n, all / n))
+}
+
 impl State {
     /// One step of `t` seconds (0x14f0a0), its points into `new`.
     fn step(&self, t: f32, made: &Made, hung: &Hung, drive: &Drive, new: &mut Vec<Place>, room: &mut Room) {
+        let began = std::time::Instant::now();
         // SAFETY: the engine's own record of the cloth; its lists stay as long as the figure does.
         let points = unsafe { list(made.points, made.n) };
         let carried = if hung.carried > 0.0 { hung.carried } else { made.carried };
@@ -294,6 +384,8 @@ impl State {
         room.turns(turns, weight, made, &drive.bodies);
         new.clear();
         new.extend((0..points.len()).map(|i| room.at(i)).zip(&drive.skin).map(|(p, &skin)| if fine(&p) { p } else { skin }));
+        TOLD[0].fetch_add(1, Relaxed);
+        TOLD[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     }
 }
 
@@ -523,6 +615,7 @@ for_game! {
             a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize) -> *mut Place {
         // SAFETY: the engine's records of this cloth, which this thread alone works on; its lists have the lengths the record says.
         unsafe {
+            let _s = sys::spans::span("cloth", (*made).n as u64);
             let how = HOW.load(Relaxed);
             let first = (*hung).last == 1.0;
             let own = || own::step()(t, hung, root, made, skin, bodies, a, b, c, d, e, f, g);
@@ -954,6 +1047,48 @@ mod tests {
     }
     /// How long a step of Fetch's cloth takes: 175 points, 93 chains, 38 bodies, 12 turns. (`cargo test --release -p ifl cloth -- --ignored --nocapture`)
     #[test]
+    fn bodies_near_are_all_it_meets() {
+        // Points thrown about among bodies: looking only at the near ones leaves each where looking at all does, to the last bit.
+        let mut dice = 7u32;
+        let mut throw = |most: f32| {
+            dice = dice.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((dice >> 8) as f32 / 8388608.0 - 1.0) * most
+        };
+        let mut met = 0;
+        for round in 0..300 {
+            let far = [1.0, 6.0, 40.0][round % 3];
+            let bodies: Vec<Body> = (0..38).map(|_| Body::of([[4.0 + throw(2.0), throw(1.0), 0.0, 0.0], [throw(1.0), 7.0 + throw(3.0), throw(2.0), 0.0], [0.0, throw(2.0), 11.0 + throw(4.0), 0.0], [throw(40.0), throw(40.0), throw(60.0), 1.0]])).collect();
+            let places: Vec<Place> = (0..175).map(|_| [throw(45.0), throw(45.0), throw(65.0), 0.0]).collect();
+            let points: Vec<Point> = places.iter().map(|_| Point { place: [0.0; 4], free: 1000.0, light: 1.0, bones: [0; 4], shares: [0.0; 4] }).collect();
+            let (mut near, mut all) = (Room::default(), Room::default());
+            for r in [&mut near, &mut all] {
+                r.lay_out(&points, &places);
+                places.iter().enumerate().for_each(|(i, p)| r.put(i, *p));
+            }
+            let mut known = false;
+            for _ in 0..12 {
+                for i in 0..175 {
+                    let way = [throw(far * 0.2), throw(far * 0.2), throw(far * 0.2), 0.0];
+                    for r in [&mut near, &mut all] {
+                        let p = add(r.at(i), way);
+                        r.put(i, p);
+                    }
+                }
+                let before = all.x.clone();
+                near.push_all_out(&bodies, &mut known);
+                all.then.clone_from(&all.x);
+                for b in &bodies {
+                    (0..all.x[0].len()).step_by(WIDE).for_each(|from| { all.push_out(b, from); });
+                }
+                met += (0..175).filter(|&i| before[0][i] != all.x[0][i]).count();
+                for k in 0..3 {
+                    assert!(near.x[k].iter().zip(&all.x[k]).all(|(a, b)| a.to_bits() == b.to_bits()), "round {round}");
+                }
+            }
+        }
+        assert!(met > 1000, "{met} met one");
+    }
+    #[test]
     #[ignore]
     fn how_long_a_step_takes() {
         const N: usize = 175;
@@ -984,7 +1119,7 @@ mod tests {
                 took.push(t.elapsed().as_secs_f64() * 1e6);
             }
             took.sort_by(f64::total_cmp);
-            println!("a step, {what}: {:.0} us in the middle, {:.0} at least; {} links", took[1000], took[0], links.len());
+            println!("a step, {what}: {:.0} us in the middle, {:.0} at least; {} links; bodies looked for {:.1} times a step, {} pairs of a body and eight points of {}", took[1000], took[0], links.len(), TOLD[1].swap(0, Relaxed) as f32 / 2000.0, c.room.near.len(), 38 * N.div_ceil(8));
         }
     }
 }

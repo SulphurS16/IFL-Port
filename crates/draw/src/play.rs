@@ -79,6 +79,9 @@ pub struct Counts {
     /// Of them, those that name the numbers draws and runs read from memory.
     pub numbers: u32,
     pub lost: u32,
+    /// Runs that went as one with others, and how many such there were.
+    pub joined: u32,
+    pub joins: u32,
     /// Microseconds spent making commands.
     pub making: u32,
     /// Lists that aren't a frame's (compute work): how many, microseconds making them, and microseconds from being handed over
@@ -118,6 +121,7 @@ impl Counts {
     pub fn add(&mut self, o: &Counts) {
         (self.draws, self.runs, self.passes, self.waits, self.lost) = (self.draws + o.draws, self.runs + o.runs, self.passes + o.passes, self.waits + o.waits, self.lost + o.lost);
         self.numbers += o.numbers;
+        (self.joined, self.joins) = (self.joined + o.joined, self.joins + o.joins);
         self.across.iter_mut().zip(o.across).for_each(|(a, b)| *a += b);
     }
 }
@@ -176,6 +180,12 @@ pub struct Player {
     changed: Vec<(&'static Held, Vec<(usize, usize)>)>,
     /// It sent something from memory that is given back afterwards: these commands can't be run again.
     once: bool,
+    /// Runs that need no order among themselves, waiting for more of their program (`together`), what lies in their uniform buffers, and memory for their tables.
+    small: Vec<Small>,
+    small_binds: Vec<Uniform>,
+    /// Copies of a few words that wait for each other in the same way: from where, to where, how many words.
+    few_words: Vec<[u32; 6]>,
+    tables: gnm::arena::Piece,
     /// Samples being counted.
     counting: Option<Counting>,
     /// Counts that go into memory as soon as no pass is open: where to, the questions whose answers together are the count.
@@ -221,6 +231,20 @@ struct Counting {
     asked: Vec<u32>,
     open: Option<u32>,
 }
+
+/// A run that waits for others of its program: its groups, all in a row, and which of `Player::small_binds` are its own.
+#[derive(Clone, Copy)]
+struct Small {
+    program: &'static crate::programs::Program,
+    pipeline: &'static gpu::Pipeline,
+    groups: u32,
+    binds: (u32, u32),
+}
+/// Runs of more groups than this go by themselves; so many of one program are worth to be joined.
+const SMALL: u32 = 512;
+const FEW: usize = 3;
+/// `switch joins off` in a list of steps: each by itself, to compare.
+pub static JOINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// When a recording of a frame's is submitted, where the frame is run again for pictures after it (`again`).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -279,7 +303,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, moves: None, blurs: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, small: Vec::new(), small_binds: Vec::new(), few_words: Vec::new(), tables: Default::default(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, moves: None, blurs: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
     }
     /// For the trail: when the card comes to this recording, all it waits for behind it.
     pub(crate) fn begins(&mut self) {
@@ -470,11 +494,13 @@ impl Player {
     /// A draw or a run comes that reads its numbers from memory, where something may have written them since the last wait that said so.
     fn wait_for_numbers(&mut self) {
         if std::mem::take(&mut self.numbers) {
+            self.together();
             self.c.buffers(self.work(), Access::Arguments);
             self.counts.numbers += 1;
         }
     }
     fn wait(&mut self, from: Access, to: Access) {
+        self.together();
         // (In the trail the card's time before the wait: so what came since the last one is timed as a whole.)
         self.step_done(|_| format!("wait {from:?} {to:?}\n"));
         self.c.buffers(from, to);
@@ -552,14 +578,16 @@ impl Player {
 
     pub fn play(&mut self, m: &Made) {
         self.ahead.clear();
-        self.counts.across.iter_mut().zip(m.across).for_each(|(a, b)| *a += b);
+        for m in m.all() {
+            self.counts.across.iter_mut().zip(m.across).for_each(|(a, b)| *a += b);
+        }
         // (Lists behind the one with the step's place come after it.)
         self.after |= self.known.as_ref().is_some_and(|k| k.after(m));
         let list = m as *const Made as usize;
         for (i, op) in m.ops.iter().enumerate() {
             // (Marks and the like in between go with either.)
             if let Some(o) = &self.alone
-                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Collect { .. } | Op::Layers { .. } | Op::Seen { .. } | Op::Blur { .. })
+                && matches!(op, Op::Draw { .. } | Op::Run { .. } | Op::Later { .. } | Op::Copy { .. } | Op::Fill { .. } | Op::Gather { .. } | Op::Collect { .. } | Op::Layers { .. } | Op::Seen { .. } | Op::Blur { .. })
             {
                 let when = if o.contains(&(list, i)) { When::Once } else { When::Always };
                 self.turn(when);
@@ -590,6 +618,10 @@ impl Player {
                     }
                 },
                 Op::Run { made } => self.run(m, &m.runs[made as usize]),
+                Op::Later { list, run } => match m.later.get(list as usize).and_then(|l| Some((l, l.ops.get(run as usize)?))) {
+                    Some((l, &Op::Run { made })) if made != NONE => self.run(l, &l.runs[made as usize]),
+                    _ => self.counts.lost += 1,
+                },
                 Op::Mark { at, value, bytes } => self.mark(at, value, bytes),
                 Op::Time { at } => self.marks.push(Mark::Time { at }),
                 // (Else what needs what is known from what each step touches.)
@@ -742,9 +774,17 @@ impl Player {
         let n = size as u64 & !3;
         // (Copies and fills are done before what follows them, as the console's are, on either queue; on the queue apart: `copied`.)
         self.step_as(&[BufferUse { from: a.address + f, to: a.address + f + n, writes: false, loose: false, stride: 0 }, BufferUse { from: b.address + at, to: b.address + at + n, writes: true, loose: false, stride: 0 }], true);
+        self.copied = self.lane == gpu::Lane::Apart;
+        // (Those of a few words go as one, `together`.)
+        // (Where their table would be read across the bus, not: `together`.)
+        if n <= 16 && JOINS.load(Relaxed) && self.phase == Phase::Compute && self.k.records.buffer.direct() {
+            let (f, t) = (a.address + f, b.address + at);
+            if (f | t) & 3 == 0 {
+                return self.few_words.push([f as u32, (f >> 32) as u32, t as u32, (t >> 32) as u32, n as u32 / 4, 0]);
+            }
+        }
         self.c.barriers();
         self.c.copy_buffer(a, f, b, at, n);
-        self.copied = self.lane == gpu::Lane::Apart;
         self.step_done(|_| format!("copy {n}"));
     }
     /// Pieces of textures become layers of others (`gnm::record::Piecework`), from picture to picture.
@@ -865,7 +905,9 @@ impl Player {
     /// A stage's uniform buffers. What lies in one already isn't said again: a draw mostly has all but one of those of the draw before, and each costs the driver and the card's front end.
     /// (Until 2026-12-25 all of both stages were said for every draw.)
     fn uniforms(&mut self, m: &Made, s: &Set, compute: bool, first: u32) {
-        let l: &[Uniform] = &m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize];
+        self.bind(&m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize], compute, first);
+    }
+    fn bind(&mut self, l: &[Uniform], compute: bool, first: u32) {
         let has = &mut self.told.uniforms[if compute { 0 } else if first == shaders::first_binding(shaders::Stage::Vertex) { 1 } else { 2 }];
         let mut b = [(&self.k.zeros.buffer, 0, 0); gpu::UNIFORMS as usize];
         let (mut from, mut n) = (0, 0);
@@ -889,6 +931,111 @@ impl Player {
         if n > 0 {
             self.c.uniforms(compute, first + from as u32, &b[..n]);
         }
+    }
+    /// Has the runs that waited for others done: those of one program as one where they are enough, the program itself looking up which of them each of its groups belongs to
+    /// (`shaders::Variant::many`). Nobody needs an order among them: whatever would need one waits first, and so comes here.
+    fn together(&mut self) {
+        if !self.few_words.is_empty() {
+            self.copies();
+        }
+        if self.small.is_empty() {
+            return;
+        }
+        let (mut small, binds) = (std::mem::take(&mut self.small), std::mem::take(&mut self.small_binds));
+        self.c.barriers();
+        small.sort_by_key(|s| s.pipeline as *const gpu::Pipeline as usize);
+        for same in small.chunk_by(|a, b| std::ptr::eq(a.pipeline, b.pipeline)) {
+            let program = same[0].program;
+            // (Read by their addresses, constants must be as long as the program reads them, and lie on the card. A run by itself gets them through the card's own store for constants, once for a
+            // group; joined, each lane reads each word for itself. Across the bus that made an arena half as fast: a test run, 2026-12-26, with the engine's block for constants in the
+            // PC's memory, as other programs had taken the card's window.)
+            let l = program.constants_read();
+            let near = |u: &Uniform| u.piece.twin || u.piece.buffer.direct();
+            let whole = |s: &Small| {
+                let u = &binds[s.binds.0 as usize..s.binds.1 as usize];
+                u.iter().all(near) && u.len() == 1 + l.len() && u[1..].iter().zip(l).all(|(u, c)| c.bytes.is_some_and(|n| u.size.min(u.piece.buffer.size - u.at) >= n as u64))
+            };
+            let mut rest = same;
+            while rest.len() >= FEW && whole(&rest[0]) && let Some(p) = self.k.programs.many(program) {
+                // (As many groups as any card takes at once, and as many runs as their numbers can say.)
+                let mut groups = 0;
+                let n = rest.iter().take_while(|s| { groups += s.groups; groups <= 0xFFFF && whole(s) }).count();
+                if n < FEW {
+                    break;
+                }
+                let (some, others) = rest.split_at(n);
+                rest = others;
+                self.joined(program, p, some, &binds);
+            }
+            for s in rest {
+                let p = s.pipeline as *const _ as usize;
+                if self.told.compute != p {
+                    self.told.compute = p;
+                    self.c.mile(program.hash);
+                    self.c.pipeline(s.pipeline);
+                }
+                self.bind(&binds[s.binds.0 as usize..s.binds.1 as usize], true, 0);
+                self.c.dispatch(s.groups, 1, 1);
+                self.step_done(|_| format!("run {} Some([{}, 1, 1])\n", program.name, s.groups));
+            }
+        }
+        (small.clear(), self.small = small);
+        self.small_binds = binds;
+        self.small_binds.clear();
+    }
+    /// The copies of a few words as one run of a program of the port's own (`own/copies.comp`).
+    fn copies(&mut self) {
+        let l = std::mem::take(&mut self.few_words);
+        self.c.barriers();
+        let at = crate::RECORDS.take(&mut self.tables, l.len() * 24, 16) as usize;
+        match self.k.address(at) {
+            Some(a) => {
+                // SAFETY: new memory of the frame's records, taken for as many rows; only written here.
+                unsafe { std::ptr::copy_nonoverlapping(l.as_ptr() as *const u32, at as *mut u32, l.len() * 6) };
+                self.c.pipeline(&self.k.own.copies);
+                self.told.runs_anew();
+                self.c.words(0, &[a as u32, (a >> 32) as u32, l.len() as u32]);
+                self.c.dispatch(l.len().div_ceil(64) as u32, 1, 1);
+                self.step_done(|_| format!("copies {}", l.len()));
+            }
+            None => self.counts.lost += l.len() as u32,
+        }
+        self.few_words = l;
+        self.few_words.clear();
+    }
+    /// These runs as one.
+    fn joined(&mut self, program: &'static crate::programs::Program, p: &'static gpu::Pipeline, some: &[Small], binds: &[Uniform]) {
+        let row = shaders::many_row(some[0].binds.1 as usize - some[0].binds.0 as usize - 1);
+        let groups = some.iter().map(|s| s.groups).sum::<u32>();
+        let words = some.len() * row + groups as usize;
+        let at = crate::RECORDS.take(&mut self.tables, words * 4, 16) as usize;
+        let Some(address) = self.k.address(at) else {
+            self.counts.lost += some.len() as u32;
+            return;
+        };
+        // SAFETY: new memory of the frame's records, taken for as many words; only written here, front to back.
+        let out = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, words) };
+        let (rows, list) = out.split_at_mut(some.len() * row);
+        let mut k = 0;
+        for (i, (to, s)) in rows.chunks_exact_mut(row).zip(some).enumerate() {
+            for (to, u) in to.chunks_exact_mut(2).zip(&binds[s.binds.0 as usize..s.binds.1 as usize]) {
+                let a = u.piece.buffer.address + u.at;
+                (to[0], to[1]) = (a as u32, (a >> 32) as u32);
+            }
+            for g in 0..s.groups {
+                list[k] = i as u32 | g << 16;
+                k += 1;
+            }
+        }
+        let behind = address + (some.len() * row * 4) as u64;
+        self.told.runs_anew();
+        self.c.mile(program.hash);
+        self.c.pipeline(p);
+        self.c.words(0, &[address as u32, (address >> 32) as u32, behind as u32, (behind >> 32) as u32]);
+        self.c.dispatch(groups, 1, 1);
+        self.counts.joined += some.len() as u32;
+        self.counts.joins += 1;
+        self.step_done(|_| format!("run {} Some([{groups}, 1, 1]) {} as one\n", program.name, some.len()));
     }
     fn run(&mut self, m: &Made, r: &Run) {
         if !self.skip.is_empty() && self.skip.iter().any(|s| r.program.name.contains(s.as_str())) {
@@ -922,6 +1069,18 @@ impl Player {
         }
         if matches!(r.groups, Groups::Indirect(..)) {
             self.wait_for_numbers();
+        }
+        // (What needs no order among itself waits for others of its program. Runs whose pictures change their layout, and those the card counts, go at once.)
+        if let Groups::Count([groups, 1, 1]) = r.groups
+            && groups <= SMALL
+            && JOINS.load(Relaxed)
+            && !images.iter().any(|i| i.writes && i.held.image.apart())
+            && strands(m, s, r).is_none()
+            && !(self.k.trail.load(Relaxed) && !self.k.bench.lock().0.is_empty())
+        {
+            let from = self.small_binds.len() as u32;
+            self.small_binds.extend_from_slice(&m.uniforms[s.uniforms.0 as usize..s.uniforms.1 as usize]);
+            return self.small.push(Small { program: r.program, pipeline: r.pipeline, groups, binds: (from, self.small_binds.len() as u32) });
         }
         // (What stays in a layout of its own goes out of it to be written.)
         let apart: Vec<&'static Held> = images.iter().filter(|i| i.writes && i.held.image.apart()).map(|i| i.held).collect();

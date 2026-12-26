@@ -67,7 +67,7 @@ pub fn begin() {
         say!("settings: {e}");
     }
     // (What the card does begins as the game has it: only what is wished otherwise costs anything.)
-    let as_it_comes = |s: &Setting| (s.key.starts_with("graphics.") || s.key == "display.pictures_between") && get().get(s.key) == s.default;
+    let as_it_comes = |s: &Setting| s.key.starts_with("graphics.") && get().get(s.key) == s.default;
     s.list().iter().filter(|s| !as_it_comes(s)).for_each(|s| put(s.key));
 }
 /// How large the picture is to be, and how large the scene is drawn (`screen`: the screen's size, if it is known).

@@ -4,6 +4,7 @@
 use crate::say;
 use crate::display;
 use crate::graphics::of;
+use crate::runs::{self, Told};
 use gnm::Stage;
 use gnm::record::{Lot, Place, Slots};
 use host::{for_game, ours, theirs};
@@ -47,6 +48,15 @@ pub fn new_mark() -> u32 {
 fn slots(q: usize) -> &'static mut Slots {
     of(q + at::COMMANDS).stage(Stage::Compute)
 }
+/// The engine's one queue; where our list hangs on it.
+pub fn queue() -> usize {
+    host::at(QUEUE)
+}
+pub const COMMANDS: usize = at::COMMANDS;
+/// Hands it over (`runs`).
+pub fn hands_over(q: usize) {
+    hand_over(q);
+}
 fn word(q: usize, at: usize) -> *mut u32 {
     (q + at) as *mut u32
 }
@@ -55,10 +65,13 @@ fn program_of(program: usize) -> *const u32 {
     // SAFETY: the engine's object for a program.
     unsafe { *((*((program + 8) as *const usize) + 0x30) as *const *const u32) }
 }
-fn put<T: Copy>(into: Option<&mut T>, from: *const T) {
+fn put<const N: usize>(q: usize, what: Told, slot: u32, into: Option<&mut [u32; N]>, from: *const [u32; N]) {
     match into {
-        // SAFETY: the game's description.
-        Some(s) => *s = unsafe { from.read_unaligned() },
+        Some(s) => {
+            // SAFETY: the game's description.
+            *s = unsafe { from.read_unaligned() };
+            runs::tell(q, what, slot, s);
+        }
         None => crate::say!("a slot of the compute queue that isn't there"),
     }
 }
@@ -448,41 +461,46 @@ for_game! {
     }
     fn program(q: usize, p: usize) {
         unsafe { *((q + at::PROGRAM) as *mut usize) = p };
-        slots(q).program = program_of(p) as usize;
+        let r = program_of(p) as usize;
+        slots(q).program = r;
+        runs::tell(q, Told::Program, 0, &[r as u32, (r >> 32) as u32]);
     }
     fn constants(q: usize, slot: u32, d: *const gnm::Buffer) {
-        put(slots(q).constants.get_mut(slot as usize), d)
+        put(q, Told::Constants, slot, slots(q).constants.get_mut(slot as usize).map(|b| &mut b.0), d as *const _)
     }
     fn buffer_to_read(q: usize, slot: u32, d: *const [u32; 4]) {
-        put(slots(q).read.get_mut(slot as usize).and_then(|s| s.first_chunk_mut()), d)
+        put(q, Told::Read, slot, slots(q).read.get_mut(slot as usize).and_then(|s| s.first_chunk_mut()), d)
     }
     fn buffer_to_write(q: usize, slot: u32, d: *const [u32; 4]) {
-        put(slots(q).written.get_mut(slot as usize).and_then(|s| s.first_chunk_mut()), d)
+        put(q, Told::Written, slot, slots(q).written.get_mut(slot as usize).and_then(|s| s.first_chunk_mut()), d)
     }
     fn texture_to_read(q: usize, slot: u32, d: *const [u32; 8]) {
-        put(slots(q).read.get_mut(slot as usize), d)
+        put(q, Told::ReadWhole, slot, slots(q).read.get_mut(slot as usize), d)
     }
     fn texture_to_write(q: usize, slot: u32, d: *const [u32; 8]) {
-        put(slots(q).written.get_mut(slot as usize), d)
+        put(q, Told::WrittenWhole, slot, slots(q).written.get_mut(slot as usize), d)
     }
     /// The same, from the engine's object for a texture.
     fn texture_object_to_write(t: usize, slot: u32, q: usize) {
         texture_to_write(q, slot, (t + 12) as *const _)
     }
     fn sampler(q: usize, slot: u32, d: *const [u32; 4]) {
-        put(slots(q).samplers.get_mut(slot as usize), d)
+        put(q, Told::Sampler, slot, slots(q).samplers.get_mut(slot as usize), d)
     }
     fn counters(q: usize, first: u32, size: u32) {
-        slots(q).counters = first << 16 | size
+        slots(q).counters = first << 16 | size;
+        runs::tell(q, Told::Counters, 0, &[first << 16 | size]);
     }
     fn run(q: usize, groups: u32) {
-        crate::weather::run(of(q + at::COMMANDS), |c| c.run([groups, 1, 1]))
+        if !runs::run(q, [groups, 1, 1]) {
+            crate::weather::run(of(q + at::COMMANDS), |c| c.run([groups, 1, 1]))
+        }
     }
     /// So many things, each a lane of the program's groups.
     fn run_for(p: usize, n: i32, q: usize) {
         let r = program_of(p);
         let lanes = unsafe { *r.add(6) * *r.add(7) * *r.add(8) }.max(1);
-        crate::weather::run(of(q + at::COMMANDS), |c| c.run([(n as u32).wrapping_add(lanes - 1) / lanes, 1, 1]))
+        run(q, (n as u32).wrapping_add(lanes - 1) / lanes)
     }
     /// What comes after needs what came before.
     fn barrier(q: usize) {
@@ -495,6 +513,7 @@ for_game! {
     }
     /// Hands over what was written down; what comes back is the number the mark will have when it is done.
     fn hand_over(q: usize) -> u32 {
+        runs::gather(q);
         let c = of(q + at::COMMANDS);
         let n = unsafe {
             *word(q, at::COUNT) += 1;

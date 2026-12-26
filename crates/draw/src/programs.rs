@@ -47,11 +47,21 @@ pub struct Program {
     /// A vertex program run for its corners (`rays`), and whether somebody wanted that.
     corners: OnceLock<Option<Pipeline>>,
     corners_asked: AtomicBool,
+    /// A compute program in the form that does many small runs as one (`Programs::many`), and whether somebody wanted that.
+    many: OnceLock<Option<Pipeline>>,
+    many_asked: AtomicBool,
     /// The same program for other kinds of images, or cut.
     others: RwLock<Vec<&'static Program>>,
     /// Somebody asked for it to be made ahead; something was drawn or run with it.
     asked: AtomicBool,
     used: AtomicBool,
+}
+
+impl Program {
+    /// The constants it reads, once it is translated.
+    pub fn constants_read(&self) -> &[shaders::Constants] {
+        self.shader.get().and_then(|s| s.as_ref()).map_or(&[], |s| &s.constants)
+    }
 }
 
 /// A program as a pipeline has it: as it is, or a pixel program for a special use (`shaders::Variant`): with a vertex program that lacks some of its
@@ -195,6 +205,8 @@ enum Task {
     Program(&'static Program),
     /// The program as one that leaves its corners.
     Corners(&'static Program),
+    /// The program as one that does many runs as one.
+    Many(&'static Program),
 }
 
 thread_local! {
@@ -284,6 +296,7 @@ const LINES_PART: u8 = 2;
 const COMPUTE: u8 = 3;
 const WHOLE: u8 = 4;
 const CORNERS: u8 = 5;
+const MANY: u8 = 6;
 
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
@@ -324,7 +337,9 @@ impl Programs {
             seen.formats_line(l);
         }
         seen.used = known.used.iter().map(|n| n.to_string()).chain(read(USED).lines().map(str::to_string)).collect();
-        let mark = [shaders::TRANSLATOR, gpu::MADE_BY, &format!("{c:?} {options:?}")].iter().flat_map(|s| s.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+        // (For development, `IFL_TRANSLATED_AS=<the translator's hash of another build>`: what was kept by that one holds, where nothing of how programs are translated changed but its text.)
+        let translator = std::env::var("IFL_TRANSLATED_AS").unwrap_or_else(|_| shaders::TRANSLATOR.into());
+        let mark = [&translator[..], gpu::MADE_BY, &format!("{c:?} {options:?}")].iter().flat_map(|s| s.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
         if let Some(f) = folder {
             _ = std::fs::create_dir_all(f);
             g.guard_in(f);
@@ -439,6 +454,9 @@ impl Programs {
                 }
                 Task::Corners(p) => {
                     p.corners.get_or_init(|| self.make_corners(p));
+                }
+                Task::Many(p) => {
+                    p.many.get_or_init(|| self.make_many(p));
                 }
             }
             drop(going);
@@ -555,7 +573,7 @@ impl Programs {
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name, source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), corners: OnceLock::new(), corners_asked: AtomicBool::new(false), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name, source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), corners: OnceLock::new(), corners_asked: AtomicBool::new(false), many: OnceLock::new(), many_asked: AtomicBool::new(false), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
         l.insert(h, p);
         p
     }
@@ -801,13 +819,37 @@ impl Programs {
         };
         self.known_or(&self.name(&Use::plain(p), CORNERS, &[]), |k| self.g.compute_known(k, 0), |x| x.key(), make)
     }
+    /// A compute program in the form that does many small runs as one (`shaders::Variant::many`), if it is made by now; else a helper begins with it, and until then each goes by itself.
+    pub fn many(&self, p: &'static Program) -> Option<&'static Pipeline> {
+        if p.many.get().is_none() && !p.many_asked.swap(true, Relaxed) {
+            // (Before all that may be wanted some time: this one is, in every frame.)
+            self.tasks.lock()[1].push_front(Task::Many(p));
+            self.more[1].notify_one();
+        }
+        p.many.get()?.as_ref()
+    }
+    fn make_many(&self, p: &'static Program) -> Option<Pipeline> {
+        let s = self.shader(p)?;
+        // (Few work out places in their constants: those stay as they are.)
+        if s.constants.iter().any(|c| c.bytes.is_none()) {
+            return None;
+        }
+        let lanes = if s.wave64 { 64 } else { self.options.subgroup_size };
+        let make = || {
+            let v = Variant { images: p.images.clone(), many: true, ..Default::default() };
+            self.made.fetch_add(1, Relaxed);
+            let r = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).and_then(|m| self.g.compute(&m, lanes));
+            r.map_err(|e| gpu::say(1, &format!("program {} for many runs: {e}", p.name))).ok()
+        };
+        self.known_or(&self.name(&Use::plain(p), MANY, &[]), |k| self.g.compute_known(k, lanes), |x| x.key(), make)
+    }
     /// The words of a program for a special use, given to the driver.
     fn variant(&self, u: Use) -> Option<&'static Module> {
         if let Some(m) = self.variants.lock().get(&u) {
             return m.as_ref();
         }
         let p = u.program();
-        let v = Variant { missing_inputs: u.missing, flip_targets: u.flip, dual: u.dual, images: p.images.clone(), cut: false, corners: false };
+        let v = Variant { missing_inputs: u.missing, flip_targets: u.flip, dual: u.dual, images: p.images.clone(), ..Default::default() };
         self.translated_now.fetch_add(1, Relaxed);
         let m = p.source.translate(&self.options, &v).and_then(|s| self.g.module(&s.spirv)).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok();
         self.variants.lock().entry(u).or_insert_with(|| Box::leak(Box::new(m))).as_ref()
