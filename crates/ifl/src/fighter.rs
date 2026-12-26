@@ -82,15 +82,30 @@ struct Fight {
     goal: [f32; 3],
     there: f32,
     held: f32,
+    /// How often in a row a prompt was done as it asked, and for how long prompts are left alone.
+    times: u32,
+    tired: f32,
     leaps: u32,
+    /// For how long no task's sign stood on the map; what can be broken and where it was when last looked at, and how long ago; the drone she is after, and for how long.
+    idle: f32,
+    breakables: Vec<(usize, [f32; 3])>,
+    looked: f32,
+    drone: usize,
+    chased: f32,
 }
 impl Fight {
     /// Nobody is near who is after her: what the mission wants.
     fn on(&mut self, hero: usize, me: [f32; 3], step: f32) -> Stand {
         let mut hands = Stand::REST;
-        if let Some(asked) = crate::hand::asks() {
+        self.tired = (self.tired - step).max(0.0);
+        if let Some(asked) = crate::hand::asks().filter(|_| self.tired == 0.0) {
             if self.held == 0.0 {
                 say!("play: a prompt asks for {asked:x} (frame {})", crate::display::frames());
+                // (One that comes again and again wants nothing more, like the view through a drone's camera: something else is tried for a while.)
+                self.times += 1;
+                if self.times > 3 {
+                    (self.times, self.tired) = (0, 40.0);
+                }
             }
             self.held += step;
             if self.held % 1.6 < 1.2 {
@@ -107,11 +122,12 @@ impl Fight {
             }
             return hands;
         }
-        let Ok(goal) = probe::goal() else { return hands };
+        let Ok(goal) = probe::goal() else { return self.after_drones(hero, step) };
+        self.idle = 0.0;
         let far = |a: &[f32; 3], b: &[f32; 3]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
         if far(&goal, &self.goal) > 200.0 {
             say!("play: the goal is at {:.0},{:.0},{:.0}, {:.0} m away (frame {})", goal[0], goal[1], goal[2], far(&goal, &me) / 100.0, crate::display::frames());
-            (self.goal, self.there) = (goal, 0.0);
+            (self.goal, self.there, self.times, self.tired) = (goal, 0.0, 0, 0.0);
         }
         self.there += step;
         // (A second for whatever begins there; then every twenty seconds once more, from another side. Where something is to be opened or used she stands where it is done.)
@@ -142,6 +158,53 @@ impl Fight {
         }
         hands
     }
+    /// No sign stands on the map: some tasks want the police's drones shot down, which nothing but their own cameras tells of. They are the breakable things that fly about: she leaps beside the nearest
+    /// one, high up in the air, and fires at it while she falls.
+    fn after_drones(&mut self, hero: usize, step: f32) -> Stand {
+        let mut hands = Stand::REST;
+        self.idle += step;
+        if self.idle < 4.0 {
+            return hands;
+        }
+        self.looked += step;
+        if self.looked > 0.3 {
+            let l = probe::of_kind(BREAKABLE);
+            let were: std::collections::HashMap<usize, [f32; 3]> = std::mem::take(&mut self.breakables).into_iter().collect();
+            let speed = |o: &(usize, [f32; 3])| were.get(&o.0).map_or(0.0, |w| w.iter().zip(o.1).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt() / self.looked);
+            let flying: Vec<_> = l.iter().filter(|o| (100.0..1500.0).contains(&speed(o))).copied().collect();
+            if self.drone != 0 && !l.iter().any(|o| o.0 == self.drone) {
+                say!("play: drone {:x} is down after {:.1} s (frame {})", self.drone, self.chased, crate::display::frames());
+                (self.drone, self.chased) = (0, 0.0);
+            }
+            if self.drone == 0 && let Ok(me) = probe::in_world(hero) {
+                let far = |p: &[f32; 3]| p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>();
+                if let Some(o) = flying.iter().min_by(|a, b| far(&a.1).total_cmp(&far(&b.1))) {
+                    say!("play: {} fly about, after {:x} at {:.0},{:.0},{:.0}, {:.0} m away (frame {})", flying.len(), o.0, o.1[0], o.1[1], o.1[2], far(&o.1).sqrt() / 100.0, crate::display::frames());
+                    (self.drone, self.chased) = (o.0, 0.0);
+                }
+            }
+            (self.breakables, self.looked) = (l, 0.0);
+        }
+        if self.drone == 0 {
+            return hands;
+        }
+        let Ok(p) = probe::in_world(self.drone) else { return hands };
+        // (Beside it anew every two seconds: by then she has fallen too far.)
+        if self.chased % 2.0 < step {
+            self.leaps += 1;
+            if let Err(e) = probe::put_facing(hero, [p[0] - 700.0, p[1], p[2] + 300.0], p) {
+                say!("play: {e}");
+            }
+        }
+        self.chased += step;
+        (hands.buttons, hands.triggers[0]) = (button::L2, 255);
+        self.aim(p, step);
+        if self.chased % 0.25 < 0.12 {
+            hands.buttons |= button::R2;
+            hands.triggers[1] = 255;
+        }
+        hands
+    }
     /// Turns the view towards a place, as a hand would.
     fn aim(&self, p: [f32; 3], step: f32) {
         let Some((eye, ahead)) = crate::between::looks() else { return };
@@ -153,8 +216,12 @@ impl Fight {
         mouse::moved(-(across * share).clamp(-most, most) / 0.0012, -(up * share).clamp(-most, most) / 0.0012);
     }
 }
+/// The engine's kind of thing that can be broken: signs, cars' parts, and the police's drones.
+const BREAKABLE: usize = 20;
 /// What a drone's camera shows, with "Exit Feed" on it.
 const FEED: u64 = 0x9ee6_98a0_2ce0_472d;
+/// "0:25 remaining".
+const REMAINING: u64 = 0x002c_f6fa_4d5a_d0b6;
 /// Nobody further away than this (cm) keeps her from the mission.
 const NEAR: f32 = 4500.0;
 static FIGHT: Mutex<Option<Fight>> = Mutex::new(None);
@@ -199,7 +266,7 @@ pub fn face(place: [f32; 3]) -> Result<(), String> {
 pub fn fight(seconds: f32, alive: bool, goals: bool) {
     let mut f = FIGHT.lock().unwrap();
     *f = Some(Fight {
-        left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, went: Instant::now(), goals, goal: [0.0; 3], there: 0.0, held: 0.0, leaps: 0,
+        left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, went: Instant::now(), goals, goal: [0.0; 3], there: 0.0, held: 0.0, times: 0, tired: 0.0, leaps: 0, idle: 0.0, breakables: Vec::new(), looked: 0.0, drone: 0, chased: 0.0,
     });
     let since = Instant::now();
     while f.is_some() && since.elapsed().as_secs_f32() < 60.0 + seconds * 30.0 {
@@ -259,7 +326,9 @@ pub fn frame() {
     }
     let Ok(me) = probe::in_world(hero) else { return };
     let far = |p: &[f32; 3]| p.iter().zip(me).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
-    if f.goals && !all.iter().any(|e| far(&e.1) < NEAR) {
+    // (With a clock running out on the screen nobody is fought.)
+    let hurry = f.goals && menus::things(REMAINING).into_iter().any(|o| menus::seen(o) > 0.5);
+    if f.goals && (hurry || !all.iter().any(|e| far(&e.1) < NEAR)) {
         f.at = 0;
         *NOW.lock().unwrap() = f.on(hero, me, step);
         return;
@@ -324,6 +393,14 @@ static WORDS: Mutex<Option<HashMap<usize, String>>> = Mutex::new(None);
 pub fn tell_words(on: bool) {
     *WORDS.lock().unwrap() = on.then(HashMap::new);
     *COUNTERS.lock().unwrap() = on.then(HashMap::new);
+}
+/// Texts are followed from now on, if they weren't.
+pub fn follow_words() {
+    WORDS.lock().unwrap().get_or_insert_with(HashMap::new);
+}
+/// Whether some text on the screen has this in it.
+pub fn says(part: &str) -> bool {
+    WORDS.lock().unwrap().as_ref().is_some_and(|l| l.values().any(|w| w.contains(part)))
 }
 fn words() {
     let mut g = WORDS.lock().unwrap();

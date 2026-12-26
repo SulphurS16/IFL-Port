@@ -3,6 +3,7 @@
 //!
 //!   wait <seconds>                 press <button>[+<button>...] [<seconds>]     hold <button>...     let <button>...
 //!   left <x> <y>   right <x> <y>   (sticks, -1 to 1, up is 1)                   until <part of a file's name> [<seconds at most>]
+//!   said <seconds at most> <text>  (until a text with that in it stands on the screen: menus, HUD, prompts)
 //!   picture <name>                 targets <name> (a picture of every target)    say <text> (with the frame and clock)   end
 //!   images                         (what images the card holds, by kind and size: into the log)
 //!   trophy <number>                (as if the game had given it)
@@ -126,6 +127,7 @@ enum Step {
     Alone(f64),
     StillAlone,
     Until(String, f64),
+    Said(f64, String),
     Drawn(u32, f64),
     Picture(String, bool),
     Begins(String, u32, usize),
@@ -274,6 +276,7 @@ fn step(line: &str) -> Result<Step, String> {
         "left" => Step::Stick(0, number(1, None)?, number(2, None)?),
         "right" => Step::Stick(2, number(1, None)?, number(2, None)?),
         "until" => Step::Until(word(1)?.into(), number(2, Some(60.0))?),
+        "said" => Step::Said(number(1, None)?, word(2).map(|_| w[2..].join(" "))?),
         "drawn" => Step::Drawn(number(1, None)? as u32, number(2, Some(90.0))?),
         "picture" => Step::Picture(rest(), false),
         "targets" => Step::Picture(rest(), true),
@@ -589,6 +592,18 @@ fn play(line: &str, s: Step) {
                 sleep(0.05);
             }
             files::SEEN.lock().unwrap().1.clear();
+        }
+        Step::Said(most, text) => {
+            let t = Instant::now();
+            crate::fighter::follow_words();
+            while !crate::fighter::says(&text) {
+                if t.elapsed().as_secs_f64() > most {
+                    say!("  nobody said \"{text}\"");
+                    return;
+                }
+                sleep(0.05);
+            }
+            say!("  \"{text}\" after {:.1} s", t.elapsed().as_secs_f64());
         }
         // (A place is there once its frames have so many draws for a second: quicker and surer than a wait of so many seconds.)
         Step::Drawn(draws, most) => {

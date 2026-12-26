@@ -306,6 +306,8 @@ const RULES: &[Rule] = &[
     // A shadow map brought into the picture's mask; the see-through things' low picture put over the scene.
     // (Several programs have the way back at 80: that its third row leads to the picture's near corner tells it from anything else.)
     of("38e3bf42b07080b6", 12, 128, 0, How::To),
+    // Letters that stand in the world (the same program writes the HUD's, whose way isn't the camera's).
+    of("9580b5c3ebdbbd15", 12, 144, 0, How::To),
     all(12, 128, 80, How::Back3),
     // The light of the frame in tiles: the way the camera looks, places from the eye, the tiles' sides (planes through the eye).
     // (The port's own block: `tiles.rs`.)
@@ -994,6 +996,10 @@ pub fn looking_wider(view: usize, planes: impl FnOnce()) {
 /// Where the scene's camera stands now, and the way it looks. For the game's main thread.
 pub fn looks() -> Option<([f64; 3], [f64; 3])> {
     View::read(&scene_view()).map(|v| v.looks())
+}
+/// The origin the scene's places are given from while a frame is made. For whoever works on its lists.
+pub fn origin() -> Option<[f64; 3]> {
+    View::read(&scene_view()).map(|v| v.origin)
 }
 fn scene_view() -> Vec<u8> {
     // SAFETY: the engine's own pointer to the scene's view, an object larger than what is read of it.

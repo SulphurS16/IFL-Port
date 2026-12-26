@@ -329,10 +329,19 @@ for_game! {
         // SAFETY: as above.
         prompts(unsafe { *part });
         // SAFETY: as above.
-        world_signs(get(material + at::PASS), unsafe { *part });
-        // SAFETY: as above.
         crate::marks::shapes(material, unsafe { *part });
-        own::shapes()(material, part)
+        // (What stands in the world can't be made small: where one is left out the engine draws what lies before it, then what lies behind.)
+        // SAFETY: as above.
+        let mut p = unsafe { *part };
+        for i in world_signs(get(material + at::PASS), p) {
+            if i > p[3] as u32 as usize {
+                own::shapes()(material, &[p[0], p[1], p[2], p[3] as u32 as usize | i << 32]);
+            }
+            p[3] = i + 1 | p[3] >> 32 << 32;
+        }
+        if (p[3] as u32 as usize) < p[3] >> 32 {
+            own::shapes()(material, &p)
+        }
     }
     /// The map's picture is made ready for this frame (0x6877e0).
     fn map_begins(o: usize) {
@@ -413,9 +422,9 @@ const STARTS: u64 = 0x7270_bfe9_5bda_495f;
 /// The one that wants a finger drawn over the touchpad ("OPEN DOOR", "PULL LEVER"): its label, and on it the arrow. (Found in another port of the author's.)
 const STROKE: u64 = 0xa5a2_ce95_74dd_af62;
 const ARROW: u64 = 0x002c_f6f9_f0df_904b;
-/// The same from further away: it stands in the world itself, on what is to be opened: the touchpad on a square, and before it the arrow, half as wide and high as that.
+/// The same from further away: it stands in the world itself, on what is to be opened: the touchpad on a square, so wide from its middle, and before it a finger that goes over it.
 const FAR_STROKE: u64 = 0xb134_c038_7118_421b;
-const FAR_ARROW: [f32; 2] = [62.4, 124.8];
+const FAR_SQUARE: f32 = 256.0;
 /// What can be done to somebody who is down ("Subdue"): one or two lines that stand in the world, each with its button painted on a square before it, half as wide as this. Of each line the
 /// engine's control (`button_of` makes the button of it), then its text's number.
 const DEEDS: u64 = 0x033b_c57c_c3f2_2a42;
@@ -467,7 +476,7 @@ fn prompts([_, view, _, range]: [usize; 4]) {
         }
         if strong > 0.3 {
             match button {
-                _ if stroke => crate::hand::prompted(crate::hand::Wants::Stroke(None)),
+                _ if stroke => crate::hand::prompted(crate::hand::Wants::Stroke),
                 0x20000 => crate::hand::prompted(crate::hand::Wants::BothThumbs),
                 0x10000 | 0x40000 => crate::hand::prompted(crate::hand::Wants::Press),
                 _ => {}
@@ -505,13 +514,16 @@ fn prompts([_, view, _, range]: [usize; 4]) {
         (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
     }
 }
-/// With another thing in hand than the console's controller: what of its buttons stands in the world isn't drawn, and the player's own key is written there (`paper::there`).
-fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) {
+/// With another thing in hand than the console's controller: what of its buttons stands in the world isn't drawn, and the player's own key is written there (`paper::there`). Which of the shapes
+/// are left out so, by their places in the order.
+fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) -> Vec<usize> {
+    let mut out = Vec::new();
     // (0x22 and 0x23 are the map's and the screen's.)
     if matches!(pass, 0x22 | 0x23) || crate::pads::shown() == crate::pads::Hand::PlayStation {
-        return;
+        return out;
     }
     let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
+    let mut from = None;
     for i in range as u32 as i32..(range >> 32) as i32 {
         let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
         let part: usize = get(entry + 0x10);
@@ -524,10 +536,11 @@ fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) {
         let (half, middle): ([f32; 2], [f32; 3]) = (get(shape + 0x2c), get(shape + 0x38));
         let is = |size: [f32; 2]| half.iter().zip(size).all(|(a, b)| (a - b).abs() < 0.5);
         let m: [[f32; 4]; 4] = get(entry + 0x40);
+        let from = *from.get_or_insert_with(|| crate::between::origin().unwrap_or_default());
         let sign = if name == FAR_STROKE {
-            // (Both go, and the key stands in the square's middle, as large as the arrow was high.)
-            (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
-            if !is(FAR_ARROW) {
+            // (Both go, and the key stands in the square's middle, half as high as that.)
+            out.push(i as usize);
+            if !is([FAR_SQUARE; 2]) {
                 continue;
             }
             0xf098
@@ -539,7 +552,7 @@ fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) {
             let high = |t: usize| {
                 let mut w = [[0f32; 4]; 4];
                 theirs::stands()(&mut w, t);
-                (w[3][2] - m[3][2] - get::<f32>(view + 0x428)).abs()
+                (w[3][2] - m[3][2] - from[2] as f32).abs()
             };
             let line = texts_of(owner).into_iter().filter(|t| get::<i32>(t + 0x170) > 0).min_by(|a, b| high(*a).total_cmp(&high(*b)));
             let number = line.map(|t| get::<u64>(t + 0x1a0));
@@ -548,16 +561,14 @@ fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) {
             if sign == 0 {
                 continue;
             }
-            (0..3).for_each(|k| put(entry + 0x40 + k * 16, [0f32; 4]));
+            out.push(i as usize);
             sign
         };
         if crate::window::TEST.load(Relaxed) && name == FAR_STROKE {
-            // SAFETY: the view's own origin.
-            let (from, eye): ([f32; 3], [f32; 3]) = (get(view + 0x420), get(view + 0x130));
-            let at: [f32; 3] = std::array::from_fn(|c| m[3][c] + from[c]);
-            // (Which way it faces: to where it is seen from.)
+            let at: [f32; 3] = std::array::from_fn(|c| m[3][c] + from[c] as f32);
+            // (Which way it faces: to where it is seen from, which is where its place is given from, or near.)
             let n: [f32; 2] = [m[0][1], -m[0][0]];
-            let l = n[0].hypot(n[1]).max(1e-6) * if n[0] * (eye[0] - at[0]) + n[1] * (eye[1] - at[1]) < 0.0 { -1.0 } else { 1.0 };
+            let l = n[0].hypot(n[1]).max(1e-6) * if n[0] * m[3][0] + n[1] * m[3][1] > 0.0 { -1.0 } else { 1.0 };
             let mut s = SIGN.lock().unwrap();
             if s.is_none_or(|s| (0..2).any(|c| (s.0[c] - at[c]).abs() > 30.0)) {
                 say!("a stroke is wanted at {:.0},{:.0},{:.0}, facing {:.2} {:.2} (pass {pass})", at[0], at[1], at[2], n[0] / l, n[1] / l);
@@ -565,11 +576,11 @@ fn world_signs(pass: i32, [_, view, _, range]: [usize; 4]) {
             *s = Some((at, [n[0] / l, n[1] / l], std::time::Instant::now()));
         }
         let mut way = m;
-        if name == DEEDS {
-            way[3] = std::array::from_fn(|c| m[3][c] + (0..3).map(|k| middle[k] * m[k][c]).sum::<f32>());
-        }
-        crate::paper::there(sign, theirs::strong()(owner, get(part + 0xec)), 2.0 * half[1], way, view, pass);
+        // (Shapes are given from the camera's origin, letters in the world from the world's.)
+        way[3] = std::array::from_fn(|c| m[3][c] + (0..3).map(|k| middle[k] * m[k][c]).sum::<f32>() + from.get(c).map_or(0.0, |x| *x as f32));
+        crate::paper::there(sign, theirs::strong()(owner, get(part + 0xec)), if name == DEEDS { 2.0 * SQUARE } else { FAR_SQUARE }, way, view, pass);
     }
+    out
 }
 /// For the test player: where such a sign stood last, and the way it faces.
 static SIGN: Mutex<Option<([f32; 3], [f32; 2], std::time::Instant)>> = Mutex::new(None);

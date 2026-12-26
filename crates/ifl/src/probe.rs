@@ -1011,13 +1011,22 @@ pub fn put_facing(hero: usize, to: [f32; 3], at: [f32; 3]) -> Result<(), String>
 }
 /// Where something is to be opened or used near a place: the nearest of the engine's `USE_BUTTON`s (they stand where she has to stand).
 pub fn use_button(near: [f32; 3], within: f32) -> Option<[f32; 3]> {
-    let mut o = word(host::at(0x8187ec0) + 0x18178 + 130 * 16).ok()? as usize;
+    of_kind(130).into_iter().map(|o| o.1).filter(|p| far(p, &near) < within).min_by(|a, b| far(a, &near).total_cmp(&far(b, &near)))
+}
+/// Everything of one of the engine's kinds that is in the world, with where it is. (Asked on the game's own thread.)
+pub fn of_kind(kind: usize) -> Vec<(usize, [f32; 3])> {
+    let mut o = word(host::at(0x8187ec0) + 0x18178 + kind * 16).unwrap_or(0) as usize;
     let mut l = Vec::new();
-    while o != 0 && l.len() < 2000 {
-        l.push(in_world(o).ok());
-        o = word(o + 0x88).ok()? as usize;
+    for _ in 0..20_000 {
+        if o == 0 {
+            break;
+        }
+        if word(o + 0xe5).is_ok_and(|w| w as u8 != 0) && let Ok(p) = in_world(o) {
+            l.push((o, p));
+        }
+        o = word(o + 0x88).unwrap_or(0) as usize;
     }
-    l.into_iter().flatten().filter(|p| far(p, &near) < within).min_by(|a, b| far(a, &near).total_cmp(&far(b, &near)))
+    l
 }
 /// Places in the world by names of a list's own (`mark`), read off the open map.
 static MARKS: Mutex<Vec<(String, [f32; 2])>> = Mutex::new(Vec::new());

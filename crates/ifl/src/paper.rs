@@ -525,8 +525,7 @@ struct Room {
 }
 static ROOM: Mutex<Room> = Mutex::new(Room { at: 0, turn: 0 });
 
-/// A sign that stands in the world: which, how strong, and the way from units of its own (it is a line `HIGH` of them high, about its middle) to the world as the view's list has it, less the
-/// camera's place; the view it is seen by.
+/// A sign that stands in the world: which, how strong, and the way from units of its own (it is a line `HIGH` of them high, about its middle) to the world; the view it is seen by, the pass.
 struct There {
     sign: u32,
     strong: f32,

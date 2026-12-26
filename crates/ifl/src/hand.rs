@@ -1,31 +1,27 @@
 //! The finger on the touchpad, for who has no touchpad: keyboard and mouse, an Xbox controller.
 //!
-//! Mostly the game wants the touchpad's button. But a few doors and levers of the story ("OPEN DOOR" in three missions, "PULL LEVER") want a finger drawn over it, and nothing else moves them: a
-//! script of the game's follows the finger from where it touched, fills an arrow by how far it is on its way, and opens the door at its end. The prompt for it is a thing of its own, which `menus`
-//! reads off the screen. While it stands there the touchpad's key draws a finger over the pad instead of pressing it.
+//! Mostly the game wants the touchpad's button. But a few doors and levers of the story ("OPEN DOOR" in three missions, "PULL LEVER") want a finger drawn over it as well, and nothing else moves them.
+//! One script does it wherever it is needed (read with `tools/re/splice.py`, `docs/ENGINE.md`): the button begins it, then the script looks for a finger that isn't at the pad's edge yet, follows it from
+//! there, and opens the door once it has gone a little way (an eighth of the pad to the side, a tenth up or down) to the side it is to go to. Which side that is the prompt's picture shows, a finger that
+//! moves. So while such a prompt stands there the touchpad's key presses the button with the finger in the pad's middle and then draws it to all four sides, one after another, without lifting it.
 //!
-//! (After another port of the author's, `crates/iss/src/hand.rs` there, 6b88f9c, which has the same prompt.)
+//! (The idea is another port's, `crates/iss/src/hand.rs` there, 6b88f9c, where a finger alone is enough.)
 
 use crate::pads::{Stand, TOUCH, button};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// What the prompt on the screen wants of the touchpad: its button (with one thumb or both), or a finger drawn over it, and which way if that is known (`WAYS`).
+/// What the prompt on the screen wants of the touchpad: its button (with one thumb or both), or its button and then a finger drawn over it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Wants {
     Press,
     BothThumbs,
-    Stroke(Option<usize>),
+    Stroke,
 }
 static WANTS: Mutex<Option<(Wants, Instant)>> = Mutex::new(None);
 /// A prompt is on the screen: said again with every picture of it.
 pub fn prompted(what: Wants) {
     let mut w = WANTS.lock().unwrap();
-    // (A way that was told once isn't forgotten because another shape of the prompt doesn't tell it.)
-    let what = match (what, *w) {
-        (Wants::Stroke(None), Some((Wants::Stroke(way), t))) if t.elapsed() < SEEN => Wants::Stroke(way),
-        _ => what,
-    };
     if w.is_none_or(|x| x.0 != what || x.1.elapsed() > SEEN) && crate::window::TEST.load(std::sync::atomic::Ordering::Relaxed) {
         crate::say!("hand: the prompt wants {what:?}");
     }
@@ -41,59 +37,82 @@ pub fn asks() -> Option<u32> {
 }
 /// After so long without its picture a prompt is gone.
 const SEEN: Duration = Duration::from_millis(250);
-/// A stroke: so long under way, then so long at its end, and so long off the pad before the next one, in seconds. (The game measures from the first look at the finger to the last, so its end must be
-/// there at 30 pictures a second too, and a new one begins only after a look at an empty pad.)
-const GOES: f32 = 0.2;
-const STAYS: f32 = 0.12;
-const RESTS: f32 = 0.1;
-/// To the right, to the left, up and down. A stroke another way than the wanted one does nothing.
-pub const WAYS: [[f32; 2]; 4] = [[1.0, 0.0], [-1.0, 0.0], [0.0, -1.0], [0.0, 1.0]];
-
-/// While the touchpad's key is held a finger lies on the pad, as a thumb that presses it does; where the game wants a finger drawn over it, one is drawn instead, the way that is told or else one way
-/// after another, until the key is let go (one that has begun is finished: a tap is enough for it).
-struct Thumb {
-    began: Option<Instant>,
-    /// Which way comes next, and when the game last wanted one.
-    way: usize,
-    wanted: Option<Instant>,
+/// While the thing is taken into use its prompt is away for a moment: the finger stays on the pad so long without one.
+const AWAY: Duration = Duration::from_millis(1500);
+/// A tap of the key is enough: the finger goes on for so many seconds from its beginning, or as long as the key is held.
+const TAP: f32 = 3.0;
+/// One round of the finger: at so many seconds it is there on the pad (0 to 1 each way), in a straight line between. The button is pressed until it leaves the middle. (It stays a moment at each side,
+/// so that who looks 30 times a second or less sees it there.)
+const ROUND: [(f32, [f32; 2]); 12] = [
+    (0.0, [0.5, 0.5]),
+    (0.12, [0.5, 0.5]),
+    (0.24, [0.92, 0.5]),
+    (0.28, [0.92, 0.5]),
+    (0.46, [0.08, 0.5]),
+    (0.5, [0.08, 0.5]),
+    (0.62, [0.5, 0.5]),
+    (0.74, [0.5, 0.08]),
+    (0.78, [0.5, 0.08]),
+    (0.96, [0.5, 0.92]),
+    (1.0, [0.5, 0.92]),
+    (1.12, [0.5, 0.5]),
+];
+fn on_its_way(t: f32) -> [f32; 2] {
+    let t = t % ROUND[ROUND.len() - 1].0;
+    let i = ROUND.iter().rposition(|p| p.0 <= t).unwrap_or(0).min(ROUND.len() - 2);
+    let ((from, a), (to, b)) = (ROUND[i], ROUND[i + 1]);
+    std::array::from_fn(|c| a[c] + (b[c] - a[c]) * (t - from) / (to - from))
 }
-static THUMB: Mutex<Thumb> = Mutex::new(Thumb { began: None, way: 0, wanted: None });
+
+/// While the touchpad's key is held a finger lies on the pad, as a thumb that presses it does; where the game wants it drawn over the pad it goes its rounds, until the prompt is gone.
+struct Thumb {
+    /// Since when it goes over the pad, and when the game last wanted it to.
+    began: Option<Instant>,
+    wanted: Option<Instant>,
+    /// The key that drew it presses nothing more until it was let go: the door is open, and it may still be held.
+    spent: bool,
+}
+impl Thumb {
+    const AWAY: Thumb = Thumb { began: None, wanted: None, spent: false };
+}
+static THUMB: Mutex<Thumb> = Mutex::new(Thumb::AWAY);
 /// A place on the pad, from 0 to 1 each way, in its steps.
-fn on_pad(x: f32, y: f32) -> Option<(u16, u16)> {
+fn on_pad([x, y]: [f32; 2]) -> Option<(u16, u16)> {
     Some(((x * (TOUCH[0] - 1) as f32) as u16, (y * (TOUCH[1] - 1) as f32) as u16))
 }
 impl Thumb {
     fn lay(&mut self, s: &mut Stand, wants: Option<Wants>, now: Instant) {
         // (A touchpad of the player's own has a finger on it.)
         if s.fingers[0].is_some() {
-            self.began = None;
+            *self = Thumb::AWAY;
             return;
         }
         let pressed = s.buttons & button::TOUCH != 0;
-        if let Some(Wants::Stroke(told)) = wants {
-            if self.wanted.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(2)) {
-                self.way = 0;
-            }
+        self.spent &= pressed;
+        if wants == Some(Wants::Stroke) {
             self.wanted = Some(now);
-            if pressed && self.began.is_none() {
-                self.began = Some(now);
-                self.way = told.unwrap_or(self.way);
+            if pressed && !self.spent {
+                self.began.get_or_insert(now);
             }
         }
         if let Some(b) = self.began {
-            // (The button itself isn't pressed meanwhile: a finger that glides doesn't.)
-            s.buttons &= !button::TOUCH;
             let t = now.saturating_duration_since(b).as_secs_f32();
-            if t < GOES + STAYS {
-                let along = 0.04 + 0.92 * (t / GOES).min(1.0);
-                let [x, y] = WAYS[self.way % 4].map(|d| if d == 0.0 { 0.5 } else if d > 0.0 { along } else { 1.0 - along });
-                s.fingers[0] = on_pad(x, y);
-            } else if t >= GOES + STAYS + RESTS {
+            if self.wanted.is_none_or(|w| now.saturating_duration_since(w) > AWAY) || !pressed && t > TAP {
                 self.began = None;
-                self.way += 1;
+                self.spent = pressed;
+            } else {
+                s.buttons &= !button::TOUCH;
+                if t % ROUND[ROUND.len() - 1].0 < ROUND[1].0 {
+                    s.buttons |= button::TOUCH;
+                }
+                s.fingers[0] = on_pad(on_its_way(t));
+                return;
             }
+        }
+        if self.spent {
+            s.buttons &= !button::TOUCH;
         } else if pressed {
-            s.fingers = if wants == Some(Wants::BothThumbs) { [on_pad(0.25, 0.5), on_pad(0.75, 0.5)] } else { [on_pad(0.5, 0.5), None] };
+            s.fingers = if wants == Some(Wants::BothThumbs) { [on_pad([0.25, 0.5]), on_pad([0.75, 0.5])] } else { [on_pad([0.5, 0.5]), None] };
         }
     }
 }
@@ -107,37 +126,107 @@ pub fn thumb(s: &mut Stand) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The game's script for such a door, as read from it: the button takes it into use (which takes a while), then a finger is waited for that isn't at the edge it is to go to, and followed.
+    struct Door {
+        side: usize,
+        used: Option<u64>,
+        from: Option<f32>,
+        open: bool,
+        cancels: bool,
+        was: u32,
+    }
+    impl Door {
+        fn new(side: usize, cancels: bool) -> Door {
+            Door { side, used: None, from: None, open: false, cancels, was: 0 }
+        }
+        fn look(&mut self, ms: u64, s: &Stand) {
+            let edge = s.buttons & !self.was & button::TOUCH != 0;
+            self.was = s.buttons;
+            let Some(used) = self.used else {
+                self.used = edge.then_some(ms);
+                return;
+            };
+            if ms < used + 400 {
+                return;
+            }
+            let Some((x, y)) = s.fingers[0] else {
+                self.from = None;
+                self.used = self.used.filter(|_| !self.cancels);
+                return;
+            };
+            // (From -1 to 1 each way; how far it is towards its side.)
+            let [x, y] = [x as f32 / 1919.0 * 2.0 - 1.0, y as f32 / 941.0 * 2.0 - 1.0];
+            let (to, far, edge) = [(x, 0.12, 0.85), (-x, 0.12, 0.85), (y, 0.2, 0.4), (-y, 0.2, 0.4)][self.side];
+            match &mut self.from {
+                None if to < edge => self.from = Some(to),
+                None => {}
+                Some(from) => {
+                    *from = from.min(to);
+                    self.open |= to - *from >= far;
+                }
+            }
+        }
+    }
     #[test]
-    fn a_finger_is_drawn_over_the_pad_where_the_game_wants_one() {
-        let mut thumb = Thumb { began: None, way: 0, wanted: None };
+    fn a_tap_opens_a_door_whichever_way_it_is_drawn() {
+        for looks in [12, 30, 60, 240] {
+            for side in 0..4 {
+                for cancels in [false, true] {
+                    let mut thumb = Thumb::AWAY;
+                    let mut door = Door::new(side, cancels);
+                    let t = Instant::now();
+                    for i in 0..3 * looks {
+                        let ms = 1000 * i / looks;
+                        // (The key for a tenth of a second.)
+                        let mut s = Stand { buttons: if ms < 100 { button::TOUCH } else { 0 }, ..Stand::REST };
+                        // (While it is taken into use there is no prompt.)
+                        let wants = (door.used.is_none_or(|u| ms > u + 400) && !door.open).then_some(Wants::Stroke);
+                        thumb.lay(&mut s, wants, t + Duration::from_millis(ms));
+                        door.look(ms, &s);
+                    }
+                    assert!(door.open, "to side {side} at {looks} looks a second, leaving it when the finger goes: {cancels}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_key_presses_the_pad_and_does_no_more_once_the_door_is_open() {
+        let mut thumb = Thumb::AWAY;
         let t = Instant::now();
         let mut look = |ms: u64, buttons: u32, wants: Option<Wants>| {
             let mut s = Stand { buttons, ..Stand::REST };
             thumb.lay(&mut s, wants, t + Duration::from_millis(ms));
-            (s.buttons, s.fingers.map(|f| f.map(|(x, y)| [x as f32 / 1919.0, y as f32 / 941.0])))
+            (s.buttons, s.fingers)
         };
-        let middle = Some([959.0 / 1919.0, 470.0 / 941.0]);
+        let middle = Some((959, 470));
         // In play: a thumb presses the pad, or two.
         assert_eq!(look(0, 0, None), (0, [None; 2]));
         assert_eq!(look(10, button::TOUCH, Some(Wants::Press)), (button::TOUCH, [middle, None]));
         assert_eq!(look(20, button::TOUCH, Some(Wants::BothThumbs)).1.iter().flatten().count(), 2);
-        assert_eq!(look(30, 0, None).1, [None; 2]);
-        // At a door, at 30 pictures a second: a tap draws one stroke to its end, and the button isn't pressed by it.
-        let l: Vec<_> = (0..12).map(|i| look(100 + 33 * i, if i < 2 { button::TOUCH } else { 0 }, Some(Wants::Stroke(None)))).collect();
-        assert!(l.iter().all(|x| x.0 == 0));
-        let x: Vec<f32> = l.iter().map_while(|x| x.1[0].map(|f| f[0])).collect();
-        assert!(x.windows(2).all(|w| w[1] >= w[0]) && x[0] < 0.05 && *x.last().unwrap() > 0.95 && x.len() < 11, "{x:?}");
-        // Held on: the next ways, each from an empty pad.
-        let went = |l: &[Option<[f32; 2]>]| -> Vec<[f32; 2]> {
-            l.split(|f| f.is_none()).filter(|s| !s.is_empty()).map(|s| (s[0].unwrap(), s.last().unwrap().unwrap())).map(|(a, b)| [(b[0] - a[0]).round(), (b[1] - a[1]).round()]).collect()
-        };
-        let l: Vec<_> = (0..60).map(|i| look(600 + 20 * i, button::TOUCH, Some(Wants::Stroke(None))).1[0]).collect();
-        assert_eq!(went(&l), [[-1.0, 0.0], [0.0, -1.0], [0.0, 1.0]]);
-        // Where the way is told: that one, again and again.
-        let l: Vec<_> = (0..60).map(|i| look(9000 + 20 * i, button::TOUCH, Some(Wants::Stroke(Some(2)))).1[0]).collect();
-        assert_eq!(went(&l), [[0.0, -1.0]; 3]);
-        // (Let go, and pressed again where only the button is wanted.)
-        assert_eq!(look(10_900, 0, None), (0, [None; 2]));
-        assert_eq!(look(11_000, button::TOUCH, Some(Wants::Press)), (button::TOUCH, [middle, None]));
+        assert_eq!(look(30, 0, None), (0, [None; 2]));
+        // At a door: the button with the finger in the middle, then the finger alone, for as long as the key is held and the prompt is there.
+        assert_eq!(look(100, button::TOUCH, Some(Wants::Stroke)), (button::TOUCH, [middle, None]));
+        for ms in 230..1200 {
+            let l = look(ms, button::TOUCH, Some(Wants::Stroke));
+            assert!(l.0 == 0 && l.1[0].is_some() && l.1[1].is_none());
+        }
+        assert_eq!(look(1230, button::TOUCH, Some(Wants::Stroke)).0, button::TOUCH);
+        // The prompt is gone, the key still held: nothing more until it is pressed again.
+        assert!(look(2600, button::TOUCH, None).1[0].is_some());
+        for ms in [2900, 3500, 4000] {
+            assert_eq!(look(ms, button::TOUCH, None), (0, [None; 2]));
+        }
+        assert_eq!(look(4100, 0, None), (0, [None; 2]));
+        assert_eq!(look(4200, button::TOUCH, Some(Wants::Press)), (button::TOUCH, [middle, None]));
+        assert_eq!(look(4300, 0, None), (0, [None; 2]));
+        // A tap goes on for three seconds, then a prompt that is still there waits for the next one.
+        assert_eq!(look(5000, button::TOUCH, Some(Wants::Stroke)).0, button::TOUCH);
+        assert!(look(7900, 0, Some(Wants::Stroke)).1[0].is_some());
+        assert_eq!(look(8100, 0, Some(Wants::Stroke)), (0, [None; 2]));
+        assert_eq!(look(8200, button::TOUCH, Some(Wants::Stroke)), (button::TOUCH, [middle, None]));
+        // A finger on a touchpad of the player's own counts for itself.
+        let mut own = Stand { fingers: [Some((5, 5)), None], ..Stand::REST };
+        thumb.lay(&mut own, Some(Wants::Stroke), t + Duration::from_millis(8300));
+        assert!(own.fingers[0] == Some((5, 5)) && thumb.began.is_none());
     }
 }
