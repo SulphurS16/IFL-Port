@@ -168,6 +168,7 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>) -> u8 {
                     if let Some(x) = x.lock().unwrap().take() {
                         let x = p.add(x);
                         p.keep(x);
+                        p.keep_others(x);
                         // (After another driver: what play has shown of it is made anew too.)
                         if p.is_seen(x) {
                             p.ready_as_seen(x);

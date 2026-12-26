@@ -28,6 +28,26 @@ pub struct Number {
 
 /// What its images turned out to be, where that isn't what their use in the program suggests.
 pub type Images = Vec<(u32, Shape, Class)>;
+/// What a program's images may be instead of what its code suggests: one taken for a picture with depth flat (so it was in 53 of 60 programs that play had drawn with), one taken for a cube an array
+/// of flat ones (8); each by itself, and all of them. (In the order the program has them, as play names them: the store goes by that.)
+fn other_shapes(l: Images) -> Vec<Images> {
+    let flat = |s| match s {
+        Shape::D3 => Some(Shape::D2),
+        Shape::Cube => Some(Shape::D2Array),
+        _ => None,
+    };
+    let at: Vec<usize> = (0..l.len()).filter(|&i| flat(l[i].1).is_some()).collect();
+    let with = |which: &[usize]| {
+        let mut l = l.clone();
+        which.iter().for_each(|&i| l[i].1 = flat(l[i].1).unwrap_or(l[i].1));
+        l
+    };
+    let mut out: Vec<Images> = at.iter().map(|&i| with(&[i])).collect();
+    if at.len() > 1 {
+        out.push(with(&at));
+    }
+    out
+}
 
 pub struct Program {
     /// Of all that makes it what it is.
@@ -774,8 +794,7 @@ impl Programs {
         };
         self.known_or(&self.name(&Use::plain(p), COMPUTE, &[]), |k| self.g.compute_known(k, lanes), |x| x.key(), make)
     }
-    /// Has a program made, so that the store has it, and lets go of it: for a first start, where all there are are made and none is drawn with. (Held, those made in a first start took 2.2 GB of the PC's memory
-    /// after about four fifths of them.) One the store has already is left alone. False: it can't be made.
+    /// Has a program made, so that the store has it, and lets go of it: for a first start, where all there are are made and none is drawn with. One the store has already is left alone. False: it can't be made.
     pub fn keep(&self, p: &'static Program) -> bool {
         let kind = match p.source.stage {
             Stage::Compute => COMPUTE,
@@ -783,17 +802,28 @@ impl Programs {
             _ => FRONT_PART,
         };
         let Some(s) = self.store.as_ref().filter(|_| kind == COMPUTE || self.g.caps.parts) else { return self.ready(p) };
-        let name = self.name(&Use::plain(p), kind, &self.format_values(0));
+        if kind != COMPUTE {
+            return self.keep_part(s, Use::plain(p), kind);
+        }
+        s.has_key(&self.name(&Use::plain(p), kind, &self.format_values(0))) || self.make_compute(p).is_some()
+    }
+    fn keep_part(&self, s: &Store, u: Use, kind: u8) -> bool {
+        let name = self.name(&u, kind, &self.format_values(0));
         if s.has_key(&name) {
             return true;
         }
-        if kind == COMPUTE {
-            return self.make_compute(p).is_some();
-        }
-        let Some(m) = self.shader(p).and_then(|_| self.words(p)).and_then(|w| self.g.module(&w).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()) else { return false };
-        let d = PipelineDesc { samples: 1, clamp_depth: true, ..Default::default() };
-        let r = if kind == PIXEL_PART { self.g.part_pixel(&PipelineDesc { pixel: Some(&m), ..d }) } else { self.g.part_front(&PipelineDesc { vertex: Some(&m), ..d }) };
-        match r {
+        let p = u.program();
+        let make = || {
+            let words = if u.is_plain() {
+                self.words(p).ok_or("no translation")?
+            } else {
+                let v = Variant { missing_inputs: u.missing, flip_targets: u.flip, dual: u.dual, images: p.images.clone(), cut: p.cut, ..Default::default() };
+                p.source.translate(&self.options, &v)?.spirv
+            };
+            let (m, d) = (self.g.module(&words)?, PipelineDesc { samples: 1, clamp_depth: true, ..Default::default() });
+            if kind == PIXEL_PART { self.g.part_pixel(&PipelineDesc { pixel: Some(&m), ..d }) } else { self.g.part_front(&PipelineDesc { vertex: Some(&m), ..d }) }
+        };
+        match make() {
             Ok(x) => {
                 if let Some(k) = x.key() {
                     s.keep_key(&name, k);
@@ -804,6 +834,27 @@ impl Programs {
                 gpu::say(2, &format!("program {}: {e}", p.name));
                 false
             }
+        }
+    }
+    /// The same for what else a program may turn out to be once it is drawn with, which nothing in its package says: a vertex program cut by a plane; a pixel program with two outputs that blends
+    /// with the second; one whose pictures aren't of the shape its code suggests (`other_shapes`). Some 900 for all programs of the game. Without them a first session, with every
+    /// program its packages tell of made before, still met 57 of them in eight places, and some held a frame up, by 20 to 300 ms (2026-12-26, `pt1`).
+    pub fn keep_others(&self, p: &'static Program) {
+        let Some(s) = self.store.as_ref().filter(|_| self.g.caps.parts) else { return };
+        let Some(x) = self.shader(p) else { return };
+        let form = |images: Images, cut: bool| self.new_one(p.name.clone(), p.source.clone(), images, cut);
+        match p.source.stage {
+            Stage::Vertex => _ = self.keep(form(p.images.clone(), true)),
+            Stage::Pixel => {
+                let shapes = other_shapes(x.images.iter().map(|i| (i.1.resource, i.1.shape, i.1.class)).collect());
+                for q in std::iter::once(p).chain(shapes.into_iter().map(|l| form(l, p.cut))) {
+                    self.keep(q);
+                    if x.targets == 3 {
+                        self.keep_part(s, Use { dual: true, ..Use::plain(q) }, PIXEL_PART);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     /// Whether play has shown other forms of it than the plain one (`ready_as_seen`).
@@ -1185,4 +1236,17 @@ fn blend(w: u32, mask: u8) -> Blend {
     let color = [factor(w), factor(w >> 8), op(w >> 5)];
     let alpha = if w >> 29 & 1 != 0 { [factor(w >> 16), factor(w >> 24), op(w >> 21)] } else { color };
     Blend { enable: w >> 30 & 1 != 0, color, alpha, mask }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_else_images_may_be() {
+        let of = |a, b| vec![(4, a, Class::Float), (0, Shape::D2, Class::Float), (7, b, Class::Float)];
+        let l = of(Shape::D3, Shape::Cube);
+        assert_eq!(other_shapes(l), [of(Shape::D2, Shape::Cube), of(Shape::D3, Shape::D2Array), of(Shape::D2, Shape::D2Array)]);
+        assert_eq!(other_shapes(vec![(1, Shape::D3, Class::Float)]), [vec![(1, Shape::D2, Class::Float)]]);
+        assert!(other_shapes(vec![(0, Shape::D2Array, Class::Uint)]).is_empty());
+    }
 }

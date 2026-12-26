@@ -725,9 +725,11 @@ for_game! {
         put(d + at::OTHERS_USED, 0u32);
         put(d + at::IN_FRAME, 0u8);
         pace(d);
-        let t = Instant::now();
+        let (t, before) = (Instant::now(), WAITED_ALL.load(Relaxed));
         crate::begins::begin(count + 1);
-        WAITED_ALL.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        // (Its waits for the card have been counted already, `waited_for_the_card`. Counted twice, the overlay had nothing left for the processor.)
+        let there = WAITED_ALL.load(Relaxed) - before;
+        WAITED_ALL.fetch_add((t.elapsed().as_micros() as u64).saturating_sub(there), Relaxed);
     }
 
     /// The game's own wish for 30 frames a second: its option, and while a movie plays.

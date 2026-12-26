@@ -472,13 +472,16 @@ fn fill_probes(ours: bool) {
             return;
         }
         // From where (0: zeroes), to where, how much.
+        // And what of the table is told of once it is there: `wrote` takes the bytes as they are at that moment. (Told of in front of the copying, nets whose light comes in after them, as many do,
+        // kept their zeroes on the card: a street stood without any light but its lamps'. 2026-12-26, a test run, brought about on purpose in `lt1`.)
+        let mut new: Vec<(usize, usize)> = Vec::new();
         let mut l: Vec<(usize, usize, usize)> = Vec::new();
         let mut put = |from: usize, to: usize, n: usize| l.extend((0..n.div_ceil(PIECE)).map(|k| (if from == 0 { 0 } else { from + k * PIECE }, to + k * PIECE, PIECE.min(n - k * PIECE))));
         for net in (0..count(o + 0x470)).map(|i| word(o + 0x418 + 8 * i)) {
             let d = word(net + 0x28);
             let (probes, parts, light, to) = (count(d + 0x98), count(d + 0xa8), word(net + 0x198), word(t + 0x30) + count(net + 0x1a4) * LIGHT);
             if !all {
-                wrote(to, probes * LIGHT);
+                new.push((to, probes * LIGHT));
             } else {
                 put(word(net + 0x170), word(t + 0x20) + count(net + 0x1ac) * PLACES, count(net + 0x178) * PLACES);
                 let at = count(net + 0x1a8) * PARTS;
@@ -506,8 +509,9 @@ fn fill_probes(ours: bool) {
         }
         if all {
             // (The nets' own rows stand in front, written by whoever asked for the job.)
-            wrote(word(t), (word(t + 0x50) + count(t + 0x58) * PARTS).saturating_sub(word(t)));
+            new.push((word(t), (word(t + 0x50) + count(t + 0x58) * PARTS).saturating_sub(word(t))));
         }
+        new.into_iter().for_each(|(at, n)| wrote(at, n));
     }
 }
 /// Neighbours in a list of parts put together until they are worth a thread's while.

@@ -1270,6 +1270,9 @@ impl Player {
             }
         }
         let images = |s: &Set| &m.images[s.images.0 as usize..s.images.1 as usize];
+        // What is really looked at where another stands in its place: that one has to be finished. (Until 2026-12-26 the check went by the one the draw names, which nothing draws to any more from the
+        // step on. With an upscaler and a scene smaller than the picture, what copies the picture came before the last of it was there: the overlay stood in shreds.)
+        let looked_at = |i: &crate::list::ImageUse| moved.filter(|x| !i.writes && std::ptr::eq(i.held, x.from)).map_or(i.held, |x| x.to.color.held);
         let writes_depth = s.depth.is_some() && (s.raster.depth_write && s.raster.depth_test || s.raster.stencil && s.raster.stencil_write != 0 || s.clears != (None, None));
         // (A counted draw with corners in fours whose numbers aren't there yet, as in a pass that goes on from the list before: they are worked
         // out between two passes.)
@@ -1281,7 +1284,7 @@ impl Player {
         // pass drew so far may or may not be there, all before the engine's last word that it must be finished is (`flush`). (Were
         // they drawn before the pass began, it begins after a wait.) In the same way it may write the depth target the pass read.
         let own = |h: &Held| s.colors.iter().flatten().chain(&s.depth).any(|t| std::ptr::eq(t.held, h)) && !self.flushed.contains(&(h as *const Held));
-        let clash = sets.iter().flatten().flat_map(|s| images(s)).any(|i| if i.writes { self.fresh(i.held) || self.seen(i.held) } else { self.fresh(i.held) && !own(i.held) })
+        let clash = sets.iter().flatten().flat_map(|s| images(s)).any(|i| if i.writes { self.fresh(i.held) || self.seen(i.held) } else { self.fresh(looked_at(i)) && !own(looked_at(i)) })
             || writes_depth && s.depth.is_some_and(|t| self.seen(t.held)) && (changes || self.depth_seen_before);
         if clash {
             self.end_pass();
@@ -1304,7 +1307,7 @@ impl Player {
         }
         let mut own = (false, false);
         for i in sets.iter().flatten().flat_map(|s| images(s)) {
-            (if i.writes { &i.held.written } else { &i.held.read })[self.slot].store(self.now, Relaxed);
+            (if i.writes { &i.held.written } else { &looked_at(i).read })[self.slot].store(self.now, Relaxed);
             self.wrote |= i.writes;
             if i.held.drawn && !i.writes {
                 let mine = |t: &Target| std::ptr::eq(t.held, i.held);
