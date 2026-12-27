@@ -611,6 +611,12 @@ impl Programs {
         if its.is_empty() {
             its.push(p);
         }
+        // (Where some of its triangles are cut by a plane it is another program, which has the same parts. Until 2026-12-27 only its plain form was made ahead: a new game's first picture had the driver make
+        // 19 others, and a finished program waited 122 ms behind them, a test run.)
+        if l.iter().any(|x| x.0 == "cut") {
+            let cut: Vec<_> = its.iter().map(|p| self.cut(p)).collect();
+            its.extend(cut);
+        }
         (its, l)
     }
     /// As play was seen to have it: with images of other kinds, cut, its parts for formats and special uses.
@@ -620,8 +626,7 @@ impl Programs {
             self.ready(p);
             for (part, words) in &l {
                 match &part[..] {
-                    "images" => false,
-                    "cut" => self.ready(self.cut(p)),
+                    "images" | "cut" => false,
                     "variant" => self.ready_variant(p, words),
                     "many" => self.many(p).is_some(),
                     "drawn" => false,
@@ -1028,7 +1033,6 @@ impl Programs {
                     continue;
                 }
                 let (u, kind, formats) = match &part[..] {
-                    "cut" => (Use::plain(self.cut(p)), FRONT_PART, 0),
                     "variant" => (variant_use(p, words), PIXEL_PART, 0),
                     "pixel" => (Use::plain(p), PIXEL_PART, self.formats_of(words)),
                     "lines" => (Use::plain(p), LINES_PART, self.formats_of(words)),

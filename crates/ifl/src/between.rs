@@ -395,6 +395,13 @@ fn along(step: &Step, at: &[f64; 4], f: f64) -> M4 {
     }
     o
 }
+/// Where something goes until the next frame: nowhere, or by this; or that frame doesn't say (it isn't drawn there any more), so it goes on as it went.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Goes<T> {
+    Stands,
+    By(T),
+    Unknown,
+}
 /// Something that moves by itself: its place in the frame and in the frame before (from the frame's origin both), and the step from one to
 /// the other.
 struct Moving {
@@ -418,14 +425,17 @@ impl Moving {
         }
         Some(Moving { step: step_to(&before, &now, [0.0; 3])?, now, before, next: None })
     }
-    /// What moved in the frame's step, or moves in the next one: `by` takes it there. With `ahead` that is known, and without `by` it stands; what is put
-    /// somewhere else by the next frame stays until then. None: it stands all the time.
-    fn of(now: M4, before: M4, by: Option<&M4>, ahead: bool) -> Option<Moving> {
+    /// What moved in the frame's step, or moves in the next one. What is put somewhere else by the next frame stays until then. None: it stands all the time.
+    fn of(now: M4, before: M4, goes: Goes<&M4>) -> Option<Moving> {
         let last = std::array::from_fn(|i| now[3][i] - before[3][i]);
-        let next = by.map(|by| step_to(&now, &mul(&now, by), last).unwrap_or(STAYS)).or(ahead.then_some(STAYS));
+        let next = match goes {
+            Goes::By(by) => Some(step_to(&now, &mul(&now, by), last).unwrap_or(STAYS)),
+            Goes::Stands => Some(STAYS),
+            Goes::Unknown => None,
+        };
         match Moving::new(now, before) {
             Some(m) => Some(Moving { next, ..m }),
-            None => by.map(|_| Moving { now, before, step: STAYS, next }),
+            None => matches!(goes, Goes::By(_)).then_some(Moving { now, before, step: STAYS, next }),
         }
     }
     /// What takes it from where it is in the frame (`now`; else from where it was the frame before) a part `f` of its last step further.
@@ -664,6 +674,8 @@ struct Next {
     steps: [(u64, f32, f32); 4],
     /// The last frames, and how far the mouse turned the camera in the step to each of them (radians).
     hand: [(u64, f64); 4],
+    /// The last frames, and whether the scene was cut to each of them.
+    cut: [(u64, bool); 4],
     /// The last frames, and what moved in the step to each of them.
     known: [Notes; 4],
 }
@@ -671,6 +683,8 @@ struct Next {
 #[derive(Default)]
 struct Notes {
     frame: u64,
+    /// Whether all of it was noted (`NOTING`). Else there is nothing of it.
+    whole: bool,
     drawn: Vec<Vec<Drawn>>,
     people: Vec<Person>,
     lamps: Vec<LampOf>,
@@ -679,7 +693,7 @@ struct Notes {
     /// The HUD's signs that hang on something, and what of them is drawn.
     hud: crate::marks::Drawn,
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0, 0.0); 4], hand: [(0, 0.0); 4], known: [const { Notes { frame: 0, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0, 0.0); 4], hand: [(0, 0.0); 4], cut: [(0, false); 4], known: [const { Notes { frame: 0, whole: false, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
 static CAME: Condvar = Condvar::new();
 /// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
 const PATIENCE: Duration = Duration::from_millis(200);
@@ -711,6 +725,7 @@ host::for_game! {
             // SAFETY: numbers of the program's own data: the steps of clocks 0 and 1 (`docs/ENGINE.md`, Time).
             let step = |clock: usize| unsafe { *((host::at(0xf297a0) + 0x10 * clock + 8) as *const f32) };
             n.steps[of as usize % 4] = (of, step(0), step(1));
+            n.cut[of as usize % 4] = (of, n.view.get(CUT).is_none_or(|c| *c != 0));
             drop(n);
             CAME.notify_all();
         }
@@ -756,14 +771,25 @@ impl Joint {
         sys::memory::peek(self.object, &mut b) && word(&b, 0x30) == self.joints && word(&b, 0x88) == self.owner && u16::from_le_bytes([b[0x54], b[0x55]]) as u32 == self.count
     }
     /// What takes a place that is given from a frame's origin (`world` leads from there into the world, `back` back) and hangs on the joint to where it is
-    /// by now. None: it stands, or nobody knows.
-    fn goes(&self, world: &M4, back: &M4) -> Option<M4> {
-        let next = self.looked_at().filter(|n| *n != self.now)?;
-        let (now, next) = (m4(&self.now), m4(&next));
-        if still(&now, &next) || !self.is_there() {
-            return None;
+    /// by now.
+    fn goes(&self, world: &M4, back: &M4) -> Goes<M4> {
+        match self.looked_at() {
+            Some(n) if n == self.now => Goes::Stands,
+            Some(n) if self.is_there() => self.goes_to(&n, world, back),
+            _ => Goes::Unknown,
         }
-        Some(mul(&mul(&mul(world, &inverse(&now)?), &next), back))
+    }
+    /// The same to where the next frame has it.
+    fn goes_to(&self, next: &[f32; 16], world: &M4, back: &M4) -> Goes<M4> {
+        let (now, next) = (m4(&self.now), m4(next));
+        if still(&now, &next) {
+            return Goes::Stands;
+        }
+        inverse(&now).map_or(Goes::Stands, |n| Goes::By(mul(&mul(&mul(world, &n), &next), back)))
+    }
+    /// Whether that is the same joint in another frame.
+    fn is(&self, o: &Joint) -> bool {
+        (self.object, self.number, self.joints, self.owner, self.count) == (o.object, o.number, o.joints, o.owner, o.count)
     }
 }
 /// A draw as the engine puts it down for a frame, whatever it is for: its place from the frame's origin, and the joint it hangs on.
@@ -786,7 +812,7 @@ thread_local! {
 /// The record that was made last in a thread's list of them (`to`: where they lie +0x78, how many +0x88; 128 bytes each: the object +0x10, its part +0x18, the
 /// place +0x40).
 fn note(to: usize) {
-    if share() <= 1 {
+    if !noting() {
         return;
     }
     // SAFETY: the engine's own list, which this thread alone fills, and what the engine's own function has just read to fill it.
@@ -821,11 +847,10 @@ impl Person {
         Some(back.chunks_exact(12).zip(joints.chunks_exact(16)).flat_map(|(b, j)| card_bone(b, j)).collect())
     }
 }
-/// A lamp of an object that moved: where it is (from the frame's origin, to find its entry by), what it hangs on, and where that joint was the frame before.
+/// A lamp of an object: where it is (from the frame's origin, to find its entry by), and what it hangs on.
 struct LampOf {
     at: [u32; 3],
     of: Joint,
-    before: [f32; 16],
 }
 static LAMPS: Mutex<Vec<LampOf>> = Mutex::new(Vec::new());
 /// A lamp with a glare (class 0x76) that a view of the frame looks for: where it is, in the world, and what it hangs on (nought: nothing).
@@ -852,6 +877,11 @@ impl Glow {
         let joint = look::<16>((look_word(on + 0x288)? as isize + 0x40 * (own[0].to_bits() as i32 as isize + 1)) as usize)?;
         Some(Glow { lamp, on, at: std::array::from_fn(|c| (0..3).map(|k| p[k] * joint[4 * k + c]).sum::<f32>() + joint[12 + c]) })
     }
+    /// How far it goes until it is as it is there. (Hung on something else by then, or put somewhere else: nobody knows.)
+    fn goes(&self, next: &Glow) -> Option<V3> {
+        let s: V3 = std::array::from_fn(|i| next.at[i] as f64 - self.at[i] as f64);
+        (next.on == self.on && s.iter().all(|x| x.abs() < 150.0)).then_some(s)
+    }
 }
 /// The frame's lamps: how many (one that shines nowhere comes behind them), how many there is room for, where their two lists lie, how large the picture is
 /// that their planes are given for.
@@ -871,7 +901,7 @@ static LISTED: Mutex<Lit> = Mutex::new(Lit { count: 0, room: 0, lists: [0; 2], s
 static ADDED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// The engine added `n` lamps, the first of them with this number.
 pub fn lamps_added(first: i32, n: usize) {
-    if share() > 1 && n > 0 {
+    if noting() && n > 0 {
         ADDED.lock().unwrap().push((first.max(0) as u32, n as u32));
     }
 }
@@ -880,7 +910,7 @@ static CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 static CHECKED: Mutex<Option<(usize, [Vec<u32>; 2])>> = Mutex::new(None);
 /// The frame's lists of lamps are done (0x1927c0, which forgets where they lie): so many lamps, there.
 pub fn lamps(count: usize, room: usize, lists: [usize; 2]) {
-    if share() > 1 {
+    if noting() {
         // SAFETY: the engine's own numbers: how large the scene is drawn.
         let size = unsafe { *(host::at(0xf8_4ee0) as *const [i32; 2]) };
         let own = std::mem::take(&mut *ADDED.lock().unwrap());
@@ -900,7 +930,7 @@ host::for_game! {
         // SAFETY: what the engine's own function has just read.
         unsafe {
             let bones = *((object + 8) as *const (usize, usize));
-            if share() > 1 && *((object + 0x54) as *const u16) > 1 && bones.0 != 0 && bones.1 != 0 {
+            if noting() && *((object + 0x54) as *const u16) > 1 && bones.0 != 0 && bones.1 != 0 {
                 PEOPLE.lock().unwrap().push(Person { bones, of: Joint::of(object, part) });
             }
         }
@@ -923,7 +953,7 @@ host::for_game! {
     /// Whether a lamp with a glare is there to be seen: asked for each before its shape is drawn that the card counts (0x1c2370).
     fn lamp_seen_(lamp: usize) -> usize {
         let r = own::lamp_seen()(lamp);
-        if r & 0xff != 0 && share() > 1
+        if r & 0xff != 0 && noting()
             && let Some(g) = Glow::of(lamp)
         {
             GLOWS.lock().unwrap().push(g);
@@ -942,20 +972,11 @@ host::for_game! {
         let entry = || part(0);
         let there = n != were && n > 0;
         crate::look::lamp(object, lamp, if there { entry() } else { 0 }, if there { part(1) } else { 0 });
-        if share() > 1 && n != were && n > 0 {
-            unsafe {
-                let of = Joint::of(object, lamp);
-                let word = |at: usize| *((object + at) as *const usize);
-                // (The object's own place before; the joints before are there when something moved.)
-                let before = match (of.number, word(0x38)) {
-                    (0, _) => *(word(0x48) as *const [f32; 16]),
-                    (_, 0) => of.now,
-                    (j, was) => *((*((was + 8) as *const usize) + 64 * (j as usize - 1)) as *const [f32; 16]),
-                };
-                {
-                    LAMPS.lock().unwrap().push(LampOf { at: *(entry() as *const [u32; 3]), of, before });
-                }
-            }
+        if noting() && n != were && n > 0 {
+            // (Where the object has its place before, +0x38 and +0x48, stands the one it had before it was last put anywhere, for a lamp of a scene metres away and minutes old. So its last step is told
+            // by the frame before, `lamps_on`.)
+            let (at, of) = unsafe { (*(entry() as *const [u32; 3]), Joint::of(object, lamp)) };
+            LAMPS.lock().unwrap().push(LampOf { at, of });
         }
     }
 }
@@ -985,7 +1006,7 @@ static WIDE: AtomicU32 = AtomicU32::new(0);
 static NO_EYE: AtomicU8 = AtomicU8::new(0);
 /// Whether the engine is to look for more than the frame itself shows.
 pub fn looks_wider() -> bool {
-    share() > 1 || WIDE.load(Relaxed) > 0
+    noting() || WIDE.load(Relaxed) > 0
 }
 fn wider(last: &[u8], now: &[u8], hand: f64) -> [f32; 2] {
     let (Some(l), Some(n)) = (View::read(last), View::read(now)) else { return [0.0; 2] };
@@ -1072,9 +1093,11 @@ pub struct Foreseen {
     /// How many of them had been known ahead, and how far off that was.
     pub known: u64,
     pub off: f64,
-    /// Parts that were found by the object they belong to alone; how often the next places were read too late to count.
+    /// Parts that were found by the object they belong to alone; how often the next frame had been handed over before its places were read.
     pub parts: u64,
     pub late: u64,
+    /// How often what was noted of the next frame didn't say it either.
+    pub blind: u64,
     /// Lamps that went along with something; what noting all this takes of the game's own time (nanoseconds).
     pub lamps: u64,
     pub noting: u64,
@@ -1091,7 +1114,7 @@ pub struct Foreseen {
     pub parts_of_it: [u64; 6],
 }
 static FORESEEN: Mutex<Foreseen> =
-    Mutex::new(Foreseen { steps: 0, as_last: 0.0, by_clock: 0.0, known: 0, off: 0.0, parts: 0, late: 0, lamps: 0, noting: 0, people: [0; 3], draws: 0, joints: 0, looking: 0, laying: 0, lit: [0; 3], parts_of_it: [0; 6] });
+    Mutex::new(Foreseen { steps: 0, as_last: 0.0, by_clock: 0.0, known: 0, off: 0.0, parts: 0, late: 0, blind: 0, lamps: 0, noting: 0, people: [0; 3], draws: 0, joints: 0, looking: 0, laying: 0, lit: [0; 3], parts_of_it: [0; 6] });
 pub fn foreseen() -> Foreseen {
     std::mem::take(&mut *FORESEEN.lock().unwrap())
 }
@@ -1115,20 +1138,30 @@ fn next_view(frame: u64, until: Instant) -> Option<Vec<u8>> {
 pub fn lamps_listed() -> usize {
     LISTED.lock().unwrap().count
 }
+/// All that was noted since the last frame was handed over.
+fn notes_of(frame: u64, whole: bool) -> Notes {
+    let drawn = {
+        let mut empty = EMPTY.lock().unwrap();
+        DRAWINGS.lock().unwrap().iter().map(|l| std::mem::replace(&mut *l.lock().unwrap(), empty.pop().unwrap_or_default())).filter(|l| !l.is_empty()).collect()
+    };
+    let (people, lamps, glows) = (std::mem::take(&mut *PEOPLE.lock().unwrap()), std::mem::take(&mut *LAMPS.lock().unwrap()), std::mem::take(&mut *GLOWS.lock().unwrap()));
+    Notes { frame, whole, drawn, people, lamps, glows, lit: std::mem::take(&mut *LISTED.lock().unwrap()), hud: crate::marks::of_this() }
+}
 /// What goes with a frame that is handed over: the scene's camera, and the pictures tests want of the frame itself (`shown`: where the
 /// picture to be shown lies).
 pub fn noted(frame: u64, shown: usize) -> (Vec<u8>, Vec<Wanted>) {
+    // (What was noted until now is this frame's, all else the next one's.)
+    let whole = NOTING.swap(on() && (MODE.load(Relaxed) != AUTO || RIGHT.load(Relaxed) > 0), Relaxed);
     if !on() {
+        if whole {
+            drop(notes_of(frame, whole));
+        }
         // (An upscaler wants to know the camera, and so does the watch over the pictures.)
         return if crate::upscaler::on() || crate::watching::on() { (scene_view(), Vec::new()) } else { Default::default() };
     }
     {
         let t = Instant::now();
-        let drawn = {
-            let mut empty = EMPTY.lock().unwrap();
-            DRAWINGS.lock().unwrap().iter().map(|l| std::mem::replace(&mut *l.lock().unwrap(), empty.pop().unwrap_or_default())).filter(|l| !l.is_empty()).collect()
-        };
-        let notes = Notes { frame, drawn, people: std::mem::take(&mut *PEOPLE.lock().unwrap()), lamps: std::mem::take(&mut *LAMPS.lock().unwrap()), glows: std::mem::take(&mut *GLOWS.lock().unwrap()), lit: std::mem::take(&mut *LISTED.lock().unwrap()), hud: crate::marks::of_this() };
+        let notes = notes_of(frame, whole);
         let mut n = NEXT.lock().unwrap();
         n.handed = frame;
         n.known[frame as usize % 4] = notes;
@@ -1168,10 +1201,21 @@ static SHARE: AtomicU32 = AtomicU32::new(1);
 pub fn share() -> u32 {
     SHARE.load(Relaxed)
 }
+/// How many between two frames there is room for (`Room`).
+static RIGHT: AtomicU32 = AtomicU32::new(0);
+/// Whether it is noted now what the frame under way is drawn from (who hangs on what, people, lamps, signs), and the engine looks further to its sides, for pictures to come after it.
+///
+/// It changes only where a frame is handed over. So all of a frame is noted or nothing, and one of which nothing is gets no pictures. (On 2026-12-26 it went by how many pictures the last frame
+/// had really got: the first frame after a pause had none of it or half, the one a scene is cut to always. What moved in it then went on as in the step before, across the cut too: for one
+/// picture a head was somewhere else, a hand came up in front of the face, the lamps' light lay otherwise.)
+static NOTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn noting() -> bool {
+    NOTING.load(Relaxed)
+}
 /// Since this was last asked: pictures between frames made, frames without because the next camera didn't come, because the camera was put
-/// somewhere else, because nothing moved; microseconds waited for cameras, and gathering what changes.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-pub fn counted() -> [u64; 6] {
+/// somewhere else, because nothing moved; microseconds waited for cameras, and gathering what changes; how often there were more or fewer from then on.
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+pub fn counted() -> [u64; 7] {
     std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed))
 }
 
@@ -1191,6 +1235,8 @@ struct Room {
     /// So many now, and since when another number would have been right.
     number: usize,
     other: Option<Instant>,
+    /// When there may be more again.
+    more: More,
     /// Milliseconds the game would take from one frame to the next with none between and no limit; what the card takes for a frame, and for a picture between.
     own: f64,
     work: (f64, f64),
@@ -1229,10 +1275,38 @@ impl Room {
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if right == self.number {
             self.other = None;
-        } else if self.other.get_or_insert(now.0).elapsed().as_millis() >= if right > self.number { 500 } else { 150 } {
+            self.more.holds(now.0);
+        } else if self.other.get_or_insert(now.0).elapsed() >= if right > self.number { self.more.after() } else { Duration::from_millis(150) } {
+            self.more.changes(right > self.number, now.0);
+            COUNTS[6].fetch_add(1, Relaxed);
             (self.number, self.other) = (right, None);
         }
+        RIGHT.store(self.number as u32, Relaxed);
         self.number
+    }
+}
+/// How long more pictures have to be right before there are more. Where that didn't hold (beside other programs what the card takes for the same work goes up and down, and there was one between two
+/// frames for a third of a second, then none for half a second, over and over) it is twice as long each time, up to eight seconds, until a number has held for ten.
+#[derive(Default)]
+struct More {
+    waits: Duration,
+    since: Option<Instant>,
+}
+impl More {
+    fn after(&self) -> Duration {
+        self.waits.max(Duration::from_millis(500))
+    }
+    fn changes(&mut self, up: bool, now: Instant) {
+        if up {
+            self.since = Some(now);
+        } else if self.since.take().is_some_and(|t| now - t < Duration::from_secs(10)) {
+            self.waits = (self.after() * 2).min(Duration::from_secs(8));
+        }
+    }
+    fn holds(&mut self, now: Instant) {
+        if self.since.is_some_and(|t| now - t >= Duration::from_secs(10)) {
+            *self = More::default();
+        }
     }
 }
 /// How long the game would take from one frame to the next by itself, without a limit and with none between, and how much longer that is than the work on one (`Room::over`). A frame came every
@@ -1282,6 +1356,8 @@ fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
 
 /// `between ...` in a list of steps.
 static TELL_PEOPLE: AtomicU8 = AtomicU8::new(0);
+static EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static AHEAD: AtomicU8 = AtomicU8::new(0);
 pub fn step(words: &[&str]) -> Result<(), String> {
     let k = draw::card().ok_or("there is no card")?;
     let on = |on: bool| {
@@ -1308,10 +1384,14 @@ pub fn step(words: &[&str]) -> Result<(), String> {
         ["look", name] => t.look = Some(name.to_string()),
         ["wide", degrees] => WIDE.store((degrees.parse::<f64>().map_err(|e| e.to_string())? * 100.0) as u32, Relaxed),
         ["check"] => CHECK.store(true, Relaxed),
+        // (Pictures only behind every so many frames, each the first behind a pause: as it is where the PC has room for one now and then.)
+        ["every", n] => EVERY.store(n.parse().map_err(|_| "between every <frames>")?, Relaxed),
         // (Every picture between is handed to the card so many milliseconds later, for the next frame's work to get as far ahead of it as it can: what comes too
         // early for the pictures once in ten thousand on a busy PC does so all the time then.)
         // (To compare: whether the engine's compute lists take everything that waits to be sent along, as until 2026-12-24.)
         ["takes", what @ ("all" | "needs")] => k.take_all.store(*what == "all", Relaxed),
+        // (To try what is seldom otherwise: the next frame is always read too late, so that all comes from what was noted of it; or nothing is known of it, and everything goes on as it went.)
+        ["ahead", what @ ("now" | "notes" | "guessed")] => AHEAD.store(match *what { "now" => 0, "notes" => 1, _ => 2 }, Relaxed),
         ["late", ms] => k.late.store(ms.parse().map_err(|_| "between late <milliseconds>")?, Relaxed),
         ["eye", on @ ("on" | "off")] => NO_EYE.store((*on == "off") as u8, Relaxed),
         ["rules", file] => {
@@ -1352,26 +1432,39 @@ struct Past {
     part: f64,
 }
 
-/// Where things are in the next frame (`Between::look_ahead`). Not `known`: that couldn't be told in time.
+/// Where things are in the next frame (`Between::look_ahead`).
 #[derive(Default)]
 struct Ahead {
-    known: bool,
-    /// By a joint's number: which of `ways` it goes (`STANDS`: none).
-    of: Vec<u32>,
+    /// By a joint's number: which of `ways` it goes.
+    of: Vec<Goes<u32>>,
     /// What takes a place that hangs on a joint to where it is in the next frame, given from this one's origin both.
     ways: Vec<M4>,
     /// People's bones, by where the game has this frame's and those of the one before.
     bones: Vec<((usize, usize), Vec<[f32; 4]>)>,
     /// The same as `ways` for the lamps on objects, and how far those with glares go (by their number in the notes; none: nobody knows).
-    lamps: Vec<Option<M4>>,
+    lamps: Vec<Goes<M4>>,
     glows: Vec<Option<V3>>,
     /// Where the points are that the HUD's signs hang on.
     signs: Vec<V3>,
 }
-const STANDS_STILL: u32 = u32::MAX;
+impl Ahead {
+    /// Where the next of the joints goes.
+    fn put(&mut self, goes: Goes<M4>) {
+        self.of.push(match goes {
+            Goes::By(m) => {
+                self.ways.push(m);
+                Goes::By(self.ways.len() as u32 - 1)
+            }
+            Goes::Stands => Goes::Stands,
+            Goes::Unknown => Goes::Unknown,
+        });
+    }
+}
 #[derive(Default)]
 struct Between {
     frame: u64,
+    /// Whether the scene was cut to this frame: how anything was in the one before says nothing about how it goes on.
+    fresh: bool,
     view: Option<View>,
     pictures: Vec<Planned>,
     /// The camera the last pictures went towards, and of which frame it is to be.
@@ -1394,6 +1487,8 @@ struct Between {
     /// fourth number, and their reach) and a cone's way.
     carrying: Vec<Moving>,
     carried: Vec<([u64; 2], Option<[u64; 2]>, [[f32; 4]; 3])>,
+    /// The joints a frame's lamps hung on, and where they were.
+    lamps_on: (u64, QuickMap<(usize, u32), [f32; 16]>),
     /// Whether the lights' step has lists of its own, with places from the picture's eye.
     from_eye: bool,
     /// From a point of the picture that the lamps' planes are given for to the picture.
@@ -1630,61 +1725,107 @@ impl Between {
         }
         self.went = went;
     }
-    /// Where all that was drawn is in the next frame: its camera is known, so the world has been updated, and the objects' joints are that frame's. They are
-    /// until it is handed over; read later than that, nothing of it counts.
-    fn look_ahead(&mut self, k: &'static Card, view: &View) {
-        const AT_ONCE: usize = 128;
+    /// Where all that was drawn is in the next frame. False: nobody knows.
+    ///
+    /// Its camera is known, so the world has been updated, and the objects' joints are that frame's until it is handed over. From then on what was noted of it says it: everything its draws hang on,
+    /// where it was while they were made. (Until 2026-12-27 nothing counted that was read later, and all went on as in its last step: beside other programs that was every third picture. Where
+    /// frames don't come evenly that is too far, or not far enough.)
+    fn look_ahead(&mut self, k: &'static Card, view: &View) -> bool {
         let (world, back) = (moved(view.origin), moved(view.origin.map(|x| -x)));
         let mut a = std::mem::take(&mut self.ahead);
-        let (joints, notes) = (&self.joints, &self.notes);
-        let runs = joints.len().div_ceil(AT_ONCE);
         // (Each of the people once: they are noted with every piece of clothing.)
-        let mut people: Vec<&Person> = Vec::new();
-        for p in notes.people.iter().chain(&self.others) {
+        let mut people: Vec<Person> = Vec::new();
+        for p in self.notes.people.iter().chain(&self.others) {
             if !people.iter().any(|x| x.bones == p.bones) {
-                people.push(p);
+                people.push(*p);
             }
         }
-        let found: Vec<Mutex<Vec<(u32, M4)>>> = (0..runs).map(|_| Mutex::default()).collect();
+        let is_on = || NEXT.lock().unwrap().handed == self.frame;
+        let how = AHEAD.load(Relaxed);
+        if how == 1 {
+            // (To try it: until the next one is handed over.)
+            let from = Instant::now();
+            while is_on() && from.elapsed() < Duration::from_millis(100) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        let mut known = is_on();
+        if known {
+            self.look_now(k, &world, &back, &people, &mut a);
+            known = is_on();
+        }
+        if !known {
+            FORESEEN.lock().unwrap().late += 1;
+            let next = std::mem::take(&mut NEXT.lock().unwrap().known[(self.frame + 1) as usize % 4]);
+            known = next.frame == self.frame + 1 && next.whole;
+            if known {
+                self.look_at(&next, &world, &back, &people, &mut a);
+            } else {
+                FORESEEN.lock().unwrap().blind += 1;
+            }
+            // (Its own pictures need it yet.)
+            let l = &mut NEXT.lock().unwrap().known[(self.frame + 1) as usize % 4];
+            if l.frame <= next.frame {
+                *l = next;
+            }
+        }
+        if how == 2 {
+            a.of.fill(Goes::Unknown);
+            a.lamps.fill(Goes::Unknown);
+            a.bones.clear();
+        }
+        self.ahead = a;
+        known
+    }
+    /// The same while the next frame is made.
+    fn look_now(&self, k: &'static Card, world: &M4, back: &M4, people: &[Person], a: &mut Ahead) {
+        const AT_ONCE: usize = 128;
+        let (joints, notes) = (&self.joints, &self.notes);
+        let runs = joints.len().div_ceil(AT_ONCE);
+        let found: Vec<Mutex<Vec<Goes<M4>>>> = (0..runs).map(|_| Mutex::default()).collect();
         let bones: Vec<Mutex<Option<Vec<[f32; 4]>>>> = people.iter().map(|_| Mutex::default()).collect();
-        let lamps: Mutex<Vec<Option<M4>>> = Mutex::default();
+        let lamps: Mutex<Vec<Goes<M4>>> = Mutex::default();
         let glows: Mutex<Vec<Option<V3>>> = Mutex::default();
         k.together(runs + people.len() + 2, &|r| {
             if r < runs {
-                let first = r * AT_ONCE;
-                let l = joints[first..].iter().take(AT_ONCE).enumerate().filter_map(|(i, j)| Some(((first + i) as u32, j.goes(&world, &back)?))).collect();
-                *found[r].lock().unwrap() = l;
+                *found[r].lock().unwrap() = joints[r * AT_ONCE..].iter().take(AT_ONCE).map(|j| j.goes(world, back)).collect();
             } else if let Some(p) = people.get(r - runs) {
                 *bones[r - runs].lock().unwrap() = Some(p).filter(|p| p.of.is_there()).and_then(|p| p.bones(p.of.count as usize));
             } else if r - runs == people.len() {
-                *lamps.lock().unwrap() = notes.lamps.iter().map(|l| l.of.goes(&world, &back)).collect();
+                *lamps.lock().unwrap() = notes.lamps.iter().map(|l| l.of.goes(world, back)).collect();
             } else {
-                let far = |g: &Glow| -> Option<V3> {
-                    // (Hung on something else by then, or put somewhere else: nobody knows.)
-                    let next = Glow::of(g.lamp).filter(|x| x.on == g.on)?;
-                    let s: V3 = std::array::from_fn(|i| next.at[i] as f64 - g.at[i] as f64);
-                    s.iter().all(|x| x.abs() < 150.0).then_some(s)
-                };
-                *glows.lock().unwrap() = notes.glows.iter().map(far).collect();
+                *glows.lock().unwrap() = notes.glows.iter().map(|g| g.goes(&Glow::of(g.lamp)?)).collect();
             }
         });
-        a.of.clear();
-        a.of.resize(joints.len(), STANDS_STILL);
         a.ways.clear();
-        for (n, by) in found.into_iter().flat_map(|l| l.into_inner().unwrap()) {
-            a.of[n as usize] = a.ways.len() as u32;
-            a.ways.push(by);
+        a.of.clear();
+        for goes in found.into_iter().flat_map(|l| l.into_inner().unwrap()) {
+            a.put(goes);
         }
         a.bones.clear();
         a.bones.extend(people.iter().zip(bones).filter_map(|(p, b)| Some((p.bones, b.into_inner().unwrap()?))));
         (a.lamps, a.glows) = (lamps.into_inner().unwrap(), glows.into_inner().unwrap());
         a.signs = notes.hud.signs.iter().map(|s| s.looked_at()).collect();
-        a.known = NEXT.lock().unwrap().handed == self.frame;
-        if !a.known {
-            a = Ahead::default();
-            FORESEEN.lock().unwrap().late += 1;
+    }
+    /// The same by what was noted of the next frame.
+    fn look_at(&self, next: &Notes, world: &M4, back: &M4, people: &[Person], a: &mut Ahead) {
+        let mut there: QuickMap<(usize, u32), &Joint> = Default::default();
+        for j in next.drawn.iter().flatten().map(|d| &d.on).chain(next.lamps.iter().map(|l| &l.of)).chain(next.people.iter().map(|p| &p.of)) {
+            there.entry((j.object, j.number)).or_insert(j);
         }
-        self.ahead = a;
+        let goes = |j: &Joint| there.get(&(j.object, j.number)).filter(|n| n.is(j)).map_or(Goes::Unknown, |n| j.goes_to(&n.now, world, back));
+        a.ways.clear();
+        a.of.clear();
+        self.joints.iter().for_each(|j| a.put(goes(j)));
+        a.lamps = self.notes.lamps.iter().map(|l| goes(&l.of)).collect();
+        a.glows = self.notes.glows.iter().map(|g| g.goes(next.glows.iter().find(|x| x.lamp == g.lamp)?)).collect();
+        a.signs = self.notes.hud.signs.iter().map(|s| next.hud.signs.iter().find_map(|n| s.goes_to(n)).unwrap_or(s.now)).collect();
+        a.bones.clear();
+        // (Any joint of theirs says where the game has their bones. They stay as they are until the last picture of that frame is done.)
+        let whose = |p: &Person| there.values().find(|j| j.object == p.of.object && j.joints == p.of.joints && j.owner == p.of.owner && j.count == p.of.count && j.bones != 0).map(|j| j.bones);
+        // SAFETY: as above; so many the engine has for them (0x4b23d0).
+        let read = |p: &Person, at: usize| unsafe { std::slice::from_raw_parts(at as *const [f32; 4], p.of.count as usize * 3) }.to_vec();
+        a.bones.extend(people.iter().filter_map(|p| Some((p.bones, read(p, whose(p)?)))));
     }
     /// Keeps how far things are to go, for the next frame to say how far that was off (`compare`).
     fn tell(&mut self) {
@@ -1841,6 +1982,10 @@ impl Between {
         self.carrying.clear();
         self.carried.clear();
         self.from_eye = false;
+        let on = self.notes.lamps.iter().map(|l| ((l.of.object, l.of.number), l.of.now)).collect();
+        let (of, were) = std::mem::replace(&mut self.lamps_on, (self.frame, on));
+        let last = of + 1 == self.frame;
+        let before = |l: &LampOf| -> [f32; 16] { were.get(&(l.of.object, l.of.number)).filter(|_| last).copied().unwrap_or(l.of.now) };
         let lit = self.notes.lit.clone();
         let [w, h] = lit.size.map(|x| x as f64);
         let (Some(shine), Some(place)) = (k.address(lit.lists[0]), k.address(lit.lists[1])) else { return };
@@ -1871,7 +2016,7 @@ impl Between {
             }
             for l in &self.notes.lamps {
                 let at = l.at.map(f32::from_bits);
-                let (now, was) = (l.of.now, l.before);
+                let (now, was) = (l.of.now, before(l));
                 if now != was {
                     said += &format!("; moves {at:?} by {:?}", std::array::from_fn::<f32, 3, _>(|i| now[12 + i] - was[12 + i]));
                 }
@@ -1911,7 +2056,12 @@ impl Between {
             let (s, p) = unsafe { (&*((lit.lists[0] + i * LAMP[0]) as *const [[f32; 4]; 11]), &*((lit.lists[1] + i * LAMP[1]) as *const [[f32; 4]; 5])) };
             let n = *moves.get(&[s[0][0], s[0][1], s[0][2]].map(f32::to_bits))?;
             let l = &self.notes.lamps[n as usize];
-            let m = Moving::of(mul(&m4(&l.of.now), &back), mul(&m4(&l.before), &back), self.ahead.lamps.get(n as usize).and_then(|w| w.as_ref()), self.ahead.known)?;
+            // (One that the next frame doesn't have stays where it is.)
+            let goes = match self.ahead.lamps.get(n as usize) {
+                Some(Goes::By(m)) => Goes::By(m),
+                _ => Goes::Stands,
+            };
+            let m = Moving::of(mul(&m4(&l.of.now), &back), mul(&m4(&before(l)), &back), goes)?;
             Some((i, m, [s[0], p[0], s[3]]))
         });
         let mut goes: Vec<Option<u32>> = vec![None; all];
@@ -2039,24 +2189,29 @@ impl Between {
         };
         // The draws whose joints go on to somewhere, by their place (the same thing is drawn in several steps).
         let notes = std::mem::take(&mut self.notes);
-        let mut going: QuickMap<(i32, i32, i32), Vec<(&[f32; 12], u32)>> = Default::default();
-        if !self.ahead.ways.is_empty() {
-            for (d, w) in notes.drawn.iter().flatten().zip(&self.whose) {
-                let (way, at) = (self.ahead.of[*w as usize], [d.place[9], d.place[10], d.place[11]]);
-                if way == STANDS_STILL || !at.iter().all(|x| x.abs() < 1e7) {
-                    continue;
-                }
-                let has = |l: &Vec<(&[f32; 12], u32)>| l.iter().any(|x| x.1 == way && *x.0 == d.place);
-                if !going.get(&cell(&at, [0.0; 3])).is_some_and(has) {
-                    cells(&at).into_iter().for_each(|c| going.entry(c).or_default().push((&d.place, way)));
-                }
+        let mut going: QuickMap<(i32, i32, i32), Vec<(&[f32; 12], Goes<u32>)>> = Default::default();
+        for (d, w) in notes.drawn.iter().flatten().zip(&self.whose) {
+            let (way, at) = (self.ahead.of.get(*w as usize).copied().unwrap_or(Goes::Unknown), [d.place[9], d.place[10], d.place[11]]);
+            if way == Goes::Stands || !at.iter().all(|x| x.abs() < 1e7) {
+                continue;
+            }
+            let has = |l: &Vec<(&[f32; 12], Goes<u32>)>| l.iter().any(|x| x.1 == way && *x.0 == d.place);
+            if !going.get(&cell(&at, [0.0; 3])).is_some_and(has) {
+                cells(&at).into_iter().for_each(|c| going.entry(c).or_default().push((&d.place, way)));
             }
         }
         let ways = std::mem::take(&mut self.ahead.ways);
-        let way_from = |place: &[[f32; 3]; 4]| -> Option<&M4> {
+        let fresh = self.fresh;
+        let way_from = |place: &[[f32; 3]; 4]| -> Goes<&M4> {
             let size = place[..3].iter().flatten().fold(1e-3f32, |a, x| a.max(x.abs()));
             let same = |p: &[f32; 12]| (0..3).all(|i| (p[9 + i] - place[3][i]).abs() < 0.05) && (0..9).all(|i| (p[i] - place[i / 3][i % 3]).abs() < 1e-3 * size);
-            going.get(&cell(&place[3], [0.0; 3]))?.iter().find(|x| same(x.0)).map(|x| &ways[x.1 as usize])
+            // (One the next frame says it of before one it doesn't: several things may lie in the same place.)
+            let l = going.get(&cell(&place[3], [0.0; 3])).into_iter().flatten().filter(|x| same(x.0));
+            match l.min_by_key(|x| x.1 == Goes::Unknown).map(|x| x.1) {
+                Some(Goes::By(n)) => Goes::By(&ways[n as usize]),
+                Some(Goes::Unknown) if !fresh => Goes::Unknown,
+                _ => Goes::Stands,
+            }
         };
         let four = |place: &[[f32; 3]; 4]| -> M4 { std::array::from_fn(|r| std::array::from_fn(|c| if c < 3 { place[r][c] as f64 } else { (r == 3) as u32 as f64 })) };
         // What the frame says moved, and what it doesn't: a car's glass, pillars that rise in a scene ... Those only the next frame shows to move.
@@ -2074,7 +2229,7 @@ impl Between {
             }
             let now = four(&t.place);
             let before = if t.says { m4(&t.words()[16..32]) } else { now };
-            if let Some(m) = Moving::of(now, before, way_from(&t.place), self.ahead.known) {
+            if let Some(m) = Moving::of(now, before, way_from(&t.place)) {
                 let n = self.moving.len() as u32;
                 cells(&t.place[3]).into_iter().for_each(|c| self.grid.entry(c).or_default().push(n));
                 self.moving.push(m);
@@ -2276,6 +2431,8 @@ impl Between {
         self.bones.retain_mut(|b| {
             if let Some((_, l)) = ahead.bones.iter().find(|x| x.0 == b.at).filter(|x| x.1.len() >= b.now.len()) {
                 b.next = l[..b.now.len()].to_vec();
+            } else if self.fresh {
+                b.next.clone_from(&b.now);
             }
             b.now != b.before || !b.next.is_empty() && b.next != b.now
         });
@@ -2309,10 +2466,14 @@ impl Between {
         let t = Instant::now();
         self.pictures.clear();
         (self.frame, self.view) = (f.number, View::read(&f.notes));
-        self.notes = match &mut NEXT.lock().unwrap().known[f.number as usize % 4] {
-            n if n.frame == f.number => std::mem::take(n),
-            _ => Default::default(),
-        };
+        {
+            let mut n = NEXT.lock().unwrap();
+            self.fresh = n.cut[f.number as usize % 4] == (f.number, true);
+            self.notes = match &mut n.known[f.number as usize % 4] {
+                n if n.frame == f.number => std::mem::take(n),
+                _ => Default::default(),
+            };
+        }
         let n = match MODE.load(Relaxed) {
             AUTO => self.room.frame(k),
             n => {
@@ -2320,6 +2481,8 @@ impl Between {
                 n as usize
             }
         };
+        let every = EVERY.load(Relaxed) as u64;
+        let n = if every > 1 && f.number % every != 0 { 0 } else { n };
         self.stood = std::mem::replace(&mut self.now, self.view.map(|v| (f.number, v)));
         let Some(view) = self.view else { return 0 };
         if let Some((_, told)) = self.told.take().filter(|t| t.0 == f.number) {
@@ -2354,7 +2517,7 @@ impl Between {
             say!("between: frame {}: {} places follow the camera, {} things (in {} maps' places) and {} characters move, in {} us", f.number, rows.len(), self.moving.len(), self.casting.len(), self.bones.len(), t.elapsed().as_micros());
             return self.pictures.len();
         }
-        if n == 0 || f.shown.is_none() {
+        if n == 0 || f.shown.is_none() || !self.notes.whole {
             return 0;
         }
         self.collect(k, lists, &view);
@@ -2377,7 +2540,9 @@ impl Between {
             return 0;
         }
         let t = Instant::now();
-        self.look_ahead(k, &view);
+        if !self.look_ahead(k, &view) {
+            return 0;
+        }
         let looked = t.elapsed();
         self.follow(k, &view, rows, aside);
         {
@@ -2783,6 +2948,40 @@ mod tests {
     }
 
     #[test]
+    fn a_number_that_does_not_hold_is_tried_less_often() {
+        let (mut m, from) = (More::default(), Instant::now());
+        let at = |s: f64| from + Duration::from_secs_f64(s);
+        let mut t = 0.0;
+        for wait in [0.5, 1.0, 2.0, 4.0, 8.0, 8.0] {
+            assert_eq!(m.after().as_secs_f64(), wait);
+            t += wait;
+            m.changes(true, at(t));
+            t += 0.3;
+            m.changes(false, at(t));
+        }
+        // (It holds: then as at first.)
+        m.changes(true, at(t));
+        m.holds(at(t + 9.0));
+        assert_eq!(m.after().as_secs_f64(), 8.0);
+        m.holds(at(t + 10.0));
+        m.changes(false, at(t + 20.0));
+        assert_eq!(m.after().as_secs_f64(), 0.5);
+    }
+    #[test]
+    fn what_was_noted_of_the_next_frame_says_where_things_are_in_it() {
+        let joint = |object: usize, number: u32, x: f32| Joint { object, number, now: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, 0.0, 0.0, 1.0], joints: 1, owner: 2, count: 1, bones: 0 };
+        let drawn = |on: Joint| Drawn { place: [0.0; 12], on };
+        // One goes on, one stands, one isn't drawn in the next frame, and in the place of the last lies another by then.
+        let b = Between { frame: 7, joints: vec![joint(16, 0, 5.0), joint(16, 1, 5.0), joint(32, 0, 5.0), joint(48, 0, 5.0)], ..Default::default() };
+        let next = Notes { frame: 8, whole: true, drawn: vec![vec![drawn(joint(16, 0, 8.0)), drawn(joint(16, 1, 5.0))], vec![drawn(Joint { owner: 3, ..joint(48, 0, 9.0) })]], ..Default::default() };
+        let mut a = Ahead::default();
+        // (Given from an origin that lies 100 to the side.)
+        b.look_at(&next, &moved([100.0, 0.0, 0.0]), &moved([-100.0, 0.0, 0.0]), &[], &mut a);
+        assert_eq!(a.of, [Goes::By(0), Goes::Stands, Goes::Unknown, Goes::Unknown]);
+        close(&a.ways[0], &moved([3.0, 0.0, 0.0]), 1e-9);
+        assert!(a.ways.len() == 1 && a.bones.is_empty() && a.lamps.is_empty());
+    }
+    #[test]
     fn a_thing_goes_to_where_its_object_is_in_the_next_frame() {
         let at = |a: f64, x: f64| -> M4 { [[a.cos(), a.sin(), 0.0, 0.0], [-a.sin(), a.cos(), 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 20.0, -3.0, 1.0]] };
         // It went 10 cm and turned a little; to the next frame it goes back by 4 and turns the other way.
@@ -2797,13 +2996,13 @@ mod tests {
         // Something that stood and rises now; that stops now; that nobody knows more of; that stands all the time; that is put somewhere else.
         let by = moved([0.0, 0.0, 30.0]);
         let (a, b) = (at(0.2, 1000.0), at(0.3, 1010.0));
-        let m = Moving::of(a, a, Some(&by), true).unwrap();
+        let m = Moving::of(a, a, Goes::By(&by)).unwrap();
         close(&mul(&m.now, &m.further(0.5, 9.0)), &mul(&a, &moved([0.0, 0.0, 15.0])), 1e-9);
         close(&m.on(false, 0.5), &ONE, 1e-12);
-        close(&Moving::of(b, a, None, true).unwrap().further(0.5, 9.0), &ONE, 1e-12);
-        close(&mul(&b, &Moving::of(b, a, None, false).unwrap().further(0.5, 1.0)), &at(0.4, 1020.0), 1e-9);
-        assert!(Moving::of(a, a, None, true).is_none() && Moving::of(a, a, None, false).is_none());
-        close(&Moving::of(b, a, Some(&moved([900.0, 0.0, 0.0])), true).unwrap().further(0.5, 9.0), &ONE, 1e-12);
+        close(&Moving::of(b, a, Goes::Stands).unwrap().further(0.5, 9.0), &ONE, 1e-12);
+        close(&mul(&b, &Moving::of(b, a, Goes::Unknown).unwrap().further(0.5, 1.0)), &at(0.4, 1020.0), 1e-9);
+        assert!(Moving::of(a, a, Goes::Stands).is_none() && Moving::of(a, a, Goes::Unknown).is_none());
+        close(&Moving::of(b, a, Goes::By(&moved([900.0, 0.0, 0.0]))).unwrap().further(0.5, 9.0), &ONE, 1e-12);
         // Put somewhere else, or larger: no step.
         assert!(step_to(&m.now, &at(0.3, 2000.0), [0.0; 3]).is_none());
         let mut large = at(0.3, 1010.0);

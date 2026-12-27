@@ -53,12 +53,13 @@ pub fn wanted(frame: u64, shown: usize) -> Option<draw::Wanted> {
     Some(w)
 }
 
-/// A picture between two frames comes: the same, while the film takes every frame.
+/// A picture between two frames comes: the same, while the film takes every frame. (The next frame may have ended by then. Until 2026-12-27 a film had none of those that came so late, and just
+/// they were the ones that were wrong.)
 pub fn between(frame: u64, i: usize, part: f64, shown: usize) -> Option<draw::Wanted> {
     let mut g = FILM.lock().unwrap();
-    let f = g.as_mut().filter(|f| f.every == 1 && f.next == frame + 1)?;
+    let f = g.as_mut().filter(|f| f.every == 1)?;
     // (Named after the frame's own picture.)
-    let n = f.number - 1;
+    let n = f.next.checked_sub(frame).filter(|n| *n > 0).and_then(|n| f.number.checked_sub(n as u32))?;
     f.times += &format!("{n:05}-{} {:.4} {} {:.4}\n", i + 1, frame as f64 + part, clock(), crate::log::seconds());
     Some((shown, 0, f.dir.join(format!("{n:05}-{}.png", i + 1)), 1.0, f.shrink))
 }

@@ -76,7 +76,7 @@ fn sign_of(d: &Drawn, mut thing: usize) -> Option<u32> {
 }
 /// Shapes of a view's list are drawn (what 0x636e70 gets: the step, and in `part` the context, the view and from where to where in its list).
 pub fn shapes(step: usize, part: [usize; 4]) {
-    if crate::between::share() <= 1 || get::<i32>(step + at::STEP) != at::ON_SCREEN {
+    if !crate::between::noting() || get::<i32>(step + at::STEP) != at::ON_SCREEN {
         return;
     }
     let mut d = DRAWN.lock().unwrap();
@@ -94,13 +94,13 @@ pub fn shapes(step: usize, part: [usize; 4]) {
 }
 /// Letters of a text (0x20f1d0 gets the part of it that begins at +0x140) were written: `n` of them, from `from` on.
 pub fn letters(text: usize, from: usize, n: usize) {
-    if n > 0 && crate::between::share() > 1 {
+    if n > 0 && crate::between::noting() {
         letters_of(get(text - 0x140 + at::OWNER), from, n);
     }
 }
 /// The same for a thing of the HUD.
 pub fn letters_of(thing: usize, from: usize, n: usize) {
-    if n > 0 && crate::between::share() > 1 {
+    if n > 0 && crate::between::noting() {
         let mut d = DRAWN.lock().unwrap();
         if let Some(s) = sign_of(&d, thing) {
             d.letters.push((from, n * 28, s));
@@ -108,6 +108,10 @@ pub fn letters_of(thing: usize, from: usize, n: usize) {
     }
 }
 impl Sign {
+    /// Where its point is in the next frame, which has this sign; none if that is another one, or hangs on something else.
+    pub fn goes_to(&self, next: &Sign) -> Option<[f64; 3]> {
+        (next.thing == self.thing && next.on == self.on).then(|| if (0..3).all(|c| (next.now[c] - self.now[c]).abs() < 200.0) { next.now } else { self.now })
+    }
     /// Where its point is by now, wherever that is: read with care, the object may be gone. (It stays where it is when that is too far to have gone there.)
     pub fn looked_at(&self) -> [f64; 3] {
         let mut b = [0u8; 64];
@@ -134,7 +138,7 @@ for_game! {
     /// A sign is brought to where it stands on the screen.
     fn sign(o: usize) -> u64 {
         let r = own::sign()(o);
-        if crate::between::share() > 1 {
+        if crate::between::noting() {
             let (first, other) = (get::<usize>(o + at::ON), get::<usize>(o + at::OTHER));
             let on = if get::<i32>(o + at::WHICH) == 2 && other != 0 { other } else { first };
             if on != 0 && get::<u8>(o + at::STANDS) & 0x10 != 0 {

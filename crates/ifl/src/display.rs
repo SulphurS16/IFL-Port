@@ -885,7 +885,7 @@ fn clean(c: usize) {
 
 /// For the report: pictures between frames.
 fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) -> String {
-    let [made, late, cut, still, waited, gathered] = crate::between::counted();
+    let [made, late, cut, still, waited, gathered, changed] = crate::between::counted();
     if pictures == 0 && late + cut + still == 0 {
         return String::new();
     }
@@ -895,13 +895,14 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
     let foreseen = match crate::between::foreseen() {
         f if f.steps == 0 => String::new(),
         f => format!(
-            "; {} steps of things foreseen to {:.3} cm ({:.3} if they were as long as the last), {} of them known ahead, to {:.3} cm ({} read too late); {:.1} parts and {:.1} lamps a frame go with their objects (of {:.0} in all, {:.0} on objects, {:.0} with glares), {:.3} ms of the game's to note them; {:.1} people by both their lots of bones, {:.1} by one, {:.1} of them known ahead; {:.0} draws on {:.0} joints, looked up in {:.2} ms, laid out in {:.2} {:.2?}",
+            "; {} steps of things foreseen to {:.3} cm ({:.3} if they were as long as the last), {} of them known ahead, to {:.3} cm ({} pictures by what was noted of the next frame, {} not at all); {:.1} parts and {:.1} lamps a frame go with their objects (of {:.0} in all, {:.0} on objects, {:.0} with glares), {:.3} ms of the game's to note them; {:.1} people by both their lots of bones, {:.1} by one, {:.1} of them known ahead; {:.0} draws on {:.0} joints, looked up in {:.2} ms, laid out in {:.2} {:.2?}",
             f.steps,
             f.by_clock / f.steps as f64,
             f.as_last / f.steps as f64,
             f.known,
             f.off / (f.known as f64).max(1.0),
-            f.late,
+            f.late - f.blind.min(f.late),
+            f.blind,
             f.parts as f64 / of.max(1) as f64,
             f.lamps as f64 / of.max(1) as f64,
             f.lit[0] as f64 / made.max(1) as f64,
@@ -923,7 +924,7 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
         let off = crate::window::uneven().map_or(String::new(), |(n, ms, seen)| format!(", {ms:.2} ms off their moments, {seen} of {n} by more than 2.5"));
         format!(", {a} frames and {b} of them shown ({late} late), {:.2} ms uneven{off}", uneven as f64 / 1e3)
     });
-    format!("; {:.2} pictures between frames ({made} in all), each {:.2} ms on the card, {:.2} ms a frame to make them ({:.2} gathering, {:.2} waiting for the camera{off}); without: {late} no camera, {cut} cut, {still} still{foreseen}{shown}", pictures as f64 / of as f64, ms(card, pictures as u64), ms(following, of), ms(gathered, of), ms(waited, of))
+    format!("; {:.2} pictures between frames ({made} in all), each {:.2} ms on the card, {:.2} ms a frame to make them ({:.2} gathering, {:.2} waiting for the camera{off}); without: {late} no camera, {cut} cut, {still} still; more or fewer {changed} times{foreseen}{shown}", pictures as f64 / of as f64, ms(card, pictures as u64), ms(following, of), ms(gathered, of), ms(waited, of))
 }
 
 /// (To compare, `switch loads_wait on|off`: loads keep to the limit, as until 2026-12-24.)
