@@ -144,7 +144,10 @@ fn question(s: &mut State, input: &Input) -> Option<Vec<Draw>> {
     Some(out)
 }
 /// The two panels, as the game's page has them; over other things than the pause menu with a shade behind them.
+/// (`shade`: over a scene, which goes dark behind them, not in the place of the game's own page, whose panels these are then: those stand from the first moment on, or the scene behind them would
+/// flash up while they come.)
 fn panels(strength: f32, shade: bool) -> Vec<Draw> {
+    let strength = if shade { strength } else { 1.0 };
     let dark = |a: f32| [0.03, 0.028, 0.028, a * strength];
     let mut out = Vec::new();
     if shade {
@@ -600,6 +603,7 @@ fn drawn() -> (Vec<Draw>, bool) {
     let name = s.open.last().unwrap().0;
     let done = s.open.last_mut().unwrap().1.work(&page(name), &look, &input);
     let mut sound = 0;
+    let mut last = None;
     for d in &done {
         let of = |id: &str| settings::get().about(id);
         sound = match d {
@@ -635,7 +639,7 @@ fn drawn() -> (Vec<Draw>, bool) {
                 l.into_iter().for_each(|(key, first)| set(key, first.into()));
             }
             Done::Press(id) if id == "quit" => crate::window::quit(),
-            Done::Press(id) if id == "back" => drop(s.open.pop()),
+            Done::Press(id) if id == "back" => last = s.open.pop(),
             Done::Press(id) if id == "restore" => {
                 crate::keeping::bring_back();
                 // (Back to the page of saves, with what came of it over that.)
@@ -668,12 +672,18 @@ fn drawn() -> (Vec<Draw>, bool) {
                 s.asked = Some(id.clone());
                 s.open.last_mut().unwrap().1.ask(Some(say(if pad { "Press a button" } else { "Press a key" })));
             }
-            Done::Back => drop(s.open.pop()),
+            Done::Back => last = s.open.pop(),
             Done::Chose | Done::Refuse => {}
         }
         if s.open.is_empty() {
             crate::sounds::play(sound);
+            let (strength, shade) = (s.strength, !matches!(s.place, Place::Pause { .. }));
             s.close();
+            // (The game's own page is drawn again from the next frame on, so this one still has ours. Until 2026-12-27 it had neither, and the bright scene behind them flashed up.)
+            if let Some((name, book)) = last {
+                out.extend(panels(strength, shade));
+                out.extend(book.draw(&page(name), &look, &Theirs, strength));
+            }
             return (out, false);
         }
     }

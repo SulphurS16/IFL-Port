@@ -33,6 +33,8 @@ use gpu::{Access, Image, Lane, Query, Region, Submission};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// For development: every row that changes for a picture is looked at (`Card::check_rows`).
+pub static ROWS_CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// At most so many pictures after a frame.
 pub const MOST: usize = 3;
 
@@ -44,6 +46,8 @@ pub struct Rows {
     /// As `own/rows.comp` reads them: the card's address, the first of `rows`, how many of them, of what kind and by which matrix.
     places: Vec<[u32; 4]>,
     rows: Vec<[f32; 4]>,
+    /// Places that belong in a draw's record (`in_record`), for `Card::check_rows`.
+    in_records: std::collections::HashSet<u64>,
 }
 /// (A place has at most so many: long ones are cut, so that the card's threads share them.)
 const AT_ONCE: usize = 64;
@@ -51,6 +55,14 @@ impl Rows {
     pub fn clear(&mut self) {
         self.places.clear();
         self.rows.clear();
+        self.in_records.clear();
+    }
+    /// Four words that stand in the record of a draw or a run itself: the plane that cuts its triangles, where a list it reads lies.
+    pub fn in_record(&mut self, to: u64, words: [f32; 4]) {
+        if ROWS_CHECKED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.in_records.insert(to);
+        }
+        self.add(to, &[words], None, false);
     }
     /// The rows the card is to find at an address of its own (`Card::address`): as they are, or each times a matrix of the picture's
     /// (`Changes::matrices`, by number). `three`: only the first three numbers of each are there.
@@ -83,6 +95,7 @@ impl Rows {
     pub fn append(&mut self, other: &Rows) {
         let from = self.rows.len() as u32;
         self.places.extend(other.places.iter().map(|p| [p[0], p[1], p[2] + from, p[3]]));
+        self.in_records.extend(&other.in_records);
         self.rows.extend_from_slice(&other.rows);
     }
     pub fn len(&self) -> usize {
@@ -367,6 +380,13 @@ impl Card {
         let t = std::time::Instant::now();
         let n = if kept.again { follow.as_mut().map_or(0, |f| f.frame(self, &j.lists, &frame, &mut h.rows, &mut h.aside)).min(MOST) } else { 0 };
         let carried = if n > 0 { carried(&j.lists) } else { Vec::new() };
+        let records = if n > 0 && ROWS_CHECKED.load(std::sync::atomic::Ordering::Relaxed) { Some((self.records_of(&j.lists), self.copies_of(&j.lists))) } else { None };
+        let mut meant: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        if let Some(r) = &records {
+            meant.extend(h.rows.places.iter().chain(&h.aside.places).map(|p| p[0] as u64 | (p[1] as u64) << 32));
+            self.check_rows(r, &h.rows, "all pictures", frame.number);
+            self.check_rows(r, &h.aside, "what is put aside", frame.number);
+        }
         let rows = if n > 0 { self.brought_rows(&mut h.piece, &h.rows) } else { None };
         let aside = if n > 0 { self.brought_rows(&mut h.piece, &h.aside) } else { None };
         // (What went a step since the last frame goes on; how far it is on its way now.)
@@ -382,6 +402,10 @@ impl Card {
             let own = carried.iter().all(|x| h.copies.get(&(x.number, i)).is_some_and(|y| y.1 + 1 == frame.number));
             if !f.change(self, i, own, &mut h.changes) {
                 break;
+            }
+            if let Some(r) = &records {
+                self.check_rows(r, &h.changes.rows, "one picture", frame.number);
+                meant.extend(h.changes.rows.places.iter().map(|p| p[0] as u64 | (p[1] as u64) << 32));
             }
             let late = self.late.load(std::sync::atomic::Ordering::Relaxed);
             if late > 0 {
@@ -416,8 +440,12 @@ impl Card {
         let last = watched.last_mut().unwrap();
         kept.marks.extend(owed);
         (last.marks, last.asked, last.frame) = (std::mem::take(&mut kept.marks), std::mem::take(&mut kept.asked), Some(frame.number));
+        let after = watched.last().map_or(0, |w| w.submission);
         self.watched.lock().extend(watched);
         self.watch.notify_one();
+        if ROWS_CHECKED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.check_records(&j.lists, &meant, after, frame.number);
+        }
         self.work.next();
         g.collect();
         self.give_back(j.lists.into_iter());
@@ -467,6 +495,94 @@ impl Card {
         Ok(())
     }
 
+    /// Where the records of a frame's draws stand on the card, in order.
+    fn records_of(&self, lists: &[Made]) -> Vec<(u64, u64)> {
+        let mut l: Vec<(u64, u64)> = lists.iter().flat_map(Made::all).flat_map(|m| &m.records).filter_map(|r| self.address(r.to).map(|a| (a, a + r.used as u64))).collect();
+        l.sort_unstable();
+        l
+    }
+    /// For development: whether the records of a frame's draws are still what they were made as once the card has done the last picture of it, but for the rows that were meant to change there (`meant`:
+    /// where they went, on the card). Whoever else wrote there would have led a program astray.
+    fn check_records(&self, lists: &[Made], meant: &std::collections::HashSet<u64>, after: u64, frame: u64) {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        static LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        if after == 0 || !self.g.wait(after) {
+            return;
+        }
+        let mut bytes = 0u64;
+        for r in lists.iter().flat_map(Made::all).flat_map(|m| &m.records) {
+            let Some(card) = self.address(r.to) else { continue };
+            bytes += r.used as u64;
+            // SAFETY: the frame's records, which nobody takes away before this frame counts as done.
+            let now = unsafe { std::slice::from_raw_parts(r.to as *const u8, r.used) };
+            if now == &r.bytes[..r.used] {
+                continue;
+            }
+            for (i, (a, b)) in r.bytes[..r.used].chunks_exact(16).zip(now.chunks_exact(16)).enumerate() {
+                let at = card + 16 * i as u64;
+                // (Which of an image's looks is read is put in as the commands are made: small numbers for small numbers.)
+                let number = |b: &[u8], k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+                let looks = (0..4).all(|k| number(a, k) == number(b, k) || number(a, k) < 1 << 20 && number(b, k) < 1 << 20);
+                if a != b && !looks && !(0..4).any(|k| meant.contains(&(at + 4 * k)) || meant.contains(&(at.wrapping_sub(16) + 4 * k))) && TOLD.fetch_add(1, Relaxed) < 60 {
+                    let w = |b: &[u8]| -> Vec<String> { b.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect() };
+                    gpu::say(2, &format!("frame {frame}'s records: at {at:#x} (byte {} of a stretch of {} at {card:#x}, {:#x} here) stood {} and stands {}", 16 * i, r.used, r.to, w(a).join(" "), w(b).join(" ")));
+                }
+            }
+        }
+        let n = LOOKED[0].fetch_add(1, Relaxed) + 1;
+        let all = LOOKED[1].fetch_add(bytes, Relaxed) + bytes;
+        if n.is_multiple_of(500) {
+            gpu::say(0, &format!("records of {n} frames looked at, {} MB, {} places written over", all >> 20, TOLD.load(Relaxed)));
+        }
+    }
+    /// For development: whether rows that change for a picture go where a draw's record stands, or where the card has nothing (`IFL_ROWS=check`). A record with numbers of a picture's in it leads a program
+    /// to an address that isn't one, and the card is lost.
+    /// Where what went along with a frame's draws stands on the card, in order.
+    fn copies_of(&self, lists: &[Made]) -> Vec<(u64, u64)> {
+        let mut l: Vec<(u64, u64)> = lists.iter().flat_map(Made::all).flat_map(|m| &m.carried).filter_map(|c| self.address(c.1).map(|a| (a, a + c.2 as u64))).collect();
+        l.sort_unstable();
+        l
+    }
+    fn check_rows(&self, (records, copies): &(Vec<(u64, u64)>, Vec<(u64, u64)>), rows: &Rows, what: &str, frame: u64) {
+        static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let all: Vec<(u64, u64)> = {
+            let mut l: Vec<(u64, u64)> = self.space.all().into_iter().map(|p| (p.buffer.address, p.buffer.address + p.buffer.size)).collect();
+            l.sort_unstable();
+            l
+        };
+        let within = |l: &[(u64, u64)], a: u64, b: u64| l.partition_point(|x| x.0 <= a).checked_sub(1).is_some_and(|i| b <= l[i].1);
+        let meets = |l: &[(u64, u64)], a: u64, b: u64| {
+            let i = l.partition_point(|x| x.1 <= a);
+            l.get(i).filter(|x| x.0 < b).copied()
+        };
+        for (i, p) in rows.places.iter().enumerate() {
+            let (to, n) = (p[0] as u64 | (p[1] as u64) << 32, (p[3] & 127) as u64);
+            let there = p[3] & 0x80 != 0;
+            let end = to + n * if p[3] & 0x100 != 0 && !there { 12 } else { 16 };
+            let own = &self.records.buffer;
+            let wrong = match meets(records, to, end).filter(|_| !rows.in_records.contains(&to)) {
+                Some(r) => Some(format!("in a record's stretch {:#x} to {:#x}", r.0, r.1)),
+                // (The frame's records hold nothing else that changes for a picture but what went along.)
+                None if (own.address..own.address + own.size).contains(&to) && !rows.in_records.contains(&to) && !within(copies, to, end) => {
+                    let before = copies.partition_point(|x| x.0 <= to).checked_sub(1).map(|i| copies[i]).unwrap_or_default();
+                    Some(format!("beyond what went along: the copy before it stands at {:#x} to {:#x}", before.0, before.1))
+                }
+                None if !within(&all, to, end) => Some("where the card has nothing".into()),
+                None => None,
+            };
+            if let Some(w) = wrong
+                && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40
+            {
+                gpu::say(2, &format!("rows for {what} after frame {frame}: place {i} of {}, {to:#x} to {end:#x} (how {:#x}, its first row {:x?}) lies {w}", rows.places.len(), p[3], rows.rows.get(p[2] as usize).map(|r| r.map(f32::to_bits))));
+            }
+        }
+        let n = LOOKED.fetch_add(rows.places.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if (n >> 20) != (n + rows.places.len() as u64) >> 20 {
+            gpu::say(0, &format!("rows looked at so far: {}, {} of them wrong", n + rows.places.len() as u64, TOLD.load(std::sync::atomic::Ordering::Relaxed)));
+        }
+    }
     /// Bytes for the card's programs: where the card finds them.
     fn brought(&'static self, piece: &mut gnm::arena::Piece, bytes: &[u8]) -> Option<u64> {
         let to = crate::RECORDS.take(piece, bytes.len().max(16), 16);

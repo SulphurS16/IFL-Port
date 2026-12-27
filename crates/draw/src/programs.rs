@@ -174,6 +174,23 @@ impl Planned {
 /// some 350 KB of the PC's memory each and 85 of the card's: 1 GB in the city, where a third of it is drawn with. From the disk one is there in half a millisecond. So all stay
 /// there, on every PC since 2026-12-25. `programs all|used|asked` in a list of steps, to compare.)
 pub static LEAVE: AtomicU8 = AtomicU8::new(1);
+/// The PC has so little memory left that programs better wait on the disk. (Asked once a second at most.)
+fn short_of_memory() -> bool {
+    use std::time::Instant;
+    static ASKED: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut a = ASKED.lock();
+    match *a {
+        Some((t, short)) if t.elapsed().as_secs() < 1 => short,
+        was => {
+            let short = sys::memory::free() < 7 << 29;
+            if short && !was.is_some_and(|w| w.1) {
+                gpu::say(0, "less than 3.5 GB of the PC's memory are free: programs wait on the disk from now on");
+            }
+            *a = Some((Instant::now(), short));
+            short
+        }
+    }
+}
 /// A wait for something of the programs this long (in microseconds) goes into the log with what it was.
 const LONG_WAIT: u64 = 20_000;
 
@@ -348,6 +365,10 @@ fn variant_use(p: &'static Program, words: &[u32]) -> Use {
 fn fnv(h: u64, w: &[u32]) -> u64 {
     w.iter().fold(h, |h, w| (h ^ *w as u64).wrapping_mul(0x100_0000_01b3).rotate_left(23))
 }
+/// What tells a program of the game's from all others: its code, and with which registers, slots and inputs it comes. (The game has the same code with several of these.)
+pub fn own(p: &shaders::Program) -> u64 {
+    hash(p, &Vec::new(), false)
+}
 fn hash(p: &shaders::Program, images: &Images, cut: bool) -> u64 {
     // (The same code with other registers, slots or inputs is another program.)
     let mut h = fnv(0xcbf2_9ce4_8422_2325, &p.image);
@@ -446,6 +467,9 @@ impl Programs {
             translated_now: AtomicUsize::new(0),
             seen: Mutex::new(seen),
         }));
+        if let Some(s) = p.store.clone().filter(|_| helpers > 0) {
+            std::thread::Builder::new().name("kept programs".into()).spawn(move || s.read_through()).ok();
+        }
         // (Some are only there for what is waited for; the others work ahead, behind everybody else's back. Translating goes deep.)
         for i in 0..helpers + helpers.div_ceil(3) {
             let ahead = i < helpers;
@@ -788,11 +812,25 @@ impl Programs {
         if let Some(x) = s.key(name).and_then(|k| known(&k)) {
             return Some(x);
         }
+        self.tell_new(|| {
+            let h = name.get(8..16).map_or(0, |h| u64::from_le_bytes(h.try_into().unwrap()));
+            let kind = ["a pixel program's part", "a vertex program's part", "a vertex program's part for lines", "a compute program", "a whole pipeline", "a vertex program for its corners", "a compute program for many runs"];
+            match name {
+                n if n.len() == 32 && n[..8] == self.mark.to_le_bytes() => format!("{} is made: {h:016x}, words {:x?}", kind.get(n[16] as usize).unwrap_or(&"?"), &n[17..]),
+                _ => format!("a whole pipeline is made ({h:016x})"),
+            }
+        });
         let x = make()?;
         if let Some(k) = key(&x) {
             s.keep_key(name, k);
         }
         Some(x)
+    }
+    /// For tests: what play still makes though everything was prepared before.
+    fn tell_new(&self, what: impl FnOnce() -> String) {
+        if DRAWN.load(Relaxed) && self.is_prepared() {
+            gpu::say(0, &format!("new though all was prepared: {}", what()));
+        }
     }
     pub fn shader<'a>(&self, p: &'a Program) -> Option<&'a Shader> {
         p.shader
@@ -802,6 +840,7 @@ impl Programs {
                     return Some(s);
                 }
                 self.translated_now.fetch_add(1, Relaxed);
+                self.tell_new(|| format!("the program {} ({:016x}, {} of its pictures of other shapes{}) is translated", p.name, p.hash, p.images.len(), if p.cut { ", cut" } else { "" }));
                 let v = Variant { images: p.images.clone(), cut: p.cut, ..Default::default() };
                 let mut s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(1, &format!("program {} can't be translated: {e} (three of the game's can't, and nothing draws with those)", p.name))).ok()?;
                 *p.words.lock() = std::mem::take(&mut s.spirv);
@@ -1182,6 +1221,7 @@ impl Programs {
         if !p.asked.swap(true, Relaxed) {
             let used = self.seen.lock().used.contains(&p.name);
             let (leave, there) = (LEAVE.load(Relaxed), self.on_disk(p));
+            let leave = if leave == 1 && short_of_memory() { 2 } else { leave };
             // (One finished on the disk stays there until somebody asks: it is there in less than a millisecond then, and the driver keeps a quarter of a megabyte for each it has. A place in the city
             // names some 4,000 that nobody was ever seen to use. Those aren't made either as long as nobody asks, where a list says what play uses: while the driver makes others, one that is needed waits
             // for it, up to a tenth of a second, and a first session made 1,400 of them during the opening film alone, 2026-12-26.)

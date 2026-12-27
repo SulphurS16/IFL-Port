@@ -74,6 +74,10 @@ pub mod memory {
     pub fn installed() -> u64 {
         own::installed()
     }
+    /// How much of it nobody needs just now, in bytes (what the system only keeps files in counts as free).
+    pub fn free() -> u64 {
+        own::free()
+    }
     /// All of this process's memory that is there and may be read and written as ordinary memory, as it is now: where, how long.
     /// For looking through the game's memory in test runs.
     pub fn writable() -> Vec<(usize, usize)> {

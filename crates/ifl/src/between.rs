@@ -147,6 +147,10 @@ impl View {
     pub fn looks(&self) -> ([f64; 3], [f64; 3]) {
         (self.eye, self.axes[0])
     }
+    /// How far it is turned from another, in radians, about whatever axis.
+    pub fn turned_from(&self, a: &View) -> f64 {
+        part_of(&mul3(&turned(&a.axes), &self.axes))
+    }
     /// How far the anti-aliasing shifts the picture: to the right and up, from -1 to 1 over all of it.
     pub fn shifted_by(&self) -> (f64, f64) {
         (self.shift[3][0], self.shift[3][1])
@@ -192,8 +196,13 @@ impl View {
     /// For tests: a camera at a place, turned so far round the axis up (radians), as the game's own are.
     #[cfg(test)]
     pub fn plain_one(place: V3, round: f64) -> View {
-        let (s, c) = round.sin_cos();
-        let axes = [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]];
+        View::tilted_one(place, round, 0.0)
+    }
+    /// The same, looking down by so much (radians).
+    #[cfg(test)]
+    pub fn tilted_one(place: V3, round: f64, down: f64) -> View {
+        let ((s, c), (t, u)) = (round.sin_cos(), down.sin_cos());
+        let axes = [[u * c, u * s, -t], [-s, c, 0.0], [t * c, t * s, u]];
         // (Ahead, left, up: across the picture to the right, up, the depth 10 over the way ahead.)
         let lens = [[0.0, 0.0, 0.0, 1.0], [-1.43, 0.0, 0.0, 0.0], [0.0, 2.54, 0.0, 0.0], [0.0, 0.0, 10.0, 0.0]];
         View { axes, eye: place, origin: place, plain: mul(&four(&turned(&axes)), &lens), shift: ONE }
@@ -448,8 +457,10 @@ struct Bones {
     next: Vec<[f32; 4]>,
     /// Where the game has those now and those before.
     at: (usize, usize),
-    /// Where the card reads those now, and those before.
-    to: Vec<(u64, bool)>,
+    /// Where the card reads those now, and those before (`true`), and how many rows each of these copies has: a draw takes along as many bones as it reads, not all somebody has. (Until 2026-12-27
+    /// all of somebody's went to each. What was too much came to stand in whatever lay behind the copy: in the best case somebody else's bones; and where it was another list's records, a
+    /// program took two of the numbers for an address, and the card was lost, a test run.)
+    to: Vec<(u64, usize, bool)>,
 }
 
 /// A lamp with a glare. The card counts how much is seen of a small shape in its place, and by that the glare is as bright (0x1c2370): so the shape has to
@@ -1100,6 +1111,10 @@ fn next_view(frame: u64, until: Instant) -> Option<Vec<u8>> {
     }
 }
 
+/// For tests: how many lamps the frame has.
+pub fn lamps_listed() -> usize {
+    LISTED.lock().unwrap().count
+}
 /// What goes with a frame that is handed over: the scene's camera, and the pictures tests want of the frame itself (`shown`: where the
 /// picture to be shown lies).
 pub fn noted(frame: u64, shown: usize) -> (Vec<u8>, Vec<Wanted>) {
@@ -1887,7 +1902,7 @@ impl Between {
         if copy {
             for (words, list, was) in &lists {
                 let at = (was[0] as u64 | (was[1] as u64 & 0xffff) << 32) + (new * LAMP[*list]) as u64;
-                rows.add(*words, &[[at as u32, was[1] & 0xffff_0000 | (at >> 32) as u32, was[2], was[3]].map(f32::from_bits)], None, false);
+                rows.in_record(*words, [at as u32, was[1] & 0xffff_0000 | (at >> 32) as u32, was[2], was[3]].map(f32::from_bits));
             }
         }
         // (A lamp that goes along with something is one the engine wrote.)
@@ -2203,12 +2218,15 @@ impl Between {
         if pairs.is_empty() && self.others.is_empty() {
             return;
         }
-        let mut places: QuickMap<usize, Vec<u64>> = Default::default();
+        let mut places: QuickMap<usize, Vec<(u64, usize)>> = Default::default();
         places.extend(pairs.iter().flat_map(|p| [p.0, p.1]).chain(self.others.iter().map(|p| p.bones.0)).map(|a| (a, Vec::new())));
         for c in lists.iter().flat_map(|m| &m.carried) {
             if let Some(l) = places.get_mut(&c.0) && let Some(to) = k.address(c.1) {
-                l.push(to);
+                l.push((to, c.2 / 16));
             }
+        }
+        if draw::again::ROWS_CHECKED.load(Relaxed) {
+            self.tell_copies(lists, &pairs, &places);
         }
         for (a, b, n) in pairs {
             // (Which are those now: the person says it, or the rest of the frame, which is drawn with them alone.)
@@ -2216,16 +2234,33 @@ impl Between {
             let (now, before) = person.unwrap_or(if singles.contains(&b) && !singles.contains(&a) { (b, a) } else { (a, b) });
             // SAFETY: the game's bones, which stay as they are until the frame's last picture is done.
             let read = |at: usize| unsafe { std::slice::from_raw_parts(at as *const [f32; 4], n / 16) }.to_vec();
-            let to = |at: usize, was: bool| places.get(&at).into_iter().flatten().map(move |t| (*t, was));
+            let to = |at: usize, was: bool| places.get(&at).into_iter().flatten().map(move |t| (t.0, t.1, was));
             self.bones.push(Bones { now: read(now), before: read(before), next: Vec::new(), at: (now, before), to: to(now, false).chain(to(before, true)).collect() });
         }
         for p in &self.others {
-            let to: Vec<(u64, bool)> = places.get(&p.bones.0).into_iter().flatten().map(|t| (*t, false)).collect();
+            let to: Vec<(u64, usize, bool)> = places.get(&p.bones.0).into_iter().flatten().map(|t| (t.0, t.1, false)).collect();
             if !to.is_empty() {
                 // SAFETY: as above; the engine has taken as much for them (0x4b23d0).
                 let now = unsafe { std::slice::from_raw_parts(p.bones.0 as *const [f32; 4], p.of.count as usize * 3) }.to_vec();
                 self.bones.push(Bones { before: now.clone(), now, next: Vec::new(), at: p.bones, to });
             }
+        }
+    }
+    /// For development (`IFL_ROWS=check`): how many of the copies draws took along have fewer bones than their owner, and how many begin in the middle of somebody's bones, which no picture between
+    /// would move.
+    fn tell_copies(&self, lists: &[Made], pairs: &[(usize, usize, usize)], places: &QuickMap<usize, Vec<(u64, usize)>>) {
+        static SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let mut whole: Vec<(usize, usize)> = pairs.iter().flat_map(|p| [(p.0, p.0 + p.2), (p.1, p.1 + p.2)]).chain(self.others.iter().map(|p| (p.bones.0, p.bones.0 + p.of.count as usize * 48))).collect();
+        whole.sort_unstable();
+        let short = whole.iter().map(|w| places.get(&w.0).map_or(0, |l| l.iter().filter(|t| t.1 * 16 < w.1 - w.0).count())).sum::<usize>();
+        let of = |a: usize| whole.partition_point(|w| w.0 <= a).checked_sub(1).map(|i| whole[i]).filter(|w| a < w.1);
+        let within: Vec<(usize, usize)> = lists.iter().flat_map(|m| &m.carried).filter_map(|c| of(c.0).filter(|w| w.0 != c.0).map(|w| (c.0 - w.0, c.2))).collect();
+        let n = SEEN[0].fetch_add(1, Relaxed) + 1;
+        SEEN[1].fetch_add(places.values().map(|l| l.len() as u64).sum(), Relaxed);
+        let (was, was_within) = (SEEN[2].fetch_add(short as u64, Relaxed), SEEN[3].fetch_add(within.len() as u64, Relaxed));
+        if was == 0 && short > 0 || was_within == 0 && !within.is_empty() || n.is_multiple_of(500) {
+            let [_, all, short, within_all] = [0, 1, 2, 3].map(|i| SEEN[i].load(Relaxed));
+            say!("bones for pictures between, {n} frames: {all} copies, {short} of them shorter than their owner's bones; {within_all} begin in the middle of somebody's {:?}", within.first());
         }
     }
     /// Where they go. Who stood and goes on standing needs nothing.
@@ -2580,12 +2615,15 @@ impl Follow for Between {
                 };
                 let now = if b.next.is_empty() { further(&b.now, &b.before, &b.now, on as f32) } else { further(&b.now, &b.now, &b.next, f as f32) };
                 let was = further(&b.before, &b.before, &b.now, past as f32);
-                b.to.iter().for_each(|(to, before)| out.rows.add(*to, if *before { &was } else { &now }, None, false));
+                for &(to, rows, before) in &b.to {
+                    let l = if before { &was } else { &now };
+                    out.rows.add(to, &l[..rows.min(l.len())], None, false);
+                }
             }
         }
         // (What a point has before the plane stays, the plane goes to the new picture: the way back times it.)
         for (to, plane) in parts.iter().flat_map(|p| &p.planes) {
-            out.rows.add(*to, &[std::array::from_fn(|r| (0..4).map(|c| behind_plane[r][c] * plane[c] as f64).sum::<f64>() as f32)], None, false);
+            out.rows.in_record(*to, std::array::from_fn(|r| (0..4).map(|c| behind_plane[r][c] * plane[c] as f64).sum::<f64>() as f32));
         }
         drop(parts);
         self.past[i] = Some(Past { frame: self.frame, view: to, part: f });

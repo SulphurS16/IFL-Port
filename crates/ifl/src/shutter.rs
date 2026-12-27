@@ -130,10 +130,6 @@ fn exposed(by: f64, turned: f64, points: f64, wide: f64, shown: f64) -> f64 {
     let hand = time * (SMEARS * wide / (points * time).max(1e-6)).min(1.0);
     1.0 - (by / turned).min(1.0) * (1.0 - hand)
 }
-/// How far one camera is turned from another, in radians.
-fn turned(a: &View, b: &View) -> f64 {
-    2.0 * (long(less(a.looks().1, b.looks().1)) / 2.0).min(1.0).asin()
-}
 impl Line {
     fn seen(&mut self, now: Option<&View>, cut: bool, step: f64, size: (u32, u32), by_mouse: f64) {
         self.plan = None;
@@ -191,9 +187,12 @@ impl Line {
         let share = if by < 1e-5 {
             1.0
         } else {
-            let d = way(&from.since(&then)?, [0.5, 0.5, 0.0]).unwrap_or([1.0; 2]);
-            let points = (d[0] as f64 * size.0 as f64).hypot(d[1] as f64 * size.1 as f64);
-            exposed(by, turned(from, &then), points, size.0 as f64, self.shown)
+            // (In the middle and halfway to the corners: who looks down from a roof turns the picture round its middle, which stays where it is. Until 2026-12-27 only the middle was looked at, and
+            // then a quick turn smeared the rest over 35 to 55 points of 1920, found in a test run.)
+            let m = from.since(&then)?;
+            let far = |p: [f32; 2]| way(&m, [p[0], p[1], 0.0]).map_or(size.0 as f64, |d| (d[0] as f64 * size.0 as f64).hypot(d[1] as f64 * size.1 as f64));
+            let points = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(far).into_iter().fold(0.0, f64::max);
+            exposed(by, from.turned_from(&then), points, size.0 as f64, self.shown)
         };
         // (Slow frames are as the game has them.)
         if share > 0.95 {
@@ -293,6 +292,21 @@ mod tests {
         let (_, own, part) = long[20].unwrap();
         assert!((own - 47.0 / (44.0 * 7.47)).abs() < 0.01 && (part - 1.0 / 7.47).abs() < 1e-3, "{own} {part}");
         assert!(long[21..].iter().all(Option::is_none), "{long:?}");
+    }
+    #[test]
+    fn a_quick_hand_smears_little_wherever_one_looks() {
+        // 400 degrees a second, looking ahead and down from a roof, where the picture turns round its middle.
+        for (rate, down) in [(60.0, 0.0), (165.0, 0.0), (165.0, 45.0f64), (60.0, 80.0), (165.0, 80.0), (165.0, 89.9)] {
+            let mut l = Line::default();
+            let each = 400f64.to_radians() / rate;
+            for i in 0..40 {
+                l.seen(Some(&View::tilted_one([0.0, 0.0, 3000.0], i as f64 * each, down.to_radians())), i == 0, 1.0 / rate as f32 as f64, SIZE, each);
+                let Some(p) = l.plan else { continue };
+                let most = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].map(|[x, y]| blur(&p, [x, y, 0.0])).into_iter().fold(0.0, f32::max);
+                assert!(most < 1.1 * SMEARS as f32 * SIZE.0 as f32, "{rate} {down}: {most}");
+            }
+            assert!(l.plan.is_some(), "{rate} {down}");
+        }
     }
     #[test]
     fn a_frame_without_the_mouse_is_blurred_as_the_others() {

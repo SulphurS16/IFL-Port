@@ -346,6 +346,7 @@ fn frame_end(number: u64, shown: &Targets, show: bool) -> draw::Frame {
     pictures.extend(crate::film::wanted(number, (shown.all[0].color.address() as usize) << 8));
     // (The scene's camera goes with the frame where pictures after it may be made.)
     let (notes, more) = crate::between::noted(number, (shown.all[0].color.address() as usize) << 8);
+    crate::scenes::frame();
     pictures.extend(more);
     let next = {
         let mut t = TELL.lock().unwrap();
@@ -832,7 +833,20 @@ fn taken(k: &'static draw::Card, all: &[usize], d: usize) -> (Vec<draw::list::Ma
     crate::jobs::share(all.len().div_ceil(AT_ONCE), |piece| {
         for i in piece * AT_ONCE..((piece + 1) * AT_ONCE).min(all.len()) {
             let l = of(all[i] + 8);
-            let m = if l.ops.is_empty() { draw::list::Made::default() } else { l.hand_over(k.empty()) };
+            let m = if l.ops.is_empty() {
+                let x = l.leaves();
+                if x != (0, 0) && crate::window::TEST.load(Relaxed) {
+                    static TOLD: AtomicU32 = AtomicU32::new(0);
+                    let n = TOLD.fetch_add(1, Relaxed) + 1;
+                    if n <= 40 || n.is_multiple_of(500) {
+                        say!("frame {}: list {i} of {} has no command, but {} copies and {} bytes of records ({n} of these so far)", frames(), all.len(), x.0, x.1);
+                    }
+                }
+                l.let_go();
+                draw::list::Made::default()
+            } else {
+                l.hand_over(k.empty())
+            };
             draws.fetch_add(m.draws.len() as u32, Relaxed);
             if m.layered {
                 layered.store(true, Relaxed);

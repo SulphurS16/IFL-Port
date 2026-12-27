@@ -99,6 +99,11 @@ fn longer(step: f32, frame: f32) -> f32 {
     let as_there = (LONG / step).min(1.0 / 30.0 / frame);
     (as_there * step.max(LONG) / LONG).clamp(1.0, 60.0)
 }
+/// For tests: the focus, its width, how much what lies far off is blurred and the blur by motion, as the last frame had them.
+static TOLD: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0; 4]);
+pub fn told() -> [f32; 4] {
+    *TOLD.lock().unwrap()
+}
 for_game! {
     /// How far off the sun's shadows end: the scene's own wish, or 200 m.
     fn sun_reach(sun: usize) -> f32 {
@@ -107,6 +112,10 @@ for_game! {
     /// The frame's effects are worked out.
     fn worked_out(o: usize) {
         own::worked_out()(o);
+        if crate::window::TEST.load(Relaxed) {
+            // SAFETY: as below.
+            *TOLD.lock().unwrap() = [0xd0, 0xe4, 0x104, 0x108].map(|n| unsafe { *((o + RECORD + n) as *const f32) });
+        }
         // SAFETY: a number of the record the engine has just written, on the one thread that does; its clock's, which it set at the frame's beginning.
         unsafe { *((o + RECORD + BLUR) as *mut f32) *= longer(*(host::at(STEP) as *const f32), *(host::at(FRAME) as *const f32)) };
         for ((_, numbers), share) in EFFECTS.iter().zip(&SHARES) {

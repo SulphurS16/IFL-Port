@@ -40,6 +40,12 @@ pub struct Piece {
     frame: u64,
 }
 
+impl Piece {
+    /// Where it ends: up to there the memory is its context's alone.
+    pub fn end(&self) -> usize {
+        self.end
+    }
+}
 impl Arena {
     pub const fn new(make: fn(usize) -> Option<usize>) -> Arena {
         Arena { make, inner: Mutex::new(Inner { frames: [const { Vec::new() }; KEPT], cut: 0, free: Vec::new(), all: 0, made: 0 }), frame: AtomicU64::new(1) }

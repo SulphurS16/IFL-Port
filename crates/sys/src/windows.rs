@@ -72,6 +72,15 @@ pub fn installed() -> u64 {
         if GlobalMemoryStatusEx(&mut m) != 0 { m.ullTotalPhys } else { 0 }
     }
 }
+pub fn free() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: as above.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) != 0 { m.ullAvailPhys } else { 0 }
+    }
+}
 /// "Windows 10.0.26300", as it calls itself.
 pub fn system() -> String {
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;

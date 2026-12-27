@@ -367,8 +367,9 @@ struct Copies {
     place: usize,
     next: usize,
     last: ([usize; 2], [Words; 2], usize),
+    pixels: [u32; 2],
 }
-static MADE: std::sync::Mutex<Copies> = std::sync::Mutex::new(Copies { place: 0, next: 0, last: ([0; 2], [[0; 8]; 2], 0) });
+static MADE: std::sync::Mutex<Copies> = std::sync::Mutex::new(Copies { place: 0, next: 0, last: ([0; 2], [[0; 8]; 2], 0), pixels: [0; 2] });
 fn on_show_now(player: usize) -> OnShow {
     locked(player, at::TURNS, |_, _| {
         let mut on: OnShow = get(player + at::SHOWN + (get::<i32>(player + at::SHOWN_NOW) as usize & 1) * 0x20);
@@ -388,6 +389,11 @@ fn on_show_now(player: usize) -> OnShow {
                 c.last = (on.pair, words, at);
             }
             on.pair = [c.last.2, c.last.2 + size_of::<Words>()];
+            // (Whose pixels: where they lie. The descriptions take turns with every frame.)
+            let pixels = [words[0][0], words[0][1] & 0xff];
+            if std::mem::replace(&mut c.pixels, pixels) != pixels {
+                WIPED[2].fetch_add(1, Relaxed);
+            }
         }
         on
     })
@@ -397,12 +403,12 @@ fn on_show_now(player: usize) -> OnShow {
 static LATE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("IFL_MOVIE_LATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
 /// (`IFL_MOVIES=theirs`: the engine's own pair, as it was, to compare.)
 static THEIRS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("IFL_MOVIES").is_ok_and(|v| v == "theirs"));
-/// How many frames of films there were, and in how many of them the engine's own pair was another one by the end of the drawing.
-static WIPED: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// How many frames of films there were, in how many of them the engine's own pair was another one by the end of the drawing, and how many different pictures they had.
+static WIPED: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
 /// For the log, once a movie closes.
 fn films() -> String {
-    let [n, wiped] = WIPED.each_ref().map(|x| x.swap(0, Relaxed));
-    if n == 0 { String::new() } else { format!("; {n} frames of it drawn, {wiped} of them while the engine wrote their description anew") }
+    let [n, wiped, pictures] = WIPED.each_ref().map(|x| x.swap(0, Relaxed));
+    if n == 0 { String::new() } else { format!("; {n} frames of it drawn with {pictures} different pictures, {wiped} of them while the engine wrote their description anew") }
 }
 /// Hands on what is ready. False: there is no more, or the movie is over.
 fn hand_on(thread: usize, movie: usize, d: &mut Decoder) -> bool {

@@ -72,6 +72,44 @@ impl Along {
 /// The scene that is on, and when it was last asked for its place.
 static ON: Mutex<Option<(Along, Instant)>> = Mutex::new(None);
 
+/// For tests (`cuts on` in a list of steps): what the frames around each cut of a scene are given, and each cut gone through once more in steps of half a millisecond, from the last frame before it
+/// to the first behind it. (After another port of the author's, whose picture check had seen a cut's first picture with the focus and the lamps of the shot before.)
+#[derive(Default)]
+struct Cuts {
+    on: bool,
+    /// This frame's scene: its time, its shot, how long into that.
+    scene: Option<(f32, i32, f32)>,
+    /// The frame before: its scene's time, where its camera was and how it looked.
+    was: Option<(f32, [f64; 3], [f64; 3])>,
+    /// From where to where it is gone through slowly just now.
+    slowly: Option<(f64, f64)>,
+}
+static CUTS: Mutex<Cuts> = Mutex::new(Cuts { on: false, scene: None, was: None, slowly: None });
+pub fn cuts(on: bool) {
+    *CUTS.lock().unwrap() = Cuts { on, ..Default::default() };
+}
+/// A frame is over, on the main thread.
+pub fn frame() {
+    let mut c = CUTS.lock().unwrap();
+    if !c.on {
+        return;
+    }
+    let (Some(scene), Some(view)) = (c.scene.take(), crate::between::looks()) else {
+        c.was = None;
+        return;
+    };
+    let ([focus, width, far, blur], lamps) = (crate::effects::told(), crate::between::lamps_listed());
+    let line = format!("scene at {:.4} ({:.2} thirtieths) shot {} {:.4} in; camera {:.1?} looking {:.2?}; focus {focus:.1} {width:.2} {far:.3} blur {blur:.2}; {lamps} lamps", scene.0, scene.0 * 30.0, scene.1, scene.2, view.0, view.1);
+    let far = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+    let was = c.was.replace((scene.0, view.0, view.1));
+    if c.slowly.is_some() {
+        crate::say!("  {line}");
+    } else if let Some(w) = was.filter(|w| scene.0 > w.0 && (far(w.1, view.0) > 50.0 || far(w.2, view.1) > 0.15)) {
+        crate::say!("a cut between {:.4} and {:.4}: {line}", w.0, scene.0);
+        c.slowly = Some((w.0 as f64, scene.0 as f64 + 0.002));
+    }
+}
+
 /// Where in `long` parts, one after the other, `t` is: which part, and how long into it.
 fn part_at(t: f32, count: usize, long: impl Fn(usize) -> f32) -> (usize, f32) {
     let mut before = 0.0;
@@ -100,7 +138,14 @@ for_game! {
                 // (While the game stands still its sounds do too.)
                 let step = if get::<f32>(host::at(at::STEP)) > 0.0 { (now - *last).as_secs_f64() } else { 0.0 };
                 *last = now;
-                (along.go(sound, step, theirs::sound_at()(sound) as f64) + AHEAD) as f32
+                let mut cuts = CUTS.lock().unwrap();
+                if let Some((at, to)) = cuts.slowly {
+                    cuts.slowly = Some((at + 0.0005, to)).filter(|s| s.0 < s.1);
+                    along.at = at - AHEAD;
+                    at as f32
+                } else {
+                    (along.go(sound, step, theirs::sound_at()(sound) as f64) + AHEAD) as f32
+                }
             } else {
                 long
             }
@@ -116,6 +161,10 @@ for_game! {
         let (p, _) = part_at(within, count, |i| get(parts + 8 + i * 12));
         // SAFETY: the engine's own places for the answers.
         unsafe { (*time, *shot, *into, *part) = (t, n as i32, within, p as i32) }
+        let mut cuts = CUTS.lock().unwrap();
+        if cuts.on {
+            cuts.scene = Some((t, n as i32, within));
+        }
     }
 }
 ours! {

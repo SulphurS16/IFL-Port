@@ -149,7 +149,8 @@ fn packages(folders: &[PathBuf]) -> BTreeMap<String, PathBuf> {
     }
     files
 }
-/// Every different program in them: what draws first, for its lack is seen at once, then what moves particles, by how many packages have it.
+/// Every different program in them (`draw::programs::own`): what draws first, for its lack is seen at once, then what moves particles, by how many packages have it. (Until 2026-12-27 one of each
+/// code: a first tour through eight places met 62 programs nobody had prepared, whose code others have with other registers or inputs, and draws waited for them.)
 fn find(files: &BTreeMap<String, PathBuf>) -> Vec<shaders::Program> {
     let files: Vec<_> = files.values().collect();
     let (next, found) = (AtomicUsize::new(0), Mutex::new(std::collections::HashMap::<u64, (shaders::Program, usize)>::new()));
@@ -160,7 +161,7 @@ fn find(files: &BTreeMap<String, PathBuf>) -> Vec<shaders::Program> {
                 while let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
                     let mut here = std::collections::HashMap::new();
                     if let Some(k) = Package::open(f) {
-                        k.programs(&mut |p| _ = here.entry(shaders::program::hash(&p.code)).or_insert(p));
+                        k.programs(&mut |p| _ = here.entry(draw::programs::own(&p)).or_insert(p));
                     }
                     let mut l = found.lock().unwrap();
                     here.into_iter().for_each(|(h, p)| l.entry(h).or_insert((p, 0)).1 += 1);
@@ -174,7 +175,7 @@ fn find(files: &BTreeMap<String, PathBuf>) -> Vec<shaders::Program> {
 }
 
 /// How many different programs the American release has: said as long as those of the player's copy aren't counted.
-const ALL: usize = 10_977;
+const ALL: usize = 10_976;
 /// Where the driver's own words for what it made are kept, if it gives nothing smaller (`Gpu::pieces_hold_for`), and what they were at the start.
 pub fn cache_file(made: &Path) -> PathBuf {
     made.join("programs").join("cache.bin")
@@ -265,16 +266,14 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) 
         });
     };
     // Those play is known to use, where the list says; then all that the packages have and that weren't there.
-    let had: Mutex<HashSet<String>> = Mutex::default();
+    let had: Mutex<HashSet<u64>> = Mutex::default();
     let rest = std::thread::scope(|s| {
         let all_there = s.spawn(|| find(&there));
         each(list.len(), &|i| {
             let (name, file, at) = list[i];
-            if had.lock().unwrap().contains(name) {
-                return;
-            }
-            if let Some(x) = files.get(file).and_then(Option::as_ref).and_then(|f| f.program(name, at)) {
-                had.lock().unwrap().insert(name.to_string());
+            if let Some(x) = files.get(file).and_then(Option::as_ref).and_then(|f| f.program(name, at))
+                && had.lock().unwrap().insert(draw::programs::own(&x))
+            {
                 make(x);
             }
         });
@@ -287,8 +286,8 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) 
         gpu::say(1, &format!("this copy has {} programs, the American release {ALL}", rest.len()));
     }
     let known: HashSet<&str> = list.iter().map(|x| x.0).collect();
-    let mut rest: Vec<_> = rest.into_iter().filter(|x| !had.contains(&name_of(x))).collect();
-    // (What play uses lies elsewhere in another release: it still comes first.)
+    let mut rest: Vec<_> = rest.into_iter().filter(|x| !had.contains(&draw::programs::own(x))).collect();
+    // (What play uses lies elsewhere in another release, or comes with other registers here: it still comes first.)
     rest.sort_by_key(|x| !known.contains(&name_of(x)[..]));
     let rest: Vec<_> = rest.into_iter().map(|x| Mutex::new(Some(x))).collect();
     each(rest.len(), &|i| _ = rest[i].lock().unwrap().take().map(make));
@@ -336,7 +335,8 @@ mod tests {
         let t = Instant::now();
         let l = find(&packages(&folders));
         let compute = l.iter().filter(|p| p.stage == shaders::Stage::Compute).count();
-        println!("{} programs in {:.1} s, {compute} of them compute", l.len(), t.elapsed().as_secs_f64());
+        let codes: HashSet<u64> = l.iter().map(|p| shaders::program::hash(&p.code)).collect();
+        println!("{} programs ({} by their code alone) in {:.1} s, {compute} of them compute", l.len(), codes.len(), t.elapsed().as_secs_f64());
         assert!(l.len() > 10_000);
         if let Some(f) = std::env::var_os("IFL_NAMES") {
             std::fs::write(f, l.iter().map(|p| name_of(p) + "\n").collect::<String>()).unwrap();

@@ -350,11 +350,16 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     if let Some(p) = &w.programs {
         l.programs = p.clone();
     }
-    // (Programs wait on the disk for the first draw that needs them: half a millisecond then, on one of several threads. Those play is known to use were all made ready with their package until
-    // 2026-12-25; that took 0.55 GB more of the PC's memory in the city and made dashes through it no smoother, a test run. `IFL_LEAVE=all|used|asked`: to compare.)
+    // (Those play is known to use are made ready with their package, where the PC and its card have room: up to a gigabyte of the PC's memory. Elsewhere they wait on the disk for the first draw that needs
+    // them, half a millisecond each. From 2026-12-25 to 27 they did everywhere, as dashes through the city were as smooth. But the first picture of a new place wants hundreds at once: on a busy PC a new
+    // game stood still for a second when its opening film was over, a test run. `IFL_LEAVE=all|used|asked`: to compare.)
     let which = std::env::var("IFL_LEAVE").ok().and_then(|v| ["all", "used", "asked"].iter().position(|w| *w == v));
-    draw::programs::LEAVE.store(which.unwrap_or(2) as u8, std::sync::atomic::Ordering::Relaxed);
+    let free = sys::memory::free();
+    let room = free >= 8 << 30 && g.memory_of_the_card() > 7 << 30;
+    say!("  {:.1} GB of the PC's memory free: programs {}", free as f64 / (1u64 << 30) as f64, if which.map_or(room, |w| w < 2) { "are made ready with their places" } else { "wait on the disk until something is drawn with them" });
+    draw::programs::LEAVE.store(which.unwrap_or(if room { 1 } else { 2 }) as u8, std::sync::atomic::Ordering::Relaxed);
     draw::programs::DRAWN.store(window::TEST.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+    draw::again::ROWS_CHECKED.store(std::env::var("IFL_ROWS").is_ok_and(|v| v == "check"), std::sync::atomic::Ordering::Relaxed);
     let k = draw::open(g, &l, helpers)?;
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);

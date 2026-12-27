@@ -58,6 +58,21 @@ pub fn installed() -> u64 {
     let [pages, size] = unsafe { [libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)] };
     pages.max(0) as u64 * size.max(0) as u64
 }
+pub fn free() -> u64 {
+    // (macOS tells a share, in percent.)
+    #[cfg(target_os = "macos")]
+    {
+        let (mut share, mut size) = (0i32, size_of::<i32>());
+        // SAFETY: a number of the system's, as long as it says.
+        let r = unsafe { libc::sysctlbyname(c"kern.memorystatus_level".as_ptr(), (&raw mut share).cast(), &mut size, std::ptr::null_mut(), 0) };
+        if r == 0 { installed() / 100 * share.clamp(0, 100) as u64 } else { installed() / 2 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let l = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        l.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()).map_or(installed() / 2, |k| k << 10)
+    }
+}
 /// The system as it calls itself.
 pub fn system() -> String {
     let l = std::fs::read_to_string("/etc/os-release").unwrap_or_default();

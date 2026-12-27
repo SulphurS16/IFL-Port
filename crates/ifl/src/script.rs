@@ -242,6 +242,7 @@ enum Step {
     Put([f32; 3], Option<[f32; 2]>),
     Film(String, u32, u32, u32),
     Watch(bool),
+    Cuts(bool),
     Slice(f64),
     Pool(String),
     /// The scripts' collector: often, or as the game has it.
@@ -450,6 +451,7 @@ fn step(line: &str) -> Result<Step, String> {
         "collect" => Step::Collect(word(1)?.into()),
         "hdr" => Step::Hdr(word(1)?.into()),
         "watch" => Step::Watch(matches!(word(1)?, "on")),
+        "cuts" => Step::Cuts(matches!(word(1)?, "on")),
         "film" => Step::Film(word(1)?.into(), number(2, None)? as u32, number(3, Some(1.0))? as u32, number(4, Some(2.0))? as u32),
         "more" => Step::More,
         "end" => Step::End,
@@ -977,6 +979,7 @@ fn play(line: &str, s: Step) {
         }
         Step::Slice(ms) => crate::packages::SLICE.store((ms * 1e3) as u32, std::sync::atomic::Ordering::Relaxed),
         Step::Watch(on) => crate::watching::set(on),
+        Step::Cuts(on) => crate::scenes::cuts(on),
         Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),
         Step::Hand(seconds, strong, which) => crate::mouse::by_hand(seconds, strong, which),
         Step::Mouse(dx, dy) => crate::mouse::moved(dx, dy),

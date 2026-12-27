@@ -794,15 +794,20 @@ mod tests {
                 });
             }
             let mut brought = 0;
-            let t = Instant::now();
             for i in 0..3000u32 {
                 let n = 1 + i % 7;
                 LEFT.fetch_add(n, SeqCst);
                 IDLE.wake(1);
                 brought += n;
-                // (A lost call would leave them asleep for twenty seconds.)
+                // (A lost call would leave them asleep for twenty seconds. All rounds together may take as long as a busy PC needs.)
+                let t = Instant::now();
                 while DONE.load(SeqCst) != brought {
-                    assert!(t.elapsed() < Duration::from_secs(15), "asleep with {} left", LEFT.load(SeqCst));
+                    if t.elapsed() > Duration::from_secs(15) {
+                        // (They are told to stop first, or nobody would ever hear of it.)
+                        END.store(true, SeqCst);
+                        IDLE.wake(4);
+                        panic!("asleep with {} left", LEFT.load(SeqCst));
+                    }
                     std::thread::yield_now();
                 }
                 if i % 500 == 0 {

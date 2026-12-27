@@ -345,6 +345,32 @@ pub static RECORDS: gnm::arena::Arena = gnm::arena::Arena::new(records_block);
 const RECORDS_ROOM: usize = 64 << 20;
 /// Bytes of `Card::answers`.
 pub const ANSWERS: usize = 256 << 10;
+/// For development: whether what lists bring along keeps to memory of its own (`IFL_ROWS=check`).
+fn check_apart(lists: &[Made]) {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    let mut l: Vec<(usize, usize, usize, bool)> = Vec::new();
+    for (i, m) in lists.iter().flat_map(Made::all).enumerate() {
+        l.extend(m.records.iter().map(|r| (r.to, r.to + r.used, i, true)));
+        l.extend(m.carried.iter().map(|c| (c.1, c.1 + c.2, i, false)));
+    }
+    l.sort_unstable();
+    let mut far = (0, 0, 0, false);
+    for x in l {
+        if x.0 < far.1 && TOLD.fetch_add(1, Relaxed) < 40 {
+            let what = |r: bool| if r { "records" } else { "a copy" };
+            gpu::say(2, &format!("list {}'s {} at {:#x} to {:#x} lie within list {}'s {} at {:#x} to {:#x}", x.2, what(x.3), x.0, x.1, far.2, what(far.3), far.0, far.1));
+        }
+        if x.1 > far.1 {
+            far = x;
+        }
+    }
+    let n = LOOKED.fetch_add(1, Relaxed) + 1;
+    if n.is_multiple_of(4000) {
+        gpu::say(0, &format!("{n} hand-overs looked at, {} overlaps", TOLD.load(Relaxed)));
+    }
+}
 fn records_block(size: usize) -> Option<usize> {
     let k = card()?;
     let at = k.records_next.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
@@ -761,12 +787,67 @@ impl Card {
         n.all = whole || self.take_all.load(std::sync::atomic::Ordering::Relaxed);
         Some(n)
     }
+    /// For development: whether every record a draw or run of these lists is given was written, and whether each address in it is one the card knows (`IFL_ROWS=check`). Read from where the card reads it.
+    fn check_addresses(&self, lists: &[Made]) {
+        use shaders::slots::Kind;
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        static LOOKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let mut written: Vec<(usize, usize)> = lists.iter().flat_map(Made::all).flat_map(|m| &m.records).map(|r| (r.to, r.to + r.used)).collect();
+        written.sort_unstable();
+        let mut known: Vec<(u64, u64)> = self.space.all().into_iter().map(|p| (p.buffer.address, p.buffer.address + p.buffer.size)).collect();
+        known.extend([&self.counters, &self.zeros.buffer, &self.records.buffer].map(|b| (b.address, b.address + b.size)));
+        known.sort_unstable();
+        fn within<T: Copy + PartialOrd>(l: &[(T, T)], a: T, b: T) -> bool {
+            l.partition_point(|x| x.0 <= a).checked_sub(1).is_some_and(|i| b <= l[i].1)
+        }
+        let (mut sets, mut largest) = (0, 0);
+        for (i, m) in lists.iter().flat_map(Made::all).enumerate() {
+            largest = m.records.iter().map(|r| r.bytes.len()).fold(largest, usize::max);
+            for (n, s) in m.sets.iter().enumerate() {
+                let (Some(p), Some(u)) = (s.program, m.uniforms.get(s.uniforms.0 as usize)) else { continue };
+                let Some(x) = self.programs.translated(p) else { continue };
+                sets += 1;
+                let (at, words) = (u.piece.from + u.at as usize, u.size as usize / 4);
+                if !within(&written, at, at + words * 4) && TOLD.fetch_add(1, Relaxed) < 60 {
+                    gpu::say(2, &format!("list {i} of {}, set {n} of {}, {} ({:?}): its record at {at:#x} ({words} words) was never written; frame {}", lists.len(), m.sets.len(), p.name, p.source.stage, RECORDS.frame()));
+                }
+                // SAFETY: the frame's records, as large.
+                let w = |k: usize| unsafe { (at as *const u32).add(k).read_volatile() };
+                for e in x.record.iter().filter(|e| matches!(e.kind, Kind::Buffer | Kind::WrittenBuffer | Kind::Constants | Kind::Vertices)) {
+                    let (lo, hi) = (w(e.at as usize), w(e.at as usize + 1));
+                    let a = lo as u64 | (hi as u64 & 0xffff) << 32;
+                    if a == 0 || within(&known, a, a + 1) {
+                        continue;
+                    }
+                    let n_told = TOLD.fetch_add(1, Relaxed);
+                    if n_told < 60 {
+                        let all: Vec<String> = (0..words.min(64)).map(|k| format!("{:08x}", w(k))).collect();
+                        gpu::say(2, &format!("list {i} of {}, set {n} of {}, {} ({:?}): {:?} {} at word {} says {a:#x}, which is nowhere; the record at {at:#x}: {}", lists.len(), m.sets.len(), p.name, p.source.stage, e.kind, e.slot, e.at, all.join(" ")));
+                    }
+                    // (Nothing at all instead: the card would be lost.)
+                    let none = [self.head[0], self.head[1] | hi & 0x3FFF_0000, 0];
+                    // SAFETY: as above.
+                    none.iter().enumerate().for_each(|(k, v)| unsafe { (at as *mut u32).add(e.at as usize + k).write_volatile(*v) });
+                }
+            }
+        }
+        let c = LOOKED[0].fetch_add(1, Relaxed) + 1;
+        let all = LOOKED[1].fetch_add(sets, Relaxed) + sets;
+        LOOKED[2].fetch_max(largest as u64, Relaxed);
+        if c.is_multiple_of(2000) {
+            gpu::say(0, &format!("{c} hand-overs with {all} sets looked at, {} of them wrong; the largest stretch {} KB", TOLD.load(Relaxed), LOOKED[2].load(Relaxed) >> 10));
+        }
+    }
     /// What goes along with these lists, copied from the game's memory into the frame's records, where their draws and runs look for it: as the game left it for the
     /// card, which it keeps as it is until the card says it is done. (Until 2026-12-24 the game's own threads did that as they handed a list over: 1.8 MB a frame.)
     fn bring_along(&self, lists: &[Made], together: bool) {
         /// Bytes for which it pays to wake the helpers, and how many pieces a thread takes at once.
         const BIG: usize = 128 << 10;
         const AT_ONCE: usize = 64;
+        if again::ROWS_CHECKED.load(std::sync::atomic::Ordering::Relaxed) {
+            check_apart(lists);
+        }
         // (The records first: what is carried stands apart from them.)
         let records: Vec<&list::Stretch> = lists.iter().flat_map(Made::all).flat_map(|l| &l.records).collect();
         // SAFETY: new memory of the frame's records, taken for as many bytes; only written here.
@@ -776,6 +857,9 @@ impl Card {
             self.crew.run(parts.len(), &|i| parts[i].iter().for_each(|r| write(r)));
         } else {
             records.iter().for_each(|r| write(r));
+        }
+        if again::ROWS_CHECKED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.check_addresses(lists);
         }
         let all: Vec<&(usize, usize, usize, bool)> = lists.iter().flat_map(Made::all).flat_map(|l| &l.carried).collect();
         let one = |l: &[&(usize, usize, usize, bool)]| {
@@ -904,17 +988,23 @@ impl Card {
     pub fn given(&self, frame: u64) -> u64 {
         self.given[frame as usize % 8].load(std::sync::atomic::Ordering::Relaxed)
     }
-    /// Waits until a frame is drawn. False: the card doesn't answer. (While a draw waits for the driver to make its program or pipeline the card has nothing to answer: some take the driver longer than
-    /// 15 s where it lacks what makes them short and the processor is busy, and until 2026-12-26 that ended the game as if the card were lost, a test run. Five minutes are too long for that too.)
+    /// Waits until a frame is drawn. False: the card doesn't answer: for 15 s it finished nothing at all, and nobody waited for the driver to make a draw's program or pipeline (some take that longer than
+    /// 15 s where the card lacks what makes them short and the processor is busy). Until 2026-12-26 it had 15 s for the whole frame, and a card with more to hold than it has room for, or a driver at
+    /// work, ended the game as if it were lost (a test run). Five minutes are too long for a frame all the same.
     pub fn wait_for(&self, frame: u64) -> bool {
+        use std::time::{Duration, Instant};
+        let done = || (self.g.finished(), self.g.finished_on(gpu::Lane::Apart));
+        let (from, mut quiet, mut seen) = (Instant::now(), Instant::now(), (u64::MAX, u64::MAX));
         let mut f = self.frames.lock();
-        let (from, mut quiet) = (std::time::Instant::now(), std::time::Instant::now());
         while *f < frame {
-            self.frame_done.wait_for(&mut f, std::time::Duration::from_secs(1));
-            if self.programs.are_waited_for() && from.elapsed().as_secs() < 300 {
-                quiet = std::time::Instant::now();
+            if !self.frame_done.wait_for(&mut f, Duration::from_secs(1)).timed_out() {
+                continue;
             }
-            if *f < frame && quiet.elapsed().as_secs() >= 15 {
+            let now = done();
+            if (now != seen || self.programs.are_waited_for()) && from.elapsed().as_secs() < 300 {
+                (quiet, seen) = (Instant::now(), now);
+            }
+            if quiet.elapsed().as_secs() >= 15 {
                 return false;
             }
         }

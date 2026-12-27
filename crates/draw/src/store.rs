@@ -175,6 +175,15 @@ impl Store {
         }
         (sum(&b) == p.sum).then_some(b)
     }
+    /// All of it read once from beginning to end, so that the system has it at hand: what draws want lies all over it in thousands of places, and a hard disk would look for each of them while somebody
+    /// plays. (After another port of the author's, its 0194ca1.)
+    pub fn read_through(&self) {
+        let (from, mut b, mut n) = (std::time::Instant::now(), vec![0u8; 4 << 20], 0u64);
+        while let Ok(k @ 1..) = sys::file::read_at(&self.data[0], &mut b, n) {
+            n += k as u64;
+        }
+        gpu::say(0, &format!("the kept programs are at hand: {} MiB read through in {} ms", n >> 20, from.elapsed().as_millis()));
+    }
     fn put(&self, key: &[u8], b: &[u8]) -> std::io::Result<()> {
         let sum = sum(b);
         let mut w = self.writing.lock();

@@ -162,6 +162,8 @@ struct Along {
     /// The records under way. They are written here first: in the card's memory, where they go, each little write stands alone and holds the thread up until it is on its way (6 % of what the
     /// threads that write draws down did, 2026-12-25).
     now: Stretch,
+    /// Where the arena's piece ends that it lies in.
+    now_end: usize,
     /// Stretches carried since the list was last handed over, by where they lie and how long: their copies.
     carried: crate::quick::QuickMap<(usize, usize), usize>,
     /// The same for constants, the last ones only, each at one place by where it lies: a thing's constants go to both stages of its draws, right behind each other. (One that was carried
@@ -187,6 +189,45 @@ struct Carried {
 }
 const CONSTANTS_KEPT: usize = 256;
 impl Along {
+    /// Where to write a record of `size` bytes that is to stand at `at`, in a piece of the arena's that ends at `end`.
+    ///
+    /// All of a stretch is copied at once, what lies between two of its records too: so it keeps to one of the arena's pieces, which is this list's alone. (Until 2026-12-27 it went on as far as its own
+    /// memory reached, and that may once have held a long record: then another list's pieces lay between, and old bytes went over that one's records.)
+    fn write_at(&mut self, made: &mut Made, at: usize, end: usize, size: usize) -> *mut u8 {
+        let same = std::mem::replace(&mut self.now_end, end) == end;
+        let n = &mut self.now;
+        if !same || at < n.to + n.used || at + size > n.to + n.bytes.len() {
+            let mut next = made.spare.pop().unwrap_or_default();
+            (next.to, next.used) = (at, 0);
+            if next.bytes.len() < size.max(STRETCH) {
+                next.bytes.resize(size.max(STRETCH), 0);
+            }
+            let full = std::mem::replace(n, next);
+            if full.used > 0 {
+                made.records.push(full);
+            } else if !full.bytes.is_empty() {
+                made.spare.push(full);
+            }
+        }
+        let from = at - n.to;
+        n.used = from + size;
+        // SAFETY: within the stretch, which was made large enough.
+        unsafe { n.bytes.as_mut_ptr().add(from) }
+    }
+    /// What was taken is given up: nothing of it is copied any more, and its memory is for others.
+    ///
+    /// (Until 2026-12-27 it stayed where a list was begun anew without having been handed over, as one is that has no command: a draw of nothing had bound its programs all the same. With the list's
+    /// next use, frames later, its copies went where they had been meant to go: by then that was other lists' memory. The game's numbers stood in one of their records, a program took two of
+    /// them for an address, and the card was lost. That fits both times it happened, a test run.)
+    fn let_go(&mut self, made: &mut Made) {
+        self.copies.clear();
+        self.copied = 0;
+        let now = std::mem::take(&mut self.now);
+        if !now.bytes.is_empty() {
+            made.spare.push(now);
+        }
+        self.start();
+    }
     /// Nothing is carried yet.
     fn start(&mut self) {
         self.carried.clear();
@@ -241,24 +282,8 @@ fn record_memory(c: &mut Context, along: &mut Along, made: &mut Made, k: &'stati
         return (at as usize, at);
     }
     let at = crate::RECORDS.take(&mut along.records, size, k.uniform_align) as usize;
-    let n = &mut along.now;
-    if at < n.to + n.used || at + size > n.to + n.bytes.len() {
-        let mut next = made.spare.pop().unwrap_or_default();
-        (next.to, next.used) = (at, 0);
-        if next.bytes.len() < size.max(STRETCH) {
-            next.bytes.resize(size.max(STRETCH), 0);
-        }
-        let full = std::mem::replace(n, next);
-        if full.used > 0 {
-            made.records.push(full);
-        } else if !full.bytes.is_empty() {
-            made.spare.push(full);
-        }
-    }
-    let from = at - n.to;
-    n.used = from + size;
-    // SAFETY: within the stretch, which was made large enough.
-    (at, unsafe { n.bytes.as_mut_ptr().add(from) })
+    let end = along.records.end();
+    (at, along.write_at(made, at, end, size))
 }
 /// As much of the frame's records as a list takes at once.
 const STRETCH: usize = 16 << 10;
@@ -277,6 +302,14 @@ fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: us
     }
     let frame = crate::RECORDS.frame();
     if along.frame != frame {
+        if !along.copies.is_empty() && crate::again::ROWS_CHECKED.load(Relaxed) {
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = TOLD.fetch_add(1, Relaxed) + 1;
+            if n <= 40 || n.is_multiple_of(500) {
+                let c = along.copies[0];
+                gpu::say(2, &format!("list {n} with {} copies left over from {} frames ago, the first {} bytes from {:#x} to {:#x}", along.copies.len(), frame - along.frame, c.2, c.0, c.1));
+            }
+        }
         along.start();
         along.frame = frame;
     }
@@ -440,8 +473,17 @@ impl List {
     /// As if new.
     pub fn reset(&mut self) {
         self.c.reset();
+        self.let_go();
+    }
+    /// Nothing it found or took goes anywhere; how things stand stays.
+    pub fn let_go(&mut self) {
         self.made.clear();
+        self.along.let_go(&mut self.made);
         self.forget();
+    }
+    /// For development: what it has for later though it has no command: copies to make, bytes of records.
+    pub fn leaves(&self) -> (usize, usize) {
+        (self.along.copies.len(), self.along.now.used)
     }
     fn forget(&mut self) {
         (self.bound, self.stand, self.pipeline) = ([None; 3], NONE, None);
@@ -812,6 +854,10 @@ impl List {
     }
 
     pub fn draw(&mut self, shape: Shape) {
+        // (Nothing to draw: nothing is looked for either.)
+        if matches!(shape, Shape::Count(0) | Shape::Indices { count: 0, .. }) {
+            return;
+        }
         let Some(k) = crate::card() else {
             self.c.ops.push(Op::Draw { made: NONE });
             return;
@@ -825,7 +871,6 @@ impl List {
         let (now, stand) = (self.c.now(), &self.made.stands[self.stand as usize]);
         let find = |a: usize| k.space.find(a, &k.work).map(|p| (p, (a - p.from) as u64));
         let corners = match shape {
-            Shape::Count(0) | Shape::Indices { count: 0, .. } => return,
             Shape::Count(n) => Some(Corners::Count(n)),
             Shape::Indices { count, at } => k.space.find_all(at, count as usize * if now.wide_indices { 4 } else { 2 }, &k.work).map(|p| (p, (at - p.from) as u64)).map(|(piece, at)| {
                 if !piece.twin && !std::ptr::eq(piece, k.records) && piece.from != k.both {
@@ -883,5 +928,59 @@ impl List {
         let Some(pipeline) = k.programs.runs(program) else { return self.lose("a run", "no pipeline") };
         self.made.runs.push(Run { program, pipeline, set, groups });
         self.c.ops.push(Op::Run { made: self.made.runs.len() as u32 - 1 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gnm::arena::{Arena, Piece};
+
+    /// A list that took memory and has no command isn't handed over. Begun anew it copies nothing there any more: by then it is others'.
+    #[test]
+    fn a_list_begun_anew_owes_no_copies() {
+        static A: Arena = Arena::new(|n| Some(Box::leak(vec![0u64; n / 8].into_boxed_slice()).as_ptr() as usize));
+        let (mut l, mut piece) = (List::new(&A), Piece::default());
+        let at = A.take(&mut piece, 512, 256) as usize;
+        l.along.write_at(&mut l.made, at, piece.end(), 512);
+        l.along.copies.push((0x1000, at + 512, 64, false));
+        assert_eq!(l.leaves(), (1, 512));
+        l.reset();
+        assert_eq!(l.leaves(), (0, 0));
+        let m = l.hand_over(Made::default());
+        assert!(m.records.is_empty() && m.carried.is_empty());
+        // (The memory for its records is kept for the next.)
+        assert_eq!(m.spare.len(), 1);
+    }
+    /// Two lists take turns, and one of them once held a long record: what it copies never reaches over the other's.
+    #[test]
+    fn a_list_copies_nothing_over_anothers_records() {
+        static A: Arena = Arena::new(|n| Some(Box::leak(vec![0u64; n / 8].into_boxed_slice()).as_ptr() as usize));
+        let mut lists: [(Along, Made, Piece, Vec<(usize, usize)>); 2] = Default::default();
+        for frame in 0..6 {
+            A.next();
+            for turn in 0..400 {
+                for (i, (along, made, piece, records)) in lists.iter_mut().enumerate() {
+                    let size = if i == 0 && turn == 390 && frame == 0 { 60 << 10 } else { 256 + (turn * 97 + i * 31) % 900 };
+                    let at = A.take(piece, size, 256) as usize;
+                    along.write_at(made, at, piece.end(), size);
+                    records.push((at, at + size));
+                }
+            }
+            for i in 0..2 {
+                let (along, made, ..) = &mut lists[i];
+                made.records.push(std::mem::take(&mut along.now));
+                for r in &lists[i].1.records {
+                    let others = &lists[1 - i].3;
+                    assert!(!others.iter().any(|o| o.0 < r.to + r.used && r.to < o.1), "list {i}'s stretch at {:#x}, {} bytes, lies over the other's records in frame {frame}", r.to, r.used);
+                }
+                // (Each of its own is in one.)
+                assert!(lists[i].3.iter().all(|o| lists[i].1.records.iter().any(|r| r.to <= o.0 && o.1 <= r.to + r.used)));
+            }
+            for (_, made, _, records) in &mut lists {
+                made.clear();
+                records.clear();
+            }
+        }
     }
 }
