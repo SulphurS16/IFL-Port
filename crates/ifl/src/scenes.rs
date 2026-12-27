@@ -5,6 +5,10 @@
 //! had lasted (by 3 ms a frame of 31, by 5 to 6 without a limit, once by 44; `tools/evenly.py`), and everybody in it trembled by as much in all they
 //! did, while the pictures came evenly. Here a scene goes on by the frame's own length, as everything else does, and is drawn gently to its sound.
 //! One without a sound goes by the game's clock, of which the engine took the whole 1/1440 s alone; here with what is left over.
+//!
+//! **At a cut** the camera switches 0.3 to 0.7 ms before a thirtieth of a second of the scene's time, its focus at it (measured on 2026-12-27 in seven cuts of `msn_ctr1`, in steps of half a millisecond:
+//! `cuts on`). The console's times are thirtieths and hardly ever fall in between. Ours can be any: at 165 frames a second about one cut in ten had a first picture with the new view and the old focus. So
+//! a scene's time keeps clear of that gap, by 0.65 ms at most (`clear`). (Found in another port of the author's, its 1dd4543, which has the same engine.)
 
 use host::{for_game, ours, theirs};
 use std::sync::Mutex;
@@ -110,6 +114,17 @@ pub fn frame() {
     }
 }
 
+/// The gap before each thirtieth of a second of a scene's time in which not all of a cut has been made, and what lies safely behind it, in seconds.
+const GAP: (f64, f64) = (0.0011, 0.0002);
+/// A scene's time, kept clear of that.
+fn clear(at: f64) -> f64 {
+    let behind = at - (at * 30.0).round() / 30.0;
+    match behind {
+        b if b <= -GAP.0 || b >= GAP.1 => at,
+        b if b < (GAP.1 - GAP.0) / 2.0 => at - GAP.0 - b,
+        b => at + GAP.1 - b,
+    }
+}
 /// Where in `long` parts, one after the other, `t` is: which part, and how long into it.
 fn part_at(t: f32, count: usize, long: impl Fn(usize) -> f32) -> (usize, f32) {
     let mut before = 0.0;
@@ -144,13 +159,13 @@ for_game! {
                     along.at = at - AHEAD;
                     at as f32
                 } else {
-                    (along.go(sound, step, theirs::sound_at()(sound) as f64) + AHEAD) as f32
+                    clear(along.go(sound, step, theirs::sound_at()(sound) as f64) + AHEAD) as f32
                 }
             } else {
                 long
             }
         } else {
-            ((get::<i32>(host::at(at::TIME)).wrapping_sub(began)) as f64 / 1440.0 + get::<f32>(host::at(at::REST)) as f64) as f32
+            clear((get::<i32>(host::at(at::TIME)).wrapping_sub(began)) as f64 / 1440.0 + get::<f32>(host::at(at::REST)) as f64) as f32
         };
         let t = raw.min(long).max(0.0);
         let shots: usize = get(scene + at::SHOTS);
@@ -175,6 +190,23 @@ ours! {
 mod tests {
     use super::*;
 
+    /// No time of a scene falls into the gap before a thirtieth, none is moved far, and none goes back.
+    #[test]
+    fn a_cut_is_whole_or_not_yet() {
+        for rate in [30.0f64, 60.0, 144.0, 165.0, 240.0, 450.0] {
+            let (mut last, mut moved) = (0.0f64, 0);
+            for i in 0..(rate as usize * 60) {
+                let at = i as f64 / rate + 0.0001 * (i % 7) as f64;
+                let to = clear(at) as f32 as f64;
+                let behind = to - (to * 30.0).round() / 30.0;
+                assert!(behind <= -0.00105 || behind >= 0.00015, "{at}: {to}");
+                assert!((to - at).abs() < 0.0007 && to > last - 1e-6 || i == 0, "{at}: {to} after {last}");
+                moved += ((to - at).abs() > 1e-5) as usize;
+                last = to;
+            }
+            assert!(rate < 100.0 || moved < rate as usize * 60 / 15, "{rate}: {moved}");
+        }
+    }
     #[test]
     fn a_scene_goes_as_evenly_as_its_frames() {
         for rate in [30.0, 60.0, 165.0, 450.0] {
