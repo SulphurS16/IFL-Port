@@ -194,6 +194,34 @@ pub fn keep_cache(g: &gpu::Gpu, p: &Programs, made: &Path) {
     }
 }
 
+/// Whether everything is there for this card, its driver and this version of the port (`ifl --prepared`, for the launcher, which begins nothing by itself but says so): `ready` on the standard output, or
+/// nothing. Makes nothing.
+pub fn tell(paths: &Paths) -> u8 {
+    let g = match gpu::Gpu::new(&cache(&paths.made), false, upscaler::extras(&paths.made)) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("{e}");
+            return exit::GRAPHICS;
+        }
+    };
+    if Programs::new(g, 0, Some(&paths.made.join("programs")), Some(memory::MOVES), &tiles::NUMBERS, known()).is_prepared() {
+        println!("ready");
+    }
+    g.ended();
+    exit::FINE
+}
+/// How many threads prepare: as many as the processor has, since the player waits for it (until 2026-12-28 two thirds of them, and at most 12, when it began by itself), behind everything else, so
+/// that the PC stays its owner's; fewer where it has little memory. (After another port of the author's, `crates/iss/src/prepare.rs`, 41b49cc.)
+fn threads() -> usize {
+    // (What one takes at most, and what the rest of the PC is left.)
+    const EACH: u64 = 150 << 20;
+    const LEFT: u64 = 5 << 30;
+    let room = match sys::memory::installed() {
+        0 => usize::MAX,
+        n => (n.saturating_sub(LEFT) / EACH).max(2) as usize,
+    };
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(room)
+}
 /// Makes everything that isn't kept yet. Says how far it is on the standard output, `<done> <of>`, a line at a time; the last one is `ready`. Ends when that is done, or when its standard input is
 /// closed (`listens`: there is somebody who may).
 pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) -> u8 {
@@ -231,8 +259,7 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) 
     let there = packages(&folders);
     let (names, list) = places();
     let files: Vec<Option<Package>> = names.iter().map(|n| Package::open(there.get(&n.to_lowercase())?)).collect();
-    // (Two thirds of the processor, and behind everything else: the PC stays its owner's. More than a dozen at once does drivers no good.)
-    let threads = threads.unwrap_or(sys::cores::count() * 2 / 3).clamp(1, 12);
+    let threads = threads.unwrap_or_else(self::threads).max(1);
     let (done, all, told) = (AtomicUsize::new(0), AtomicUsize::new(ALL), Mutex::new(Instant::now()));
     let make = |x: shaders::Program| {
         let x = p.add(x);
@@ -257,7 +284,7 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) 
             for i in 0..threads {
                 let run = || {
                     sys::thread::set_rank(sys::thread::Rank::Behind);
-                    while let Some(i) = Some(next.fetch_add(1, Relaxed)).filter(|i| *i < n) {
+                    while let Some(i) = Some(next.fetch_add(1, Relaxed)).filter(|i| *i < n && !p.is_refused()) {
                         f(i);
                     }
                 };
@@ -304,6 +331,19 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) 
             let _ = std::io::stdout().flush();
         }
     });
+    // (What sends rays in the place of some of the game's steps, for each way those are drawn.)
+    if g.caps.rays {
+        for (steps, program) in crate::rays::ahead() {
+            let l = p.drawn_by(steps);
+            gpu::say(0, &format!("rays in the place of {} are drawn in {} ways", steps.join(" and "), l.len()));
+            each(l.len(), &|i| p.keep_with_pixel(&l[i], &program));
+        }
+    }
+    // (The disk is full: what is there counts, and the launcher says so.)
+    if p.is_refused() {
+        g.ended();
+        return exit::FOLDER;
+    }
     p.set_prepared();
     keep_cache(g, p, &paths.made);
     g.ended();

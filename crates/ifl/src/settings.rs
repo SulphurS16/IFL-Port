@@ -4,7 +4,6 @@
 //! What is wished on the command line counts for that run alone. Test runs have a folder, and so settings, of their own.
 
 use crate::say;
-pub use config::list::scale;
 use settings::{Setting, Settings};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -74,7 +73,8 @@ pub fn begin() {
 pub fn sizes(screen: Option<[u32; 2]>) -> ([u32; 2], [u32; 2]) {
     let s = get();
     let out = s.size("display.resolution").or(screen.map(|n| n.map(|n| n / 2 * 2))).unwrap_or([1920, 1080]);
-    let by = scale(s.number("graphics.render_scale").unwrap_or(100));
+    // (By the upscaler's quality, or without one by the render scale.)
+    let by = config::list::scene(s);
     (out, out.map(|n| (n as f64 * by / 2.0).round() as u32 * 2))
 }
 /// The screen or the window may be another one now: the picture goes along, where it is as large as that.
@@ -126,17 +126,32 @@ fn put(key: &str) {
             };
             Ok(())
         }
+        "display.hdr" => {
+            crate::display::HDR_SWITCH.store(s.on(key), Relaxed);
+            Ok(())
+        }
         "display.hdr_brightness" => {
             crate::display::HDR_BRIGHT.store(if s.get(key) == "desktop" { 0 } else { number(key) as u32 }, Relaxed);
             Ok(())
         }
         // (`--no-card`: nothing is drawn.)
         k if (["display.pictures_between", "display.resolution"].contains(&k) || k.starts_with("graphics.")) && draw::card().is_none() => Ok(()),
+        // (So many times the game's own frames.)
         "display.pictures_between" => crate::between::step(&[s.get(key).as_str()]),
-        "display.resolution" | "graphics.render_scale" => {
+        "display.resolution" => {
             let (out, render) = sizes(crate::window::own_size());
             crate::window::PLACE.store(true, Relaxed);
             crate::display::resize(out, render)
+        }
+        "graphics.upscaling" | "graphics.upscaling_quality" | "graphics.render_scale" => {
+            let (out, render) = sizes(crate::window::own_size());
+            if (out, render) != crate::display::wished() {
+                crate::display::resize(out, render).and_then(|()| if key == "graphics.upscaling" { crate::upscaler::choose(&s.get(key)) } else { Ok(()) })
+            } else if key == "graphics.upscaling" {
+                crate::upscaler::choose(&s.get(key))
+            } else {
+                Ok(())
+            }
         }
         k if k.starts_with("graphics.") && crate::effects::set(k, number(k) as u32) => Ok(()),
         "graphics.shadows" => {
@@ -148,7 +163,7 @@ fn put(key: &str) {
             Ok(())
         }
         "graphics.ray_traced_occlusion" => crate::rays::occlusion(s.on(key)),
-        "graphics.ray_traced_shadows" => crate::rays::shadows(s.on(key)),
+        "graphics.ray_traced_shadows" => crate::rays::shadows(&s.get(key)),
         "graphics.shadow_distance" => {
             crate::effects::reach(number(key) as u32);
             Ok(())
@@ -166,7 +181,6 @@ fn put(key: &str) {
             crate::lens::distance(number(key) as u32);
             Ok(())
         }
-        "graphics.smoothing" => crate::upscaler::choose(match s.get(key).as_str() { "game" => "off", m => m }),
         "graphics.sharpening" => crate::upscaler::sharpen(number(key) as u32),
         k if k.starts_with("controls.mouse_") => {
             let sideways = number("controls.mouse_sensitivity") as f64 / 100.0;

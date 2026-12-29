@@ -193,7 +193,6 @@ for_game! {
         let waits = (under_way + at::WAITS) as *mut u8;
         let held = theirs::held()(host::at(at::WORLD as u32)) != 0;
         HOLDS.store(held, Relaxed);
-        draw::space::LOADS.store(held, Relaxed);
         let now = Instant::now();
         let gone = LAST.replace(Some(now)).map_or(Duration::ZERO, |t| now - t);
         let slice = match SLICE.load(Relaxed) {

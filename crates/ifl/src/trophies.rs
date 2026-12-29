@@ -13,8 +13,8 @@ use host::{for_game, ours};
 use pages::{Draw, Letters, Rect, Style};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "trophies.txt";
 /// Room for flags in the game's object.
@@ -29,8 +29,6 @@ const KNOWN: usize = 0x9d;
 
 /// Those earned, with the time.
 static EARNED: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
-/// The file is there, but couldn't be read as the game began.
-static UNREAD: AtomicBool = AtomicBool::new(false);
 /// Notes to be shown, one after the other, and since when the first one is.
 static NOTES: Mutex<(VecDeque<String>, Option<Instant>)> = Mutex::new((VecDeque::new(), None));
 
@@ -119,22 +117,38 @@ fn earn(n: u32, now: u64) {
         l.insert(0, now);
         note(0, &l);
     }
-    let file = places::own().join(FILE);
-    // (Those of before couldn't be read: together with them, or not at all.)
-    if UNREAD.load(Relaxed) {
-        match settings::read(&file) {
-            Ok(t) => {
-                for (n, when) in t.map(|t| read(&t)).unwrap_or_default() {
-                    l.entry(n).or_insert(when);
-                }
-                UNREAD.store(false, Relaxed);
-            }
-            Err(e) => return say!("trophies: {FILE} still can't be read ({e}), so nothing is written there"),
-        }
-    }
-    let new = file.with_extension("new");
-    if let Err(e) = std::fs::write(&new, written(&l)).and_then(|_| std::fs::rename(&new, &file)) {
+    WAITS.fetch_add(1, SeqCst);
+    // (Not on the game's own thread: the disk may take a moment, and so may a virus scanner that has the file open.)
+    if let Err(e) = std::thread::Builder::new().name("trophies".into()).spawn(keep) {
+        WAITS.fetch_sub(1, SeqCst);
         say!("trophies: {FILE} can't be written: {e}");
+    }
+}
+/// How many times the file is still to be written.
+static WAITS: AtomicU32 = AtomicU32::new(0);
+fn keep() {
+    static ONE: Mutex<()> = Mutex::new(());
+    let one = ONE.lock().unwrap();
+    let file = places::own().join(FILE);
+    // (What a file holds that couldn't be read at the start goes along, or nothing is written over it.)
+    let r = settings::read(&file).map_err(|e| format!("can't be read ({e}), so nothing is written over it")).and_then(|t| {
+        let mut l = EARNED.lock().unwrap();
+        t.iter().flat_map(|t| read(t)).for_each(|(n, t)| _ = l.entry(n).and_modify(|x| *x = t.min(*x)).or_insert(t));
+        let t = written(&l);
+        drop(l);
+        files_kept::replace(&file, t.as_bytes()).map_err(|e| format!("can't be written: {e}"))
+    });
+    if let Err(e) = r {
+        say!("trophies: {FILE} {e}");
+    }
+    drop(one);
+    WAITS.fetch_sub(1, SeqCst);
+}
+/// The game ends: what was earned is written down first.
+pub fn at_the_end() {
+    let since = Instant::now();
+    while WAITS.load(SeqCst) > 0 && since.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 fn now() -> u64 {
@@ -151,7 +165,6 @@ for_game! {
             Ok(t) => t.map(|t| read(&t)).unwrap_or_default(),
             Err(e) => {
                 say!("trophies: {FILE} can't be read: {e}");
-                UNREAD.store(true, Relaxed);
                 Default::default()
             }
         };
@@ -199,7 +212,7 @@ pub fn draw() -> Vec<Draw> {
     drop(l);
     let strength = (t / COMES).min((STANDS - t) / COMES).clamp(0.0, 1.0);
     let (title, body) = (Style { font: 1, size: 40.0 }, Style { font: 0, size: 32.0 });
-    let head = texts::say("Trophy Earned").to_uppercase();
+    let head = texts::upper(texts::say("Trophy Earned"));
     let letters = crate::paper::Theirs;
     let wide = letters.width(title, &head).max(letters.width(body, &text)) + 56.0;
     // (On the left, beside the sign for the directional buttons: on the right callers have their picture. It slides in from the side.)

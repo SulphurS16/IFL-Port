@@ -160,8 +160,10 @@ impl Planned {
         let _waits = p.somebody_waits();
         let r = self.made.get_or_init(|| p.make(&self.key, false).map_err(|e| gpu::say(2, &e)).ok()).as_ref();
         let waited = t.elapsed().as_micros() as u64;
-        p.waited.0.fetch_add(1, Relaxed);
-        p.waited.1.fetch_add(waited, Relaxed);
+        for w in [&p.waited, &p.waited_all] {
+            w.0.fetch_add(1, Relaxed);
+            w.1.fetch_add(waited, Relaxed);
+        }
         if waited >= LONG_WAIT {
             // (What a frame stalled for, so that the store can be given it: a pipeline met in play that nobody had made.)
             gpu::say(0, &format!("a draw waited {} ms for the pipeline of the programs {} (blending {})", waited / 1000, self.names(), self.blending()));
@@ -287,6 +289,8 @@ pub struct Programs {
     going: RwLock<()>,
     /// Pipelines made while something waited for them, and the time that took (us).
     pub waited: (AtomicUsize, AtomicU64),
+    /// The same since the start.
+    pub waited_all: (AtomicUsize, AtomicU64),
     /// How many wait for the driver to make something just now.
     waiting: AtomicUsize,
     pub made: AtomicUsize,
@@ -454,6 +458,7 @@ impl Programs {
             no_pixel: OnceLock::new(),
             going: RwLock::new(()),
             waited: Default::default(),
+            waited_all: Default::default(),
             waiting: AtomicUsize::new(0),
             made: AtomicUsize::new(0),
             better_made: AtomicUsize::new(0),
@@ -493,6 +498,10 @@ impl Programs {
     /// Whether what is made is kept by us. (Else by the driver, and in its own words: `Gpu::cache_data`.)
     pub fn keeps(&self) -> bool {
         self.store.is_some()
+    }
+    /// Whether the disk takes no more of it.
+    pub fn is_refused(&self) -> bool {
+        self.store.as_ref().is_some_and(|s| s.is_refused())
     }
     pub fn set_prepared(&self) {
         if let Some(p) = &self.prepared {
@@ -570,8 +579,10 @@ impl Programs {
         }
         drop(l);
         let waited = t.elapsed().as_micros() as u64;
-        self.waited.0.fetch_add(1, Relaxed);
-        self.waited.1.fetch_add(waited, Relaxed);
+        for w in [&self.waited, &self.waited_all] {
+            w.0.fetch_add(1, Relaxed);
+            w.1.fetch_add(waited, Relaxed);
+        }
         if waited >= LONG_WAIT {
             gpu::say(0, &format!("a draw waited {} ms for the program {} to be made", waited / 1000, p.name));
         }
@@ -986,9 +997,14 @@ impl Programs {
     }
     /// All pipelines the lines know, for a card that can't join them from parts, once all programs are there in all their forms (`keep_others`). For the others there is nothing to do.
     pub fn drawn(&self) -> Vec<Key> {
-        if self.g.caps.parts {
-            return Vec::new();
-        }
+        if self.g.caps.parts { Vec::new() } else { self.lines_drawn() }
+    }
+    /// Those whose pixel program has one of these names: steps in whose place something else is drawn (`with_pixel`).
+    pub fn drawn_by(&self, names: &[&str]) -> Vec<Key> {
+        // SAFETY: programs are never freed; the keys were made from references to them.
+        self.lines_drawn().into_iter().filter(|k| unsafe { (k.pixel as *const Program).as_ref() }.is_some_and(|p| names.contains(&&p.name[..]))).collect()
+    }
+    fn lines_drawn(&self) -> Vec<Key> {
         let lines: Vec<Vec<u32>> = self.seen.lock().formats.values().flatten().filter(|x| x.0 == "drawn").map(|x| x.1.clone()).collect();
         let by_hash = self.by_hash.lock();
         let key = |w: Vec<u32>| -> Option<Key> {
@@ -1014,6 +1030,12 @@ impl Programs {
     /// Has one of them made for the store, and lets go of it.
     pub fn keep_drawn(&self, k: &Key) {
         if let Err(e) = self.make(k, false) {
+            gpu::say(2, &e);
+        }
+    }
+    /// Has one of them made with another pixel program, one of the port's (its words), and lets go of it.
+    pub fn keep_with_pixel(&self, k: &Key, pixel: &[u32]) {
+        if let Err(e) = self.with_pixel(&Planned { key: *k, made: OnceLock::new(), better: OnceLock::new() }, pixel) {
             gpu::say(2, &e);
         }
     }

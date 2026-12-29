@@ -16,6 +16,13 @@ pub static TEST: AtomicBool = AtomicBool::new(false);
 pub static NONE: AtomicBool = AtomicBool::new(false);
 /// The system has the display the window is on set to HDR.
 static HDR_ON: AtomicBool = AtomicBool::new(false);
+/// The system has said whether.
+static HDR_KNOWN: AtomicBool = AtomicBool::new(false);
+/// Whether the screen the window is on is set to HDR, for the page (none: not known yet). A test takes the author's screen as an ordinary one, unless it asks.
+pub fn screen_in_hdr() -> Option<bool> {
+    use crate::display::{HDR_AS_IF, HDR_ASKED};
+    HDR_KNOWN.load(Relaxed).then(|| HDR_AS_IF.load(Relaxed) || HDR_ON.load(Relaxed) && (!TEST.load(Relaxed) || HDR_ASKED.load(Relaxed)))
+}
 /// The screen is the game's alone (exclusive fullscreen).
 static ALONE: AtomicBool = AtomicBool::new(false);
 /// The window has the keyboard.
@@ -193,6 +200,7 @@ impl Show for Frames {
             }
         };
         crate::meter::picture(when);
+        crate::hitches::picture(when, of.1);
         // (Ten bits a colour: the game's HDR, in HDR10's terms.)
         let coded = d.format.family().0 == 23;
         let look = screen::Look { coded, light: crate::display::light(coded), ..Default::default() };
@@ -384,6 +392,7 @@ pub fn run(until: impl Fn() -> bool) {
                 crate::settings::limit();
             }
             let (on, light) = (w.hdr(), w.light());
+            HDR_KNOWN.store(true, Relaxed);
             if (HDR_ON.swap(on, Relaxed), std::mem::replace(&mut *crate::display::HDR_LIGHT.lock().unwrap(), light)) != (on, light) {
                 say!("the screen is {}, ordinary white at {:.0} nits, its brightest {:.0}", if on { "set to HDR" } else { "an ordinary one" }, light.0, light.1);
             }

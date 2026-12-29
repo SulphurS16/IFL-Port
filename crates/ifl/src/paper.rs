@@ -391,7 +391,8 @@ impl Letters for Theirs {
 pub const PLAYING: u32 = 0x10_0000;
 /// A text's letters: the font, the letter, how far on the next one stands, and the cap that stands in a sign's place.
 fn run(style: Style, text: &str) -> impl Iterator<Item = (Font, Letter, f32, Option<crate::signs::Cap>)> + '_ {
-    let mut l: Vec<char> = text.chars().collect();
+    // (An Arabic text by its letters as they stand beside each other, from the left.)
+    let mut l: Vec<char> = config::texts::drawn(text).chars().collect();
     // (What the game's font lacks a letter for is written with one of ours altogether.)
     let own = match Font::of(style.font, false).map(|m| crate::letters::hand(m, style, &l)) {
         Some(crate::letters::Hand::Ours(f)) => Some(f),

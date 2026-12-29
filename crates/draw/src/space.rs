@@ -56,14 +56,12 @@ struct Own {
     left: BTreeMap<usize, (usize, u64, bool)>,
     count: u64,
 }
-/// Once this program uses so much of what the system leaves it of the card (tenths), memory behind what has left goes back. (Until then it stays for what comes next: putting some behind
-/// pages takes the driver a while each time.)
+/// Once this program uses so much of what the system leaves it of the card (tenths), memory behind what has left goes back. Until then all of it stays, for whatever comes to the same places. (Each time
+/// some is put behind pages or taken away the driver takes up to some tens of milliseconds, and whoever asks it for anything else waits meanwhile: the main thread for a picture, the sender for its queue.
+/// So it was in another port of the author's, a run through the city stood still for it twenty times in 150 s. From 2026-12-25 to 28 only 256 MB stayed here.)
 const TIGHT: u64 = 7;
-/// So much of the card's memory stays behind what has left, for whatever comes to the same places: while the game is played, and at a load, when nobody sees what the driver takes for it.
-/// (Until 2026-12-25 all of it stayed where the card had room: 689 MB of buffers at the beginning of a tour through all missions and arenas were 1.3 GB at its end.)
-const STAYS: [usize; 2] = [256 << 20, 64 << 20];
-/// A load holds the game (told by whoever knows).
-pub static LOADS: AtomicBool = AtomicBool::new(false);
+/// So much of the card is left for all else where all of this memory is taken from the start.
+const LEAVES: u64 = 7 << 30;
 
 pub struct Space {
     g: &'static Gpu,
@@ -107,12 +105,31 @@ impl Space {
             })
             .collect();
         let size = (own.1 - own.0) as u64;
-        let (buffer, wide) = if g.caps.sparse {
+        // (A card with room for it has all of the memory from the start: nothing of it comes and goes in play. In one piece where its driver hands out pieces that large, some give no more than 2 GiB, else
+        // behind the pages of a buffer that begins empty. `IFL_SPREAD`, to compare: `0` in one piece, `all` behind all pages, `1` only where used.)
+        let ample = g.memory_budget().is_some_and(|(budget, used)| budget.saturating_sub(used) >= size + LEAVES);
+        let (whole, full) = match std::env::var("IFL_SPREAD").as_deref() {
+            Ok("0") => (true, true),
+            Ok(v) => (false, v == "all"),
+            _ => (ample && g.caps.largest >= size, ample),
+        };
+        let one = if whole { g.buffer(size).inspect_err(|e| gpu::say(1, &format!("the card has no room for all of the game's memory in one piece: {e}"))).ok() } else { None };
+        let (buffer, wide) = if let Some(b) = one {
+            gpu::say(0, &format!("all {} MiB of the game's memory on the card are there from the start", size >> 20));
+            (b, None)
+        } else if g.caps.sparse {
             let (b, w) = g.wide(size)?;
             if !(PAGE as u64).is_multiple_of(w.page) {
                 return Err(format!("the device's pages are {} KiB", w.page >> 10));
             }
-            (b, Some(w))
+            let pieces: Vec<(u64, u64)> = (0..size.div_ceil(1 << 30)).map(|i| (i << 30, ((i + 1) << 30).min(size) - (i << 30))).collect();
+            if full && pieces.iter().all(|(at, n)| g.back(&w, &b, *at, *n).inspect_err(|e| gpu::say(1, &format!("the card has no memory for all of the game's: {e}"))).is_ok()) {
+                gpu::say(0, &format!("all {} MiB of the game's memory on the card are there from the start, in {} pieces", size >> 20, pieces.len()));
+                Box::leak(Box::new(w));
+                (b, None)
+            } else {
+                (b, Some(w))
+            }
         } else {
             // (All of it from the start, where a device can't do with less.)
             gpu::say(1, &format!("the device can't leave parts of buffers empty: {} MiB are taken at once", size >> 20));
@@ -302,7 +319,7 @@ impl Space {
 
     /// What lay there has left for good, and the card is through with it as far as the game knows. Where the card's memory is tight, what stands behind it goes back, once nothing that was
     /// recorded can reach for it any more: pictures between two frames are drawn from a frame's recordings after the game counts it as done. (Until 2026-12-24 it stayed, for whatever came to
-    /// the same place: 478 MB in the city, 1.1 GB after nine missions; since 2026-12-25 only `STAYS` does where there is room.)
+    /// the same place: 478 MB in the city, 1.1 GB after nine missions.)
     pub fn leave(&'static self, from: usize, to: usize) {
         self.forget(from, to);
         if self.region(from).is_none_or(|r| !r.own) {
@@ -316,22 +333,17 @@ impl Space {
         let n = o.count;
         o.left.insert(from, (to, n, false));
         let tight = self.g.memory_budget().is_some_and(|(most, used)| used * 10 > most * TIGHT);
-        let stays = if tight { 0 } else { STAYS[LOADS.load(Relaxed) as usize] };
-        // (Those that left first go first.)
-        let mut l: Vec<(u64, usize, usize)> = o.left.iter().filter(|x| !x.1.2).map(|(from, x)| (x.1, *from, x.0 - from)).collect();
-        let mut all: usize = l.iter().map(|x| x.2).sum();
-        if all > stays {
-            l.sort_unstable();
-            for (n, from, size) in l {
-                if all <= stays {
-                    break;
-                }
-                all -= size;
-                if let Some(x) = o.left.get_mut(&from) {
-                    x.2 = true;
-                }
-                self.g.later(Box::new(move || self.give_back(from, n)));
+        if !tight {
+            return;
+        }
+        // (All of it: those that left first go first.)
+        let mut l: Vec<(u64, usize)> = o.left.iter().filter(|x| !x.1.2).map(|(from, x)| (x.1, *from)).collect();
+        l.sort_unstable();
+        for (n, from) in l {
+            if let Some(x) = o.left.get_mut(&from) {
+                x.2 = true;
             }
+            self.g.later(Box::new(move || self.give_back(from, n)));
         }
     }
     fn give_back(&self, from: usize, n: u64) {

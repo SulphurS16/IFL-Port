@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 /// A file larger than this is looked through at the start: what today's translator has no name for goes, if that is half of it or more.
 const LARGE: u64 = 1 << 30;
@@ -46,6 +46,8 @@ pub struct Store {
     data: Vec<File>,
     places: RwLock<HashMap<Vec<u8>, Place>>,
     writing: Mutex<Writing>,
+    /// Something couldn't be written: the disk is full, most likely.
+    refused: AtomicBool,
 }
 
 fn sum(b: &[u8]) -> u64 {
@@ -109,7 +111,7 @@ impl Store {
         }
         let there = b.chunks_exact(LINE).filter_map(place).filter(|(_, p)| p.at + p.size <= end).collect();
         let readers = (0..8).map(|_| open(&data)).collect::<Result<_, _>>()?;
-        Ok(Store { data: readers, places: RwLock::new(there), writing: Mutex::new(Writing { data: d, places: l, end }) })
+        Ok(Store { data: readers, places: RwLock::new(there), writing: Mutex::new(Writing { data: d, places: l, end }), refused: AtomicBool::new(false) })
     }
     /// What today's translator (`mark`) has names for, in files of their own in the place of these, if that is less than half of it.
     fn swept(self, here: &Path, mark: u64) -> Result<Store, String> {
@@ -205,7 +207,12 @@ impl Store {
         if let Err(e) = self.put(key, b) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| gpu::say(1, &format!("programs can't be kept: {e}")));
+            self.refused.store(true, Relaxed);
         }
+    }
+    /// Whether something couldn't be kept: whoever prepares stops there, and says so.
+    pub fn is_refused(&self) -> bool {
+        self.refused.load(Relaxed)
     }
     /// How many pipelines (and parts of them) and programs are there.
     pub fn count(&self) -> (usize, usize) {

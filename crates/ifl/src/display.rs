@@ -9,7 +9,7 @@ use gnm::{Buffer, Format};
 use gnm::nobody::Nobody;
 use host::{for_game, ours, theirs};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// Where the object keeps what others of the engine look at.
@@ -117,6 +117,8 @@ pub fn wished() -> ([u32; 2], [u32; 2]) {
 /// The game's own HDR, which has a row on its page of options ("Unavailable" unless it is told that there is such a screen): the window's display is set to HDR; the
 /// player wants it; the display takes it now. For tests: on any display, or only as if there were such a one.
 pub static HDR_THERE: AtomicBool = AtomicBool::new(false);
+/// The player's switch for it in PC Settings and in the launcher (`display.hdr`), with which the game's own option goes.
+pub static HDR_SWITCH: AtomicBool = AtomicBool::new(true);
 pub static HDR_WANTED: AtomicBool = AtomicBool::new(false);
 pub static HDR_TAKEN: AtomicBool = AtomicBool::new(false);
 pub static HDR_ANYWAY: AtomicBool = AtomicBool::new(false);
@@ -152,7 +154,19 @@ fn hdr_wished() -> bool {
 fn look_at_hdr(d: usize) {
     let there = HDR_THERE.load(Relaxed) || HDR_AS_IF.load(Relaxed);
     put(d + at::HDR_CAN, there as u8);
-    HDR_WANTED.store(there && get::<i32>(d + at::HDR_WISH) != 0, Relaxed);
+    // (Two switches for one thing. Where the game's own turns while its page of options is open, the player has turned it, and it counts here too; else it goes with the port's: what a save brings
+    // of it is what it was when that was written. From another port of the author's, `crates/iss/src/graphics/hdr.rs`, 41b49cc.)
+    static WAS: AtomicI32 = AtomicI32::new(-1);
+    let (now, was) = ((get::<i32>(d + at::HDR_WISH) != 0) as i32, WAS.load(Relaxed));
+    if was >= 0 && now != was && crate::pages::on_the_games_options() {
+        let _ = crate::settings::set("display.hdr", if now != 0 { "on" } else { "off" });
+    }
+    let wished = HDR_SWITCH.load(Relaxed) as i32;
+    if now != wished {
+        put(d + at::HDR_WISH, wished);
+    }
+    WAS.store(wished, Relaxed);
+    HDR_WANTED.store(there && wished != 0, Relaxed);
 }
 /// Another size of the picture, or of the scene drawn for it. Before the engine has opened its display they are what it begins with.
 pub fn resize(out: [u32; 2], render: [u32; 2]) -> Result<(), String> {
@@ -961,6 +975,7 @@ fn pace(_d: usize) {
     let mut p = PACE.lock().unwrap();
     let p = p.get_or_insert_with(|| Pace { next: now, since: now, draws: 0, runs: 0, longest: Duration::ZERO, last: now });
     p.longest = p.longest.max(now - p.last);
+    crate::hitches::frame(now - p.last);
     if n.is_power_of_two() && n < step || n.is_multiple_of(step) {
         let mut c = NOBODY.lock().unwrap();
         let c = c.get_or_insert_with(|| Nobody::new(card_time));
@@ -972,7 +987,7 @@ fn pace(_d: usize) {
             format!(", {} small runs a frame as {}, {} passes, {} waits ({} for draws' numbers), {} lost; {images} images ({} MB) with {looks} looks, {} MB of buffers ({} went back), {} MB sent; {:?} programs and pipelines (in packages {} programs, {} textures and {} buffers, {} ms; buffers made ready {} ms while loading, {} ms when first drawn; still {} and {}; {}), waited for {} of them {} ms; making commands {:.2} ms, waiting for the card {:.2} ms; the card {:.2} ms a frame and {:.2} ms apart; {:.1} lists apart a frame in {:.1} submissions, each {:.2} ms from hand-over to done ({:.2} ms making, sent after {:.2} ms, {} waited for a frame, {} took {} KB along){}", x.joined as u64 / of, x.joins as u64 / of, x.passes as u64 / of, x.waits as u64 / of, x.numbers as u64 / of, x.lost, k.images.bytes.load(Relaxed) >> 20, k.space.twins.load(Relaxed) >> 20, k.space.returned.load(Relaxed) >> 20, k.work.sent.load(Relaxed) >> 20, k.programs.count(), crate::packages::SEEN[0].load(Relaxed), crate::packages::SEEN[1].load(Relaxed), crate::packages::SEEN[3].load(Relaxed), crate::packages::SEEN[2].load(Relaxed) / 1000, k.space.readied[0].load(Relaxed) / 1000, k.space.readied[1].load(Relaxed) / 1000, k.programs.left(), k.ahead.left(), { let [old, new, bad, lost] = k.g.kept_counts(); format!("{old} from disk, {} made ({lost} not kept), {bad} not taken, {} translated", new + lost, k.programs.translated_now.load(Relaxed)) }, k.programs.waited.0.swap(0, Relaxed), k.programs.waited.1.swap(0, Relaxed) / 1000, x.making as f64 / 1e3 / of as f64, WAITED.swap(0, Relaxed) as f64 / 1e3 / of as f64, x.card as f64 / 1e3 / x.card_frames.max(1) as f64, x.card_apart as f64 / 1e3 / x.card_frames.max(1) as f64, x.apart as f64 / of as f64, x.apart_submissions as f64 / of as f64, x.apart_done as f64 / 1e3 / x.apart.max(1) as f64, x.apart_making as f64 / 1e3 / x.apart.max(1) as f64, x.apart_sent as f64 / 1e3 / x.apart.max(1) as f64, x.apart_after, x.apart_took.0, x.apart_took.1 >> 10, if x.apart_hopped == 0 { String::new() } else { let h = x.apart_hops.map(|t| t as f64 / 1e3 / x.apart_hopped as f64); format!("; after hand-over: taken {:.2}, submitted {:.2}, begun on the card {:.2}, ended {:.2}, seen {:.2}, marks written {:.2} ms", h[0], h[1], h[2], h[3], h[4], h[5]) } + &format!("; memory put behind buffers {} times", { static LAST: AtomicU64 = AtomicU64::new(0); let n = k.g.binds_made(); n - LAST.swap(n, Relaxed) }) + &{ let a = x.across.map(|b| b / 1024 / of); between(x.between, x.pictures, x.following, of, k) + &format!("; read across the bus a frame: {} KB of indices, {} KB of vertices, {} KB of buffers, {} KB of constants; {} KB carried along instead", a[0], a[1], a[2], a[3], a[4]) })
         });
         let held = sys::memory::used().unwrap_or(0) as f64 / (1u64 << 30) as f64;
-        say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records, {held:.2} GB of memory{more}{}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20, crate::begins::told());
+        say!("frame {n}: {:.2} ms each, the longest {:.0} ms, {} draws and {} compute runs a frame, {} MB a frame's data and {} MB of records, {held:.2} GB of memory{more}{}", (now - p.since).as_secs_f64() * 1e3 / of as f64, p.longest.as_secs_f64() * 1e3, (c.draws - p.draws) / of, (c.runs - p.runs) / of, FRAMES.size() >> 20, draw::RECORDS.size() >> 20, crate::hitches::told() + &crate::begins::told());
         let w = crate::compute::waited();
         let ms = |i: usize| w[i] as f64 / 1e3 / of as f64;
         let left = draw::card().map_or(0, |k| k.programs.left_there.load(Relaxed));

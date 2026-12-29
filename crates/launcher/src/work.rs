@@ -1,7 +1,7 @@
 //! What takes its time, on threads of its own: the game's files read, the PC looked at, the game prepared and played, updates. What comes of it goes to the window's thread,
 //! which is woken for it.
 //!
-//! (After two other ports of the author's, `crates/launcher/src/work.rs`.)
+//! (After other ports of the author's ports, `crates/launcher/src/work.rs`.)
 
 use crate::update::{self, Offer};
 use config::exit;
@@ -30,9 +30,12 @@ pub enum Told {
     Checking(f32),
     /// The game's program looked at this PC: settings that suit it, and what the card is called. (What the card can do it wrote down: `config::device`.)
     Measured(Result<(Vec<(String, String)>, String), String>),
-    /// So much of what the graphics driver has to make is there (0 to 1), and: all of it, or as much as there will be.
+    /// Whether the graphics card is prepared, or with which code the game's program ended instead of saying so.
+    There(Result<bool, u32>),
+    /// So much of what the graphics driver has to make for play is there (0 to 1); all of that; and: it has ended, with this code.
     Preparing(f32),
-    Prepared,
+    Ready,
+    Prepared(u32),
     /// The game has ended, with this code.
     Ended(u32),
     Release(Result<Option<Offer>, String>),
@@ -132,6 +135,17 @@ impl Work {
             }))
         });
     }
+    /// Asks the game's program whether everything is ready for this graphics card (`ifl --prepared`). It makes nothing.
+    pub fn is_prepared(&self, program: &Path) {
+        let mut c = start(program);
+        c.arg("--prepared").stdout(Stdio::piped());
+        self.on(move |t| {
+            t.tell(Told::There(match c.output() {
+                Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "ready")),
+                r => Err(r.ok().and_then(|o| o.status.code()).map_or(exit::CRASH as u32, |c| c as u32)),
+            }))
+        });
+    }
     /// Has the game's program get everything ready for this graphics card (`ifl --prepare`), unless it is at it already. With everything there that is over in a moment.
     pub fn prepare(&self, program: &Path) {
         let mut l = self.prepares.lock().unwrap();
@@ -146,26 +160,22 @@ impl Work {
         let held = self.prepares.clone();
         self.on(move |t| {
             use std::io::BufRead;
-            let mut told = false;
             for l in out.into_iter().flat_map(|o| std::io::BufReader::new(o).lines()).map_while(Result::ok) {
                 if l.trim() == "ready" {
-                    told = true;
-                    t.tell(Told::Prepared);
+                    t.tell(Told::Ready);
                 } else if let Some((n, of)) = l.split_once(' ').and_then(|(n, of)| Some((n.parse::<f32>().ok()?, of.trim().parse::<f32>().ok()?))) {
                     t.tell(Told::Preparing(n / of.max(1.0)));
                 }
             }
             // (Nobody there any more: it was ended for the game to begin, and nothing is told.)
             if let Some(mut c) = held.lock().unwrap().take() {
-                let _ = c.wait();
-                if !told {
-                    t.tell(Told::Prepared);
-                }
+                t.tell(Told::Prepared(c.wait().ok().and_then(|s| s.code()).map_or(exit::CRASH as u32, |c| c as u32)));
             }
         });
     }
-    /// Ends that, if it goes on: what it has made by then is kept. (In order: the graphics driver's programs that are being made just then would count as ones it crashed in, and be left out of the game.)
-    fn leave_it(&self) {
+    /// Ends that, if it goes on: what it has made by then is kept. (In order, by closing its standard input: what the graphics driver is at just then would count as something it crashed in, and be
+    /// left out of the game.)
+    pub fn leave_it(&self) {
         if let Some(mut c) = self.prepares.lock().unwrap().take() {
             drop(c.stdin.take());
             for _ in 0..500 {

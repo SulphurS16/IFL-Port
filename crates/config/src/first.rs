@@ -35,6 +35,9 @@ const WORK: (f64, f64) = (0.3, 0.39);
 const LONGER: [f64; 3] = [0.85, 1.0, 1.25];
 /// What such a frame may take, so that 60 a second stay where more goes on.
 const GOAL: f64 = 12.5;
+/// The scene as large as the picture, by the upscalers' names for it (`list::ratio`); and the least that is tried.
+const WHOLE: &str = "native";
+const LAST: (&str, usize) = ("ultra_performance", 0);
 
 /// Milliseconds the card takes for a frame with a scene of so many points at this step of quality. None: how quick it is isn't known.
 fn takes(d: &Device, points: f64, quality: usize) -> Option<f64> {
@@ -71,15 +74,15 @@ pub fn choose(d: &Device) -> Vec<(&'static str, String)> {
     // The best that is quick enough: as large as the screen first, then finer or coarser, then smaller and brought up to it. (No finer than the memories and
     // the processor bear.)
     let most = [0, 1, 1, 2][n];
-    let tries = [(100, 2), (100, 1), (100, 0), (67, 1), (67, 0), (58, 0), (50, 0), (33, 0)];
-    let quick = |&(scale, quality): &(i32, usize)| takes(d, points * crate::list::scale(scale).powi(2), quality).map(|ms| ms <= GOAL);
+    let tries = [(WHOLE, 2), (WHOLE, 1), (WHOLE, 0), ("quality", 1), ("quality", 0), ("balanced", 0), ("performance", 0), LAST];
+    let quick = |&(scale, quality): &(&str, usize)| takes(d, points * crate::list::ratio(scale).powi(2), quality).map(|ms| ms <= GOAL);
     let (scale, quality) = if quick(&tries[0]).is_some() {
-        tries.into_iter().filter(|t| t.1 <= most).find(|t| quick(t) == Some(true)).unwrap_or((33, 0))
+        tries.into_iter().filter(|t| t.1 <= most).find(|t| quick(t) == Some(true)).unwrap_or(LAST)
     } else {
         // By sizes alone, then: as many points as the scene may have. (A card of 16 GB and more is taken to be quick enough for 4K.)
         let may = [1.1e6, 2.1e6, 3.7e6, if d.video >= 15_000 { 8.3e6 } else { 4.0e6 }][n];
-        let fits = |percent: &i32| points * crate::list::scale(*percent).powi(2) <= may * 1.02;
-        ([100, 67, 58, 50, 33].into_iter().find(fits).unwrap_or(33), most)
+        let fits = |scale: &&str| points * crate::list::ratio(scale).powi(2) <= may * 1.02;
+        ([WHOLE, "quality", "balanced", "performance", LAST.0].into_iter().find(fits).unwrap_or(LAST.0), most)
     };
     let as_it_comes = &steps[1].1;
     let mut l: Vec<(&str, String)> = steps[quality].1.iter().filter(|x| !as_it_comes.contains(x)).map(|(k, v)| (*k, v.to_string())).collect();
@@ -87,9 +90,12 @@ pub fn choose(d: &Device) -> Vec<(&'static str, String)> {
     if d.video < 5000 {
         l.push(("graphics.texture_detail", "reduced".into()));
     }
-    if scale < 100 {
-        l.push(("graphics.render_scale", scale.to_string()));
-        l.extend(d.upscaler.map(|u| ("graphics.smoothing", u.to_string())));
+    if scale != WHOLE {
+        match d.upscaler {
+            Some(u) => l.extend([("graphics.upscaling", u.to_string()), ("graphics.upscaling_quality", scale.to_string())]),
+            // (Nothing here that could bring it up: a smaller picture, not as small as an upscaler could do with.)
+            None => l.push(("graphics.render_scale", ((crate::list::ratio(scale) * 10.0).round() as i32 * 10).max(50).to_string())),
+        }
     }
     l
 }
@@ -112,15 +118,16 @@ mod tests {
         // 24 GB, 24 threads, 32 GB: everything at the screen's own size, 4K too.
         for picture in [[2560, 1440], [3840, 2160]] {
             let d = device(true, 24_564, 24, 32_768, picture);
-            assert_eq!([of(&d, "graphics.render_scale"), of(&d, "graphics.shadows")], [None, Some("high".into())]);
+            assert_eq!([of(&d, "graphics.upscaling"), of(&d, "graphics.shadows")], [None, Some("high".into())]);
         }
         // 8 GB: 1440p as it is, 4K from two thirds.
-        assert_eq!(of(&device(true, 8192, 12, 16_384, [2560, 1440]), "graphics.render_scale"), None);
-        assert_eq!(of(&device(true, 8192, 12, 16_384, [3840, 2160]), "graphics.render_scale"), Some("67".into()));
+        assert_eq!(of(&device(true, 8192, 12, 16_384, [2560, 1440]), "graphics.upscaling"), None);
+        assert_eq!(of(&device(true, 8192, 12, 16_384, [3840, 2160]), "graphics.upscaling_quality"), Some("quality".into()));
         // Graphics in the processor (a Steam Deck's screen fits; a 1080p one from a half or so).
-        assert_eq!(of(&device(false, 4096, 8, 16_384, [1280, 800]), "graphics.render_scale"), None);
+        assert_eq!(of(&device(false, 4096, 8, 16_384, [1280, 800]), "graphics.upscaling"), None);
         let d = device(false, 2048, 8, 16_384, [1920, 1080]);
-        assert_eq!([of(&d, "graphics.render_scale"), of(&d, "graphics.smoothing")], [Some("67".into()), Some("fsr".into())]);
+        assert_eq!([of(&d, "graphics.upscaling"), of(&d, "graphics.upscaling_quality")], [Some("fsr".into()), Some("quality".into())]);
+        assert_eq!(of(&Device { upscaler: None, ..d }, "graphics.render_scale"), Some("70".into()));
         // The weakest part decides.
         assert_eq!(size_of(&device(true, 24_564, 4, 32_768, [1920, 1080])), 1);
         assert_eq!(size_of(&device(true, 24_564, 24, 8192, [1920, 1080])), 1);
@@ -130,7 +137,9 @@ mod tests {
         let of = |slower: f64, picture: [u32; 2]| {
             let l = choose(&Device { step: Some(STEP * slower), ..device(true, 12_000, 12, 32_768, picture) });
             let get = |k: &str| l.iter().find(|x| x.0 == k).map(|x| x.1.clone());
-            (get("graphics.render_scale").map_or(100, |s| s.parse().unwrap()), get("graphics.shadows").unwrap_or("game".into()))
+            let whole = get("graphics.upscaling").is_none();
+            let percent = (crate::list::ratio(&get("graphics.upscaling_quality").filter(|_| !whole).unwrap_or(WHOLE.into())) * 100.0).round() as i32;
+            (percent, get("graphics.shadows").unwrap_or("game".into()))
         };
         // The one the frames were measured with: everything, 4K too.
         assert_eq!([of(1.0, [2560, 1440]), of(1.0, [3840, 2160])], [(100, "high".into()), (100, "high".into())]);

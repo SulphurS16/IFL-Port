@@ -36,6 +36,25 @@ pub fn line(text: std::fmt::Arguments) {
         eprint!("{s}");
     }
 }
+/// What a program that is about to end still has to say. (The file may be held by this very thread, or by one that no longer runs: not waited for for long.)
+pub fn last_words(text: std::fmt::Arguments) {
+    let Some(l) = LOG.get() else { return eprintln!("{text}") };
+    let who = clib::threads::name().map(str::to_string).or_else(|| std::thread::current().name().map(str::to_string)).unwrap_or_default();
+    let s = config::paths::nobodys(&format!("{:9.3} [{who}] {text}\n", l.start.elapsed().as_secs_f64()));
+    for _ in 0..100 {
+        let mut f = match l.file.try_lock() {
+            Ok(f) => f,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+        };
+        f.as_mut().map(|f| f.write_all(s.as_bytes()));
+        break;
+    }
+    eprint!("{s}");
+}
 #[macro_export]
 macro_rules! say {
     ($($t:tt)*) => { $crate::log::line(format_args!($($t)*)) };

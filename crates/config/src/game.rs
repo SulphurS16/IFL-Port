@@ -74,7 +74,12 @@ pub fn code(l: &[Wrong]) -> u8 {
 }
 /// In plain lines: what is wrong, or that nothing is.
 pub fn lines(l: &[Wrong]) -> Vec<String> {
-    if l.is_empty() { vec![say("The game's files are fine.").into()] } else { l.iter().map(|w| w.says.clone()).collect() }
+    if l.is_empty() { vec![fill("Game found, version {}", &[VERSION])] } else { l.iter().map(|w| w.says.clone()).collect() }
+}
+/// What there is to say of a copy that can be played: that nobody could try this release yet. (The author has the American one.)
+pub fn untested(dir: &Path) -> Option<String> {
+    let t = title(find(dir).first()?);
+    (t.id != TITLE_ID && RELEASES.iter().any(|r| r.0 == t.id)).then(|| fill("{} is untested but should work.", &[&t.id]))
 }
 
 /// What a folder says it is: the game's number, its name, its version, and whether it is an update ("gp" with the console's makers, the game itself is "gd").
@@ -366,9 +371,9 @@ pub fn check(dir: &Path, whole: bool, told: Told) -> Option<Vec<Wrong>> {
     // Another game, or without its update: what its files are then says nothing.
     let without = match &program {
         Ok(Program::Fits) => None,
-        _ if !t.id.is_empty() && !known => Some(fill("It holds {}. The port needs inFAMOUS First Light.", &[&format!("{} {}", t.name, t.id).trim()])),
+        _ if !t.id.is_empty() && !known => Some(fill("This is {}. The port needs inFAMOUS First Light.", &[&format!("{} {}", t.name, t.id).trim()])),
         p if *p == Ok(Program::WithoutUpdate) || folders.len() == 1 && t.version == "1.00" => {
-            Some(fill("The update {} is missing. It goes in a folder named {}.", &[VERSION, &format!("{}-patch", if known { &t.id } else { TITLE_ID })]))
+            Some(fill("Update {} is missing. Put it in a folder named {}.", &[VERSION, &format!("{}-patch", if known { &t.id } else { TITLE_ID })]))
         }
         _ if !t.version.is_empty() && t.version != VERSION => Some(fill("The update is version {}. The port needs {}.", &[&t.version, VERSION])),
         _ => None,
@@ -596,11 +601,11 @@ mod tests {
         assert_eq!(lines(&of(Path::new(""))), ["Choose the folder that holds the game and its update."]);
         dump(&d.join("a"), "CUSA00001", "01.00", "gd");
         let l = of(&d);
-        assert_eq!((code(&l), &lines(&l)[..]), (exit::GAME_VERSION, &["It holds A Game CUSA00001. The port needs inFAMOUS First Light.".to_string()][..]));
+        assert_eq!((code(&l), &lines(&l)[..]), (exit::GAME_VERSION, &["This is A Game CUSA00001. The port needs inFAMOUS First Light.".to_string()][..]));
         std::fs::remove_dir_all(d.join("a")).unwrap();
         // This one, without its update: that alone is said.
         dump(&d.join("b"), TITLE_ID, "01.00", "gd");
-        assert_eq!(lines(&of(&d)), ["The update 1.04 is missing. It goes in a folder named CUSA00575-patch."]);
+        assert_eq!(lines(&of(&d)), ["Update 1.04 is missing. Put it in a folder named CUSA00575-patch."]);
         // With it, a program that is none, a file too short, the others missing.
         dump(&d.join("b-patch"), TITLE_ID, "01.04", "gp");
         let p = d.join("b/art/cache/world_title.xpps");
@@ -621,7 +626,7 @@ mod tests {
         dump(&game, "CUSA00897", "01.00", "gd");
         dump(&d.join("other"), "CUSA00004", "01.00", "gd");
         let of = |d: &Path| check(d, false, &|_, _| true).unwrap();
-        assert_eq!(lines(&of(&d)), ["The update 1.04 is missing. It goes in a folder named CUSA00897-patch."]);
+        assert_eq!(lines(&of(&d)), ["Update 1.04 is missing. Put it in a folder named CUSA00897-patch."]);
         dump(&update, "CUSA00897", "01.04", "gp");
         assert_eq!((find(&d), release(&find(&d))), (vec![update.clone(), game.clone()], "CUSA00897 (Europe) 1.04".to_string()));
         // (A package as long as it says; one that isn't, and an archive; a language only this release has.)
@@ -638,6 +643,7 @@ mod tests {
         let l = of(&d);
         assert_eq!(l.last().map(|w| w.files.clone()), Some(vec!["art/cache/more.xpps".to_string(), "art/cache/psarc/german_b.psarc".into()]));
         assert!(!l.iter().flat_map(|w| &w.files).any(|t| t.contains("lang_") || t.contains("splash_")), "{l:?}");
+        assert_eq!(untested(&d), Some("CUSA00897 is untested but should work.".to_string()));
         // Both releases there: the one with its update.
         dump(&d.join("american"), TITLE_ID, "01.00", "gd");
         assert_eq!(find(&d), [update, game]);

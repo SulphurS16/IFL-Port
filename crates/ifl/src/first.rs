@@ -27,6 +27,14 @@ fn able(g: &'static gpu::Gpu) -> &'static Can {
 pub fn can(what: &str) -> bool {
     draw::card().is_none_or(|k| able(k.g).can(what))
 }
+/// NVIDIA's own file for DLSS is all that DLSS lacks here (`fetch`): asked anew, it may have come since.
+pub fn dlss_lacks_its_file() -> bool {
+    draw::card().is_some() && upscale::available(upscale::Method::Dlss).is_err() && upscale::lacks_only_the_file()
+}
+/// Whether DLSS is to stand in the list: it can run, or could with that file, which the page offers to fetch.
+pub fn has_dlss() -> bool {
+    draw::card().is_none_or(|k| able(k.g).dlss || able(k.g).dlss_file)
+}
 /// What the launcher offers goes by what the game found: written down for it.
 pub fn write_down(g: &'static gpu::Gpu, made: &std::path::Path) {
     let (f, t) = (made.join(config::device::FILE), able(g).text());

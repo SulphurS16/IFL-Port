@@ -63,6 +63,7 @@ dependencies = [
 name = "config"
 version = "0.1.0"
 dependencies = [
+ "files",
  "keys",
  "pages",
  "saves",
@@ -212,6 +213,7 @@ dependencies = [
  "files",
  "keys",
  "miniz_oxide",
+ "pages",
  "saves",
  "sdl",
  "serde_json",
@@ -359,6 +361,9 @@ checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
 [[package]]
 name = "saves"
 version = "0.1.0"
+dependencies = [
+ "files",
+]
 
 [[package]]
 name = "sce-elf"
@@ -432,6 +437,9 @@ dependencies = [
 [[package]]
 name = "settings"
 version = "0.1.0"
+dependencies = [
+ "files",
+]
 
 [[package]]
 name = "sha2"

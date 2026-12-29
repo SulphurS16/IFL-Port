@@ -13,7 +13,7 @@ mod vk;
 
 pub use format::{Format, FormatClass};
 pub use vk::{
-    Buffer, Commands, Extras, Gpu, Image, LagStep, Lane, MappedRange, Mark, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, SPARING, Surface, Swapchain, Tree, TreeSize, Triangles, View, Wide, place, broken, left_out, owed,
+    Buffer, Commands, Extras, Gpu, Image, LagStep, Lane, MappedRange, Mark, Memory, Module, Part, Keeper, Pass, Pipeline, Present, Refusal, Query, Raw, Semaphore, Slots, Submission, SPARING, Surface, Swapchain, Tree, TreeSize, Triangles, View, Wide, place, blocks_asked, broken, left_out, owed,
 };
 
 /// What NVIDIA's driver is to do for frames that begin late (`Swapchain::reflex`): say when they begin; keep the device's clocks up. (A card with little to do goes down and up again every few
@@ -49,6 +49,8 @@ pub struct Caps {
     /// Bytes of video memory the processor can write directly.
     pub direct_memory: u64,
     pub video_memory: u64,
+    /// The largest single piece of memory, and the largest buffer, the driver is asked for in one.
+    pub largest: u64,
     /// A card of its own, not part of the processor.
     pub discrete: bool,
     pub timestamps_ns: f64,

@@ -18,7 +18,7 @@ mod wide;
 
 pub use anti_lag::Step as LagStep;
 pub use commands::{Commands, Pass, Submission, broken, left_out, owed};
-pub use memory::{MappedRange, Memory, SPARING};
+pub use memory::{MappedRange, Memory, SPARING, blocks_asked};
 pub use pipeline::{Module, Part, Pipeline};
 pub use pieces::Keeper;
 pub use query::Query;
@@ -78,6 +78,8 @@ pub struct Gpu {
     finished: AtomicU64,
     /// A second queue of the same family, where it is (`Lane::Apart`): work that mustn't wait behind the frames.
     pub(crate) apart: Option<Apart>,
+    /// A queue of that family that only puts memory behind buffers (`wide`), where it has one to spare.
+    pub(crate) binds_queue: Option<Mutex<vk::Queue>>,
     /// What to free once nothing names it.
     pub(crate) garbage: rest::Rest<Garbage>,
     /// Recordings submitted: on which queue, as which submission.
@@ -446,7 +448,8 @@ impl Gpu {
             let mut p_lanes = vk::PhysicalDeviceSubgroupProperties::default();
             let mut p_sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut p_index = vk::PhysicalDeviceDescriptorIndexingProperties::default();
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index);
+            let (mut p_piece, mut p_buffer) = (vk::PhysicalDeviceMaintenance3Properties::default(), vk::PhysicalDeviceMaintenance4Properties::default());
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index).push_next(&mut p_piece).push_next(&mut p_buffer);
             let host = dhas(ash::ext::external_memory_host::NAME) && !without("import");
             if host {
                 p2 = p2.push_next(&mut p_host);
@@ -517,6 +520,7 @@ impl Gpu {
                 uniform_align: limits.min_uniform_buffer_offset_alignment.max(16),
                 storage_align: limits.min_storage_buffer_offset_alignment.max(16),
                 direct_memory: if without("direct") { 0 } else { direct },
+                largest: p_piece.max_memory_allocation_size.min(p_buffer.max_buffer_size),
                 video_memory: mem_props.memory_heaps_as_slice().iter().filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(0),
                 discrete: instance.get_physical_device_properties(pdev).device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
                 timestamps_ns: limits.timestamp_period as f64,
@@ -639,8 +643,10 @@ impl Gpu {
             let mut queues = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio[..1 + two as usize + shows.is_some() as usize])];
             // (A global priority above other programs' was tried, VK_KHR_global_priority: with RivaTuner's layer, which many players
             // have, the loader then fails while the device is made. The priority among this device's queues is enough.)
+            // (And one more there, by which memory is put behind buffers: on drawing's queue that stood behind what was being drawn, and what was drawn behind it. From another port of the author's.)
+            let binds_too = apart_family.is_some_and(|f| f != family && families[f as usize].queue_count >= 2 && families[f as usize].queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) && !without("bind_queue"));
             if let Some(f) = apart_family.filter(|f| *f != family) {
-                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[1..2]));
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[1..2 + binds_too as usize]));
             }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
@@ -783,6 +789,7 @@ impl Gpu {
                 }
                 None => None,
             };
+            let binds_queue = apart_family.filter(|_| binds_too && !pretended).map(|f| Mutex::new(dev.get_device_queue(f, 1)));
             let fault = fault::Fault::new(&instance, &dev, faults, points);
             let miles = miles.then(|| miles::Miles::new(&instance, &dev));
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
@@ -803,7 +810,7 @@ impl Gpu {
                 Ok(c) => c,
                 Err(_) => err("pipeline cache", dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))?,
             };
-            gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20);
+            gpu_log!(0, "{} ({}), {} MiB, {} MiB written directly, at most {} MiB in one", caps.name, caps.driver, caps.video_memory >> 20, caps.direct_memory >> 20, caps.largest >> 20);
             // (By the names `GPU_WITHOUT` takes: with this line of somebody's log their card's way through the port can be gone on another one.)
             let has = [
                 ("parts", caps.parts),
@@ -872,6 +879,7 @@ impl Gpu {
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
                 apart,
+                binds_queue,
                 garbage: rest::Rest::new(),
                 free_commands: Mutex::new(Vec::new()),
                 waits: Mutex::new(VecDeque::new()),
@@ -1091,7 +1099,13 @@ impl Gpu {
             self.make_ready();
             self.free_garbage();
             self.memory.tidy(&self.dev);
+            self.memory.ahead(&self.dev);
         }
+    }
+    /// From now on memory lies ready before it is needed (`memory`), so many blocks of 32 MiB for what is on its way to the card among it. The first of it is taken by a thread of its own, at once.
+    pub fn keep_ready(&'static self, blocks: usize) {
+        self.memory.keep_ready(blocks);
+        let _ = std::thread::Builder::new().name("memory ahead".into()).spawn(move || while self.memory.ahead(&self.dev) {});
     }
 
     fn free_garbage(&self) {

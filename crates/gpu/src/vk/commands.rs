@@ -405,14 +405,21 @@ impl Gpu {
     }
     /// For a library that uses a queue of the device by itself: `f` runs while nobody else uses `q` (one that isn't known here: any of them).
     pub fn alone<T>(&self, q: vk::Queue, f: impl FnOnce() -> T) -> T {
-        for l in [Some(&self.queue), self.apart.as_ref().map(|a| &a.queue), self.shows.as_ref()].into_iter().flatten() {
+        for l in [Some(&self.queue), self.apart.as_ref().map(|a| &a.queue), self.shows.as_ref(), self.binds_queue.as_ref()].into_iter().flatten() {
             let g = l.lock();
             if *g == q {
                 return f();
             }
         }
-        let _all = (self.apart.as_ref().map(|a| a.queue.lock()), self.shows.as_ref().map(|q| q.lock()), self.queue.lock());
+        let _all = (self.binds_queue.as_ref().map(|q| q.lock()), self.apart.as_ref().map(|a| a.queue.lock()), self.shows.as_ref().map(|q| q.lock()), self.queue.lock());
         f()
+    }
+    /// The queue memory is put behind buffers by: one of its own where the device has it, so that neither side waits for the other.
+    pub(crate) fn with_binds<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
+        match &self.binds_queue {
+            Some(q) => f(*q.lock()),
+            None => self.with_queue(f),
+        }
     }
     pub(crate) fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         let q = self.queue.lock();

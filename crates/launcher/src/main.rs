@@ -4,11 +4,12 @@
 //!   ifl-launcher                  the window
 //!   ifl-launcher --ended CODE     the same, with what is to say about the game's end (the game's program opens it so when nobody else would tell)
 //!   ifl-launcher --play           prepares the game and then starts it (the game's program opens it so when it was started by itself and isn't prepared yet)
+//!   ifl-launcher --fetch-dlss     without a window: fetches NVIDIA's file for DLSS, for the game's own page (how far it is in percent, a line each, then `ready`, or what is wrong)
 //!   ifl-launcher --updated        the same as the first, after an update (the launcher before waits for its window)
 //!   ifl-launcher --script FILE    for tests, without a window: see `script`
 //!   ifl-launcher --icon N FILE    for the build: the programs' picture, N points wide and high, as raw RGBA
 //!
-//! (After another port of the author's, `crates/launcher`.)
+//! (After another port of the author's, `crates/launcher`; what is newer than 2026-12-28 from another port of theirs.)
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -24,6 +25,7 @@ mod work;
 
 use app::{Act, App, Here, Opened};
 use canvas::Paper;
+use std::sync::atomic::Ordering::Relaxed;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +46,7 @@ fn main() {
         ["--icon", n, file] => return drop(std::fs::write(file, icon::bytes(n.parse().unwrap_or(256)))),
         ["--ended", code] => opened = code.parse().map_or(opened, Opened::Ended),
         ["--play"] => opened = Opened::ToPlay,
+        ["--fetch-dlss"] => return fetch_dlss(&own),
         ["--updated"] => updated = true,
         _ => {}
     }
@@ -54,6 +57,30 @@ fn main() {
             let _ = std::fs::write(own.with_file_name("launcher-error.txt"), text);
         }
         std::process::exit(1);
+    }
+}
+
+/// For the game, which reaches no network itself.
+fn fetch_dlss(own: &Path) {
+    use std::io::Write;
+    let tell = |t: &str| {
+        let mut o = std::io::stdout();
+        let _ = writeln!(o, "{t}").and_then(|()| o.flush());
+    };
+    let made = config::carry::here(own).0.made;
+    let folder = made.join(dlss::FOLDER);
+    let last = std::cell::Cell::new(u32::MAX);
+    match dlss::fetch(&folder, |f| {
+        let n = (f * 100.0) as u32;
+        if last.replace(n) != n {
+            tell(&n.to_string());
+        }
+    }) {
+        Ok(()) => {
+            dlss::noted(&made);
+            tell("ready");
+        }
+        Err(e) => tell(&e),
     }
 }
 
@@ -69,7 +96,7 @@ fn devices(wanted: &str) -> Here {
     let mut rates: Vec<u32> = m.iter().map(|m| m.rate.round() as u32).collect();
     rates.sort();
     rates.dedup();
-    Here { names: l.iter().map(|s| s.name.clone()).collect(), sizes, rates, size: Some(s.desktop.size), rate: (s.desktop.rate * 1e3) as u32, sounds, ..Here::default() }
+    Here { names: l.iter().map(|s| s.name.clone()).collect(), sizes, rates, size: Some(s.desktop.size), rate: (s.desktop.rate * 1e3) as u32, sounds, hdr: Some(s.hdr), ..Here::default() }
 }
 
 /// The keys the launcher itself goes by, by their places (USB's numbers).
@@ -197,7 +224,7 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
     let mut pads: Vec<sdl::Pad> = Vec::new();
     let mut last_pad = 0;
     let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
-    // Since when the window is to go: once the game's is in front. (Gone before that, another program's would be, and the game's comes up behind it.)
+    // Since when the window is to go: once the game's is in front. (Gone before that, another program's would be, and the game's comes up behind it. From the author's First Light port.)
     let mut leaves = None::<Instant>;
     let (mut catch, mut shift, mut ctrl) = (None::<Catch>, false, false);
     let mut before = 0u32;
@@ -284,7 +311,6 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
                 }
                 Event::PadCame(id) => pads.extend(sdl::Pad::open(id).ok()),
                 Event::PadWent(id) => pads.retain(|p| p.id != id),
-                Event::Keyboard => dirty = true,
                 _ => {}
             }
             inputs.push(i);
@@ -302,7 +328,7 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
                 Some(sdl::Kind::Ps5) => 5,
                 _ => 0,
             };
-            dirty |= config::caps::CONTROLLER.swap(whose, std::sync::atomic::Ordering::Relaxed) != whose;
+            dirty |= config::caps::CONTROLLER.swap(whose, Relaxed) != whose;
             let mut now = stands.iter().fold(0, |a, s| a | bits(s));
             if let Some(c) = catch.as_mut() {
                 if app.catching() == Some(true) && let Some(n) = c.pad(now) {
@@ -426,7 +452,7 @@ fn picture(app: &mut App, paper: &mut Paper, fonts: &dyn Words, (w, h): (u32, u3
 }
 
 /// The same without a window, by a file's lines, for tests: `from play` or `from CODE` (first: why it was opened), `size W H SCALE`, `at X Y`, `click X Y`, `wheel N`,
-/// `key NAME`, `text ...`, `page NAME`, `set KEY VALUE`, `catch KEY` (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes
+/// `key NAME`, `text ...`, `page NAME`, `set KEY VALUE`, `choose KEY VALUE` (from its list), `catch KEY` (an input given to the control that waits), `picked game|saves|import PATH`, `wait MS [NAME...]` (what comes
 /// until then, or until one of these came), `ended CODE`, `value KEY`, `said`, `shot FILE`. What it finds goes to FILE.out. (`IFL_HOME`: the player's things in that folder.)
 fn script(own: PathBuf, file: &Path) {
     let text = files::read(file).ok().flatten().unwrap_or_default();
@@ -485,6 +511,10 @@ fn script(own: PathBuf, file: &Path) {
             "text" => i.text = rest.to_string(),
             "page" => app.turn_to(rest),
             "set" => app.give(rest.split_once(' ').unwrap_or((rest, ""))),
+            "choose" => {
+                let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
+                app.choose(k, v);
+            }
             "catch" => app.caught((rest != "none").then(|| rest.to_string())),
             "picked" => {
                 let (w, p) = rest.split_once(' ').unwrap_or((rest, ""));

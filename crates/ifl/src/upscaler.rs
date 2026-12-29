@@ -43,16 +43,18 @@ pub fn name() -> String {
     }
 }
 
-/// Where the libraries lie: beside the program, or in development in this folder.
-pub fn folders() -> Vec<std::path::PathBuf> {
+/// Where the libraries lie: beside the program, among the player's things (NVIDIA's file for DLSS, which every later version of the port finds there; the folder may come while the game runs), or in
+/// development in this folder.
+pub fn folders(made: &std::path::Path) -> Vec<std::path::PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.join("upscalers")));
-    beside.into_iter().chain(["local/upscalers".into()]).filter(|p: &std::path::PathBuf| p.is_dir()).filter_map(|p| p.canonicalize().ok()).map(plain).collect()
+    let there = |p: std::path::PathBuf| Some(p).filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok()).map(plain);
+    beside.and_then(there).into_iter().chain([plain(std::path::absolute(made.join("upscalers")).unwrap_or(made.join("upscalers")))]).chain(there("local/upscalers".into())).collect()
 }
 /// What the upscalers' libraries want of the device from its start, and where they are; None: there are none. (Everybody who opens the card asks for the same: what is
 /// kept of programs goes by what the device was opened with.)
 pub fn extras(made: &std::path::Path) -> Option<&'static dyn gpu::Extras> {
-    let libraries = folders();
-    let there = !libraries.is_empty();
+    let libraries = folders(made);
+    let there = libraries.iter().any(|d| d.is_dir());
     upscale::set_folders(libraries, made.join("ngx"));
     there.then_some(&upscale::Wishes as &dyn gpu::Extras)
 }

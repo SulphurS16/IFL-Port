@@ -22,11 +22,24 @@ fn put(which: usize, places: Option<Places>) -> Result<(), String> {
     }
     k.send_rays(which, places)
 }
-pub fn occlusion(on: bool) -> Result<(), String> {
-    // (The step reads how far off everything is, and the surfaces' directions: what is drawn into those is what its rays meet. Sixteen neighbours' rays go into
-    // each point in the end.)
-    put(0, on.then(|| Places { steps: vec!["7b8aa6e8a2f18761"], of: Of::Picture(1), program: words(include_bytes!("own/occlusion.frag.spv")), rays: 8 }))
+/// The game's steps, by their pixel programs. (The occlusion's reads how far off everything is, and the surfaces' directions: what is drawn into those is what its rays meet. The sun's come once for
+/// each of its rounds.)
+const OCCLUSION: [&str; 1] = ["7b8aa6e8a2f18761"];
+const SUN: [&str; 2] = ["2c44f560a1223418", "7a54514d8792b142"];
+/// The sun's rounds, near, middle and far.
+const ROUNDS: usize = 3;
+/// What sends rays in the place of which steps: preparing makes these too (`prepare`). another port of the author's made them at their first use, and the first frame with rays waited 66 ms for one,
+/// once on every PC (its d515399).
+pub fn ahead() -> [(&'static [&'static str], Vec<u32>); 2] {
+    [(&OCCLUSION, words(include_bytes!("own/occlusion.frag.spv"))), (&SUN, words(include_bytes!("own/sun.frag.spv")))]
 }
-pub fn shadows(on: bool) -> Result<(), String> {
-    put(1, on.then(|| Places { steps: vec!["2c44f560a1223418", "7a54514d8792b142"], of: Of::Map(0), program: words(include_bytes!("own/sun.frag.spv")), rays: 4 }))
+pub fn occlusion(on: bool) -> Result<(), String> {
+    // (Sixteen neighbours' rays go into each point in the end.)
+    let [(steps, program), _] = ahead();
+    put(0, on.then(|| Places { steps: steps.to_vec(), of: Of::Picture(1), most: 1, program, rays: 8 }))
+}
+/// `off`, `near`, `on`. (The far round has most of all triangles, and so costs as much of the work: with `near` it stays the game's. After another port of the author's.)
+pub fn shadows(how: &str) -> Result<(), String> {
+    let [_, (steps, program)] = ahead();
+    put(1, (how != "off").then(|| Places { steps: steps.to_vec(), of: Of::Map(0), most: if how == "near" { ROUNDS - 1 } else { ROUNDS }, program, rays: 4 }))
 }

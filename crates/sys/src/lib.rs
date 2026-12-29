@@ -446,9 +446,9 @@ pub fn counter() -> u64 {
     }
 }
 
-/// Files of the system's fonts that have the letters of a language of the East, which font in it, the best first. (`language`: japanese, korean, chinese as in Taiwan, chinese_s as on the
-/// mainland. After another port of the author's, `crates/launcher/src/words.rs`.)
-pub fn fonts_of_the_east(language: &str, bold: bool) -> Vec<(std::path::PathBuf, u32)> {
+/// Files of the system's fonts that have the letters of a language no font of ours has, which font in it, the best first. (`language`: japanese, korean, chinese as in Taiwan, chinese_s as on the
+/// mainland, arabic. After another port of the author's, `crates/launcher/src/words.rs`; Arabic after another port of theirs's `crates/launcher/src/font.rs`.)
+pub fn fonts_for(language: &str, bold: bool) -> Vec<(std::path::PathBuf, u32)> {
     let pick = |plain: &'static str, strong: &'static str| if bold { strong } else { plain };
     if cfg!(windows) {
         let folder = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or("C:/Windows".into())).join("Fonts");
@@ -456,6 +456,7 @@ pub fn fonts_of_the_east(language: &str, bold: bool) -> Vec<(std::path::PathBuf,
             "japanese" => pick("YuGothM.ttc", "YuGothB.ttc"),
             "korean" => pick("malgun.ttf", "malgunbd.ttf"),
             "chinese" => pick("msjh.ttc", "msjhbd.ttc"),
+            "arabic" => return [pick("segoeui.ttf", "segoeuib.ttf"), pick("tahoma.ttf", "tahomabd.ttf"), pick("arial.ttf", "arialbd.ttf")].iter().map(|f| (folder.join(f), 0)).collect(),
             _ => pick("msyh.ttc", "msyhbd.ttc"),
         };
         return [own, "msyh.ttc", "YuGothM.ttc", "msgothic.ttc", "malgun.ttf"].iter().map(|f| (folder.join(f), 0)).collect();
@@ -464,9 +465,14 @@ pub fn fonts_of_the_east(language: &str, bold: bool) -> Vec<(std::path::PathBuf,
         let own = match language {
             "japanese" => pick("ヒラギノ角ゴシック W3.ttc", "ヒラギノ角ゴシック W6.ttc"),
             "korean" => "AppleSDGothicNeo.ttc",
+            "arabic" => "GeezaPro.ttc",
             _ => "PingFang.ttc",
         };
         return [own, "STHeiti Light.ttc", "Hiragino Sans GB.ttc"].iter().map(|f| (std::path::Path::new("/System/Library/Fonts").join(f), 0)).collect();
+    }
+    if language == "arabic" {
+        let name = pick("NotoSansArabic-Regular.ttf", "NotoSansArabic-Bold.ttf");
+        return ["truetype/noto", "noto", "google-noto"].iter().map(|d| (std::path::Path::new("/usr/share/fonts").join(d).join(name), 0)).collect();
     }
     // (One file has all four, a font each.)
     let which = ["japanese", "korean", "chinese_s", "chinese"].iter().position(|l| *l == language).unwrap_or(0) as u32;

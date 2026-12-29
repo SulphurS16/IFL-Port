@@ -60,6 +60,24 @@ pub fn callers(sp: u64, most: usize) -> Vec<u64> {
     }
     l
 }
+/// A mistake of the port's own leaves its words in the log, where it was made and the way there. (Until 2026-12-29 they went to a console nobody sees, and the log of a program that ended by one just
+/// stopped. After another port of the author's, 4b8bc43.)
+pub fn mistakes() {
+    std::panic::set_hook(Box::new(|i| {
+        let here = 0u64;
+        let what = i.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| i.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "it says nothing".into());
+        let at = i.location().map_or(String::new(), |l| format!(" ({}:{})", l.file(), l.line()));
+        crate::log::last_words(format_args!("A MISTAKE OF THE PORT'S OWN: {what}{at}"));
+        crate::log::last_words(format_args!("  on the stack: {}", others(&raw const here as u64, 40).join(" ")));
+        crate::log::last_words(format_args!("  called from: {}", callers(&raw const here as u64, 16).iter().map(|a| format!("{a:x}")).collect::<Vec<_>>().join(" ")));
+        // (In something the game calls: nobody can go on from there, and Rust ends the program right after this without a word to the player.)
+        if what.contains("cannot unwind") {
+            crate::tell_the_player(config::exit::CRASH);
+            crate::runs(false);
+            sys::fault::leave(config::exit::CRASH as i32);
+        }
+    }));
+}
 pub fn fault(f: &Fault) {
     let what = match f.kind {
         Kind::Reading(a) => format!("read at {}", place(a)),

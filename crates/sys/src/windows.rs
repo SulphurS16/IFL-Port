@@ -656,8 +656,12 @@ impl Words {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn write(&self, pixels: &mut [u8], size: [u32; 2], text: &str, [x, y]: [f32; 2], k: f32, bold: bool, c: [f32; 4], clip: [f32; 4]) {
-        use windows_sys::Win32::Graphics::Gdi::{GdiFlush, SetTextColor, TextOutW};
+        use windows_sys::Win32::Graphics::Gdi::{GdiFlush, SetTextAlign, SetTextColor, TA_RTLREADING, TextOutW};
         let (w, [wide, high]) = self.line(text, k, bold);
+        // (Arabic is read from the right; a folder's name or "60 FPS" in it isn't. From another port of the author's, `crates/launcher/src/font.rs`.)
+        let right = text.chars().any(|c| ('\u{600}'..='\u{6FF}').contains(&c));
+        // SAFETY: the drawing place made above.
+        unsafe { SetTextAlign(self.dc, if right { TA_RTLREADING } else { 0 }) };
         let (left, top) = (x.round() as i32, (y - high as f32 / 2.0).round() as i32);
         // (With a margin: letters may reach beyond their own width.)
         let (from, high, wide) = (left - 4, high.min(Self::HIGH), (wide + 8).min(Self::WIDE));

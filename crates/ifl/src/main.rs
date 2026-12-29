@@ -8,6 +8,7 @@
 //!       that says the same (0: it can). `--whole` reads every byte.
 //!   ifl --probe-hardware [<width>x<height>]    this device in a line, then the settings that suit it, a line each (`setting = value`).
 //!   ifl --prepare [<threads>]    has the graphics driver make what the game will need of it and keeps that (`prepare.rs`); once for each card and driver.
+//!   ifl --prepared               says `ready` if all of that is there, and makes nothing.
 //!   ifl --version
 //!
 //! `--game`: where the player's copy lies, if not where the settings say. `--own`: everything of the player's in that folder (`config::paths` has where it lies
@@ -45,7 +46,9 @@ mod dice;
 mod display;
 mod film;
 mod effects;
+mod fetch;
 mod evenly;
+mod eye;
 mod fighter;
 mod files;
 mod first;
@@ -54,6 +57,7 @@ mod gives;
 mod graphics;
 mod hand;
 mod held;
+mod hitches;
 mod hud;
 mod inhand;
 mod jobs;
@@ -131,7 +135,7 @@ struct Takes {
 impl Takes {
     /// `things`: with what tells of things (`--tell-things`); `test`: with what only test runs need.
     fn new(things: bool, test: bool) -> Takes {
-        let mut table = [begins::table(), between::table(), blasts::table(), boom::table(), buttons::table(), cloth::table(), compute::table(), display::table(), effects::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+        let mut table = [begins::table(), between::table(), blasts::table(), boom::table(), buttons::table(), cloth::table(), compute::table(), display::table(), effects::table(), eye::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
         // (`IFL_POOLS=0`: the game's own, for comparing.)
         if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
             table.extend(pools::table());
@@ -204,7 +208,12 @@ fn wishes() -> Result<Wishes, String> {
             "--size" => w.only_now.push(("display.resolution", value()?)),
             "--render" => w.only_now.push(("graphics.render_scale", value()?)),
             "--between" => w.between = Some(value()?),
-            "--upscale" => w.only_now.push(("graphics.smoothing", value()?.replace("off", "game"))),
+            "--upscale" => {
+                // (`dlss`, or with how much of the picture it draws: `dlss:balanced`.)
+                let v = value()?;
+                let (by, quality) = v.split_once(':').unwrap_or((&v, "native"));
+                w.only_now.extend([("graphics.upscaling", by.to_string()), ("graphics.upscaling_quality", quality.to_string())]);
+            }
             "--sharpen" => w.only_now.push(("graphics.sharpening", value()?)),
             "--set" => {
                 let v = value()?;
@@ -261,10 +270,14 @@ pub fn leave(code: u8) -> ! {
         sys::fault::leave(code as i32)
     };
     let _ = std::thread::Builder::new().name("the end".into()).spawn(in_any_case);
+    // (What of the player's is being written just now is on the disk before the program ends.)
+    saves::at_the_end();
+    trophies::at_the_end();
     if let Some(k) = draw::card() {
         prepare::keep_cache(k.g, k.programs, places::made());
         k.close();
         watching::finish();
+        hitches::finish();
     }
     tell_the_player(code);
     over(code)
@@ -424,6 +437,8 @@ fn asked() -> Option<u8> {
             first::write_down(g, &Paths::here().made);
             first::choose(&d).iter().for_each(|(k, v)| println!("{k} = {v}"));
         }
+        // (Whether all of it is there for this card: the launcher asks before it offers to prepare.)
+        ["--prepared"] => return Some(prepare::tell(&Paths::here())),
         // (`--prepare [<threads>]`)
         ["--prepare"] | ["--prepare", _] | ["--prepare", _, "--until-closed"] => {
             let paths = Paths::here();
@@ -464,6 +479,7 @@ fn main() {
         }
     };
     log::start(&paths.log(std::time::SystemTime::now()), w.console);
+    report::mistakes();
     say!("version {} for {}, {}", config::VERSION, std::env::consts::OS, sys::about());
     if let Some(t) = &taken {
         let from = config::paths::nobodys(&t.from.display().to_string());
@@ -542,7 +558,7 @@ fn main() {
         let alone = !test && !w.safe && w.own.is_none() && !TOLD_BY_OTHERS.load(std::sync::atomic::Ordering::Relaxed);
         if alone && draw::card().is_some_and(|k| !k.programs.is_prepared()) && prepare::by_the_launcher() {
             runs(false);
-            say!("the game isn't prepared for this graphics card yet: the launcher does that and starts it then");
+            say!("the game isn't prepared for this graphics card yet: the launcher asks whether to do that first");
             std::process::exit(exit::FINE as i32);
         }
     }
@@ -558,6 +574,16 @@ fn main() {
     say!("the picture: {}x{}, the scene {}x{}", out[0], out[1], render[0], render[1]);
     display::resize(out, render).unwrap_or_else(|e| cant_start(exit::GRAPHICS, &e));
     settings::begin();
+    // (Memory for play lies ready before it is needed: the driver takes its time for it, and a scene stood still meanwhile. So much of the PC's as it can spare. After another port of the author's.)
+    if let Some(k) = draw::card() {
+        k.g.keep_ready(match sys::memory::installed() >> 30 {
+            15.. => 8,
+            11.. => 5,
+            _ => 3,
+        });
+    }
+    eye::start();
+    saves::start();
     keeping::at_the_start();
     if let Some(n) = &w.between {
         between::step(&[n]).unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));

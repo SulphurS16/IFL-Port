@@ -31,6 +31,8 @@ pub struct Places {
     /// Their pixel programs, by name.
     pub steps: Vec<&'static str>,
     pub of: Of,
+    /// So many of a frame's steps at most, the first ones that come; the others stay the game's.
+    pub most: usize,
     /// The program that sends the rays: it is given all that the step's own is given, and in its push constants the tree's address, how many rays, and the entry
     /// of the map of what has holes (`NONE`: there is none).
     pub program: Vec<u32>,
@@ -123,6 +125,8 @@ impl Rays {
         let mut drawn: Vec<(usize, u32)> = Vec::new();
         let mut maps: Vec<(*const Held, Vec<(usize, u32)>)> = Vec::new();
         let mut next = 0;
+        // (How many of each kind's steps have come.)
+        let mut came = [0; KINDS];
         for (l, m) in lists.iter().enumerate() {
             for op in &m.ops {
                 let Op::Draw { made } = *op else { continue };
@@ -133,6 +137,7 @@ impl Rays {
                 let s = &m.stands[d.stand as usize];
                 if matches!(d.corners, Corners::Count(3)) && found.len() < STEPS && let Some(p) = m.sets.get(d.pixel as usize).and_then(|s| s.program)
                     && let Some(kind) = self.kinds.iter().position(|x| x.as_ref().is_some_and(|x| x.places.steps.contains(&p.name.as_str())))
+                    && { came[kind] += 1; came[kind] <= self.kinds[kind].as_ref()?.places.most }
                 {
                     let set = &m.sets[d.pixel as usize];
                     let reads = |n: usize| m.images[set.images.0 as usize..set.images.1 as usize].iter().filter(|i| !i.writes).nth(n).map(|i| i.held);

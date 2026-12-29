@@ -63,6 +63,7 @@
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
 //!   watch on|off                  (the watch over the pictures shown, on in test runs: `watching.rs`)
 //!   lost                          (as if the card stopped answering now: the port has to end in order, with code 1)
+//!   mistake [aside]               (the port makes a mistake, in something the game calls or on a thread of its own: the log has to say which)
 //!   slice <ms>                    (the main thread's share of a load a frame, 0: as the game has it, `packages.rs`)
 //!   between auto | off | 0 to 3    (pictures between the game's frames: as many as there is room for, none, so many; and for tests
 //!                                  same <name>, keep <name>, with <name>, rules <file>: `between.rs`)
@@ -70,6 +71,7 @@
 //!   sharpen <0 to 100>            (the picture crisper behind the smoothing or the upscaler, the interface not)
 //!   mask <0 to 1000>              (how much of a change by rain, smoke and fire counts for the upscalers, in hundredths: 400; 0: they aren't told)
 //!   shows wait | newest | at once  (how frames wait for the display, for comparing)       asleep on | off   (as if it took no pictures)
+//!   walk <x>,<y> [<cm>] [<seconds>]   (on foot, or with what is held, until so near or so long over: `fighter.rs`)
 //!   mouse <dx> <dy>                (the mouse moves so many counts, right and down more: mouse look, `mouse.rs`)
 
 use crate::pads::NOW;
@@ -185,6 +187,7 @@ enum Step {
     Solids,
     Cloth(Vec<String>),
     Between(Vec<String>),
+    Eye(Vec<String>),
     Cores(sys::cores::Plan),
     Look(draw::LookAt),
     Tasks,
@@ -250,7 +253,9 @@ enum Step {
     /// The game's HDR, whatever the display takes.
     Hdr(String),
     Lost,
+    Mistake(bool),
     Mouse(f64, f64),
+    Walk([f32; 2], f32, f32),
     Hand(f64, f64, u64),
     More,
     End,
@@ -347,6 +352,7 @@ fn step(line: &str) -> Result<Step, String> {
         "world" if w.get(1) == Some(&"mark") => Step::World(u32::MAX),
         "world" => Step::World(number(1, None)? as u32),
         "between" => Step::Between(w[1..].iter().map(|x| x.to_string()).collect()),
+        "eye" => Step::Eye(w[1..].iter().map(|x| x.to_string()).collect()),
         "cores" => Step::Cores(cores(word(1)?)?),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
         "records" => Step::Records(match word(1)? { "card" => true, "frames" => false, w => return Err(format!("records card or frames, not {w}")) }),
@@ -443,9 +449,14 @@ fn step(line: &str) -> Result<Step, String> {
         "stand" => Step::Stand(word(1)?.into(), number(2, Some(60.0))? as f32),
         "put" => Step::Put([number(1, None)? as f32, number(2, None)? as f32, number(3, None)? as f32], if w.len() > 4 { Some([number(4, None)? as f32, number(5, Some(0.0))? as f32]) } else { None }),
         "goto" => Step::Goto(word(1)?.into(), number(2, Some(150.0))? as f32, number(3, Some(0.0))? as f32),
+        "walk" => {
+            let p: Vec<f32> = word(1)?.split(',').filter_map(|n| n.parse().ok()).collect();
+            Step::Walk(p.try_into().map_err(|_| "walk <x>,<y> [<cm>] [<seconds>]")?, number(2, Some(600.0))? as f32, number(3, Some(30.0))? as f32)
+        }
         "hand" => Step::Hand(number(1, None)?, number(2, Some(1.0))?, number(3, Some(1.0))? as u64),
         "mouse" => Step::Mouse(number(1, None)?, number(2, Some(0.0))?),
         "lost" => Step::Lost,
+        "mistake" => Step::Mistake(w.len() > 1),
         "slice" => Step::Slice(number(1, None)?),
         "pool" => Step::Pool(word(1)?.into()),
         "collect" => Step::Collect(word(1)?.into()),
@@ -751,6 +762,12 @@ fn play(line: &str, s: Step) {
                 say!("between: {e}");
             }
         }
+        Step::Eye(words) => {
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            if let Err(e) = crate::eye::step(&words) {
+                say!("script: {e}");
+            }
+        }
         Step::Cores(p) => say!("{}", sys::cores::settle(p)),
         Step::Apart(m) => drop(draw::card().map(|k| k.apart_mode.store(m, std::sync::atomic::Ordering::Relaxed))),
         Step::Programs(which) => draw::programs::LEAVE.store(which, std::sync::atomic::Ordering::Relaxed),
@@ -966,6 +983,8 @@ fn play(line: &str, s: Step) {
             }
         }
         Step::Lost => drop(draw::card().map(|k| k.g.as_if_lost())),
+        Step::Mistake(true) => drop(std::thread::Builder::new().name("mistaken".into()).spawn(|| panic!("a mistake, as asked"))),
+        Step::Mistake(false) => drop(crate::warp::there(|| if crate::display::frames() > 0 { panic!("a mistake, as asked") })),
         Step::Hdr(how) => {
             display::HDR_ANYWAY.store(how == "on", std::sync::atomic::Ordering::Relaxed);
             display::HDR_AS_IF.store(how == "there", std::sync::atomic::Ordering::Relaxed);
@@ -981,6 +1000,7 @@ fn play(line: &str, s: Step) {
         Step::Watch(on) => crate::watching::set(on),
         Step::Cuts(on) => crate::scenes::cuts(on),
         Step::Film(name, pictures, every, shrink) => crate::film::start(&name, pictures, every, shrink),
+        Step::Walk(to, within, most) => crate::fighter::walk(to, within, most),
         Step::Hand(seconds, strong, which) => crate::mouse::by_hand(seconds, strong, which),
         Step::Mouse(dx, dy) => crate::mouse::moved(dx, dy),
         Step::More => {}

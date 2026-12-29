@@ -45,12 +45,12 @@ impl Gpu {
         let m = self.memory.alloc(&self.dev, vk::MemoryRequirements { size, alignment: w.page, memory_type_bits: w.bits }, Kind::Device, true, false)?;
         let binds = [vk::SparseMemoryBind::default().resource_offset(at).size(size).memory(m.raw).memory_offset(m.offset)];
         let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(b.raw).binds(&binds)];
-        self.with_queue(|q| {
+        self.with_binds(|q| {
             let n = [self.bound.load(Acquire) + 1];
             let s = [self.binds];
             let mut t = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&n);
             let info = [vk::BindSparseInfo::default().buffer_binds(&buffers).signal_semaphores(&s).push_next(&mut t)];
-            // SAFETY: the queue is held; the memory is new and nobody uses these pages yet.
+            // SAFETY: that queue is held; the memory is new and nobody uses these pages yet.
             err("memory behind a buffer", unsafe { self.dev.queue_bind_sparse(q, &info, vk::Fence::null()) })?;
             self.bound.store(n[0], Release);
             Ok::<_, String>(())
@@ -72,12 +72,12 @@ impl Gpu {
         }
         let binds: Vec<vk::SparseMemoryBind> = gone.iter().map(|(at, m)| vk::SparseMemoryBind::default().resource_offset(*at).size(m.size)).collect();
         let buffers = [vk::SparseBufferMemoryBindInfo::default().buffer(b.raw).binds(&binds)];
-        let r = self.with_queue(|q| {
+        let r = self.with_binds(|q| {
             let n = [self.bound.load(Acquire) + 1];
             let s = [self.binds];
             let mut t = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&n);
             let info = [vk::BindSparseInfo::default().buffer_binds(&buffers).signal_semaphores(&s).push_next(&mut t)];
-            // SAFETY: the queue is held; the caller's word.
+            // SAFETY: that queue is held; the caller's word.
             err("memory taken from behind a buffer", unsafe { self.dev.queue_bind_sparse(q, &info, vk::Fence::null()) })?;
             self.bound.store(n[0], Release);
             Ok::<_, String>(())

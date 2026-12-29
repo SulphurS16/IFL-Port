@@ -6,6 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::Relaxed};
 
 /// Where a file of the program's lies, to read it or (true) to write it; None: there is no such place.
 static PLACES: OnceLock<fn(&str, bool) -> Option<PathBuf>> = OnceLock::new();
@@ -38,6 +39,15 @@ fn place(file: &mut File, read: &mut Vec<u8>, at: &mut usize) -> std::io::Result
     *at = 0;
     Ok(())
 }
+/// How many writes have failed, and the system's word for the last. (Who writes a save by these doesn't look.)
+static FAILED: AtomicU32 = AtomicU32::new(0);
+static WHY: AtomicI32 = AtomicI32::new(0);
+pub fn failed() -> u32 {
+    FAILED.load(Relaxed)
+}
+pub fn why() -> Option<std::io::Error> {
+    Some(WHY.load(Relaxed)).filter(|e| *e != 0).map(std::io::Error::from_raw_os_error)
+}
 pub(crate) fn write(s: *mut Stream, b: &[u8]) -> usize {
     if is_said(s) {
         say(b);
@@ -47,8 +57,10 @@ pub(crate) fn write(s: *mut Stream, b: &[u8]) -> usize {
     match unsafe { &mut *s } {
         Stream::Said => say(b),
         Stream::File { file, read, at, error, .. } => {
-            if place(file, read, at).and_then(|_| file.write_all(b)).is_err() {
+            if let Err(e) = place(file, read, at).and_then(|_| file.write_all(b)) {
                 *error = true;
+                WHY.store(e.raw_os_error().unwrap_or(0), Relaxed);
+                FAILED.fetch_add(1, Relaxed);
                 return 0;
             }
         }

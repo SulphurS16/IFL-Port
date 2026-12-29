@@ -1,0 +1,424 @@
+PC Settings	إعدادات الكمبيوتر
+Settings	الإعدادات
+Game	اللعبة
+Display	العرض
+Graphics	الرسومات
+Effects	المؤثرات
+Audio	الصوت
+Interface	الواجهة
+Controls	أدوات التحكم
+Key Bindings	تعيين المفاتيح
+Saves	ملفات الحفظ
+Trophies	الجوائز
+Window, resolution, frame rate and HDR.	النافذة والدقة ومعدل الإطارات وHDR.
+Upscaling, quality, ray tracing and the camera.	Upscaling والجودة وRay Tracing والكاميرا.
+Sharpening, blur, glow and other effects.	الحدة والضبابية والتوهج ومؤثرات أخرى.
+Volume and speakers.	مستوى الصوت ومكبرات الصوت.
+HUD, menus, overlay and language.	HUD والقوائم وOverlay واللغة.
+Mouse and button prompts.	الماوس ورموز الأزرار.
+Every key, mouse button and controller button.	كل مفاتيح لوحة المفاتيح وأزرار الماوس ووحدة التحكم.
+Save folder, backups and PS4 saves.	مجلد الحفظ والنسخ الاحتياطية وملفات حفظ PS4.
+{} of {} trophies earned.	تم ربح {} من أصل {} جائزة.
+Window Mode	وضع النافذة
+Alt+Enter switches between a window and the whole screen.	يبدل Alt+Enter بين النافذة وملء الشاشة.
+Monitor	الشاشة
+The screen the game is on.	الشاشة التي تظهر عليها اللعبة.
+You have only one screen.	لديك شاشة واحدة فقط.
+Resolution	الدقة
+Automatic matches your screen.	تلقائي يطابق شاشتك.
+Refresh Rate	معدل التحديث
+How often your screen shows a new picture.	عدد مرات عرض الشاشة لصورة جديدة.
+Only used in Fullscreen.	متاح في وضع ملء الشاشة فقط.
+Frame Rate Limit	حد FPS
+The highest FPS the game may reach, frames in between included.	أعلى FPS تصل إليه اللعبة، بما في ذلك Frames In Between.
+V-Sync	V-Sync
+Stops screen tearing. Off reacts fastest.	يمنع تمزق الشاشة. إيقافه يعطي أسرع استجابة.
+Frames In Between	Frames In Between
+Extra real frames drawn by the graphics card. Automatic adds them when it has power to spare.	إطارات حقيقية إضافية ترسمها بطاقة الرسومات. تلقائي يضيفها عندما تتوفر قدرة كافية.
+Low Latency	Low Latency
+Makes the game react faster to what you press.	يجعل اللعبة تستجيب أسرع لما تضغطه.
+HDR	HDR
+Brighter lights and richer colors on an HDR screen.	أضواء أكثر سطوعا وألوان أغنى على شاشة HDR.
+Turn on HDR in your system's display settings first.	شغل HDR في إعدادات العرض في نظامك أولا.
+HDR Brightness	سطوع HDR
+The brightness of white in HDR.	سطوع اللون الأبيض في HDR.
+Only used with HDR.	يستخدم مع HDR فقط.
+Upscaling	Upscaling
+Raises the FPS by rendering fewer pixels and filling in the rest. Also smooths edges.	يرفع FPS برسم وحدات بكسل أقل وإكمال الباقي. كما ينعم الحواف.
+Upscaling Quality	جودة Upscaling
+Native AA renders at full resolution and looks best. Ultra Performance is fastest.	يرسم Native AA بالدقة الكاملة وهو الأجمل. Ultra Performance هو الأسرع.
+Only used with Upscaling.	متاح مع Upscaling فقط.
+Render Scale	Render Scale
+Higher is sharper, lower is faster.	القيمة الأعلى أوضح، والأقل أسرع.
+Only used without Upscaling.	متاح بدون Upscaling فقط.
+Quality Preset	إعداد الجودة المسبق
+Sets textures, shadows and detail together.	يضبط الخامات والظلال والتفاصيل معا.
+Texture Quality	جودة الخامات
+Low uses less VRAM.	منخفضة تستهلك VRAM أقل.
+Texture Filtering	تصفية الأنسجة
+Keeps textures sharp at an angle, such as roads.	يحافظ على وضوح الخامات المائلة مثل الطرق.
+Shadow Quality	جودة الظلال
+How sharp shadows are.	مدى حدة الظلال.
+Shadow Distance	مسافة الظلال
+How far away shadows are drawn.	المسافة التي ترسم عندها الظلال.
+Detail Distance	مسافة التفاصيل
+How far away objects keep their detail.	المسافة التي تحتفظ عندها الأشياء بتفاصيلها.
+Ray-Traced Shadows	ظلال Ray-Traced
+More realistic shadows from the sun. Needs a fast graphics card.	ظلال شمس أكثر واقعية. يحتاج إلى بطاقة رسومات سريعة.
+Ray-Traced AO	Ray-Traced AO
+More realistic shading in corners. Needs a fast graphics card.	تظليل أكثر واقعية في الزوايا. يحتاج إلى بطاقة رسومات سريعة.
+This graphics card has no ray tracing.	لا تدعم بطاقة الرسومات هذه Ray Tracing.
+Field of View	مجال الرؤية
+How much you see at once.	مقدار ما تراه في آن واحد.
+Camera Distance	مسافة الكاميرا
+How far the camera stays behind you.	بُعد الكاميرا خلفك.
+Sharpening	زيادة حدة الصورة
+Makes the picture crisper.	تجعل الصورة أكثر وضوحا.
+Motion Blur	تشتت الحركة
+Blurs fast movement.	يضفي ضبابية على الحركة السريعة.
+Depth of Field	عمق الميدان
+Blurs what is out of focus.	يضفي ضبابية على ما هو خارج التركيز.
+Bloom	التوهج
+A glow around bright lights.	وهج حول الأضواء الساطعة.
+Lens Flares	توهج العدسة
+Reflections of bright lights in the lens.	انعكاسات الأضواء الساطعة في العدسة.
+Vignette	التظليل
+Darker corners of the picture.	تعتيم زوايا الصورة.
+Film Grain	تحبيب الصورة
+Fine noise over the picture.	حبيبات دقيقة على الصورة.
+Volume	مستوى الصوت
+How loud the game is.	مستوى صوت اللعبة.
+Audio Device	جهاز الصوت
+Where the sound comes out.	الجهاز الذي يخرج منه الصوت.
+Speaker Setup	إعداد مكبر الصوت
+Automatic matches your audio device.	تلقائي يطابق جهاز الصوت.
+Controller Sounds	أصوات وحدة التحكم
+Plays the sounds meant for the PS4 controller's speaker.	تشغيل الأصوات المخصصة لمكبر صوت وحدة تحكم PS4.
+Mute in Background	كتم الصوت في الخلفية
+Mutes the game while another window is in front.	يكتم صوت اللعبة أثناء وجود نافذة أخرى في المقدمة.
+The game already pauses in the background.	تتوقف اللعبة مؤقتا في الخلفية بالفعل.
+HUD Size	حجم HUD
+The size of the HUD.	حجم HUD.
+HUD Width	عرض HUD
+How far the HUD spreads out on an ultrawide screen.	مدى امتداد HUD على شاشة فائقة العرض.
+Only used on an ultrawide screen.	متاح على الشاشات فائقة العرض فقط.
+HUD Edge Distance	بعد HUD عن الحواف
+How far the HUD stays from the edges of the screen.	بعد HUD عن حواف الشاشة.
+Menu Size	حجم القوائم
+The size of the menus.	حجم القوائم.
+Performance Overlay	Overlay الأداء
+Shows the FPS and more in the corner.	يعرض FPS وغيره في زاوية الشاشة.
+Language	اللغة
+The language of voices, subtitles and menus.	لغة الأصوات والترجمة والقوائم.
+Skip Intro Logos	تخطي شعارات البداية
+Starts at the title screen.	تبدأ اللعبة من شاشة العنوان.
+Pause in Background	إيقاف مؤقت في الخلفية
+Pauses the game while another window is in front.	يوقف اللعبة مؤقتا أثناء وجود نافذة أخرى في المقدمة.
+Needs a game restart.	يتطلب إعادة تشغيل اللعبة.
+Mouse Sensitivity	حساسية الماوس
+How fast the mouse turns the camera.	سرعة تدوير الكاميرا بالماوس.
+Vertical Sensitivity	الحساسية العمودية
+How fast the mouse looks up and down.	سرعة النظر بالماوس إلى الأعلى والأسفل.
+Invert Mouse X	عكس محور X للماوس
+Moving the mouse right looks left.	تحريك الماوس إلى اليمين يوجه النظر إلى اليسار.
+Invert Mouse Y	عكس محور Y للماوس
+Moving the mouse forward looks down.	تحريك الماوس إلى الأمام يوجه النظر إلى الأسفل.
+Button Prompts	رموز الأزرار
+The buttons the game shows. Automatic follows what you play with.	الأزرار التي تعرضها اللعبة. تلقائي يتبع ما تلعب به.
+Keyboard & Mouse	لوحة المفاتيح والماوس
+Controller	وحدة التحكم
+Choose an action, then press its new key or mouse button.	اختر إجراء ثم اضغط مفتاحه الجديد أو زر الماوس.
+Choose an action, then press its new controller button.	اختر إجراء ثم اضغط زره الجديد في وحدة التحكم.
+Change Key...	تغيير المفتاح...
+Change Button...	تغيير الزر...
+Reset Bindings	إعادة ضبط المفاتيح
+Puts all keys and mouse buttons back to default.	يعيد كل المفاتيح وأزرار الماوس إلى الوضع الافتراضي.
+Puts all controller buttons back to default.	يعيد كل أزرار وحدة التحكم إلى الوضع الافتراضي.
+Move Forward	التحرك للأمام
+Move Back	التحرك للخلف
+Move Left	التحرك لليسار
+Move Right	التحرك لليمين
+Main Attack	الهجوم الأساسي
+Zoom	تقريب
+Heavy Attack	هجوم قوي
+Stasis Attack	هجوم التجميد
+Jump	قفز
+Dash	اندفاع
+Melee	قتال قريب
+Melee Finisher	الضربة القاضية
+Interact	تفاعل
+Neon Singularity	تفرد النيون
+Ping	استكشاف
+Pause Menu	قائمة الإيقاف المؤقت
+D-pad Up	زر الاتجاه لأعلى
+D-pad Left	زر الاتجاه لليسار
+D-pad Right	زر الاتجاه لليمين
+Right Stick (Press)	ضغط العصا اليمنى
+Walks, runs and climbs.	المشي والركض والتسلق.
+Shoots where you aim.	إطلاق النار حيث تصوب.
+Aims closer while held.	تصويب أقرب أثناء الضغط.
+Fires a strong shot.	إطلاق طلقة قوية.
+Holds enemies in the air.	تعليق الأعداء في الهواء.
+Jumps. Hold it in the air to glide.	القفز. اضغط مطولا في الهواء للانزلاق.
+Dashes. Hold it for light speed.	الاندفاع. اضغط مطولا للركض بسرعة الضوء.
+Hits nearby enemies.	ضرب الأعداء القريبين.
+Finishes off a nearby enemy.	القضاء على عدو قريب.
+Drains neon. Also works as the touchpad.	امتصاص النيون. يحل أيضا محل لوحة اللمس.
+Your strongest attack, once charged.	أقوى هجوم لديك بعد شحنه.
+Shows what is nearby and where to go.	إظهار ما حولك وإلى أين تذهب.
+Map, upgrades and options.	الخريطة والترقيات والخيارات.
+Starts missions, races and graffiti.	بدء المهام والسباقات والجرافيتي.
+Used where the game asks for it.	يستخدم عندما تطلبه اللعبة.
+Save Folder	مجلد الحفظ
+Where your saves are kept.	مكان ملفات حفظك.
+Backups to Keep	عدد النسخ الاحتياطية
+How many backups to keep.	عدد النسخ الاحتياطية المحتفظ بها.
+Restore a Backup	استعادة نسخة احتياطية
+Restores your saves from a backup.	يستعيد ملفات الحفظ من نسخة احتياطية.
+Restore this backup?	هل تريد استعادة هذه النسخة الاحتياطية؟
+Your current saves are backed up first.	يتم أولا نسخ ملفات حفظك الحالية احتياطيا.
+Restored the backup of {}.	تمت استعادة نسخة {}.
+The backup can't be restored. Nothing was changed. {}	تتعذر استعادة النسخة الاحتياطية. لم يتغير شيء. {}
+There are no backups yet.	لا توجد نسخ احتياطية بعد.
+Import PS4 Save	استيراد ملف حفظ PS4
+Put decrypted PS4 saves in {}.	ضع ملفات حفظ PS4 المفكوكة التشفير في {}.
+There is no PS4 save in {}.	لا يوجد ملف حفظ PS4 في {}.
+{} is imported.	تم استيراد {}.
+{} saves are imported.	تم استيراد {} من ملفات الحفظ.
+The save can't be imported. {}	يتعذر استيراد ملف الحفظ. {}
+It is still encrypted or from another game.	لا يزال مشفرا أو من لعبة أخرى.
+All ten save slots are full.	خانات الحفظ العشر ممتلئة كلها.
+Save Game	حفظ اللعبة
+Load Game	تحميل لعبة
+Delete a Save	حذف ملف حفظ
+New Save	حفظ جديد
+Keeps your other saves.	يحتفظ بملفات حفظك الأخرى.
+Saved by the game at a checkpoint.	حفظته اللعبة عند نقطة حفظ.
+Saved by you.	حفظته أنت.
+There are no saves.	لا توجد ملفات حفظ.
+Load this save?	هل تريد تحميل ملف الحفظ هذا؟
+Delete this save?	هل تريد حذف ملف الحفظ هذا؟
+Save the game?	هل تريد حفظ اللعبة؟
+Overwrite this save?	هل تريد الكتابة فوق ملف الحفظ هذا؟
+There isn't enough space to save.	لا توجد مساحة كافية للحفظ.
+This save is damaged.	ملف الحفظ هذا تالف.
+There is a problem with your saves.	هناك مشكلة في ملفات الحفظ.
+The game was loaded.	تم تحميل اللعبة.
+The save was deleted.	تم حذف ملف الحفظ.
+The game was saved.	تم حفظ اللعبة.
+Please wait.	يرجى الانتظار.
+Message	رسالة
+Error	خطأ
+Something went wrong ({}).	حدث خطأ ما ({}).
+Trophy Earned	تم ربح جائزة
+{} of {}	{} من {}
+Hidden Trophy	جائزة مخفية
+Its name shows once you earn it.	يظهر اسمها عند ربحها.
+Quit Game	إنهاء اللعبة
+Back to the desktop. Unsaved progress is lost.	العودة إلى سطح المكتب. ستفقد أي تقدم غير محفوظ.
+Keep Playing	متابعة اللعب
+Quit to Desktop	الخروج إلى سطح المكتب
+Yes	نعم
+No	لا
+OK	موافق
+Select	اختيار
+Change	تغيير
+Back	رجوع
+Default	الافتراضي
+Press a key	اضغط مفتاحا
+Press a button	اضغط زرا
+On	تشغيل
+Off	إيقاف تشغيل
+Fast	سريعة
+Low	منخفضة
+High	عالية
+Max	الأقصى
+Nearby Only	القريبة فقط
+Everywhere	في كل مكان
+FPS Only	FPS فقط
+Detailed	مفصل
+Custom	مخصصة
+Custom...	مخصص...
+Enter a number from 20 to 1000.	أدخل رقما من 20 إلى 1000.
+{} (Custom)	{} (مخصص)
+Same as Above	مثل ما سبق
+Automatic	تلقائي
+Automatic ({})	تلقائي ({})
+Unlimited	بلا حد
+Match Screen	مطابقة الشاشة
+Match Screen ({})	مطابقة الشاشة ({})
+Match Desktop	مطابقة سطح المكتب
+Windowed	نافذة
+Borderless	نافذة بلا حدود
+Fullscreen	ملء الشاشة
+Centered	في الوسط
+Full Width	بعرض الشاشة
+Original (PS4)	الأصلي (PS4)
+{} %	{} %
+{} % (Original)	{} % (الأصلي)
+{} (Original)	{} (الأصلي)
+{} (Ultrawide)	{} (Ultrawide)
+{} (Super Ultrawide)	{} (Super Ultrawide)
+{} % (Supersampling)	{} % (أخذ عينات فائق)
+{} % (Native)	{} % (الدقة الأصلية)
+Native AA	Native AA
+Quality	Quality
+Balanced	Balanced
+Performance	Performance
+Ultra Performance	Ultra Performance
+Stereo	ستيريو
+Surround	صوت محيطي
+Saved Games Folder	مجلد الألعاب المحفوظة
+Play	ابدأ اللعب
+Open Logs	فتح السجلات
+Join the Discord	انضم إلى Discord
+Uninstall	إلغاء التثبيت
+Uninstall...	إلغاء التثبيت...
+Update	تحديث
+Undo Update	التراجع عن التحديث
+Reset	إعادة الضبط
+Reset Settings...	إعادة ضبط الإعدادات...
+Game Folder	مجلد اللعبة
+The folder that holds the game and its update.	المجلد الذي يضم اللعبة وتحديثها.
+Choose...	اختيار...
+Open	فتح
+Check Files	فحص الملفات
+Stop	إيقاف
+Checking the game's files, {} %	جار فحص ملفات اللعبة، {} %
+Every file is intact.	جميع الملفات سليمة.
+Game found, version {}	تم العثور على اللعبة، الإصدار {}
+Choose the folder that holds the game and its update.	اختر المجلد الذي يضم اللعبة وتحديثها.
+The game isn't in this folder.	اللعبة ليست في هذا المجلد.
+Update {} is missing. Put it in a folder named {}.	التحديث {} مفقود. ضعه في مجلد باسم {}.
+{} is missing.	الملف {} مفقود.
+{} is still encrypted. The port needs decrypted files.	لا يزال الملف {} مشفرا. تحتاج نسخة الكمبيوتر إلى ملفات مفكوكة التشفير.
+{} is damaged.	الملف {} تالف.
+{} was changed. The port needs the original file.	تم تغيير الملف {}. تحتاج نسخة الكمبيوتر إلى الملف الأصلي.
+{} files are missing.	عدد الملفات المفقودة {}.
+{} files are damaged.	عدد الملفات التالفة {}.
+The logs list all of them.	السجلات تذكرها كلها.
+This is {}. The port needs inFAMOUS First Light.	هذه {}. تحتاج نسخة الكمبيوتر إلى inFAMOUS First Light.
+{} is untested but should work.	لم يتم اختبار {} لكن يفترض أن يعمل.
+This version of the game isn't supported yet. Please report it.	هذا الإصدار من اللعبة غير مدعوم بعد. يرجى الإبلاغ عنه.
+The update is version {}. The port needs {}.	إصدار التحديث هو {}. تحتاج نسخة الكمبيوتر إلى {}.
+Safe Mode	الوضع الآمن
+Starts once in a window with default settings.	يبدأ مرة واحدة في نافذة بالإعدادات الافتراضية.
+Desktop Shortcut	اختصار على سطح المكتب
+Start Menu Shortcut	اختصار في قائمة ابدأ
+App Menu Shortcut	اختصار في قائمة التطبيقات
+Check for Updates	التحقق من وجود تحديثات
+Looks for a new version when the launcher starts.	يبحث عن إصدار جديد عند بدء المشغل.
+Restore	استعادة
+Cancel	إلغاء
+Close	إغلاق
+Backup of {}	نسخة احتياطية بتاريخ {}
+Backups	النسخ الاحتياطية
+No Backup	لا توجد نسخة احتياطية
+There is no PS4 save in that folder.	لا يوجد ملف حفظ PS4 في ذلك المجلد.
+Press the new key for {}. Esc keeps {}.	اضغط المفتاح الجديد لإجراء {}. يبقي Esc على {}.
+Press the new button for {}. Esc keeps {}.	اضغط الزر الجديد لإجراء {}. يبقي Esc على {}.
+All keys and buttons are back to default.	تمت إعادة كل المفاتيح والأزرار إلى الوضع الافتراضي.
+Put all settings back to default?	إعادة كل الإعدادات إلى الافتراضي؟
+All settings are back to default.	تمت إعادة كل الإعدادات إلى الوضع الافتراضي.
+The settings can't be read.	تتعذر قراءة الإعدادات.
+The settings can't be saved. {}	يتعذر حفظ الإعدادات. {}
+Remove the port from this PC? The game's files stay.	هل تريد إزالة نسخة الكمبيوتر من هذا الجهاز؟ ستبقى ملفات اللعبة.
+Delete saves too	حذف ملفات الحفظ أيضا
+The port is removed.	تمت إزالة نسخة الكمبيوتر.
+The port is removed. Delete the rest by hand. {}	تمت إزالة نسخة الكمبيوتر. احذف الباقي بنفسك. {}
+Settings chosen for your {}.	تم اختيار الإعدادات لـ {}.
+Choosing settings for this PC...	جار اختيار الإعدادات لهذا الكمبيوتر...
+Shaders	Shaders
+Not prepared yet, takes a few minutes	لم تجهز بعد، تستغرق بضع دقائق
+Preparing shaders, {} %	جار تجهيز Shaders، {} %
+Ready	جاهزة
+Ready, except for some shaders	جاهزة باستثناء بعض Shaders
+Prepare Shaders	تجهيز Shaders
+The shaders are ready.	أصبحت Shaders جاهزة.
+The shaders aren't prepared yet. The game may stutter without them.	لم يتم تجهيز Shaders بعد. قد تتقطع اللعبة بدونها.
+Play Anyway	اللعب على أي حال
+Settings and saves were carried over from {}.	تم نقل الإعدادات وملفات الحفظ من {}.
+Some settings or saves weren't carried over. {}	لم يتم نقل بعض الإعدادات أو ملفات الحفظ. {}
+The shortcut can't be changed. {}	يتعذر تغيير الاختصار. {}
+Version {} is out.	الإصدار {} متاح الآن.
+Downloading version {}, {} %	جار تنزيل الإصدار {}، {} %
+Installing...	جار التثبيت...
+Version {} is installed.	تم تثبيت الإصدار {}.
+The update was interrupted. The old version is back.	توقف التحديث قبل اكتماله. تمت استعادة الإصدار القديم.
+The new version didn't start. The old one is back.	لم يعمل الإصدار الجديد. تمت استعادة الإصدار القديم.
+Close the game first.	أغلق اللعبة أولا.
+The download stopped. {}	توقف التنزيل. {}
+The download is damaged. Nothing was changed.	ملف التنزيل تالف. لم يتغير شيء.
+The update can't be installed. {}	يتعذر تثبيت التحديث. {}
+The file can't be saved. {}	يتعذر حفظ الملف. {}
+Download	تنزيل
+DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	يحتاج DLSS إلى ملف من NVIDIA. هل تريد تنزيله الآن؟ بذلك تقبل ترخيص NVIDIA.
+License	الترخيص
+Not Now	ليس الآن
+Downloading DLSS, {} %	جار تنزيل DLSS، اكتمل {} %
+DLSS is ready.	أصبحت DLSS جاهزة.
+There are no logs yet.	لا توجد سجلات بعد.
+The game is running.	اللعبة قيد التشغيل.
+The game can't be started. {}	يتعذر تشغيل اللعبة. {}
+The game didn't close properly last time. Safe Mode may help.	لم تغلق اللعبة بشكل صحيح في المرة السابقة. قد يفيد الوضع الآمن.
+The game was closed by another program.	أغلق برنامج آخر اللعبة.
+The game was started the wrong way. Use the launcher.	تم تشغيل اللعبة بطريقة خاطئة. استخدم المشغل.
+The graphics driver stopped responding. Updating it may help.	توقف برنامج تشغيل الرسومات عن الاستجابة. قد يفيد تحديثه.
+The game is already running.	اللعبة قيد التشغيل بالفعل.
+The game's files weren't found.	لم يتم العثور على ملفات اللعبة.
+The game's files are incomplete or damaged.	ملفات اللعبة غير مكتملة أو تالفة.
+The port needs inFAMOUS First Light with update 1.04.	تحتاج نسخة الكمبيوتر إلى inFAMOUS First Light مع التحديث 1.04.
+The game needs Vulkan 1.3. Updating your graphics driver may help.	تحتاج اللعبة إلى Vulkan 1.3. قد يفيد تحديث برنامج تشغيل الرسومات.
+The port can't write to its folder. The disk may be full.	لا تستطيع نسخة الكمبيوتر الكتابة في مجلدها. قد يكون القرص ممتلئا.
+Another program is blocking the game. Close overlays and try again.	برنامج آخر يعيق اللعبة. أغلق برامج Overlay وحاول مرة أخرى.
+Your processor is too old for the game.	معالجك قديم جدا بالنسبة إلى اللعبة.
+Your PC ran out of memory. Close other programs and try again.	نفدت ذاكرة الكمبيوتر. أغلق البرامج الأخرى وحاول مرة أخرى.
+The game couldn't start. The logs show what happened.	تعذر بدء اللعبة. توضح السجلات ما حدث.
+The game stopped because of an error. The logs show what happened.	توقفت اللعبة بسبب خطأ. توضح السجلات ما حدث.
+The game crashed. The logs show what happened.	تعطلت اللعبة. توضح السجلات ما حدث.
+Space	مسافة
+Enter	Enter
+Backspace	Backspace
+Esc	Esc
+Caps Lock	Caps Lock
+Print Screen	Print Screen
+Scroll Lock	Scroll Lock
+Insert	Insert
+Home	Home
+Page Up	Page Up
+Delete	Delete
+End	End
+Page Down	Page Down
+Right Arrow	السهم لليمين
+Left Arrow	السهم لليسار
+Down Arrow	السهم لأسفل
+Up Arrow	السهم لأعلى
+Num Lock	Num Lock
+Menu Key	مفتاح القائمة
+Left Ctrl	Ctrl الأيسر
+Left Shift	Shift الأيسر
+Left Alt	Alt الأيسر
+Right Ctrl	Ctrl الأيمن
+Right Shift	Shift الأيمن
+Right Alt	Alt الأيمن
+Shift	Shift
+Ctrl	Ctrl
+Alt	Alt
+Left Mouse Button	زر الماوس الأيسر
+Right Mouse Button	زر الماوس الأيمن
+Middle Mouse Button	زر الماوس الأوسط
+Mouse Button 4	زر الماوس 4
+Mouse Button 5	زر الماوس 5
+Wheel Up	عجلة الماوس لأعلى
+Wheel Down	عجلة الماوس لأسفل
+LMB	LMB
+RMB	RMB
+MMB	MMB
+Numpad {}	لوحة الأرقام {}
+D-pad Down	زر الاتجاه لأسفل
+Cross	زر أكس
+Circle	زر دائرة
+Square	زر مربع
+Triangle	زر مثلث
+Mouse	الماوس
+Move	تحرك

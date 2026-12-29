@@ -1309,6 +1309,48 @@ impl More {
         }
     }
 }
+/// How many a number of the player's own choice, `most`, may bring: as many as leave the game thirty frames a second of its own, under a limit or V-Sync, which hold all pictures together, as by what the
+/// card can do. (With 4x at a limit of 60 it had fifteen, and moved and answered like that: the author, 2026-12-29. After their other ports ports, `allowed` and `Leaves` there.)
+#[derive(Default)]
+struct Leaves {
+    number: Option<usize>,
+    other: Option<Instant>,
+    more: More,
+}
+impl Leaves {
+    fn frame(&mut self, work: (f64, f64), limit: f64, most: usize) -> usize {
+        let most = under(limit, most);
+        let is = self.number.unwrap_or(most).min(most);
+        if work.0 == 0.0 {
+            return is;
+        }
+        let (right, now) = (leaves(is, work, most), Instant::now());
+        self.more.holds(now);
+        if right == is {
+            self.other = None;
+        } else if self.other.get_or_insert(now).elapsed() >= if right > is { self.more.after() } else { Duration::from_millis(250) } {
+            self.more.changes(right > is, now);
+            self.other = None;
+            self.number = Some(right);
+            return right;
+        }
+        self.number = Some(is);
+        is
+    }
+}
+/// So many of these fit under a limit of so many pictures a second. (A hair more than thirty isn't asked: 59.94 is a limit of 60.)
+fn under(limit: f64, most: usize) -> usize {
+    ((limit / 29.5) as usize).saturating_sub(1).min(most)
+}
+/// By the card's milliseconds for a frame and for one between, with `is` of them now. (More only where they surely leave the game its thirty.)
+fn leaves(is: usize, work: (f64, f64), most: usize) -> usize {
+    let whole = |n: usize| work.0 + n as f64 * work.1;
+    if is > 0 && whole(is) > 34.0 {
+        return (1..is).rev().find(|n| whole(*n) <= 34.0).unwrap_or(0);
+    }
+    (is + 1..=most).take_while(|n| whole(*n) <= 30.0).last().unwrap_or(is)
+}
+
 /// How long the game would take from one frame to the next by itself, without a limit and with none between, and how much longer that is than the work on one (`Room::over`). A frame came every
 /// `each` milliseconds, `waited` of them the game stood still (in all, and of that for the card), and the card worked `card` on it. While there are none between (`alone`) that is what a frame takes
 /// less what it was held for the limit and the display; with some it is held for them too, so there it goes by the work on it. (Until 2026-12-26 the time from frame to frame counted as the
@@ -1358,6 +1400,8 @@ fn room(now: usize, own: f64, work: (f64, f64), limit: f64) -> usize {
 static TELL_PEOPLE: AtomicU8 = AtomicU8::new(0);
 static EVERY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static AHEAD: AtomicU8 = AtomicU8::new(0);
+/// The number holds whatever the game is left with: for tests.
+static FIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn step(words: &[&str]) -> Result<(), String> {
     let k = draw::card().ok_or("there is no card")?;
     let on = |on: bool| {
@@ -1371,6 +1415,12 @@ pub fn step(words: &[&str]) -> Result<(), String> {
     match words {
         ["auto"] => {
             MODE.store(AUTO, Relaxed);
+            on(true);
+        }
+        // (The player's choice: twice, three or four times the game's own frames, where that leaves it thirty.)
+        [n @ ("2x" | "3x" | "4x")] => {
+            FIXED.store(false, Relaxed);
+            MODE.store(n.as_bytes()[0] - b'1', Relaxed);
             on(true);
         }
         ["off"] => {
@@ -1400,13 +1450,14 @@ pub fn step(words: &[&str]) -> Result<(), String> {
         }
         // (With none: the frames are made so that they can be run again, and nothing more.)
         [n] if n.parse::<u8>().is_ok_and(|n| n as usize <= MOST) => {
+            FIXED.store(true, Relaxed);
             MODE.store(n.parse().unwrap(), Relaxed);
             on(true);
         }
         ["signs", on] => crate::marks::ON.store(*on != "off", Relaxed),
         // (Whose bones the next frames' draws read, and who of them is known: into the log.)
         ["people"] => TELL_PEOPLE.store(2, Relaxed),
-        _ => return Err("between auto | off | signs on|off | 0 to 3 | same <name> | keep <name> | with <name> | look <name>".into()),
+        _ => return Err("between auto | off | 2x | 3x | 4x | signs on|off | 0 to 3 | same <name> | keep <name> | with <name> | look <name>".into()),
     }
     if t.same.is_some() || t.keep.is_some() || t.with.is_some() {
         on(true);
@@ -1508,6 +1559,7 @@ struct Between {
     others: Vec<Person>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
     room: Room,
+    leaves: Leaves,
     /// How far each thing went in the last frame, by where it was then; and how far those that are known ahead were to go in this one (for `forecast`).
     went: QuickMap<(i32, i32, i32), [f32; 3]>,
     told_of: QuickMap<(i32, i32, i32), [f32; 3]>,
@@ -2476,9 +2528,14 @@ impl Between {
         }
         let n = match MODE.load(Relaxed) {
             AUTO => self.room.frame(k),
-            n => {
+            // (`between 1` and the like of a test: so many whatever comes.)
+            n if FIXED.load(Relaxed) => {
                 self.room.frame(k);
                 n as usize
+            }
+            n => {
+                self.room.frame(k);
+                self.leaves.frame(self.room.work, limit(), n as usize)
             }
         };
         let every = EVERY.load(Relaxed) as u64;
@@ -2895,6 +2952,18 @@ mod tests {
         // One that makes 80 by itself keeps one, and stays with it; the card's own limit counts too.
         assert_eq!(settles(10.4, 4.0, 3.5, 165.0), (1, 0));
         assert_eq!(settles(6.0, 13.0, 3.0, 165.0).0, 1);
+    }
+
+    #[test]
+    fn a_number_of_ones_own_leaves_the_game_thirty_frames() {
+        // By the limit: 60 bears one between, 90 two, 120 all three, 59.94 is as good as 60, and 30 bears none.
+        assert_eq!([60.0, 59.94, 90.0, 120.0, 165.0, 30.0, f64::MAX].map(|l| under(l, 3)), [1, 1, 2, 3, 3, 0, 3]);
+        assert_eq!(under(240.0, 1), 1);
+        // By the card: 17 ms for a frame and 11 for each between, one. A quick one keeps all; one that takes 40 has none; what fits comes back only with room to spare.
+        assert_eq!([leaves(3, (17.0, 11.0), 3), leaves(1, (17.0, 11.0), 3), leaves(3, (3.0, 2.5), 3), leaves(2, (40.0, 30.0), 3)], [1, 1, 3, 0]);
+        assert_eq!([leaves(0, (9.0, 8.0), 3), leaves(0, (16.0, 15.0), 3)], [2, 0]);
+        let mut l = Leaves::default();
+        assert_eq!((l.frame((0.0, 0.0), 60.0, 3), l.frame((2.0, 1.5), 60.0, 3), l.frame((2.0, 1.5), f64::MAX, 3)), (1, 1, 1));
     }
 
     #[test]

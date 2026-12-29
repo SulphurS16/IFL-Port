@@ -1,7 +1,7 @@
 //! Letters the game's own fonts lack.
 //!
 //! A copy of the game has the letters of its own languages, and of Japanese, Korean and Chinese maybe no more than its own texts need. The port's words, the name of a folder or of a save can
-//! want others. A text with such a letter is written with a font of the player's system altogether (`sys::fonts_of_the_east`): every letter our texts in that language need is drawn once, as
+//! want others. A text with such a letter is written with a font of the player's system altogether (`sys::fonts_for`): every letter our texts in that language need is drawn once, as
 //! large as it stands on the screen, onto a picture of our own, and a font as the engine has them is made around it. So `paper` writes with it as with the game's, signs of buttons
 //! between the letters included. A picture is made beside the game; until it is there its texts aren't, for a frame or a few.
 //!
@@ -96,7 +96,7 @@ pub fn hand(main: Font, style: Style, text: &[char]) -> Hand {
     let pixels = crate::display::wished().0[1].max(1) as f32 / 1080.0;
     let by = get::<f32>(main.0 + at::SCALE) * LETTER * style.size * pixels;
     let down = (get::<u16>(main.0 + at::LINE) as f32 * DOWN).trunc();
-    let language = Some(config::texts::now()).filter(|l| config::texts::of_the_east(l) || *l == "russian").unwrap_or("japanese");
+    let language = Some(config::texts::now()).filter(|l| config::texts::of_the_systems(l) || *l == "russian").unwrap_or("japanese");
     let of = For {
         language,
         bold: style.font != 0,
@@ -153,7 +153,7 @@ fn face(language: &str, bold: bool) -> Option<Face> {
     // (Each is read once and stays.)
     static READ: Mutex<Vec<(std::path::PathBuf, &'static [u8])>> = Mutex::new(Vec::new());
     let mut read = READ.lock().unwrap();
-    for (file, which) in sys::fonts_of_the_east(language, bold) {
+    for (file, which) in sys::fonts_for(language, bold) {
         let bytes = match read.iter().find(|r| r.0 == file) {
             Some(r) => r.1,
             None => {
@@ -174,7 +174,7 @@ fn face(language: &str, bold: bool) -> Option<Face> {
 pub fn can(language: usize) -> bool {
     static CAN: [std::sync::OnceLock<bool>; config::texts::LANGUAGES.len()] = [const { std::sync::OnceLock::new() }; config::texts::LANGUAGES.len()];
     let name = config::texts::LANGUAGES[language].0;
-    *CAN[language].get_or_init(|| !config::texts::of_the_east(name) || sys::fonts_of_the_east(name, false).iter().any(|f| f.0.is_file()))
+    *CAN[language].get_or_init(|| !config::texts::of_the_systems(name) || sys::fonts_for(name, false).iter().any(|f| f.0.is_file()))
 }
 
 /// All letters on one picture, a pixel apart, and the table that says where, by their numbers.
