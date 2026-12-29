@@ -40,8 +40,8 @@ impl Moments {
         // (It moves slowly, or would be uneven itself.)
         self.after = if self.n <= LATE { most } else { self.after + (most - self.after).clamp(step * -0.003, step * 0.03) };
         // (No picture waits longer than from one of the game's frames to the next. Those between two frames can only be made once the next one is known, which is ready soon after them and has to wait until all
-        // of them have had their turn. Until 2026-12-29 none waited longer than one step: with 4x at a limit of 165 four pictures came within 3 ms, then none for 20, `vs1`. Nobody saw it, as V-Sync was on
-        // from the start then and the display's own steps paced them.)
+        // of them have had their turn. Until 2026-12-29 none waited longer than one step: without V-Sync three or four from one frame to the next came 2 and 10 ms apart in turns instead of every 6.05
+        // (a test run, `switch turns`). With V-Sync the display's own steps pace them, so nobody saw it.)
         Duration::from_secs_f64(self.after.clamp(us, us + step * pictures.max(1) as f64) / 1e6)
     }
 }

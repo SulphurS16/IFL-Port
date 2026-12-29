@@ -25,7 +25,7 @@ layout(push_constant) uniform Constants {
     float scale;      // the game's own HDR: so many times its light, at most so many nits
     float peak;
 };
-const uint BICUBIC = 1, GAMMA = 2, OVER = 4, PQ = 8, LINEAR = 16, BEFORE = 32, ONLY_MENUS = 64, CODED = 128;
+const uint BICUBIC = 1, GAMMA = 2, OVER = 4, PQ = 8, LINEAR = 16, BEFORE = 32, ONLY_MENUS = 64, CODED = 128, TELEVISION = 256;
 layout(location = 0) in vec2 at;
 layout(location = 0) out vec4 color;
 
@@ -70,6 +70,13 @@ float curve(float v, uint channel) {
     uint i = min(uint(x), 1023u);
     Numbers table = Numbers(gamma);
     return mix(table.n[i * 3 + channel], table.n[i * 3 + 3 + channel], x - float(i));
+}
+// What the console's video output makes of a picture. The numbers it is given stand for light by the curve of computers' displays (sRGB), those it sends out by that of televisions (BT.709): darker, the
+// more so the darker it is. (Held against recordings of a PS4 and a PS4 Pro at 16 levels, 2026-12-29: within half a step of 255.)
+vec3 television(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 l = mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+    return mix(1.099 * pow(l, vec3(0.45)) - 0.099, 4.5 * l, lessThan(l, vec3(0.018)));
 }
 vec3 to_pq(vec3 nits) {
     const float m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
@@ -116,6 +123,10 @@ void main() {
     bool dither = false;
     if ((flags & GAMMA) != 0) {
         c = vec3(curve(c.r, 0), curve(c.g, 1), curve(c.b, 2));
+        dither = true;
+    }
+    if ((flags & TELEVISION) != 0) {
+        c = television(c);
         dither = true;
     }
     // (The game's own brightness: on the console a curve of the video output.)

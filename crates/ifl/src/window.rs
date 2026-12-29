@@ -145,6 +145,9 @@ pub fn uneven() -> Option<(u64, f64, u64)> {
 }
 /// (To compare, `switch even_shown on|off` in a list of steps: whether frames are shown the same time after their beginning where there is a limit.)
 pub static EVENLY: AtomicBool = AtomicBool::new(true);
+/// The picture goes out as the console's video output sends it, in the coding of televisions (`screen::Look`). (To compare, `switch television off`: as it is drawn, which looked right by itself until it was
+/// held against recordings of a PS4 on 2026-12-29: the dark parts were up to 1.4 times as light, as on every PC that shows what the game draws as if that were for a computer's display.)
+pub static TELEVISION: AtomicBool = AtomicBool::new(true);
 /// (To compare, `switch turns off`: whether each picture between two frames may wait as long as from one of the game's frames to the next, or no longer than one step.)
 pub static TURNS: AtomicBool = AtomicBool::new(true);
 /// When pictures are on the screen. None: there is no window.
@@ -207,7 +210,7 @@ impl Show for Frames {
         crate::hitches::picture(when.max(Instant::now()), of.1);
         // (Ten bits a colour: the game's HDR, in HDR10's terms.)
         let coded = d.format.family().0 == 23;
-        let look = screen::Look { coded, light: crate::display::light(coded), ..Default::default() };
+        let look = screen::Look { coded, light: crate::display::light(coded), television: !coded && TELEVISION.load(Relaxed), ..Default::default() };
         let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &look, when, of));
         crate::display::HDR_TAKEN.store(self.window.takes_hdr(), Relaxed);
         WAITS.store(self.window.waits(), Relaxed);

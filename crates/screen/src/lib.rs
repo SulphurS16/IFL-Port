@@ -51,6 +51,8 @@ pub struct Look {
     pub only_menus: bool,
     /// The picture is in HDR10's terms itself (its curve, its colours).
     pub coded: bool,
+    /// It goes out as the console's video output sends it: in the coding of televisions, darker in its dark and middle parts than the numbers it was drawn in say on a computer's display.
+    pub television: bool,
     pub light: Light,
 }
 
@@ -121,7 +123,7 @@ impl Screen {
         c.plain_state();
         c.viewports(&[Viewport { x: at.x as f32, y: at.y as f32, width: at.width as f32, height: at.height as f32, min: 0.0, max: 1.0 }], &[at]);
         let enlarged = at.width > size.0 || at.height > size.1;
-        let mut flags = (look.bicubic && enlarged) as u32 | (look.gamma.is_some() as u32) << 1 | (look.over.is_some() as u32) << 2 | (look.before.is_some() as u32) << 5 | (look.only_menus as u32) << 6 | (look.coded as u32) << 7;
+        let mut flags = (look.bicubic && enlarged) as u32 | (look.gamma.is_some() as u32) << 1 | (look.over.is_some() as u32) << 2 | (look.before.is_some() as u32) << 5 | (look.only_menus as u32) << 6 | (look.coded as u32) << 7 | (look.television as u32) << 8;
         let (mut paper, mut ratio) = (200.0, 1.0);
         if let Some(h) = look.hdr {
             flags |= if h.linear { 16 } else { 8 };
