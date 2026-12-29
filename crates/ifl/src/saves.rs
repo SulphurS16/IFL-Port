@@ -268,7 +268,7 @@ for_game! {
         let mut open = OPEN.lock().unwrap();
         let mut save = Open { at: at.clone(), new: None, failed: clib::stdio::failed() };
         if title.is_empty() {
-            // (One of another port's of the same name is none of ours, though the game would read it.)
+            // (One of inFAMOUS Second Son's of the same name is none of ours, though the game would read it.)
             if !is_ours(&name, &at) {
                 return;
             }
@@ -279,7 +279,7 @@ for_game! {
                 return;
             }
         } else {
-            // (Where one of another port's lies, none of ours comes: the player is told.)
+            // (Where one of the other game's lies, none of ours comes: the player is told.)
             let free = saves::is_free(&all(), &name, is_ours);
             let begun = free.and_then(|()| saves::beside(&at)).and_then(|new| std::fs::write(new.join(ABOUT), format!("{title}\n{}\n", text(about))).map(|_| new));
             match begun {

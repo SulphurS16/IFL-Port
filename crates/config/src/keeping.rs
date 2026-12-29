@@ -10,8 +10,8 @@ use std::time::SystemTime;
 /// 2026-12-29 only the last was taken, and a save made with an earlier version of the game was refused.)
 pub const FILE: &str = "dis.dat";
 const FORMS: std::ops::RangeInclusive<u32> = 0x7c..=0x8a;
-/// Those of another port's, the same engine one game earlier. Its saves have the same names, and this game would read them as its own.
-const SECOND_SONS: std::ops::RangeInclusive<u32> = 0x73..=0x7b;
+/// Those of inFAMOUS Second Son's saves, the same engine one game earlier. They have the same names, and this game would read them as its own.
+const EARLIER_GAMES: std::ops::RangeInclusive<u32> = 0x73..=0x7b;
 /// What the game calls its saves, by the numbers it has for them: two it makes itself at checkpoints, the player's ten, two for its options.
 pub const NAMES: [&str; 14] = [
     "infamousssAuto0", "infamousssAuto1", "infamousssUser0", "infamousssUser1", "infamousssUser2", "infamousssUser3", "infamousssUser4", "infamousssUser5", "infamousssUser6", "infamousssUser7", "infamousssUser8",
@@ -25,13 +25,13 @@ pub const IMPORT: &str = "saves-import";
 ///
 /// (From another port of the author's, c5ff622, the other way round. Until 2026-12-29 it went by the names alone: with one folder chosen for both games each would have taken the other's saves for its own.)
 pub fn ours(name: &str, at: &Path) -> bool {
-    NAMES.contains(&name) && !form(at).is_some_and(|f| SECOND_SONS.contains(&f))
+    NAMES.contains(&name) && !form(at).is_some_and(|f| EARLIER_GAMES.contains(&f))
 }
 /// Whether there are any in it.
 pub fn has(at: &Path) -> bool {
     !saves::names(at, FILE, ours).is_empty()
 }
-/// Where the saves go when the player points at a folder: into one of their own in it, so that they never lie among other things, nor where another port may come to put its own. Unless it is theirs already, by its
+/// Where the saves go when the player points at a folder: into one of their own in it, so that they never lie among other things, nor where inFAMOUS Second Son may come to put its own. Unless it is theirs already, by its
 /// name or by what is in it.
 pub fn place(picked: &Path) -> PathBuf {
     let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
@@ -40,14 +40,14 @@ pub fn place(picked: &Path) -> PathBuf {
     let own = picked.join(NAME);
     if !own.is_dir() && (name(picked) == NAME || has(picked)) { picked.into() } else { own }
 }
-/// Where the saves lie: in the player's folder, or in the one they chose (a whole path). As soon as any of another port's lie right in there (somebody copied them to it, or wrote it into the settings), in one of their
+/// Where the saves lie: in the player's folder, or in the one they chose (a whole path). As soon as any of inFAMOUS Second Son's lie right in there (somebody copied them to it, or wrote it into the settings), in one of their
 /// own in it, for good: this game has the same names for its saves, and what it keeps by itself at checkpoints would be turned away each time.
 pub fn folder(user: &Path, chosen: &str) -> PathBuf {
     let at = Some(PathBuf::from(chosen.trim())).filter(|p| p.is_absolute()).unwrap_or_else(|| user.join("saves"));
     let own = at.join(NAME);
     if own.is_dir() || NAMES.iter().any(|n| !ours(n, &at.join(n))) { own } else { at }
 }
-/// The saves lie in `now`, and lay in `was`. If there are none yet, those from before go along, first of all what lies right beside that folder (among another port's: `folder`). They stay where they were besides.
+/// The saves lie in `now`, and lay in `was`. If there are none yet, those from before go along, first of all what lies right beside that folder (among the other game's: `folder`). They stay where they were besides.
 /// What couldn't, and why.
 pub fn go_along(was: &Path, now: &Path) -> Vec<(PathBuf, std::io::Error)> {
     let beside = now.parent().filter(|_| now.ends_with(NAME));
@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(std::fs::read(to.join("infamousssUser0").join(FILE)).unwrap(), b"the player's");
         let l = list(&t.join("import"));
         assert_eq!((l.len(), l[0].label.as_str(), l[0].by_itself), (1, "infamousssAuto0", true));
-        // One of an earlier version of the game is; a sealed one and another port's aren't.
+        // One of an earlier version of the game is; a sealed one and those of inFAMOUS Second Son aren't.
         for (begins, is) in [([0x7c, 0, 0, 0], true), ([0x8a, 0, 0, 0], true), (*b"seal", false), ([0x7b, 0, 0, 0], false), ([0x8b, 0, 0, 0], false)] {
             std::fs::write(from.join(FILE), begins).unwrap();
             assert_eq!(open(&from), is);
@@ -177,16 +177,16 @@ mod tests {
         put("theirs/infamousssUser3", [0x7b, 0, 0, 0]);
         put("theirs/another game", [0x8a, 0, 0, 0]);
         put("damaged/infamousssAuto1", [0; 4]);
-        // (One of another port's that isn't in its place yet.)
+        // (One of the other game's that isn't in its place yet.)
         put("waits/infamousssAuto0.new1", [0x73, 0, 0, 0]);
         std::fs::write(t.join("waits/infamousssAuto0.new1/.whole"), "").unwrap();
         for (at, right) in [("mine/infamousssUser3", true), ("theirs/infamousssUser3", false), ("theirs/another game", false), ("damaged/infamousssAuto1", true), ("mine/infamousssUser10", false), ("mine/infamousss", false), ("mine/infamousssUser3.new1", false), ("waits/infamousssAuto0", false)] {
             assert_eq!(is(at), right, "{at}");
         }
-        // Nothing of this game's comes where one of another port's is, or is about to be.
+        // Nothing of this game's comes where one of the other game's is, or is about to be.
         let free = |at: &str, name: &str| saves::is_free(&t.join(at), name, ours).is_ok();
         assert_eq!([free("mine", "infamousssUser3"), free("theirs", "infamousssUser3"), free("theirs", "infamousssUser4"), free("waits", "infamousssAuto0")], [true, false, true, false]);
-        // A folder with other things, another port's saves among them, or with nothing gets one for them; one with this game's saves, and one of that name, is taken as it is.
+        // A folder with other things, the other game's saves among them, or with nothing gets one for them; one with this game's saves, and one of that name, is taken as it is.
         std::fs::create_dir_all(t.join("documents/letters")).unwrap();
         std::fs::create_dir_all(t.join("empty")).unwrap();
         for at in ["documents", "empty", "theirs", "waits", "nowhere"] {
@@ -196,7 +196,7 @@ mod tests {
         let own = t.join("documents").join(NAME);
         std::fs::create_dir_all(own.join("a folder")).unwrap();
         assert_eq!([place(&own), place(&t.join("documents"))], [own.clone(), own]);
-        // Where another port's saves come to lie among this game's, those get a folder of their own there and go along, and stay in it once the others are gone.
+        // Where the other game's saves come to lie among this game's, these get a folder of their own there and go along, and stay in it once the others are gone.
         let user = t.join("user");
         put("user/saves/infamousssAuto0", [0x8a, 0, 0, 0]);
         put("user/saves/infamousssUser1", [0x7c, 0, 0, 0]);

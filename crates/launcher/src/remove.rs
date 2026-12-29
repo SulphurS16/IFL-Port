@@ -32,7 +32,7 @@ pub fn remove(root: &Path, paths: &Paths, saves: Option<&Path>) -> Result<(), St
     let of = |names: &[&str]| -> Vec<PathBuf> { [&paths.user, &paths.made].iter().flat_map(|d| names.iter().map(|n| d.join(n))).collect() };
     paths.sets().iter().chain(&paths.makes()).chain(&of(&MORE)).for_each(|p| gone(p));
     if let Some(s) = saves {
-        // (Only this game's saves, right in the folder: the player may have chosen one with other things in it, and another port's saves have the same names. One that waited beside its place goes there first.)
+        // (Only this game's saves, right in the folder: the player may have chosen one with other things in it, and inFAMOUS Second Son's saves have the same names. One that waited beside its place goes there first.)
         let _ = saves::settle_all(s, true, keeping::ours);
         keeping::NAMES.iter().map(|n| (n, s.join(n))).filter(|(n, p)| keeping::ours(n, p)).for_each(|(_, p)| gone(&p));
         of(&WITH_SAVES).iter().for_each(|p| gone(p));
@@ -81,7 +81,7 @@ mod tests {
         // The saves too, at the player's word, from wherever they lie; another thing in that folder stays, and an empty folder goes.
         put("elsewhere/infamousssAuto0/dis.dat", "\u{7f}\0\0\0 a save");
         put("elsewhere/infamousssUser2/about.txt", "half a save");
-        put("elsewhere/infamousssUser1/dis.dat", "s\0\0\0 another port's");
+        put("elsewhere/infamousssUser1/dis.dat", "s\0\0\0 the other game's");
         put("elsewhere/another game/x", "x");
         put("elsewhere/another game/backup/dis.dat", "\u{7f}\0\0\0 a save");
         put("elsewhere/letters.new2/x", "x");
