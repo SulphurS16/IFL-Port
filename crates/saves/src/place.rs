@@ -93,8 +93,8 @@ pub fn put(new: &Path, save: &Path, alone: bool) -> io::Result<Option<io::Error>
 pub(crate) fn mark(new: &Path, alone: bool) -> io::Result<()> {
     let l = under(new)?;
     for f in &l {
-        // (One that can't be opened just now is on its way to the disk all the same.)
-        match files::patiently(PATIENCE, || std::fs::OpenOptions::new().write(true).open(new.join(f))?.sync_all()) {
+        // (Whoever wrote them well has seen to that already. One that can't be opened just now is on its way to the disk all the same, and the mark mustn't wait for it.)
+        match files::patiently(Duration::from_millis(50), || std::fs::OpenOptions::new().write(true).open(new.join(f))?.sync_all()) {
             Err(e) if !files::in_the_way(&e) => return Err(e),
             _ => {}
         }
@@ -126,6 +126,7 @@ fn over(save: &Path, patience: Duration) -> io::Result<()> {
     for f in under(&new)? {
         let to = save.join(&f);
         files::patiently(patience, || std::fs::create_dir_all(to.parent().unwrap_or(save)))?;
+        unlock(&to);
         files::patiently(patience, || std::fs::rename(new.join(&f), &to))?;
     }
     if !names.is_empty() {
@@ -134,6 +135,18 @@ fn over(save: &Path, patience: Duration) -> io::Result<()> {
         }
     }
     gone(&new, patience)
+}
+/// Windows replaces no file that is write-protected, and one a player copied from somewhere may be.
+fn unlock(p: &Path) {
+    #[cfg(windows)]
+    if let Ok(m) = std::fs::metadata(p) {
+        let mut may = m.permissions();
+        if may.readonly() {
+            may.set_readonly(false);
+            let _ = std::fs::set_permissions(p, may);
+        }
+    }
+    let _ = p;
 }
 /// A folder beside a save's place goes, its mark first: without that it is nothing.
 pub(crate) fn gone(p: &Path, patience: Duration) -> io::Result<()> {
@@ -155,8 +168,12 @@ pub fn names(saves: &Path, file: &str) -> Vec<String> {
     let mut l: Vec<String> = std::fs::read_dir(saves).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).map(|n| beside_what(&n).map_or(n.clone(), |x| x.0.to_string())).collect();
     l.sort();
     l.dedup();
-    l.retain(|n| lies(&saves.join(n), file).is_file());
+    l.retain(|n| is_there(&saves.join(n), file));
     l
+}
+/// Whether there is such a save.
+pub fn is_there(save: &Path, file: &str) -> bool {
+    save.join(file).is_file() || lies(save, file).is_file()
 }
 /// Everything that waits in a folder of saves goes to its place; what stays, and why. `fresh`: nobody is writing one, so what was begun and never finished goes.
 pub fn settle_all(saves: &Path, fresh: bool) -> Vec<(PathBuf, io::Error)> {
@@ -254,6 +271,28 @@ mod tests {
         assert_eq!(names(&d, "data"), ["slot"]);
         std::fs::write(p.join(WHOLE), "").unwrap();
         assert_eq!(names(&d, "data"), ["other", "slot"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A player's own copy may be write-protected, and so what is brought back of it.
+    #[test]
+    fn a_protected_save_is_replaced_all_the_same() {
+        let d = folder("protected");
+        let save = d.join("slot");
+        assert!(put(&written(&save, "one"), &save, false).unwrap().is_none());
+        let protect = |p: &Path| {
+            let mut may = std::fs::metadata(p).unwrap().permissions();
+            may.set_readonly(true);
+            std::fs::set_permissions(p, may).unwrap();
+        };
+        protect(&save.join("data"));
+        let (new, since) = (written(&save, "two"), std::time::Instant::now());
+        protect(&new.join("data"));
+        assert!(put(&new, &save, true).unwrap().is_none());
+        assert_eq!((read(&save), alone(&d)), (is("two"), true));
+        assert!(put(&written(&save, "three"), &save, false).unwrap().is_none());
+        assert_eq!((read(&save), alone(&d)), (is("three"), true));
+        assert!(since.elapsed() < Duration::from_secs(1));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

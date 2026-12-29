@@ -20,8 +20,6 @@ inherits = "release"
 incremental = true
 codegen-units = 256
 
-# What players get (`tools/package.py`): in one piece, with the lines of the code in a file of its own that stays here.
+# What players get (`tools/package.py`), as it is measured and tried here: neither in one piece (LTO) nor by counts of what it does most (PGO), the author's word of 2026-12-29.
 [profile.dist]
 inherits = "release"
-codegen-units = 1
-lto = "fat"

@@ -140,7 +140,15 @@ impl Store {
         drop(self);
         // (Where it stops between these two, what stands in the list isn't in the data: its sums don't fit, and it is made again.)
         for f in ["programs.bin", "programs.places"] {
-            std::fs::rename(new.join(f), here.join(f)).map_err(|e| format!("{}: {e}", here.join(f).display()))?;
+            // (Tried again for a while: a virus scanner may still be looking at what was just written.)
+            let mut tries = 0;
+            while let Err(e) = std::fs::rename(new.join(f), here.join(f)) {
+                tries += 1;
+                if tries > 100 {
+                    return Err(format!("{}: {e}", here.join(f).display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
         let _ = std::fs::remove_dir_all(&new);
         Self::open_in(here)

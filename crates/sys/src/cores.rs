@@ -117,6 +117,11 @@ impl State {
     }
 }
 
+/// How long all threads of all programs have worked since the system began, and this program's own, in microseconds: twice asked, what others had of the processor in between. None: it can't be told here.
+pub fn worked() -> Option<(u64, u64)> {
+    own::worked()
+}
+
 /// The places this program may run on, where it was held to fewer than there are (`hold`).
 static HELD: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
 /// How many threads run at once here.
@@ -282,6 +287,20 @@ mod own {
         // SAFETY: only asks.
         unsafe { GetCurrentThreadId() }
     }
+    pub fn worked() -> Option<(u64, u64)> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let us = |t: &FILETIME| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) / 10;
+        let (mut all, mut own) = ([zero; 3], [zero; 4]);
+        // SAFETY: places of its own for each answer.
+        let there = unsafe {
+            let [idle, kernel, user] = &mut all;
+            let [begun, ended, k, u] = &mut own;
+            GetSystemTimes(idle, kernel, user) != 0 && GetProcessTimes(GetCurrentProcess(), begun, ended, k, u) != 0
+        };
+        // (The system counts being idle among the kernel's.)
+        there.then(|| ((us(&all[1]) + us(&all[2])).saturating_sub(us(&all[0])), us(&own[2]) + us(&own[3])))
+    }
     pub fn hold(numbers: &[u32]) -> bool {
         // SAFETY: this program's own setting.
         unsafe { SetProcessAffinityMask(GetCurrentProcess(), numbers.iter().fold(0usize, |m, n| m | 1 << n)) != 0 }
@@ -334,6 +353,15 @@ mod own {
         // SAFETY: only asks.
         unsafe { libc::syscall(libc::SYS_gettid) as i32 }
     }
+    pub fn worked() -> Option<(u64, u64)> {
+        // (Counted in hundredths of a second, as nearly every kernel is built.)
+        let all = std::fs::read_to_string("/proc/stat").ok()?;
+        let n: Vec<u64> = all.lines().next()?.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+        let own = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let o: Vec<u64> = own.rsplit_once(')')?.1.split_whitespace().skip(11).take(2).filter_map(|x| x.parse().ok()).collect();
+        // (Without being idle and waiting for a disk; what guests take is in the first two.)
+        Some((n.iter().take(8).enumerate().filter(|x| !matches!(x.0, 3 | 4)).map(|x| x.1).sum::<u64>() * 10_000, o.iter().sum::<u64>() * 10_000))
+    }
     fn set(t: Thread, ids: &[u32]) {
         // SAFETY: a set as large as the system's; a thread that has ended isn't found.
         unsafe {
@@ -379,6 +407,9 @@ mod own {
     }
     pub fn hold(_: &[u32]) -> bool {
         false
+    }
+    pub fn worked() -> Option<(u64, u64)> {
+        None
     }
     pub fn program(_: &[u32], _: &[Thread]) {}
     pub fn thread(_: Thread, _: &[u32], _: &[u32]) {}

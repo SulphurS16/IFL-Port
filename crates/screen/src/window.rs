@@ -74,6 +74,10 @@ struct Shared {
     /// With V-Sync the display took a picture: when, in microseconds since `began`. (0: it doesn't pace anything now.)
     took: AtomicU64,
     began: Instant,
+    /// Pictures really wait for the display's steps: a driver may not have the way asked for (AMD's on Windows has no "newest picture at each step").
+    waits: AtomicBool,
+    /// So many pictures may wait for their moments at a time.
+    wait: AtomicU32,
     /// NVIDIA's Reflex is told where frames are; AMD's Anti-Lag, up to which picture (0: not at all).
     marks: AtomicBool,
     lag: AtomicU64,
@@ -152,7 +156,7 @@ impl Shared {
             self.line.1.notify_all();
         }
     }
-    /// Hands the pictures over, each at its moment. (One whose moment is still to come goes at once when three more wait.)
+    /// Hands the pictures over, each at its moment. (One whose moment is still to come goes at once when more wait than may, `wait`.)
     fn run(&self) {
         let mut number = 0;
         loop {
@@ -164,8 +168,8 @@ impl Shared {
                         continue;
                     };
                     let left = when.saturating_duration_since(Instant::now());
-                    // (Not for longer than there are images for others.)
-                    if left.is_zero() || q.len() > 3 {
+                    // (Not for longer than there are images for others: with pictures between two frames these and the next frame wait at the same time.)
+                    if left.is_zero() || q.len() > self.wait.load(Relaxed) as usize {
                         break q.pop_front().unwrap();
                     }
                     // (The system's sleep is good to half a millisecond or so; the rest is waited for awake.)
@@ -309,7 +313,8 @@ impl Window {
     /// `surface` makes one for the window, now and again whenever the driver has lost it.
     pub fn new(g: &'static Gpu, surface: Box<dyn Fn() -> Result<Surface, String> + Send>, size: fn() -> (u32, u32), mode: Present, hdr: bool) -> Result<Window, String> {
         let s = surface()?;
-        let shared = Arc::new(Shared { g, marks: AtomicBool::new(false), lag: AtomicU64::new(0), images: Mutex::new(g.swapchain(s, size(), mode, hdr)?), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), lost: AtomicBool::new(false), hdr_there: AtomicBool::new(false), refused: AtomicU32::new(0), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
+        let images = g.swapchain(s, size(), mode, hdr)?;
+        let shared = Arc::new(Shared { g, waits: AtomicBool::new(images.mode == Present::Wait), wait: AtomicU32::new(3), marks: AtomicBool::new(false), lag: AtomicU64::new(0), images: Mutex::new(images), drawn: Mutex::default(), more: Condvar::new(), stale: AtomicBool::new(false), lost: AtomicBool::new(false), hdr_there: AtomicBool::new(false), refused: AtomicU32::new(0), counts: Default::default(), line: (Mutex::new(Line::new()), Condvar::new()), step: AtomicU64::new(16_666_667), took: AtomicU64::new(0), began: Instant::now(), last: Mutex::default() });
         let to = shared.clone();
         std::thread::Builder::new().name("shows".into()).spawn(move || to.run()).map_err(|e| e.to_string())?;
         if g.caps.present_wait {
@@ -318,6 +323,10 @@ impl Window {
         }
         let offers_hdr = shared.images.lock().unwrap().offers_hdr();
         Ok(Window { g, shared, screen: Screen::new(g)?, size, mode, hdr, takes_hdr: false, offers_hdr, asked_hdr: Instant::now(), more: 0, alone: false, stale: false, rests: false, trouble: Trouble::default(), surface })
+    }
+    /// Whether pictures wait for the display's steps, whatever was asked for.
+    pub fn waits(&self) -> bool {
+        self.shared.waits.load(Relaxed)
     }
     /// Whether the last picture went to a display that is set to HDR.
     pub fn takes_hdr(&self) -> bool {
@@ -333,6 +342,7 @@ impl Window {
         self.stale |= (mode, hdr, more, alone) != (self.mode, self.hdr, self.more, self.alone);
         (self.mode, self.hdr, self.more, self.alone) = (mode, hdr, more, alone);
         self.shared.hdr_there.store(hdr_there, Relaxed);
+        self.shared.wait.store((more + 1).max(3), Relaxed);
     }
     /// When pictures are on the screen, for whoever begins the frames.
     pub fn shows(&self) -> Shows {
@@ -415,6 +425,7 @@ impl Window {
                 if !images.resize(size, self.mode, self.hdr)? {
                     return Ok(false);
                 }
+                shared.waits.store(images.mode == Present::Wait, Relaxed);
                 self.stale = false;
             }
             // (A pretended display has no more room than a real one: its line and what is drawn for it take the images.)

@@ -91,7 +91,9 @@ pub fn limit() {
     let Some(s) = SETTINGS.get().filter(|_| !LIMIT_SET.load(Relaxed)) else { return };
     let n = match s.get("display.frame_limit").as_str() {
         "none" => 0,
-        "display" => Some(crate::window::display_rate()).filter(|n| *n > 0).unwrap_or(60_000),
+        // (A hair under the display's own rate: without V-Sync a display that waits for its pictures (G-SYNC, FreeSync) does so only below its highest rate, and one that doesn't shows each once. From the
+        // other ports of the author's, 2026-12-28.)
+        "display" => Some(crate::window::display_rate()).filter(|n| *n > 0).map_or(60_000, |n| n - 50),
         n => n.parse::<u32>().unwrap_or(60) * 1000,
     };
     crate::display::LIMIT.store(n, Relaxed);

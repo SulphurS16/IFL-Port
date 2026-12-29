@@ -15,7 +15,7 @@ const TIMES: f32 = 2.2;
 const MOST: u32 = 400;
 
 /// For tests (`IFL_TIMES=1`): when each frame of the game's was done and how long it had taken, and when each picture came to the window (`times.txt` in the run's folder: `f <s> <ms>`, `p <s> <which>`:
-/// 0 a frame, 1 and so on one between two). `tools/pace.py` reads it.
+/// 0 a frame, 1 and so on one between two). `tools/stutters.py` reads it.
 static TIMES_OF: LazyLock<Option<Mutex<(String, Option<std::fs::File>)>>> = LazyLock::new(|| {
     let f = std::env::var("IFL_TIMES").is_ok_and(|v| v == "1").then(|| std::fs::File::create(crate::places::own().join("times.txt")).ok())?;
     Some(Mutex::new((String::new(), f)))
@@ -45,7 +45,9 @@ pub fn finish() {
 /// A picture came to the window: a frame (0) or the so manieth between two.
 pub fn picture(at: Instant, which: u32) {
     if TIMES_OF.is_some() {
-        write(format_args!("p {:.5} {which}\n", crate::log::seconds() - at.elapsed().as_secs_f64()));
+        // (It may be planned for a moment still to come.)
+        let (now, s) = (Instant::now(), crate::log::seconds());
+        write(format_args!("p {:.5} {which}\n", s + at.saturating_duration_since(now).as_secs_f64() - now.saturating_duration_since(at).as_secs_f64()));
     }
 }
 
@@ -61,8 +63,16 @@ struct Seen {
     told: u32,
     /// Since the log's last line: how many, the milliseconds they took more than the others.
     since: (u32, f32),
+    /// The last two times it was looked who had the processor (`sys::cores::worked`).
+    looked: [Option<(Instant, u64, u64)>; 2],
 }
-static SEEN: Mutex<Seen> = Mutex::new(Seen { before: [0; 4], lengths: VecDeque::new(), told: 0, since: (0, 0.0) });
+static SEEN: Mutex<Seen> = Mutex::new(Seen { before: [0; 4], lengths: VecDeque::new(), told: 0, since: (0, 0.0), looked: [None; 2] });
+/// How many threads' worth of the processor other programs had since the last look but one, a fifth of a second and more. (None: it can't be told.)
+fn others(looked: &[Option<(Instant, u64, u64)>; 2]) -> Option<f64> {
+    let ((t, all, own), now) = (looked[0]?, sys::cores::worked()?);
+    let us = t.elapsed().as_micros().max(1) as f64;
+    Some(((now.0.saturating_sub(all)) as f64 - (now.1.saturating_sub(own)) as f64).max(0.0) / us)
+}
 
 /// The middle of the last frames' lengths.
 fn middle(l: &VecDeque<f32>) -> f32 {
@@ -84,6 +94,9 @@ pub fn frame(length: Duration) {
         s.lengths.clear();
         return;
     }
+    if s.looked[1].is_none_or(|l| l.0.elapsed() > Duration::from_millis(200)) {
+        s.looked = [s.looked[1], sys::cores::worked().map(|(all, own)| (Instant::now(), all, own))];
+    }
     let ms = length.as_secs_f32() * 1e3;
     let usual = middle(&s.lengths);
     let long = s.lengths.len() >= 12 && ms > *LONG && ms > TIMES * usual;
@@ -99,7 +112,7 @@ pub fn frame(length: Duration) {
     if s.told <= MOST {
         let [programs, many, held, asked] = std::array::from_fn(|i| now[i].saturating_sub(before[i]));
         let of = |us: u64| us as f64 / 1e3;
-        say!("a frame of {ms:.0} ms among frames of {usual:.1}: waited {:.1} ms for {many} finished programs (all threads together), {:.1} for the display, a limit or the card; the driver was asked for memory or given it back {asked} times", of(programs), of(held));
+        say!("a frame of {ms:.0} ms among frames of {usual:.1}: waited {:.1} ms for {many} finished programs (all threads together), {:.1} for the display, a limit or the card; the driver was asked for memory or given it back {asked} times{}", of(programs), of(held), others(&s.looked).map_or(String::new(), |n| format!("; other programs had {n:.1} of the processor's threads")));
     }
 }
 /// For the log, since this was last asked.

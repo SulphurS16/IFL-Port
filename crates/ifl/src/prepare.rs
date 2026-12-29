@@ -38,6 +38,10 @@ fn places() -> (Vec<&'static str>, Vec<(&'static str, usize, u64)>) {
 }
 /// What the renderer is told of the programs play uses (`draw::Layout::known`), before it has met any on this PC.
 pub fn known() -> Known {
+    // (`IFL_LISTS=0`, a test of the rules: everything that is made ahead is made without what test runs saw, so that a tour shows what a place none of them reached would lack.)
+    if std::env::var_os("IFL_LISTS").is_some_and(|v| v == "0") {
+        return Known { used: Vec::new(), formats: "" };
+    }
     let mut used: Vec<&str> = places().1.iter().map(|p| p.0).collect();
     used.dedup();
     Known { used, formats: FORMATS }
@@ -359,6 +363,7 @@ pub fn by_the_launcher() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     #[test]
     fn the_list_is_whole() {
         let (files, l) = places();
@@ -366,6 +371,45 @@ mod tests {
         assert!(l.len() > 4000 && l.iter().all(|p| p.0.len() == 16 && p.1 < files.len() && p.2 >= 0x98));
         let k = known();
         assert!(k.used.len() > 4000 && k.used.len() <= l.len() && k.formats.lines().count() > 400);
+    }
+    /// How many of the programs whose pictures turned out to be of other kinds than their code says are among what the rule makes of them: whatever isn't, a place no test run reached may lack too.
+    /// (`IFL_GAME=<the game's folder> cargo test -p ifl -- --ignored shapes_by_rule --nocapture`; `IFL_ALL=1`: how many forms the rule asks for in all. After another port of the author's.)
+    #[test]
+    #[ignore]
+    fn shapes_by_rule() {
+        use shaders::{Class, Shape};
+        let mut list: HashMap<&str, Vec<Vec<(u32, Shape, Class)>>> = HashMap::new();
+        for l in FORMATS.lines() {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            if w.get(1) == Some(&"images") {
+                let n: Vec<u32> = w[2..].iter().map(|x| u32::from_str_radix(x, 16).unwrap()).collect();
+                list.entry(w[0]).or_default().push(n.chunks_exact(3).map(|x| (x[0], Shape::ALL[x[1] as usize], Class::ALL[x[2] as usize])).collect());
+            }
+        }
+        let folders = game::find(Path::new(&std::env::var("IFL_GAME").unwrap()));
+        let (mut right, mut wrong, mut forms, mut had) = (0, vec![], 0, HashSet::new());
+        for p in find(&packages(&folders)) {
+            let name = name_of(&p);
+            let want = list.get(&name[..]);
+            if want.is_none() && std::env::var_os("IFL_ALL").is_none() || !had.insert(draw::programs::own(&p)) {
+                continue;
+            }
+            let Ok(s) = p.translate(&shaders::Options::default(), &shaders::Variant::default()) else { continue };
+            let is: Vec<_> = s.images.iter().map(|i| (i.1.resource, i.1.shape, i.1.class)).collect();
+            let rule = draw::programs::other_shapes(is.clone());
+            forms += rule.len();
+            for want in want.into_iter().flatten() {
+                if rule.contains(want) || *want == is {
+                    right += 1;
+                } else {
+                    let other: Vec<_> = want.iter().map(|w| (w, is.iter().find(|i| i.0 == w.0))).filter(|(w, i)| Some(*w) != *i).collect();
+                    let could = is.iter().filter(|i| matches!(i.1, Shape::D3 | Shape::Cube)).count();
+                    wrong.push(format!("{name} {:?}: {other:?} of {} pictures, {could} of which could be flat", p.stage, is.len()));
+                }
+            }
+        }
+        println!("{} lines: {right} by rule, {} not; {forms} forms in all", list.values().map(Vec::len).sum::<usize>(), wrong.len());
+        wrong.iter().for_each(|w| println!("  {w}"));
     }
     /// (`cargo test -p ifl -- --ignored every_program`, with IFL_GAME: how many a real copy has, and how long it takes to find them.)
     #[test]

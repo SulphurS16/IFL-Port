@@ -199,7 +199,7 @@ impl Map {
     pub fn word(&self, p: &Program, at: u32) -> Result<From, String> {
         let hit = p.usage.iter().find_map(|u| {
             let (k, from) = (kind_of(u)?, u.register as u32);
-            (from..from + size(k)).contains(&at).then_some((k, u.slot, at - from))
+            (from..from + size(k)).contains(&at).then(|| (k, u.slot, at - from))
         });
         if let Some((k, slot, w)) = hit {
             let Some(e) = self.entry(k, slot) else { return Ok(From::Nothing) };

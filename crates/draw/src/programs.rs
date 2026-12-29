@@ -26,11 +26,15 @@ pub struct Number {
     pub is: u32,
 }
 
+/// Another one whenever `keep_others` makes more than before: what an earlier version of the port prepared lacks it, and preparing goes through all once more, which takes a moment for what is there.
+const RULES: &str = "2";
 /// What its images turned out to be, where that isn't what their use in the program suggests.
 pub type Images = Vec<(u32, Shape, Class)>;
 /// What a program's images may be instead of what its code suggests: one taken for a picture with depth flat (so it was in 53 of 60 programs that play had drawn with), one taken for a cube an array
-/// of flat ones (8); each by itself, and all of them. (In the order the program has them, as play names them: the store goes by that.)
-fn other_shapes(l: Images) -> Vec<Images> {
+/// of flat ones (8); each by itself, two together (of many the first four), and all of them; and pictures of light where it takes what it reads as whole numbers. (In the order the program has them, as
+/// play names them: the store goes by that. Two together and those of light since 2026-12-29, after another port of the author's: a tour with everything made by rule alone had a draw wait for them. What
+/// play has met is covered but for one of 58, `shapes_by_rule`.)
+pub fn other_shapes(l: Images) -> Vec<Images> {
     let flat = |s| match s {
         Shape::D3 => Some(Shape::D2),
         Shape::Cube => Some(Shape::D2Array),
@@ -43,8 +47,15 @@ fn other_shapes(l: Images) -> Vec<Images> {
         l
     };
     let mut out: Vec<Images> = at.iter().map(|&i| with(&[i])).collect();
+    if at.len() > 2 {
+        let few = &at[..at.len().min(4)];
+        out.extend(few.iter().enumerate().flat_map(|(k, &i)| few[k + 1..].iter().map(move |&j| [i, j])).map(|two| with(&two)));
+    }
     if at.len() > 1 {
         out.push(with(&at));
+    }
+    if l.iter().any(|x| x.2 != Class::Float) {
+        out.push(l.iter().map(|&(r, s, _)| (r, s, Class::Float)).collect());
     }
     out
 }
@@ -467,7 +478,7 @@ impl Programs {
             formats_on: AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
             store,
             mark,
-            prepared: folder.map(|f| f.join("prepared").join(format!("{}-{:016x}", g.same(), known.used.iter().copied().chain([known.formats]).flat_map(str::bytes).fold(mark, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))))),
+            prepared: folder.map(|f| f.join("prepared").join(format!("{}-{:016x}", g.same(), known.used.iter().copied().chain([known.formats, RULES]).flat_map(str::bytes).fold(mark, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))))),
             listed: !known.used.is_empty(),
             translated_now: AtomicUsize::new(0),
             seen: Mutex::new(seen),
@@ -531,7 +542,7 @@ impl Programs {
                     s.made.get_or_init(|| self.make(&s.key, false).map_err(|e| gpu::say(2, &e)).ok());
                 }
                 Task::Better(s) => {
-                    if s.better.get_or_init(|| self.make(&s.key, true).map_err(|e| gpu::say(2, &e)).ok()).is_some() {
+                    if self.better_is_there(&s.key) && s.better.get_or_init(|| self.make(&s.key, true).map_err(|e| gpu::say(2, &e)).ok()).is_some() {
                         self.better_made.fetch_add(1, Relaxed);
                     }
                 }
@@ -1191,6 +1202,31 @@ impl Programs {
         std::iter::once(v).chain(p).for_each(|p| self.is_used(p));
         s
     }
+    /// Whether the form for its buffers' formats was made before anybody played. One that wasn't isn't made while the game runs: what it is for draws all the same with the form that reads them, a little
+    /// slower on the card, and the driver at work beside the game holds up whoever else asks it for something. It is noted, and the next preparing has it. (Until 2026-12-29 helpers made them in play;
+    /// after two other ports of the author's, ff9a465 and 41b49cc. Without a store nothing was made before, as in some tests: then as it was.)
+    fn better_is_there(&self, k: &Key) -> bool {
+        if self.store.is_none() || !self.is_prepared() {
+            return true;
+        }
+        // SAFETY: programs are never freed; the key was made from references to them.
+        let (v, p): (&'static Program, Option<&'static Program>) = unsafe { (&*(k.vertex as *const Program), (k.pixel as *const Program).as_ref()) };
+        let kinds = if self.g.caps.parts { [if k.lines { LINES_PART } else { FRONT_PART }, PIXEL_PART] } else { return false };
+        let mut lacks = Vec::new();
+        for (p, kind, f) in [(Some(v), kinds[0], k.formats[0]), (p, kinds[1], k.formats[1])] {
+            let Some(p) = p.filter(|_| f != 0) else { continue };
+            let values = self.format_values(f);
+            if !self.has(&self.name(&Use::plain(p), kind, &values)) {
+                let what = match kind { PIXEL_PART => "pixel", LINES_PART => "lines", _ => "front" };
+                lacks.push(format!("{} {what} {}", p.name, values.iter().map(|w| format!("{w:x}")).collect::<Vec<_>>().join(" ")));
+            }
+        }
+        let there = lacks.is_empty();
+        if !there {
+            self.seen.lock().sees(lacks);
+        }
+        there
+    }
     /// The number of a list of format words (0: none).
     pub fn formats_of(&self, w: &[u32]) -> u32 {
         if w.is_empty() {
@@ -1455,6 +1491,9 @@ mod tests {
         let l = of(Shape::D3, Shape::Cube);
         assert_eq!(other_shapes(l), [of(Shape::D2, Shape::Cube), of(Shape::D3, Shape::D2Array), of(Shape::D2, Shape::D2Array)]);
         assert_eq!(other_shapes(vec![(1, Shape::D3, Class::Float)]), [vec![(1, Shape::D2, Class::Float)]]);
-        assert!(other_shapes(vec![(0, Shape::D2Array, Class::Uint)]).is_empty());
+        assert!(other_shapes(vec![(0, Shape::D2Array, Class::Float)]).is_empty());
+        assert_eq!(other_shapes(vec![(0, Shape::D2Array, Class::Uint), (1, Shape::D2, Class::Float)]), [vec![(0, Shape::D2Array, Class::Float), (1, Shape::D2, Class::Float)]]);
+        let l = other_shapes(vec![(1, Shape::D3, Class::Float), (2, Shape::D3, Class::Float), (3, Shape::Cube, Class::Float)]);
+        assert_eq!((l.len(), l.iter().filter(|x| x.iter().filter(|i| i.1 != Shape::D3 && i.1 != Shape::Cube).count() == 2).count()), (7, 3));
     }
 }

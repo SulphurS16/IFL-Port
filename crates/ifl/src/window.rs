@@ -53,7 +53,7 @@ pub fn display_rate() -> u32 {
 }
 /// The most pictures a second the window can show, where frames wait for the display.
 pub fn rate() -> Option<f64> {
-    WINDOW.get().filter(|_| *MODE.lock().unwrap() == Present::Wait)?;
+    WINDOW.get().filter(|_| WAITS.load(Relaxed))?;
     Some(RATE.load(Relaxed)).filter(|r| *r > 0).map(|r| r as f64 / 1e3)
 }
 
@@ -145,10 +145,14 @@ pub fn uneven() -> Option<(u64, f64, u64)> {
 }
 /// (To compare, `switch even_shown on|off` in a list of steps: whether frames are shown the same time after their beginning where there is a limit.)
 pub static EVENLY: AtomicBool = AtomicBool::new(true);
+/// (To compare, `switch turns off`: whether each picture between two frames may wait as long as from one of the game's frames to the next, or no longer than one step.)
+pub static TURNS: AtomicBool = AtomicBool::new(true);
 /// When pictures are on the screen. None: there is no window.
 pub static SHOWS: OnceLock<screen::Shows> = OnceLock::new();
 /// How frames wait for the display (`shows` in a list of steps, to compare).
 pub static MODE: Mutex<Present> = Mutex::new(Present::Wait);
+/// Whether they really do: a driver may not have the way asked for.
+static WAITS: AtomicBool = AtomicBool::new(true);
 impl Frames {
     fn number(&mut self, k: &'static Card, h: &'static Held) -> Result<u32, String> {
         if let Some(s) = self.seen.iter().find(|s| s.0 == h.number) {
@@ -186,11 +190,11 @@ impl Show for Frames {
                 let (now, moment) = (Instant::now(), began + after);
                 let step = Duration::from_secs_f64(1.0 / rate().unwrap_or(60.0).max(20.0));
                 self.rate.picture(now);
-                let paced = *MODE.lock().unwrap() == Present::Wait && self.rate.fills(step);
+                let paced = WAITS.load(Relaxed) && self.rate.fills(step);
                 // (It was only just given to the card, which needs so long for it.)
                 let needed = now.saturating_duration_since(moment) + crate::between::takes(of.1 != 0);
                 let apart = self.before.replace(moment).map_or(Duration::ZERO, |b| moment.saturating_duration_since(b));
-                let turn = self.moments.turn(needed, apart);
+                let turn = self.moments.turn(needed, apart, if TURNS.load(Relaxed) { crate::between::share() } else { 1 });
                 let when = if paced { now } else { moment + turn };
                 self.evenly.picture(moment, when.max(now));
                 if of.1 == 0 && of.0.is_multiple_of(60) {
@@ -200,12 +204,13 @@ impl Show for Frames {
             }
         };
         crate::meter::picture(when);
-        crate::hitches::picture(when, of.1);
+        crate::hitches::picture(when.max(Instant::now()), of.1);
         // (Ten bits a colour: the game's HDR, in HDR10's terms.)
         let coded = d.format.family().0 == 23;
         let look = screen::Look { coded, light: crate::display::light(coded), ..Default::default() };
         let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &look, when, of));
         crate::display::HDR_TAKEN.store(self.window.takes_hdr(), Relaxed);
+        WAITS.store(self.window.waits(), Relaxed);
         // (The driver has to offer it, and the system to have the display set to it: else it would be HDR's terms on an ordinary desktop, about half as bright as it
         // should be. Tests take the author's display as an ordinary one however it is set just then, unless they ask.)
         let on = self.window.offers_hdr() && HDR_ON.load(Relaxed);

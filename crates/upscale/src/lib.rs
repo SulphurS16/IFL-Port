@@ -104,8 +104,7 @@ pub(crate) fn device() -> &'static Device {
     DEVICE.get().expect("a device for the upscalers")
 }
 static GPU: OnceLock<&'static gpu::Gpu> = OnceLock::new();
-/// The renderer's side of it (`queues.rs`).
-#[cfg(windows)]
+/// The renderer's side of it (`queues.rs`, `fsr.rs`).
 pub(crate) fn gpu() -> Option<&'static gpu::Gpu> {
     GPU.get().copied()
 }
@@ -126,7 +125,11 @@ impl gpu::Extras for Wishes {
         dlss::extensions().1.into_iter().chain(xess::device_extensions(i, p)).collect()
     }
     fn features(&self, i: vk::Instance, p: vk::PhysicalDevice) -> Vec<(vk::StructureType, *const c_void)> {
-        xess::device_features(i, p)
+        let mut l = xess::device_features(i, p);
+        if available(Method::Fsr).is_ok() {
+            l.extend(fsr::features());
+        }
+        l
     }
 }
 

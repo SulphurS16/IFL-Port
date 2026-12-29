@@ -623,6 +623,7 @@ impl Gpu {
                 let n = |size: usize| (size - 16) / 4;
                 match ty {
                     vk::StructureType::PHYSICAL_DEVICE_FEATURES_2 => join(&raw mut want as *mut u8, (p as *const u8).add(16), &raw const f as *const u8, 0, std::mem::size_of::<vk::PhysicalDeviceFeatures>() / 4),
+                    vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => join(&raw mut w11 as *mut u8, p as *const u8, &raw const f11 as *const u8, 16, n(std::mem::size_of::<vk::PhysicalDeviceVulkan11Features>())),
                     vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => join(&raw mut w12 as *mut u8, p as *const u8, &raw const f12 as *const u8, 16, n(std::mem::size_of::<vk::PhysicalDeviceVulkan12Features>())),
                     vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => join(&raw mut w13 as *mut u8, p as *const u8, &raw const f13 as *const u8, 16, n(std::mem::size_of::<vk::PhysicalDeviceVulkan13Features>())),
                     _ => {}

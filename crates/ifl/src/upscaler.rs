@@ -171,7 +171,18 @@ pub fn choose(name: &str) -> Result<(), String> {
 /// what comes in is behind them.)
 fn places(kept: bool, flat: Option<Arc<Flat>>) -> Places {
     let out = if kept { Vec::new() } else { vec!["3ddf85b3b5b529b7", "e6b8894ecd195846", "0a1257b1a0d96422"] };
-    Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger(), flat }
+    Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger(), flat, glow: glow() }
+}
+/// The game takes the bright parts its glow is made of right out of the picture the scene is drawn as. Where that is drawn a little off its place in every frame, or isn't four times as large as what they go
+/// into, they jump from frame to frame, and the glow with them: they are steadied (`draw::steady`). In the game's own picture, unscaled and with its own smoothing, they stay as the game has them.
+fn glow() -> Option<draw::instead::Glow> {
+    let (out, render) = sizes();
+    if !ON.load(Relaxed) && out == render {
+        return None;
+    }
+    let steady = draw::steady::Steady::new(draw::card()?.g).map(Arc::new).map_err(|e| say!("the glow can't be steadied: {e}")).ok()?;
+    let cut = |notes: &[u8]| notes.get(CUT..CUT + 4).is_some_and(|b| b != [0; 4]);
+    Some(draw::instead::Glow { at: "17fffe18c212b0ad", steady, cut })
 }
 
 /// The pictures are about to get another size, and all frames before are through: what was made for the size before goes at once.

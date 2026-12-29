@@ -1244,9 +1244,21 @@ struct Room {
     over: f64,
     /// From one frame to the next.
     each: f64,
+    /// Milliseconds from picture to picture with none between, as it was last; when it is to be seen whether more come with them; until when there are none because they brought too little, and how long
+    /// that is.
+    alone: f64,
+    looks: Option<Instant>,
+    none: Option<(Instant, Duration)>,
 }
 /// Frames looked back over.
 const PAST: usize = 24;
+/// So long after the first pictures between came it is looked at what they brought, and so many times as many pictures have to be shown.
+const LOOKS: Duration = Duration::from_millis(700);
+const BRINGS: f64 = 1.15;
+/// Whether that many pictures between are worth it: `each` milliseconds from one frame of the game's to the next with them, `alone` without any.
+fn brings(alone: f64, each: f64, number: usize) -> bool {
+    alone <= 0.0 || each / (number + 1) as f64 * BRINGS <= alone
+}
 impl Room {
     /// A frame was handed over: how many pictures after it.
     fn frame(&mut self, k: &Card) -> usize {
@@ -1271,7 +1283,26 @@ impl Room {
         [card, more].iter().zip(&TAKES).for_each(|(ms, to)| to.store((ms * 1e3) as u32, Relaxed));
         let waited = [now.4.0 - old.4.0, now.4.1 - old.4.1].map(|us| us as f64 / 1e3 / PAST as f64);
         (self.own, self.over) = own_time(self.number == 0, self.over, self.each, waited, card);
-        let right = room(self.number, self.own, self.work, limit());
+        let mut right = room(self.number, self.own, self.work, limit());
+        // (What they cost differs from PC to PC, and with what else goes on there. So it is seen whether they bring anything; and if not there are none for a while, longer each time. After the author's
+        // another port. Until 2026-12-29 a street where the card was the limit went from 314 frames a second to 150 and as many between, for no more pictures shown and the controls later: `bc1`.)
+        if self.number == 0 {
+            (self.alone, self.looks) = (self.each, None);
+            if self.none.is_some_and(|x| now.0 < x.0) {
+                right = 0;
+            }
+        } else if self.looks.is_some_and(|t| now.0 >= t) {
+            self.looks = None;
+            if !brings(self.alone, self.each, self.number) {
+                let wait = self.none.map_or(Duration::from_secs(20), |x| (x.1 * 2).min(Duration::from_secs(320)));
+                say!("{} pictures between two frames brought {:.2} times as many as none: none for {} s", self.number, self.alone * (self.number + 1) as f64 / self.each, wait.as_secs());
+                self.none = Some((now.0 + wait, wait));
+                (self.number, self.other) = (0, None);
+                RIGHT.store(0, Relaxed);
+                return 0;
+            }
+            self.none = None;
+        }
         // (Soon fewer, more only after a while: the number is to stay the same while the player looks about.)
         if right == self.number {
             self.other = None;
@@ -1279,6 +1310,9 @@ impl Room {
         } else if self.other.get_or_insert(now.0).elapsed() >= if right > self.number { self.more.after() } else { Duration::from_millis(150) } {
             self.more.changes(right > self.number, now.0);
             COUNTS[6].fetch_add(1, Relaxed);
+            if self.number == 0 {
+                self.looks = Some(now.0 + LOOKS);
+            }
             (self.number, self.other) = (right, None);
         }
         RIGHT.store(self.number as u32, Relaxed);
@@ -1373,7 +1407,12 @@ fn limit() -> f64 {
     };
     // (Behind other windows it may take far fewer than it shows.)
     let takes = crate::window::SHOWS.get().and_then(|s| s.takes()).map_or(f64::MAX, |t| t * 1.02);
-    set.min(crate::window::rate().unwrap_or(f64::MAX)).min(takes)
+    // (And nobody sees more than the display shows, whether frames wait for it or not.)
+    let display = match crate::window::display_rate() {
+        n @ 20_001.. => n as f64 / 1e3,
+        _ => f64::MAX,
+    };
+    set.min(display).min(takes)
 }
 /// How many pictures to put in between. The game takes `own` milliseconds for a frame by itself, the card `work` for it and for each one
 /// between, and no more than `limit` a second are shown. One more is right

@@ -59,6 +59,10 @@ impl Drop for Held {
     }
 }
 impl Held {
+    /// One of the port's own, which no address of the game's leads to: for what goes with the frame's histories (`again`). It stays for good.
+    pub(crate) fn ours(image: &'static Image, number: u32) -> &'static Held {
+        Box::leak(Box::new(Held { image, from: 0, to: 0, stencil: 0, drawn: true, order: PLAIN, biased: 0, less: 0, sent: AtomicBool::new(true), number, read: std::array::from_fn(|_| AtomicU32::new(0)), written: std::array::from_fn(|_| AtomicU32::new(0)), targets: Mutex::default() }))
+    }
     /// So many of its largest levels aren't there.
     pub fn less(&self) -> u32 {
         self.less

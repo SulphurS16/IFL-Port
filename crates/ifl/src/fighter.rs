@@ -315,7 +315,7 @@ pub fn face(place: [f32; 3]) -> Result<(), String> {
 pub fn walk(to: [f32; 2], within: f32, most: f32) {
     let began = Instant::now();
     let since = |t: Instant| t.elapsed().as_secs_f32();
-    let (mut nearest, mut last, mut stuck, mut aside) = (f32::MAX, began, 0u32, None::<(Instant, f64)>);
+    let (mut nearest, mut highest, mut last, mut stuck, mut aside) = (f32::MAX, f32::MIN, began, 0u32, None::<(Instant, f64)>);
     let left = loop {
         let seen = crate::warp::there(|| (probe::in_world(steps::hero() as usize).ok(), crate::between::looks()));
         if let Ok((Some(p), Some((_, ahead)))) = seen {
@@ -331,13 +331,18 @@ pub fn walk(to: [f32; 2], within: f32, most: f32) {
             let way = round + aside.filter(|a| since(a.0) < 0.9).map_or(0.0, |a| a.1);
             let mut n = NOW.lock().unwrap();
             (n.sticks[0], n.sticks[1]) = (to_stick(-way.sin()), to_stick(-way.cos()));
-            n.buttons &= !button::CROSS;
-            if far < nearest - 60.0 {
-                (nearest, last) = (far, Instant::now());
+            n.buttons &= !(button::CROSS | button::TOUCH);
+            // (Up a wall she comes no nearer, and a jump would throw her off it.)
+            if far < nearest - 60.0 || p[2] > highest + 60.0 {
+                (nearest, highest, last) = (far.min(nearest), p[2].max(highest), Instant::now());
             } else if since(last) > 1.0 {
                 stuck += 1;
-                last = Instant::now();
+                (highest, last) = (p[2], Instant::now());
                 n.buttons |= button::CROSS;
+                // (In the water nothing helps but "Return to Shore".)
+                if stuck.is_multiple_of(3) {
+                    n.buttons |= button::TOUCH;
+                }
                 // (Every other time round it as well, once to this side and once to that.)
                 if stuck.is_multiple_of(2) {
                     aside = Some((Instant::now(), if stuck.is_multiple_of(4) { 1.2 } else { -1.2 }));
@@ -352,7 +357,7 @@ pub fn walk(to: [f32; 2], within: f32, most: f32) {
     };
     let mut n = NOW.lock().unwrap();
     (n.sticks[0], n.sticks[1]) = (128, 128);
-    n.buttons &= !button::CROSS;
+    n.buttons &= !(button::CROSS | button::TOUCH);
     drop(n);
     say!("walk: {} after {:.1} s, held up {stuck} times", if left < within { "there".into() } else { format!("still {:.0} m away", left / 100.0) }, since(began));
 }

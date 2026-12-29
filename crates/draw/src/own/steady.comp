@@ -1,0 +1,58 @@
+#version 460
+// The bright parts a frame's glow is made of, steadied over some frames. While the scene is drawn a little off its place in every frame (an upscaler wants that), a lamp of a point or two is hit by one
+// frame and missed by the next, and where the step that takes the bright parts out doesn't go by whole points of the picture it counts some of them twice: the glow over a whole house front jumped from
+// frame to frame. So what is bright now is mixed with what was bright there before, along the way the brightest point under it went.
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_nonuniform_qualifier : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D images[];
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D stores[];
+// Of the bright parts: how many points; now, and as they were left the frame before (its fourth number: how many frames are in there); the scene they were taken from, and how far each point of that moved
+// (where it is less where it was, in parts of the picture); how much flat particles changed it (all ones: there were none). Where the mixture goes, for the glow and for the next frame. The most frames; 0: nothing is known of before.
+layout(push_constant) uniform Words { uvec2 size; uint now; uint before; uint lit; uint motion; uint particles; uint to; uint keeps; uint most; uint known; };
+float light(vec3 v) { return max(v.r, max(v.g, v.b)); }
+vec4 sane(vec4 v) { return mix(vec4(0.0), clamp(v, vec4(0.0), vec4(60000.0)), equal(v, v)); }
+vec4 at(uint t, ivec2 p) { return sane(texelFetch(images[t], clamp(p, ivec2(0), ivec2(size) - 1), 0)); }
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(size)))) return;
+    vec4 n = at(now, p);
+    float bright = 0.0, area = 0.0;
+    for (int i = 0; i < 9; i++) {
+        float l = light(at(now, p + ivec2(i % 3, i / 3) - 1).rgb);
+        bright = max(bright, l);
+        area += l / 9.0;
+    }
+    // The brightest point of the scene under this one: a lamp takes its glow along.
+    ivec2 big = textureSize(images[lit], 0);
+    ivec2 there = min(ivec2((vec2(p) + 0.5) / vec2(size) * vec2(big)), big - 1);
+    float most_light = -1.0, share = 0.0;
+    for (int i = 0; i < 16; i++) {
+        ivec2 q = min(ivec2((vec2(p) + (vec2(i % 4, i / 4) + 0.5) / 4.0) / vec2(size) * vec2(big)), big - 1);
+        float l = light(sane(texelFetch(images[lit], q, 0)).rgb);
+        if (l > most_light) { most_light = l; there = q; }
+        if (particles != 0xffffffffu) share = max(share, texelFetch(images[particles], q, 0).r);
+    }
+    vec2 way = texelFetch(images[motion], there, 0).rg;
+    if (!all(lessThan(abs(way), vec2(2.0)))) way = vec2(0.0);
+    vec2 was = ((vec2(p) + 0.5) / vec2(size) - way) * vec2(size) - 0.5;
+    vec4 b = vec4(0.0);
+    if (known != 0 && all(greaterThan(was, vec2(-1.0))) && all(lessThan(was, vec2(size)))) {
+        ivec2 f = ivec2(floor(was));
+        vec2 w = was - vec2(f);
+        b = mix(mix(at(before, f), at(before, f + ivec2(1, 0)), w.x), mix(at(before, f + ivec2(0, 1)), at(before, f + ivec2(1, 1)), w.x), w.y);
+        b.a = at(before, ivec2(round(was))).a;
+        float had = 0.0;
+        for (int i = 0; i < 9; i++) had = max(had, light(at(before, ivec2(round(was)) + ivec2(i % 3, i / 3) - 1).rgb));
+        // Something flashes up: at once. (Evenly bright all around, not a point or two: a lamp that is hit once in eight frames is as bright then as eight times its mean, and mustn't be let through whole.)
+        // Nothing as bright is there any more: missed this time, or gone, which shows within a few frames.
+        if (area > 0.7 * bright && area > 2.0 * had + 0.02) b.a = 0.0;
+        else if (bright * 6.0 < had) b.a = max(b.a - 1.0, 0.0);
+        else b.a = min(b.a + 6.0, float(most));
+        // Sparks, smoke and rain have no way of their own in the scene's motion; thin ones lie over things that have.
+        b.a = min(b.a, mix(float(most), 3.0, clamp(share * 2.0 - 0.5, 0.0, 1.0)));
+    }
+    vec3 v = mix(b.rgb, n.rgb, 1.0 / (b.a + 1.0));
+    imageStore(stores[to], p, vec4(v, n.a));
+    imageStore(stores[keeps], p, vec4(v, b.a));
+}

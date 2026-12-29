@@ -17,10 +17,47 @@ pub static TELL: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// (The same step: the next frame says what it has of such particles.)
 pub static ASKED: AtomicBool = AtomicBool::new(false);
 
-struct Own {
-    image: Image,
+pub(crate) struct Own {
+    pub image: Image,
     view: View,
-    slot: Slots,
+    pub slot: Slots,
+}
+/// An image of the port's own, read by the same number in the card's table as it is written by.
+pub(crate) fn own(g: &'static Gpu, size: (u32, u32), format: Format, written: bool) -> Result<Own, String> {
+    let image = g.image(&desc(size, format))?;
+    let view = g.view(&image, &whole(format, usage::SAMPLED | usage::STORAGE))?;
+    let slot = g.slots(1)?;
+    g.put(&[(slot.first, &view, false)]);
+    if written {
+        g.put(&[(slot.first, &view, true)]);
+    }
+    Ok(Own { image, view, slot })
+}
+pub(crate) fn desc(size: (u32, u32), format: Format) -> ImageDesc {
+    ImageDesc { kind: ImageKind::D2, format, width: size.0, height: size.1, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::STORAGE, cube: false }
+}
+/// A step of the port's own.
+pub(crate) fn program(g: &'static Gpu, code: &[u8]) -> Result<Pipeline, String> {
+    let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    g.compute(&g.module(&words)?, 0)
+}
+/// The number in the card's table that another's picture is read by. (`seen`: those that have one.)
+pub(crate) fn entry(g: &'static Gpu, seen: &Mutex<Vec<(usize, View, Slots)>>, i: &'static Image, format: Format) -> Option<u32> {
+    let at = i as *const Image as usize;
+    let mut l = seen.lock();
+    if !l.iter().any(|s| s.0 == at) {
+        match g.view(i, &whole(format, usage::SAMPLED)).and_then(|v| Ok((v, g.slots(1)?))) {
+            Ok((v, s)) => {
+                g.put(&[(s.first, &v, false)]);
+                l.push((at, v, s));
+            }
+            Err(e) => {
+                gpu::say(2, &format!("a step of the port's own in the scene: {e}"));
+                return None;
+            }
+        }
+    }
+    l.iter().find(|s| s.0 == at).map(|s| s.2.first)
 }
 pub struct Flat {
     g: &'static Gpu,
@@ -45,28 +82,13 @@ pub struct Flat {
 impl Flat {
     /// For scenes of this size, and so many places among the pictures (`Instead::record`).
     pub fn new(g: &'static Gpu, size: (u32, u32), places: usize) -> Result<Flat, String> {
-        let own = |format: Format, written: bool| -> Result<Own, String> {
-            let u = usage::SAMPLED | usage::STORAGE;
-            let image = g.image(&ImageDesc { kind: ImageKind::D2, format, width: size.0, height: size.1, depth: 1, layers: 1, mips: 1, samples: 1, usage: u, cube: false })?;
-            let view = g.view(&image, &whole(format, u))?;
-            let slot = g.slots(1)?;
-            // (Read by the same number as it is written by.)
-            g.put(&[(slot.first, &view, false)]);
-            if written {
-                g.put(&[(slot.first, &view, true)]);
-            }
-            Ok(Own { image, view, slot })
-        };
+        let own = |format: Format, written: bool| own(g, size, format, written);
         const R8: Format = Format(61);
-        let program = |code: &[u8]| -> Result<Pipeline, String> {
-            let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-            g.compute(&g.module(&words)?, 0)
-        };
         Ok(Flat {
             g,
             size,
-            share: program(include_bytes!("own/share.comp.spv"))?,
-            program: program(include_bytes!("own/mask.comp.spv"))?,
+            share: program(g, include_bytes!("own/share.comp.spv"))?,
+            program: program(g, include_bytes!("own/mask.comp.spv"))?,
             kept: own(Format::RGBA16F, false)?,
             now: own(R8, true)?,
             mask: own(R8, true)?,
@@ -99,23 +121,12 @@ impl Flat {
         c.copy_image(lit, &all, &self.kept.image, &all);
         wait(c);
     }
-    /// The number in the card's table that another's picture is read by.
     fn seen(&self, i: &'static Image, format: Format) -> Option<u32> {
-        let at = i as *const Image as usize;
-        let mut l = self.seen.lock();
-        if !l.iter().any(|s| s.0 == at) {
-            match self.g.view(i, &whole(format, usage::SAMPLED)).and_then(|v| Ok((v, self.g.slots(1)?))) {
-                Ok((v, s)) => {
-                    self.g.put(&[(s.first, &v, false)]);
-                    l.push((at, v, s));
-                }
-                Err(e) => {
-                    gpu::say(2, &format!("the mask for the upscaler: {e}"));
-                    return None;
-                }
-            }
-        }
-        l.iter().find(|s| s.0 == at).map(|s| s.2.first)
+        entry(self.g, &self.seen, i, format)
+    }
+    /// The number in the card's table by which it is read how much flat particles changed this picture: right once they have been drawn into it.
+    pub(crate) fn shares_now(&self) -> u32 {
+        self.now.slot.first
     }
     fn groups(&self) -> (u32, u32) {
         (self.size.0.div_ceil(8), self.size.1.div_ceil(8))
@@ -180,10 +191,10 @@ impl Flat {
         }
     }
 }
-fn whole(format: Format, usage: u32) -> ViewDesc {
+pub(crate) fn whole(format: Format, usage: u32) -> ViewDesc {
     ViewDesc { kind: ViewKind::D2, format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gpu::IDENTITY, usage }
 }
-fn wait(c: &mut Commands) {
+pub(crate) fn wait(c: &mut Commands) {
     c.buffers(Access::All, Access::All);
     c.barriers();
 }

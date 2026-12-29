@@ -1015,7 +1015,7 @@ fn pace(_d: usize) {
             say!("{m}");
         }
         let (pieces, loudest) = crate::audio::played();
-        say!("  sound: {:.1} s so far, the loudest {loudest:.3}", pieces as f64 * 1024.0 / 48_000.0);
+        say!("  sound: {:.1} s so far, the loudest {loudest:.3}, {} gaps", pieces as f64 * 1024.0 / 48_000.0, crate::audio::gaps());
         for (at, is, wanted) in c.waits.drain(..) {
             say!("  a wait nothing fulfilled: {} is {is:x}, not {wanted:x}", crate::report::place(at as u64));
         }

@@ -606,6 +606,9 @@ impl Player {
                         if let Some(f) = flat.filter(|f| f.last == (list, made)) {
                             f.flat.find(self.between_passes(), f.lit.image);
                         }
+                        if let Some(g) = known.as_ref().and_then(|k| k.glow.as_ref()).filter(|g| g.at == (list, made)) {
+                            g.steady.mix(self.between_passes(), g.target.image, g.lit.image, g.motion.image, g.shares, g.cut);
+                        }
                     }
                     What::LeftOut => {}
                     What::Here if self.cut.is_none() => self.cut(),

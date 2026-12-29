@@ -20,6 +20,7 @@ pub mod rays;
 pub mod quick;
 pub mod space;
 pub mod speed;
+pub mod steady;
 pub mod store;
 pub mod tell;
 pub mod work;
@@ -1146,7 +1147,7 @@ impl Card {
             let several = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && ops >= BIG && makers() > 1 && !self.one_maker.load(std::sync::atomic::Ordering::Relaxed) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
             let times = j.frame.as_ref().and_then(|_| self.g.query(gpu::Query::Time).zip(self.g.query(gpu::Query::Time)));
             // (What a step of the port's own finds in the frame, and where it comes.)
-            let found = j.frame.as_ref().and_then(|_| self.instead_in(&j.lists)).map(|(f, k)| (f, Arc::new(k)));
+            let found = j.frame.as_ref().and_then(|f| self.instead_in(&j.lists, &f.notes)).map(|(f, k)| (f, Arc::new(k)));
             self.cast(j.frame.as_ref().map(|_| &j.lists[..]));
             let known = found.as_ref().map(|f| &f.1);
             let whole = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();

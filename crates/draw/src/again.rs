@@ -379,7 +379,10 @@ impl Card {
         h.aside.clear();
         let t = std::time::Instant::now();
         let n = if kept.again { follow.as_mut().map_or(0, |f| f.frame(self, &j.lists, &frame, &mut h.rows, &mut h.aside)).min(MOST) } else { 0 };
-        let carried = if n > 0 { carried(&j.lists) } else { Vec::new() };
+        let mut carried = if n > 0 { carried(&j.lists) } else { Vec::new() };
+        if n > 0 {
+            carried.extend(found.as_ref().and_then(|f| f.glow));
+        }
         let records = if n > 0 && ROWS_CHECKED.load(std::sync::atomic::Ordering::Relaxed) { Some((self.records_of(&j.lists), self.copies_of(&j.lists))) } else { None };
         let mut meant: std::collections::HashSet<u64> = std::collections::HashSet::new();
         if let Some(r) = &records {

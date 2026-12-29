@@ -12,6 +12,7 @@ use crate::images::{Held, Target};
 use crate::flat::Flat;
 use crate::list::{Corners, Made, NONE, Stand};
 use crate::programs::Program;
+use crate::steady::Steady;
 use crate::{Card, Frame};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -32,6 +33,25 @@ pub struct Places {
     pub larger: Option<Larger>,
     /// The step wants to know where flat particles changed the lit picture.
     pub flat: Option<Arc<Flat>>,
+    /// The glow is steadied (`steady`).
+    pub glow: Option<Glow>,
+}
+/// The pixel program that takes the bright parts out of the lit picture (which is the one of the images it reads that is as large as the scene and has colours), and whether a frame's notes say that the one
+/// before was of somewhere else.
+pub struct Glow {
+    pub at: &'static str,
+    pub steady: Arc<Steady>,
+    pub cut: fn(&[u8]) -> bool,
+}
+/// The same in a frame: its draw (the list, by where that lies, and its number there), what it draws to, the scene and how that moved.
+pub(crate) struct Shine {
+    pub steady: Arc<Steady>,
+    pub at: (usize, u32),
+    pub target: &'static Held,
+    pub lit: &'static Held,
+    pub motion: &'static Held,
+    pub shares: u32,
+    pub cut: bool,
 }
 /// A target of the size that is shown, with a depth of its own, and its number in the card's table for those who look at it.
 #[derive(Clone, Copy)]
@@ -54,6 +74,8 @@ pub struct Found {
     pub before: Option<&'static Held>,
     /// Where flat particles changed the lit picture (`Places::flat`), and whether there were any: else what it says is of a frame before.
     pub flat: Option<(Arc<Flat>, bool)>,
+    /// What the glow's step keeps from frame to frame.
+    pub glow: Option<&'static Held>,
 }
 /// While a step of ours is on: how many frames had all it needs, how many didn't (the engine smoothed those itself, or they had no scene), and in how many flat particles were found.
 pub static FRAMES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
@@ -93,6 +115,7 @@ pub(crate) struct Known {
     list: *const Made,
     pub moved: Option<Moved>,
     pub particles: Option<Particles>,
+    pub glow: Option<Shine>,
 }
 /// From the step on, what draws to a target draws to another, and what looks at it looks at that.
 #[derive(Clone, Copy)]
@@ -176,6 +199,22 @@ fn particles(lists: &[Made], flat: &Arc<Flat>) -> Option<Particles> {
     Some(Particles { flat: flat.clone(), first: (f.0, f.1), last: (l.0, l.1), lit: f.2 })
 }
 
+/// The step of a frame that takes its bright parts out. (Looked for from the end: it is one of the last.) `shares`: by which number it is read what flat particles changed, if there were any.
+fn shine(lists: &[Made], g: &Glow, motion: &'static Held, shares: Option<u32>, notes: &[u8]) -> Option<Shine> {
+    let size = (motion.image.desc.width, motion.image.desc.height);
+    for m in lists.iter().rev() {
+        for (i, d) in m.draws.iter().enumerate().rev().filter(|x| x.1.pixel != NONE) {
+            let s = m.sets.get(d.pixel as usize).filter(|s| s.program.is_some_and(|p| p.name == g.at));
+            let (Some(s), Some(t)) = (s, m.stands[d.stand as usize].colors[0]) else { continue };
+            let lit = m.images[s.images.0 as usize..s.images.1 as usize].iter().map(|i| i.held).find(|h| !h.is_depth() && (h.image.desc.width, h.image.desc.height) == size)?;
+            g.steady.keeps(t.held.image)?;
+            g.steady.frame();
+            return Some(Shine { steady: g.steady.clone(), at: (m as *const Made as usize, i as u32), target: t.held, lit, motion, shares: shares.unwrap_or(u32::MAX), cut: (g.cut)(notes) });
+        }
+    }
+    None
+}
+
 impl Card {
     /// Puts a step in the place of some of the frame's, from the next frame on; None: the game's own again. What was there before (the card may
     /// still be at it). Waits for the end of a frame: one that was begun with a step is ended with it.
@@ -214,13 +253,13 @@ impl Card {
     }
 
     /// Whether a frame has all the step needs: what that is, and its programs. (Looked for from the frame's end: it is one of the last.)
-    pub(crate) fn instead_in(&self, lists: &[Made]) -> Option<(Found, Known)> {
+    pub(crate) fn instead_in(&self, lists: &[Made], notes: &[u8]) -> Option<(Found, Known)> {
         if !self.instead_on.load(Relaxed) {
             return None;
         }
         let i = self.instead.lock();
         let (p, _) = i.as_ref()?;
-        let mut known = Known { out: Vec::new(), at: Vec::new(), kept: p.kept, list: std::ptr::null(), moved: None, particles: None };
+        let mut known = Known { out: Vec::new(), at: Vec::new(), kept: p.kept, list: std::ptr::null(), moved: None, particles: None, glow: None };
         let (mut color, mut motion, mut depth, mut was, mut before) = (None, None, None, None, None);
         for m in lists.iter().rev() {
             for d in m.draws.iter().rev() {
@@ -261,7 +300,11 @@ impl Card {
         known.particles = p.flat.as_ref().and_then(|f| particles(lists, f));
         FRAMES[2].fetch_add(known.particles.is_some() as u32, Relaxed);
         let flat = p.flat.clone().map(|f| (f, known.particles.is_some()));
-        Some((Found { color: color?, motion: motion?, depth: depth?, to: p.larger.map_or(was, |l| l.color.held), was, before, flat }, known))
+        if let (Some(g), Some(motion)) = (p.glow.as_ref().filter(|_| crate::steady::ON.load(Relaxed)), motion) {
+            known.glow = shine(lists, g, motion, flat.as_ref().filter(|f| f.1).map(|f| f.0.shares_now()), notes);
+        }
+        let glow = known.glow.as_ref().and_then(|g| g.steady.keeps(g.target.image));
+        Some((Found { color: color?, motion: motion?, depth: depth?, to: p.larger.map_or(was, |l| l.color.held), was, before, flat, glow }, known))
     }
 
     /// The step's commands for a frame or a picture after it.

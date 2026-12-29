@@ -113,6 +113,11 @@ fn speakers(wish: &str, has: u32) -> usize {
 static CHANNELS: AtomicUsize = AtomicUsize::new(2);
 /// So many moments are kept ready for the device: one piece, as on the console, and more once that didn't do.
 static AHEAD: AtomicUsize = AtomicUsize::new(SAMPLES);
+/// How often the device ran dry in the middle of something so far: a crackle each.
+static GAPS: AtomicU32 = AtomicU32::new(0);
+pub fn gaps() -> u32 {
+    GAPS.load(Relaxed)
+}
 /// The device's thread asks for its next samples.
 fn give(to: &mut [f32]) {
     static LEVEL: Mutex<Level> = Mutex::new(Level { last: [0.0; 8], there: 0.0, loud: 1.0, held: 1.0 });
@@ -125,6 +130,7 @@ fn give(to: &mut [f32]) {
     drop(l);
     // (Not while the game is held in the background.)
     let ahead = AHEAD.load(Relaxed);
+    GAPS.fetch_add((lacked && !crate::window::held()) as u32, Relaxed);
     if lacked && ahead < 3 * SAMPLES && !crate::window::held() {
         AHEAD.store(ahead + SAMPLES / 4, Relaxed);
         say!("sound: the device ran dry; {} moments are kept ready from now on", ahead + SAMPLES / 4);
