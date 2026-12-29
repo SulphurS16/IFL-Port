@@ -6,27 +6,53 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// The file each of the game's saves is made of, and the number one begins with, that of its form. The game reads 0x73 to 0x8a (0x21dc80) and writes the last; up to 0x7b they are another port's, whose saves have
-/// the same names. (A sealed one of the console's begins with anything. Until 2026-12-29 only the last was taken, and a save made with an earlier version of the game was refused.)
+/// The file each of the game's saves is made of, and the number one begins with, that of its form. The game writes the last (0x21dc80 reads them). (A sealed one of the console's begins with anything. Until
+/// 2026-12-29 only the last was taken, and a save made with an earlier version of the game was refused.)
 pub const FILE: &str = "dis.dat";
 const FORMS: std::ops::RangeInclusive<u32> = 0x7c..=0x8a;
+/// Those of another port's, the same engine one game earlier. Its saves have the same names, and this game would read them as its own.
+const SECOND_SONS: std::ops::RangeInclusive<u32> = 0x73..=0x7b;
+/// What the game calls its saves, by the numbers it has for them: two it makes itself at checkpoints, the player's ten, two for its options.
+pub const NAMES: [&str; 14] = [
+    "infamousssAuto0", "infamousssAuto1", "infamousssUser0", "infamousssUser1", "infamousssUser2", "infamousssUser3", "infamousssUser4", "infamousssUser5", "infamousssUser6", "infamousssUser7", "infamousssUser8",
+    "infamousssUser9", "infamousssDpref0", "infamousssDpref1",
+];
 /// The folders beside the saves' own: copies of them, and where the player puts saves from elsewhere.
 pub const BACKUPS: &str = "saves-backups";
 pub const IMPORT: &str = "saves-import";
 
-/// Whether a folder of this name is one of this game's saves (`infamousssAuto0`, `infamousssUser3`, `infamousssDpref0`). Nothing else in the folder the player chose is looked at, copied or removed.
-pub fn ours(name: &str) -> bool {
-    name.starts_with("infamousss")
+/// Whether a folder of this name, whose files lie there, is a save of this game's. Nothing else in the folder the player chose is looked at, copied, written over or removed (`saves::Ours`).
+///
+/// (From another port of the author's, c5ff622, the other way round. Until 2026-12-29 it went by the names alone: with one folder chosen for both games each would have taken the other's saves for its own.)
+pub fn ours(name: &str, at: &Path) -> bool {
+    NAMES.contains(&name) && !form(at).is_some_and(|f| SECOND_SONS.contains(&f))
 }
-/// The folder for the saves where the player points at `picked`: that one if it is empty or has saves of this game, else one of their own in it.
+/// Whether there are any in it.
+pub fn has(at: &Path) -> bool {
+    !saves::names(at, FILE, ours).is_empty()
+}
+/// Where the saves go when the player points at a folder: into one of their own in it, so that they never lie among other things, nor where another port may come to put its own. Unless it is theirs already, by its
+/// name or by what is in it.
 pub fn place(picked: &Path) -> PathBuf {
-    let names: Vec<String> = std::fs::read_dir(picked).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    let its = names.is_empty() || names.iter().any(|n| ours(n)) || picked.file_name().is_some_and(|n| n == NAME);
-    if its { picked.into() } else { picked.join(NAME) }
+    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+    // (One of the saves instead of the folder they are in.)
+    let picked = picked.parent().filter(|_| ours(&name(picked), picked)).unwrap_or(picked);
+    let own = picked.join(NAME);
+    if !own.is_dir() && (name(picked) == NAME || has(picked)) { picked.into() } else { own }
 }
-/// Where the saves lie: in the player's folder, or in the one they chose (a whole path).
+/// Where the saves lie: in the player's folder, or in the one they chose (a whole path). As soon as any of another port's lie right in there (somebody copied them to it, or wrote it into the settings), in one of their
+/// own in it, for good: this game has the same names for its saves, and what it keeps by itself at checkpoints would be turned away each time.
 pub fn folder(user: &Path, chosen: &str) -> PathBuf {
-    Some(PathBuf::from(chosen.trim())).filter(|p| p.is_absolute()).unwrap_or_else(|| user.join("saves"))
+    let at = Some(PathBuf::from(chosen.trim())).filter(|p| p.is_absolute()).unwrap_or_else(|| user.join("saves"));
+    let own = at.join(NAME);
+    if own.is_dir() || NAMES.iter().any(|n| !ours(n, &at.join(n))) { own } else { at }
+}
+/// The saves lie in `now`, and lay in `was`. If there are none yet, those from before go along, first of all what lies right beside that folder (among another port's: `folder`). They stay where they were besides.
+/// What couldn't, and why.
+pub fn go_along(was: &Path, now: &Path) -> Vec<(PathBuf, std::io::Error)> {
+    let beside = now.parent().filter(|_| now.ends_with(NAME));
+    let from = beside.into_iter().chain([was]).find(|p| *p != now && has(p)).filter(|_| !has(now));
+    from.map_or(Vec::new(), |p| saves::go_along(p, now, ours))
 }
 /// Where the system has its players' saves, if it has such a place.
 pub fn systems() -> Option<PathBuf> {
@@ -73,11 +99,15 @@ pub fn list(at: &Path) -> Vec<Save> {
     l.sort_by(|a, b| b.time.cmp(&a.time).then(a.at.cmp(&b.at)));
     l
 }
-/// Whether a folder holds a save of this game that isn't sealed.
-pub fn open(save: &Path) -> bool {
+/// The number a save begins with, wherever it is read just now.
+fn form(save: &Path) -> Option<u32> {
     use std::io::Read;
     let mut b = [0u8; 4];
-    std::fs::File::open(save.join(FILE)).and_then(|mut f| f.read_exact(&mut b)).is_ok() && FORMS.contains(&u32::from_le_bytes(b))
+    std::fs::File::open(saves::lies(save, FILE)).and_then(|mut f| f.read_exact(&mut b)).ok().map(|()| u32::from_le_bytes(b))
+}
+/// Whether a folder holds a save of this game that isn't sealed.
+pub fn open(save: &Path) -> bool {
+    form(save).is_some_and(|f| FORMS.contains(&f))
 }
 /// A save from elsewhere goes to the first place of the player's own that is free; none is written over. What is wrong is said in English (`texts::say`).
 pub fn taken(from: &Path, to: &Path) -> Result<(), String> {
@@ -85,8 +115,8 @@ pub fn taken(from: &Path, to: &Path) -> Result<(), String> {
         return Err("It is still encrypted or from another game.".into());
     }
     let data = std::fs::read(from.join(FILE)).map_err(|e| e.to_string())?;
-    // (Ten places are the player's: `infamousssUser0` to `9`.)
-    let free = (0..10).map(|n| to.join(format!("infamousssUser{n}"))).find(|p| !saves::is_there(p, FILE)).ok_or("All ten save slots are full.")?;
+    // (Ten places are the player's.)
+    let free = NAMES[2..12].iter().map(|n| to.join(n)).find(|p| !saves::is_there(p, FILE)).ok_or("All ten save slots are full.")?;
     let mut about = called(from);
     if about.is_empty() {
         about.push(from.file_name().unwrap_or_default().to_string_lossy().into_owned());
@@ -132,13 +162,61 @@ mod tests {
         }
         std::fs::write(from.join(FILE), "sealed").unwrap();
         assert!(taken(&from, &to).is_err() && !to.join("infamousssUser2").exists());
-        // A folder with other things in it gets one for them; an empty one, one with saves and that one itself are taken as they are.
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+    #[test]
+    fn only_this_games_saves_are_its_own() {
+        let t = std::env::temp_dir().join(format!("ifl-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let put = |at: &str, begins: [u8; 4]| {
+            std::fs::create_dir_all(t.join(at)).unwrap();
+            std::fs::write(t.join(at).join(FILE), begins).unwrap();
+        };
+        let is = |at: &str| ours(at.rsplit('/').next().unwrap(), &t.join(at));
+        put("mine/infamousssUser3", [0x8a, 0, 0, 0]);
+        put("theirs/infamousssUser3", [0x7b, 0, 0, 0]);
+        put("theirs/another game", [0x8a, 0, 0, 0]);
+        put("damaged/infamousssAuto1", [0; 4]);
+        // (One of another port's that isn't in its place yet.)
+        put("waits/infamousssAuto0.new1", [0x73, 0, 0, 0]);
+        std::fs::write(t.join("waits/infamousssAuto0.new1/.whole"), "").unwrap();
+        for (at, right) in [("mine/infamousssUser3", true), ("theirs/infamousssUser3", false), ("theirs/another game", false), ("damaged/infamousssAuto1", true), ("mine/infamousssUser10", false), ("mine/infamousss", false), ("mine/infamousssUser3.new1", false), ("waits/infamousssAuto0", false)] {
+            assert_eq!(is(at), right, "{at}");
+        }
+        // Nothing of this game's comes where one of another port's is, or is about to be.
+        let free = |at: &str, name: &str| saves::is_free(&t.join(at), name, ours).is_ok();
+        assert_eq!([free("mine", "infamousssUser3"), free("theirs", "infamousssUser3"), free("theirs", "infamousssUser4"), free("waits", "infamousssAuto0")], [true, false, true, false]);
+        // A folder with other things, another port's saves among them, or with nothing gets one for them; one with this game's saves, and one of that name, is taken as it is.
         std::fs::create_dir_all(t.join("documents/letters")).unwrap();
         std::fs::create_dir_all(t.join("empty")).unwrap();
+        for at in ["documents", "empty", "theirs", "waits", "nowhere"] {
+            assert_eq!(place(&t.join(at)), t.join(at).join(NAME));
+        }
+        assert_eq!([place(&t.join("mine")), place(&t.join("mine/infamousssUser3")), place(&t.join("damaged"))], [t.join("mine"), t.join("mine"), t.join("damaged")]);
         let own = t.join("documents").join(NAME);
-        assert_eq!([place(&t.join("documents")), place(&t.join("empty")), place(&to)], [own.clone(), t.join("empty"), to.clone()]);
         std::fs::create_dir_all(own.join("a folder")).unwrap();
-        assert_eq!(place(&own), own);
+        assert_eq!([place(&own), place(&t.join("documents"))], [own.clone(), own]);
+        // Where another port's saves come to lie among this game's, those get a folder of their own there and go along, and stay in it once the others are gone.
+        let user = t.join("user");
+        put("user/saves/infamousssAuto0", [0x8a, 0, 0, 0]);
+        put("user/saves/infamousssUser1", [0x7c, 0, 0, 0]);
+        assert_eq!([folder(&user, ""), folder(&user, "saves"), folder(&user, &t.join("documents/letters").to_string_lossy())], [user.join("saves"), user.join("saves"), t.join("documents/letters")]);
+        put("user/saves/infamousssUser3", [0x7b, 0, 0, 0]);
+        let own = user.join("saves").join(NAME);
+        assert_eq!(folder(&user, ""), own);
+        assert!(go_along(&user.join("saves"), &own).is_empty());
+        assert_eq!(saves::names(&own, FILE, ours), ["infamousssAuto0", "infamousssUser1"]);
+        assert!(user.join("saves/infamousssAuto0").join(FILE).is_file() && user.join("saves/infamousssUser3").join(FILE).is_file());
+        std::fs::remove_dir_all(user.join("saves/infamousssUser3")).unwrap();
+        assert_eq!(folder(&user, ""), own);
+        // (Nothing goes along where there are some, and those that lay beside come before those from elsewhere.)
+        std::fs::remove_dir_all(own.join("infamousssAuto0")).unwrap();
+        assert!(go_along(&user.join("saves"), &own).is_empty() && !own.join("infamousssAuto0").exists());
+        std::fs::remove_dir_all(own.join("infamousssUser1")).unwrap();
+        assert!(go_along(&t.join("mine"), &own).is_empty() && own.join("infamousssAuto0").exists() && !own.join("infamousssUser3").exists());
+        // Once they have one of their own there, a save somebody puts beside it changes nothing.
+        std::fs::create_dir_all(t.join("mine").join(NAME)).unwrap();
+        assert_eq!(place(&t.join("mine")), t.join("mine").join(NAME));
         std::fs::remove_dir_all(&t).unwrap();
     }
 }

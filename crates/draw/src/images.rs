@@ -170,6 +170,8 @@ pub struct Images {
     /// Numbers given back.
     free: Mutex<Vec<u32>>,
     next: AtomicU32,
+    /// There is no number left, and it was told.
+    full: AtomicBool,
     /// What a T# of nothing leads to.
     nothing: &'static Look,
     pub bytes: AtomicU64,
@@ -182,8 +184,14 @@ pub struct Images {
     pub changes: AtomicU64,
 }
 
+/// From which of its levels on a texture may be read, in steps of a 256th: these bits of a T#'s second word.
+const LEAST: u32 = 0xFFF << 8;
+
+/// What a look is found by: a T#'s words but for the least level, which no look goes by (each shows all the levels there are). The engine moves that in every frame for half a
+/// second when a place's larger textures come or go (0x11a510: from 1 down to 0, or back up). Until 2026-12-29 each step made another look that showed the same, up to
+/// 256 for each texture and more the faster the frames came: after some minutes of running through the city all 65,536 were taken, and textures that came then stayed blank.
 fn words7(w: &[u32; 8]) -> [u32; 7] {
-    w[..7].try_into().unwrap()
+    [w[0], w[1] & !LEAST, w[2], w[3], w[4], w[5], w[6]]
 }
 
 impl Images {
@@ -192,7 +200,7 @@ impl Images {
         let slots = g.slots(2).ok();
         let nothing: &'static Look = Box::leak(Box::new(Look { words: [0; 7], entry: slots.as_ref().map_or(0, |s| s.first), held: None, kind: kind::D2, class: Class::Float, _slots: slots, _views: Vec::new() }));
         let looks: Box<[AtomicPtr<Look>]> = (0..LOOKS).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect();
-        Images { g, targets, looped, side, found: Mutex::default(), all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), nothing, bytes: AtomicU64::new(0),
+        Images { g, targets, looped, side, found: Mutex::default(), all: RwLock::default(), looks, by_words: RwLock::default(), by_place: Mutex::default(), making: Mutex::default(), made: Condvar::new(), free: Mutex::default(), next: AtomicU32::new(1), full: AtomicBool::new(false), nothing, bytes: AtomicU64::new(0),
             reduced: AtomicBool::new(false), together: Mutex::default(), changes: AtomicU64::new(0) }
     }
 
@@ -227,7 +235,10 @@ impl Images {
         }
         let n = self.free.lock().pop().unwrap_or_else(|| self.next.fetch_add(1, Relaxed));
         if n as usize >= LOOKS {
-            gpu::say(2, "there are more textures than there is room for");
+            // (Told once until some go: a frame asks for them hundreds of times.)
+            if !self.full.swap(true, Relaxed) {
+                gpu::say(2, &format!("there are more textures than there is room for ({LOOKS}): those that come now stay blank until others go"));
+            }
             return 0;
         }
         l.insert(k, n);
@@ -241,7 +252,7 @@ impl Images {
         if let Some(p) = self.looks.get(w[7] as usize) {
             // SAFETY: looks stay for some frames after they are taken out.
             if let Some(l) = unsafe { p.load(Acquire).as_ref() } {
-                if l.words[..] == w[..7] {
+                if l.words == words7(w) {
                     return l;
                 }
             }
@@ -255,6 +266,10 @@ impl Images {
             return self.nothing;
         }
         let n = self.number(w);
+        // (No room for it: made all the same it would keep its places in the card's table for good, as nobody could find it again to take it out.)
+        if n == 0 {
+            return self.nothing;
+        }
         // SAFETY: as above.
         if let Some(l) = unsafe { self.looks[n as usize].load(Acquire).as_ref() } {
             return l;
@@ -262,7 +277,7 @@ impl Images {
         // One thread makes it; whoever wants the same one waits for that, and nobody else.
         {
             let mut m = self.making.lock();
-            while n != 0 && m.contains(&n) {
+            while m.contains(&n) {
                 self.made.wait(&mut m);
             }
             m.push(n);
@@ -290,9 +305,7 @@ impl Images {
             }
         };
         let l: &'static Look = Box::leak(Box::new(l));
-        if n != 0 {
-            self.looks[n as usize].store(l as *const Look as *mut Look, Release);
-        }
+        self.looks[n as usize].store(l as *const Look as *mut Look, Release);
         l
     }
 
@@ -723,6 +736,7 @@ impl Images {
                 }
                 self.free.lock().push(n);
             }
+            self.full.store(false, Relaxed);
         }
         for x in gone {
             if x.stencil != 0 {
@@ -743,9 +757,42 @@ impl Images {
         }
         let mut l: Vec<_> = by.into_iter().collect();
         l.sort_by_key(|x| std::cmp::Reverse(x.1.1));
-        l.into_iter().map(|((drawn, side, kind), (n, b))| format!("{} up to {side}: {n} of {kind}, {} MB", if drawn { "drawn" } else { "from files" }, b >> 20)).collect()
+        // (And the looks: there is one for most images. Those that lie at the same place differ in these bits of their words.)
+        let (mut looks, mut several, mut differ) = (0, 0, [0u32; 7]);
+        let places = self.by_place.lock();
+        for at in places.values() {
+            looks += at.len();
+            several += (at.len() > 1) as usize;
+            at.iter().for_each(|x| (0..7).for_each(|i| differ[i] |= x.0[i] ^ at[0].0[i]));
+        }
+        let looks = format!("{looks} looks at {} places, several at {several} of them, which differ in the bits {differ:08x?}", places.len());
+        std::iter::once(looks).chain(l.into_iter().map(|((drawn, side, kind), (n, b))| format!("{} up to {side}: {n} of {kind}, {} MB", if drawn { "drawn" } else { "from files" }, b >> 20))).collect()
     }
     pub fn count(&self) -> (usize, usize) {
         (self.all.read().images.all().count(), self.by_words.read().len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A texture that comes in step by step is one look at every step; what shows something else is another.
+    #[test]
+    fn found_by_what_it_shows() {
+        // (Out of a log: BC4, 512 by 512, ten levels.)
+        let t = [0x5026_f08cu32, 0x0260_0000, 0x003f_c1ff, 0x96d9_0324, 0x003f_e000, 0, 0, 0];
+        let at = |least: u32| [t[0], t[1] | least << 8, t[2], t[3], t[4], t[5], t[6], 7];
+        assert!((0..=0xFFF).all(|l| words7(&at(l)) == words7(&t)));
+        let (a, b) = (Texture(at(0x100)), Texture([words7(&t)[0], words7(&t)[1], t[2], t[3], t[4], t[5], t[6], 0]));
+        assert_eq!((a.place(), a.format(), a.kind(), a.width(), a.height(), a.mips(), a.first_level()), (b.place(), b.format(), b.kind(), b.width(), b.height(), b.mips(), b.first_level()));
+        // Every other bit still counts.
+        for i in 0..7 {
+            for bit in (0..32).filter(|b| i != 1 || !(8..20).contains(b)) {
+                let mut o = t;
+                o[i] ^= 1 << bit;
+                assert_ne!(words7(&o), words7(&t), "word {i}, bit {bit}");
+            }
+        }
     }
 }

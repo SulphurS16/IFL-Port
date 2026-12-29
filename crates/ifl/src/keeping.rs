@@ -17,7 +17,7 @@ static MOST: AtomicU32 = AtomicU32::new(20);
 pub fn most(n: u32) {
     MOST.store(n, Relaxed);
 }
-/// The folder the player chose (nothing: beside the port's settings).
+/// Where they lie, once the settings were read.
 static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn own(name: &str) -> PathBuf {
     places::own().join(name)
@@ -32,24 +32,19 @@ pub fn folder() -> PathBuf {
 }
 /// Another folder from now on. The saves there are go along if it has none of its own; those that were stay where they are.
 pub fn lie_in(at: &str) {
-    let to = Some(PathBuf::from(at.trim())).filter(|p| p.is_absolute());
-    if to.is_none() && !at.trim().is_empty() {
+    if !at.trim().is_empty() && !PathBuf::from(at.trim()).is_absolute() {
         return say!("saves: {at} isn't a whole path; they stay where they are");
     }
     // (Not in the middle of what the game writes.)
     let _quiet = crate::saves::quiet(Duration::from_secs(5));
-    let was = folder();
-    *FOLDER.lock().unwrap() = to;
-    let now = folder();
+    let (was, now) = (folder(), config::keeping::folder(places::own(), at));
+    *FOLDER.lock().unwrap() = Some(now.clone());
     if now == was {
         return;
     }
     say!("saves: they lie in {} now", now.display());
-    let has = |at: &std::path::Path| saves::names(at, FILE).iter().any(|n| ours(n));
-    if !has(&now) && has(&was) {
-        for (what, e) in saves::go_along(&was, &now, ours) {
-            say!("saves: {} can't go along: {e}", what.display());
-        }
+    for (what, e) in config::keeping::go_along(&was, &now) {
+        say!("saves: {} can't go along: {e}", what.display());
     }
 }
 /// When this run last made copies.
@@ -101,7 +96,7 @@ pub fn when(t: SystemTime) -> String {
 }
 /// What there is, looked at anew: as one of the pages opens.
 pub fn look() {
-    let backups = saves::copies(&own(BACKUPS)).into_iter().map(|c| {
+    let backups = saves::copies(&own(BACKUPS), ours).into_iter().map(|c| {
         let mut names: Vec<String> = c.saves.iter().filter_map(|s| called(s).into_iter().next()).collect();
         names.sort();
         names.dedup();

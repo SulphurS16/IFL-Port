@@ -5,6 +5,7 @@
 //! written or it was closed well. (Together with another port of the author's, whose part this is, after another port. Until then one held file, or a full disk, cost a save, and nobody was told.)
 
 use crate::say;
+use config::keeping::ours as is_ours;
 use host::{for_game, ours};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -56,11 +57,11 @@ pub fn at_the_end() {
 }
 /// Before the game begins: what waits beside its place since the last time goes there, and what was begun and never finished goes away.
 pub fn start() {
-    for (at, e) in saves::settle_all(&all(), true, config::keeping::ours) {
+    for (at, e) in saves::settle_all(&all(), true, is_ours) {
         say!("the save {} still isn't in its place: {e}", at.display());
     }
     // (Versions before 2026-12-29 kept the one before beside each file, and gave them other names in turn: after a stop in between only that one is there.)
-    for at in std::fs::read_dir(all()).into_iter().flatten().flatten().map(|e| e.path().join(DATA)) {
+    for at in config::keeping::NAMES.iter().map(|n| all().join(n).join(DATA)) {
         let before = at.with_extension("dat.before");
         if !at.exists() && before.is_file() && std::fs::rename(&before, &at).is_ok() {
             say!("a save was only half written the last time; the one before it is back");
@@ -267,6 +268,10 @@ for_game! {
         let mut open = OPEN.lock().unwrap();
         let mut save = Open { at: at.clone(), new: None, failed: clib::stdio::failed() };
         if title.is_empty() {
+            // (One of another port's of the same name is none of ours, though the game would read it.)
+            if !is_ours(&name, &at) {
+                return;
+            }
             // (One that waited for another program has its chance here. And one that can't be read just now isn't damaged: the engine would go on with an older one.)
             let _ = saves::settle(&at);
             let _ = files_kept::patiently(saves::SHORT, || std::fs::File::open(saves::lies(&at, DATA)));
@@ -274,7 +279,9 @@ for_game! {
                 return;
             }
         } else {
-            let begun = saves::beside(&at).and_then(|new| std::fs::write(new.join(ABOUT), format!("{title}\n{}\n", text(about))).map(|_| new));
+            // (Where one of another port's lies, none of ours comes: the player is told.)
+            let free = saves::is_free(&all(), &name, is_ours);
+            let begun = free.and_then(|()| saves::beside(&at)).and_then(|new| std::fs::write(new.join(ABOUT), format!("{title}\n{}\n", text(about))).map(|_| new));
             match begun {
                 Ok(new) => save.new = Some(new),
                 Err(e) => {
@@ -327,7 +334,7 @@ for_game! {
             None => wanted.is_empty() || n == wanted,
         };
         let folder = all();
-        let mut l: Vec<(SystemTime, String)> = saves::names(&folder, DATA).into_iter().filter(|n| n.len() < 32 && fits(n)).filter_map(|name| {
+        let mut l: Vec<(SystemTime, String)> = saves::names(&folder, DATA, is_ours).into_iter().filter(|n| n.len() < 32 && fits(n)).filter_map(|name| {
             let time = std::fs::metadata(saves::lies(&folder.join(&name), DATA)).and_then(|m| m.modified()).ok()?;
             Some((time, name))
         }).collect();
