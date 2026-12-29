@@ -94,6 +94,8 @@ pub(crate) struct Next {
     /// A frame that knew of the change has left its picture where the frame's own steps go on from (`Card::instead_of`).
     left: bool,
 }
+/// A step that was wished for and hasn't come yet (`Card::wish_instead`).
+pub struct Wish(std::sync::mpsc::Receiver<Option<Box<dyn Instead>>>);
 impl Next {
     /// The frame's own steps are made again from then on.
     fn theirs(&self) -> bool {
@@ -219,13 +221,27 @@ impl Card {
     /// Puts a step in the place of some of the frame's, from the next frame on; None: the game's own again. What was there before (the card may
     /// still be at it). Waits for the end of a frame: one that was begun with a step is ended with it.
     pub fn put_instead(&self, places: Places, step: Option<Box<dyn Instead>>) -> Option<Box<dyn Instead>> {
+        self.instead_came(self.wish_instead(places, step))
+    }
+    /// The first half of it, which waits for nothing: the wish stands. With what comes back `instead_came` waits.
+    pub fn wish_instead(&self, places: Places, step: Option<Box<dyn Instead>>) -> Wish {
         let (back, was) = std::sync::mpsc::channel();
         *self.instead_next.lock() = Some(Next { new: step.map(|s| (places, s)), back, left: false });
-        was.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_else(|_| {
+        Wish(was)
+    }
+    /// Waits until the wish has come true, and gives what was there before.
+    pub fn instead_came(&self, w: Wish) -> Option<Box<dyn Instead>> {
+        use std::sync::mpsc::RecvTimeoutError::*;
+        match w.0.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(was) => was,
+            // (Another wish took its place before it came true: what this one brought is gone, no frame ever had it.)
+            Err(Disconnected) => None,
             // (No frames come, or none with a scene: at once.)
-            self.instead_changes(true);
-            was.try_recv().ok().flatten()
-        })
+            Err(Timeout) => {
+                self.instead_changes(true);
+                w.0.try_recv().ok().flatten()
+            }
+        }
     }
     /// The same at once, between two frames: for when the pictures get another size. Whoever calls it has waited for all before (`Card::all_through`).
     pub fn put_instead_now(&self, places: Places, step: Option<Box<dyn Instead>>) -> Option<Box<dyn Instead>> {

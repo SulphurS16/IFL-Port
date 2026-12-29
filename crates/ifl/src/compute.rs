@@ -95,6 +95,8 @@ fn put<const N: usize>(q: usize, what: Told, slot: u32, into: Option<&mut [u32; 
 
 /// Off: all of it where the game has it, with both waits.
 pub static LATER: AtomicBool = AtomicBool::new(true);
+/// Off (`switch hits_brought off`): particles that may hit something are read where they lie.
+pub static BRINGS: AtomicBool = AtomicBool::new(true);
 /// For development: every light the particles give off is looked up in the frame's lists.
 pub static CHECKED: AtomicBool = AtomicBool::new(false);
 /// Where the main thread is in it.
@@ -120,13 +122,15 @@ struct Taking {
     waits: Vec<usize>,
     results: Vec<u64>,
     turn: usize,
+    /// Of those the ones the card brings over whole.
+    brought: Vec<Brought>,
     /// Places kept for lights in this frame and where, how many there were; the most lately, which goes down slowly.
     places: u32,
     to: [usize; 2],
     lights: u32,
     lately: f32,
 }
-static TAKING: Mutex<Taking> = Mutex::new(Taking { at: At::Elsewhere, lots: Vec::new(), whence: Vec::new(), particles: 0, until: 0, waits: Vec::new(), results: Vec::new(), turn: 0, places: 0, to: [0; 2], lights: 0, lately: 0.0 });
+static TAKING: Mutex<Taking> = Mutex::new(Taking { at: At::Elsewhere, lots: Vec::new(), whence: Vec::new(), particles: 0, until: 0, waits: Vec::new(), results: Vec::new(), turn: 0, brought: Vec::new(), places: 0, to: [0; 2], lights: 0, lately: 0.0 });
 fn go(at: At) {
     TAKING.lock().unwrap().at = at;
 }
@@ -156,12 +160,61 @@ const TURNS: usize = draw::ANSWERS / (ANSWERED * 8);
 fn answers(k: &draw::Card, turn: usize) -> usize {
     k.answers.from + turn % TURNS * ANSWERED * 8
 }
-/// Of a system of particles: what it is made after, how many it has, what the card found out, its lights' two arrays.
+/// Of a system of particles: what it is made after, how many it has, what the card found out, the particles themselves, its lights' two arrays.
 mod system {
     pub const KIND: usize = 0x28;
     pub const COUNTS: usize = 0xe8;
     pub const RESULTS: usize = 0xf0;
+    pub const PARTICLES: usize = 0xf8;
     pub const LIGHTS: [usize; 2] = [0x110, 0x118];
+}
+/// A system whose particles may hit something, as the card brings it to where the processor reads quickly: its results, behind them so many of its particles.
+///
+/// The engine's job for it (0x480c40, 0x492cb0) copies every living particle of the system and follows each one's way through the world. The console's processor and card share one memory; here they lie in the
+/// card's own, which the processor reads at some 90 MB a second: a few thousand sparks or shards took 20 ms, a dozen times a second for as long as they lay about (in arenas, behind a lost fight; found
+/// 2026-12-29 by `tools/stall.py` in the run `x2a`, and on the longest frames of older runs too). So the card copies them, and the job is given a system that names the copies.
+struct Brought {
+    system: usize,
+    particles: usize,
+    to: usize,
+    n: u32,
+}
+/// Of a kind of system: which things its particles hit (-1: none), and how many bytes one of them has.
+const HIT_BY: usize = 0x12c;
+const BYTES: usize = 0x88;
+/// Of a system's results the part the job reads.
+const TOLD_OF: usize = 0x30;
+/// Where the particles lie behind the results.
+const BEHIND: usize = 0x40;
+/// Since last asked: systems whose particles were looked through, those of them read where they lie, bytes brought, the most of a frame.
+static HITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub fn hits() -> [u64; 4] {
+    HITS.each_ref().map(|w| w.swap(0, Relaxed))
+}
+/// The steps that bring them, into this frame's half of the memory for it. (As many as lived a frame ago and a quarter more: with more than that the job reads them where they lie.)
+fn bring(k: &draw::Card, c: &mut gnm::record::Context, t: &mut Taking) {
+    let half = draw::HITS / 2;
+    let (from, mut at) = (k.hits.from + t.turn % 2 * half, 0);
+    t.brought.clear();
+    for &s in t.waits.iter().filter(|s| **s != 0) {
+        let [kind, counts, results, particles]: [usize; 4] = [system::KIND, system::COUNTS, system::RESULTS, system::PARTICLES].map(|o| get(s + o));
+        if results == 0 || particles == 0 || get::<i32>(kind + HIT_BY) == -1 {
+            continue;
+        }
+        let (bytes, [most, lately]): (u32, [u32; 2]) = (get(kind + BYTES), get(counts + 4));
+        let n = most.min(lately.saturating_add(lately / 4 + 256));
+        let size = n as usize * bytes as usize;
+        if size == 0 || bytes % 4 != 0 || at + BEHIND + size > half {
+            continue;
+        }
+        let to = from + at;
+        c.copy(Place::Memory(to), Place::Memory(results), TOLD_OF as u32);
+        c.copy(Place::Memory(to + BEHIND), Place::Memory(particles), size as u32);
+        t.brought.push(Brought { system: s, particles, to, n });
+        at += (BEHIND + size + 63) & !63;
+    }
+    HITS[2].fetch_add(at as u64, Relaxed);
+    HITS[3].fetch_max(at as u64, Relaxed);
 }
 /// The class of all systems (its table of functions), for the check; since the start, how many went between a frame and the taking in of its numbers, and how many places
 /// were taken for one that weren't.
@@ -205,6 +258,9 @@ fn hand_on(k: &draw::Card, q: usize) {
     t.turn += 1;
     // (Words 1 and 10 of a system's results: how many live, how many lights there are.)
     c.collect(&t.results[..t.results.len().min(ANSWERED)], [1, 10], answers(k, t.turn));
+    if BRINGS.load(Relaxed) {
+        bring(k, c, &mut t);
+    }
     drop(t);
     let n = hand_over(q);
     TAKING.lock().unwrap().until = n;
@@ -309,11 +365,22 @@ pub fn settle(late: bool) {
         // SAFETY: the system's own count, as 0x486ff0 writes it.
         unsafe { ((counts + 8) as *mut u32).write_unaligned(live) };
         lights += lights_of(s).map_or(0, |(_, most)| shine.min(most));
-        if results != 0 && get::<i32>(get::<usize>(s + system::KIND) + 0x12c) != -1 {
-            hits.push(s);
+        if results != 0 && get::<i32>(get::<usize>(s + system::KIND) + HIT_BY) != -1 {
+            // (The copies are of the same moment: these lists and their copies came to the card as one.)
+            let there = t.brought.iter().find(|b| b.system == s && b.particles == get(s + system::PARTICLES) && live <= b.n);
+            if checked && let Some(b) = there {
+                let n = live as usize * get::<u32>(get::<usize>(s + system::KIND) + BYTES) as usize;
+                // SAFETY: the engine's particles, so many bytes of them, and their copy, which has room for as many.
+                let same = unsafe { std::slice::from_raw_parts(b.particles as *const u8, n) == std::slice::from_raw_parts((b.to + BEHIND) as *const u8, n) };
+                wrong += !same as usize;
+            }
+            HITS[0].fetch_add(1, Relaxed);
+            HITS[1].fetch_add((there.is_none() && live > 0) as u64, Relaxed);
+            hits.push((s, there.map(|b| b.to)));
         }
     }
     t.waits.clear();
+    t.brought.clear();
     drop(t);
     look_through(particles, &hits);
     if late {
@@ -331,8 +398,8 @@ pub fn settle(late: bool) {
     WAITED[4].fetch_add(t.lights.saturating_sub(t.places) as u64, Relaxed);
     t.lately = (t.lights as f32).max(t.lately * 0.97);
 }
-/// What these systems' particles hit is looked through by the engine's jobs (0x480c40), as 0x4809a0 starts them; 0x480f20 waits for them.
-fn look_through(particles: usize, l: &[usize]) {
+/// What these systems' particles hit is looked through by the engine's jobs (0x480c40), as 0x4809a0 starts them; 0x480f20 waits for them. With each where its copy is, if there is one (`Brought`).
+fn look_through(particles: usize, l: &[(usize, Option<usize>)]) {
     if l.is_empty() {
         return;
     }
@@ -345,12 +412,20 @@ fn look_through(particles: usize, l: &[usize]) {
     unsafe {
         std::ptr::write_bytes(list as *mut u8, 0, 0x18);
         let mut n = 0;
-        for &s in l {
-            let what = theirs::job_memory()(jobs, 0x10, 8);
+        for &(s, copy) in l {
+            let what = theirs::job_memory()(jobs, if copy.is_some() { 0x110 } else { 0x10 }, 16);
             if what == 0 {
                 break;
             }
-            *(what as *mut usize) = s;
+            // (Of the system the job reads three things alone: its kind, its results and where its particles are.)
+            *(what as *mut usize) = copy.map_or(s, |to| {
+                let one = what + 0x10;
+                std::ptr::write_bytes(one as *mut u8, 0, 0x100);
+                for (o, v) in [(system::KIND, get::<usize>(s + system::KIND)), (system::RESULTS, to), (system::PARTICLES, to + BEHIND)] {
+                    *((one + o) as *mut usize) = v;
+                }
+                one
+            });
             *((what + 8) as *mut u32) = theirs::by_chance()(host::at(0x82228b0));
             let one = list + 0x18 + n * 0x18;
             *(one as *mut u32) = 0;

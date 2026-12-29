@@ -37,9 +37,13 @@ pub fn quiet(long: Duration) -> Option<impl Drop> {
         match OPEN.try_lock() {
             Ok(o) if o.is_none() => return Some(o),
             Err(TryLockError::Poisoned(o)) => return Some(o.into_inner()),
-            _ if since.elapsed() >= long => return None,
-            _ => std::thread::sleep(Duration::from_millis(5)),
+            // (Let go of before the rest: the match would hold it all the while, and whoever is at the save needs it.)
+            o => drop(o),
         }
+        if since.elapsed() >= long {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 /// The game ends: what is being written gets the time it needs to be kept.
@@ -52,7 +56,7 @@ pub fn at_the_end() {
 }
 /// Before the game begins: what waits beside its place since the last time goes there, and what was begun and never finished goes away.
 pub fn start() {
-    for (at, e) in saves::settle_all(&all(), true) {
+    for (at, e) in saves::settle_all(&all(), true, config::keeping::ours) {
         say!("the save {} still isn't in its place: {e}", at.display());
     }
     // (Versions before 2026-12-29 kept the one before beside each file, and gave them other names in turn: after a stop in between only that one is there.)

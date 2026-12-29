@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 const LARGE: u64 = 1 << 30;
 /// Changes when entries are written otherwise.
 const FORM: &str = "4";
+/// The folder of the marks that say what was prepared, for each card with its driver (`Programs::set_prepared`).
+pub const PREPARED: &str = "prepared";
 /// A folder of another card or driver not used for so long goes.
 const UNUSED: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
 /// The kinds of entries, the first letter of their names.
@@ -84,10 +86,17 @@ impl Store {
         // Other cards' and drivers' folders go once they weren't used for two weeks: a PC may have two cards, a driver may be taken
         // back, and a tool between the port and the driver (a profiler) is another driver to it. (On 2026-12-22 the folder of the
         // driver under NVIDIA's profiler took the place of the plain one, 12,333 programs, and the next plain run took it back.)
-        for old in std::fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| e.path() != here && e.path().is_dir()) {
+        // (The marks of what was prepared lie among them and belong to none: until 2026-12-29 they went two weeks after they were made, and everything was to be prepared once more. Those of a card whose
+        // folder goes go with it, or going back to it would find all ready and nothing there.)
+        for old in std::fs::read_dir(folder).into_iter().flatten().flatten().filter(|e| e.path() != here && e.path().is_dir() && e.file_name() != PREPARED) {
             let used = std::fs::metadata(old.path().join("used")).or_else(|_| std::fs::metadata(old.path())).and_then(|m| m.modified());
             if used.is_ok_and(|t| t.elapsed().is_ok_and(|e| e > UNUSED)) {
                 let _ = std::fs::remove_dir_all(old.path());
+                let of = |n: &std::ffi::OsStr| n.to_string_lossy().split('-').next().map(str::to_string);
+                let whose = of(&old.file_name()).filter(|w| w != name);
+                for m in std::fs::read_dir(folder.join(PREPARED)).into_iter().flatten().flatten().filter(|m| whose.is_some() && of(&m.file_name()) == whose) {
+                    let _ = std::fs::remove_file(m.path());
+                }
             }
         }
         let s = Self::open_in(&here)?;

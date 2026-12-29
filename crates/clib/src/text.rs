@@ -2,6 +2,8 @@
 
 use crate::{bytes, names};
 use host::for_game;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// What a character is, as the PS4's C library has it: bits of a table that the program looks into itself.
 mod is {
@@ -75,15 +77,80 @@ unsafe fn at_most<'a>(s: *const u8, n: usize) -> &'a [u8] {
     }
 }
 
+/// Memory of the card's own that lies in the program's view: where it begins, how long it is. The processor writes it as quickly as any other and reads it at a crawl, each read a trip of most of a
+/// microsecond across the bus, whether of one byte or of 64.
+static FAR: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+pub fn far(from: usize, len: usize) {
+    FAR[0].store(from, Relaxed);
+    FAR[1].store(len, Relaxed);
+}
+/// Copies out of it since last asked, and their bytes; and whoever wants to hear of each (for development).
+static FETCHED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub fn fetched() -> [u64; 2] {
+    FETCHED.each_ref().map(|n| n.swap(0, Relaxed))
+}
+pub static HEARS: OnceLock<fn(usize, usize)> = OnceLock::new();
+/// The system's copying takes long pieces with an instruction that is the quickest there is in ordinary memory, and that reads such memory byte by byte: 30 KB took 20 ms (the particles that hit things,
+/// `ifl`'s `compute.rs`, found 2026-12-29). So those are fetched by 64 at a time.
+unsafe fn copy(to: *mut u8, from: *const u8, n: usize) {
+    if n < 64 || (from as usize).wrapping_sub(FAR[0].load(Relaxed)) >= FAR[1].load(Relaxed) {
+        // (The C function's rule is that they don't overlap; where they do all the same, this one is right too.)
+        // SAFETY: the caller's.
+        return unsafe { std::ptr::copy(from, to, n) };
+    }
+    FETCHED[0].fetch_add(1, Relaxed);
+    FETCHED[1].fetch_add(n as u64, Relaxed);
+    if let Some(f) = HEARS.get() {
+        f(from as usize, n);
+    }
+    // SAFETY: the caller's.
+    unsafe { fetch(to, from, n) }
+}
+#[cfg(target_arch = "x86_64")]
+unsafe fn fetch(to: *mut u8, from: *const u8, n: usize) {
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_mfence, _mm_storeu_si128, _mm_stream_load_si128};
+    #[target_feature(enable = "sse4.1")]
+    unsafe fn by_64(to: *mut u8, from: *const u8, n: usize) {
+        // SAFETY: `n` is 64 or more; everything read and written lies within `n` of both. The first and the last 16 bytes come by themselves, over what the whole rows between them have or not.
+        unsafe {
+            // (What an earlier fetch of the same place left on its way is not taken again: the card may have written there since.)
+            _mm_mfence();
+            let ends = (_mm_loadu_si128(from as *const __m128i), _mm_loadu_si128(from.add(n - 16) as *const __m128i));
+            let mut at = 16 - (from as usize & 15);
+            while at + 64 <= n {
+                let row = from.add(at) as *const __m128i;
+                let r = [_mm_stream_load_si128(row), _mm_stream_load_si128(row.add(1)), _mm_stream_load_si128(row.add(2)), _mm_stream_load_si128(row.add(3))];
+                for (i, x) in r.into_iter().enumerate() {
+                    _mm_storeu_si128((to.add(at) as *mut __m128i).add(i), x);
+                }
+                at += 64;
+            }
+            while at + 16 <= n {
+                _mm_storeu_si128(to.add(at) as *mut __m128i, _mm_stream_load_si128(from.add(at) as *const __m128i));
+                at += 16;
+            }
+            _mm_storeu_si128(to as *mut __m128i, ends.0);
+            _mm_storeu_si128(to.add(n - 16) as *mut __m128i, ends.1);
+        }
+    }
+    let apart = (to as usize).abs_diff(from as usize) >= n;
+    // SAFETY: the caller's; the processor has it, or the game itself wouldn't run.
+    unsafe { if apart && std::arch::is_x86_feature_detected!("sse4.1") { by_64(to, from, n) } else { std::ptr::copy(from, to, n) } }
+}
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn fetch(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: the caller's.
+    unsafe { std::ptr::copy(from, to, n) }
+}
+
 // SAFETY, for all of these: the program's own texts and memory, as the C functions' rules have them.
 for_game! {
     fn memcpy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
-        // (The C function's rule is that they don't overlap; where they do all the same, this one is right too.)
-        unsafe { std::ptr::copy(from, to, n) };
+        unsafe { copy(to, from, n) };
         to
     }
     fn memmove(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
-        unsafe { std::ptr::copy(from, to, n) };
+        unsafe { copy(to, from, n) };
         to
     }
     fn memset(to: *mut u8, v: i32, n: usize) -> *mut u8 {
@@ -238,6 +305,23 @@ names! {
 mod tests {
     use super::*;
 
+    #[test]
+    fn far_memory_comes_over_whole() {
+        let from: Vec<u8> = (0..1024u32).map(|i| (i * 7 + i / 256) as u8).collect();
+        far(from.as_ptr() as usize, from.len());
+        for n in [64, 65, 79, 80, 81, 127, 128, 129, 191, 256, 300, 511, 960] {
+            for a in 0..17 {
+                for b in [0, 1, 5, 15, 16] {
+                    let mut to = vec![0xEEu8; 1100];
+                    memcpy(to[8 + b..].as_mut_ptr(), from[a..].as_ptr(), n);
+                    assert!(to[8 + b..8 + b + n] == from[a..a + n] && to[..8 + b].iter().chain(&to[8 + b + n..]).all(|x| *x == 0xEE), "{n} from {a} to {b}");
+                }
+            }
+        }
+        let [times, bytes] = fetched();
+        assert!(times == 13 * 17 * 5 && bytes > times * 64);
+        far(0, 0);
+    }
     #[test]
     fn texts() {
         let (a, b) = (c"Fetch".as_ptr().cast(), c"fetcher".as_ptr().cast());

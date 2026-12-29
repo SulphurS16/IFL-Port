@@ -406,7 +406,7 @@ impl App {
                 self.work.stop_checking();
                 self.look_at_game(false);
             }
-            Told::Picked(For::Saves, Some(p)) => self.set("saves.folder", &p.to_string_lossy()),
+            Told::Picked(For::Saves, Some(p)) => self.set("saves.folder", &keeping::place(&p).to_string_lossy()),
             Told::Picked(For::Import, Some(p)) => self.import(&p),
             // (Of a folder that isn't the chosen one any more.)
             Told::Checked { dir, .. } if dir != self.game() => {}
@@ -1118,7 +1118,7 @@ impl App {
         if let Some(b) = back.and_then(|i| self.backups.get(i)) {
             let most = self.settings.number("saves.backups").unwrap_or(0).max(1) as usize;
             let when = when(b.when);
-            match saves::restore(&b.folder, &folder, &self.paths.user.join(keeping::BACKUPS), SystemTime::now(), most) {
+            match saves::restore(&b.folder, &folder, &self.paths.user.join(keeping::BACKUPS), SystemTime::now(), most, keeping::ours) {
                 Ok(()) => self.say(fill("Restored the backup of {}.", &[&when])),
                 Err(e) => self.fail(fill("The backup can't be restored. Nothing was changed. {}", &[&e.to_string()])),
             }

@@ -175,9 +175,9 @@ pub fn names(saves: &Path, file: &str) -> Vec<String> {
 pub fn is_there(save: &Path, file: &str) -> bool {
     save.join(file).is_file() || lies(save, file).is_file()
 }
-/// Everything that waits in a folder of saves goes to its place; what stays, and why. `fresh`: nobody is writing one, so what was begun and never finished goes.
-pub fn settle_all(saves: &Path, fresh: bool) -> Vec<(PathBuf, io::Error)> {
-    let mut l: Vec<(String, PathBuf)> = std::fs::read_dir(saves).into_iter().flatten().flatten().filter_map(|e| Some((beside_what(e.file_name().to_str()?)?.0.to_string(), e.path()))).collect();
+/// Everything that waits in a folder of saves goes to its place; what stays, and why. `fresh`: nobody is writing one, so what was begun and never finished goes. `ours`: which are the game's, by their names.
+pub fn settle_all(saves: &Path, fresh: bool, ours: crate::Ours) -> Vec<(PathBuf, io::Error)> {
+    let mut l: Vec<(String, PathBuf)> = std::fs::read_dir(saves).into_iter().flatten().flatten().filter_map(|e| Some((beside_what(e.file_name().to_str()?)?.0.to_string(), e.path()))).filter(|x| ours(&x.0)).collect();
     l.sort();
     if fresh {
         for (_, p) in l.iter().filter(|x| !x.1.join(WHOLE).is_file()) {
@@ -231,7 +231,7 @@ mod tests {
         written(&save, "half");
         assert_eq!((read(&save), names(&d, "data")), (is("three"), vec!["slot".to_string()]));
         assert!(settle(&save).is_ok() && !alone(&d));
-        assert!(settle_all(&d, true).is_empty() && alone(&d));
+        assert!(settle_all(&d, true, |_| true).is_empty() && alone(&d));
         assert_eq!(read(&save), is("three"));
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -246,13 +246,13 @@ mod tests {
         std::fs::write(new.join(WHOLE), "").unwrap();
         std::fs::rename(new.join("data"), save.join("data")).unwrap();
         assert_eq!(read(&save), is("two"));
-        assert!(settle_all(&d, true).is_empty() && alone(&d));
+        assert!(settle_all(&d, true, |_| true).is_empty() && alone(&d));
         assert_eq!(read(&save), is("two"));
         // Everything had, but for the mark.
         std::fs::create_dir_all(d.join("slot.new7")).unwrap();
         std::fs::write(d.join("slot.new7").join(WHOLE), "").unwrap();
         assert_eq!(read(&save), is("two"));
-        assert!(settle_all(&d, true).is_empty() && alone(&d));
+        assert!(settle_all(&d, true, |_| true).is_empty() && alone(&d));
         // Of two that wait the newer is the save, and the older never comes after it.
         for (n, data) in [(1, "older"), (2, "newer")] {
             let p = d.join(format!("slot.new{n}"));
@@ -332,9 +332,9 @@ mod tests {
         assert_eq!((read(&save), std::fs::read_to_string(save.join("data")).unwrap()), (is("held"), "soon".into()));
         assert!(put(&written(&save, "next"), &save, false).unwrap().is_some());
         assert_eq!((read(&save), names(&d, "data")), (is("next"), vec!["slot".to_string()]));
-        assert_eq!(settle_all(&d, true).len(), 1);
+        assert_eq!(settle_all(&d, true, |_| true).len(), 1);
         drop(held);
-        assert!(settle_all(&d, true).is_empty() && alone(&d));
+        assert!(settle_all(&d, true, |_| true).is_empty() && alone(&d));
         assert_eq!((read(&save), std::fs::read_to_string(save.join("data")).unwrap()), (is("next"), "next".into()));
         std::fs::remove_dir_all(&d).unwrap();
     }

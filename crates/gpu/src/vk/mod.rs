@@ -996,7 +996,8 @@ impl Gpu {
             gpu_log!(1, "the device doesn't come to rest: it is left as it is");
             return false;
         }
-        // SAFETY: all queues are held.
+        // SAFETY: all queues are held (in the order `alone` has them).
+        let _binds = self.binds_queue.as_ref().map(|q| q.lock());
         let _apart = self.apart.as_ref().map(|a| a.queue.lock());
         let _shows = self.shows.as_ref().map(|q| q.lock());
         let _ = self.with_queue(|_| unsafe { self.dev.device_wait_idle() });

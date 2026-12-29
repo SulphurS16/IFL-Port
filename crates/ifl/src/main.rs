@@ -87,6 +87,7 @@ mod places;
 mod prepare;
 mod probe;
 mod psarc;
+mod far;
 mod rays;
 mod report;
 mod runs;
@@ -374,6 +375,7 @@ fn open_card(w: &Wishes) -> Result<(), String> {
     draw::programs::DRAWN.store(window::TEST.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     draw::again::ROWS_CHECKED.store(std::env::var("IFL_ROWS").is_ok_and(|v| v == "check"), std::sync::atomic::Ordering::Relaxed);
     let k = draw::open(g, &l, helpers)?;
+    far::start(k);
     *k.skip.lock() = w.skip.clone();
     k.trail.store(w.trail, std::sync::atomic::Ordering::Relaxed);
     k.work.check.on.store(w.check_memory, std::sync::atomic::Ordering::Relaxed);

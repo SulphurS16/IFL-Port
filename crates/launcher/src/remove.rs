@@ -32,9 +32,10 @@ pub fn remove(root: &Path, paths: &Paths, saves: Option<&Path>) -> Result<(), St
     let of = |names: &[&str]| -> Vec<PathBuf> { [&paths.user, &paths.made].iter().flat_map(|d| names.iter().map(|n| d.join(n))).collect() };
     paths.sets().iter().chain(&paths.makes()).chain(&of(&MORE)).for_each(|p| gone(p));
     if let Some(s) = saves {
-        // (Only the saves: the player may have chosen a folder with other things in it. One that waited beside its place goes there first.)
-        let _ = saves::settle_all(s, true);
-        saves::found(s, keeping::FILE).iter().for_each(|p| gone(p));
+        // (Only this game's saves, right in the folder: the player may have chosen one with other things in it, and another game's may have the same names. One that waited beside its place goes there first.)
+        let _ = saves::settle_all(s, true, keeping::ours);
+        let own = s.starts_with(&paths.user);
+        saves::names(s, keeping::FILE).iter().filter(|n| keeping::ours(n)).map(|n| s.join(n)).filter(|p| own || keeping::open(p)).for_each(|p| gone(&p));
         of(&WITH_SAVES).iter().for_each(|p| gone(p));
         let _ = std::fs::remove_dir(s);
     }
@@ -79,10 +80,15 @@ mod tests {
         assert!(!there("port/ifl.exe") && !there("port/upscalers") && !there("port/files.txt") && !there("port/user/settings.ini") && !there("port/user/logs") && !there("port/user/programs"));
         assert!(there("port/user/saves/infamousssUser0/dis.dat") && there("port/user/saves-backups") && there("outside.txt") && there("port/my notes.txt"));
         // The saves too, at the player's word, from wherever they lie; another thing in that folder stays, and an empty folder goes.
-        put("elsewhere/infamousssAuto0/dis.dat", "save");
+        put("elsewhere/infamousssAuto0/dis.dat", "\u{7f}\0\0\0 a save");
+        put("elsewhere/infamousssUser1/dis.dat", "s\0\0\0 another game's");
         put("elsewhere/another game/x", "x");
+        put("elsewhere/another game/backup/dis.dat", "\u{7f}\0\0\0 a save");
+        put("elsewhere/letters.new2/x", "x");
+        put("elsewhere/dis.dat", "\u{7f}\0\0\0 a save");
         remove(&root, &paths, Some(&d.join("elsewhere"))).unwrap();
-        assert!(!there("elsewhere/infamousssAuto0") && there("elsewhere/another game/x") && !there("port/user/saves-backups"));
+        let stays = ["infamousssUser1/dis.dat", "another game/x", "another game/backup/dis.dat", "letters.new2/x", "dis.dat"];
+        assert!(!there("elsewhere/infamousssAuto0") && stays.iter().all(|n| there(&format!("elsewhere/{n}"))) && !there("port/user/saves-backups"));
         remove(&root, &paths, Some(&user.join("saves"))).unwrap();
         assert!(!there("port/user") && there("port/my notes.txt"));
         std::fs::remove_file(root.join("my notes.txt")).unwrap();

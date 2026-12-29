@@ -5,7 +5,7 @@
 //! chosen in the game; each goes to a place that is free, nothing is written over.
 
 use crate::{places, say};
-use config::keeping::{BACKUPS, FILE, IMPORT, called, describe, taken};
+use config::keeping::{BACKUPS, FILE, IMPORT, called, describe, ours, taken};
 use config::texts::{fill, say as words};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -45,8 +45,9 @@ pub fn lie_in(at: &str) {
         return;
     }
     say!("saves: they lie in {} now", now.display());
-    if saves::found(&now, FILE).is_empty() && !saves::found(&was, FILE).is_empty() {
-        for (what, e) in saves::go_along(&was, &now) {
+    let has = |at: &std::path::Path| saves::names(at, FILE).iter().any(|n| ours(n));
+    if !has(&now) && has(&was) {
+        for (what, e) in saves::go_along(&was, &now, ours) {
             say!("saves: {} can't go along: {e}", what.display());
         }
     }
@@ -60,7 +61,7 @@ fn copied(why: &str) {
         return;
     }
     *LAST.lock().unwrap() = Some(Instant::now());
-    match saves::copy(&folder(), &own(BACKUPS), SystemTime::now(), most as usize) {
+    match saves::copy(&folder(), &own(BACKUPS), SystemTime::now(), most as usize, ours) {
         Ok(Some(to)) => say!("saves: a backup {why}, {}", to.file_name().unwrap_or_default().to_string_lossy()),
         Ok(None) => (),
         Err(e) => say!("saves: no backup {why}: {e}"),
@@ -141,7 +142,7 @@ pub fn bring_back() {
     let c = chosen();
     // (Not in the middle of what the game writes.)
     let r = match crate::saves::quiet(Duration::from_secs(1)) {
-        Some(_quiet) => saves::restore(&c.at, &folder(), &own(BACKUPS), SystemTime::now(), MOST.load(Relaxed).max(1) as usize),
+        Some(_quiet) => saves::restore(&c.at, &folder(), &own(BACKUPS), SystemTime::now(), MOST.load(Relaxed).max(1) as usize, ours),
         None => Err(std::io::Error::other("the game is saving")),
     };
     tell(r.map(|()| fill("Restored the backup of {}.", &[&c.label])).map_err(|e| fill("The backup can't be restored. Nothing was changed. {}", &[&e.to_string()])));

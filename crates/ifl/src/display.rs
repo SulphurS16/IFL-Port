@@ -997,6 +997,11 @@ fn pace(_d: usize) {
             say!("  {soon} times the draws' end would have been taken too soon, had what was begun been read before what is done");
         }
         say!("  the main thread waited for the particles {:.2} ms a frame before their results, {:.2} behind them, {:.2} before the next frame; {:.0} of their lights a frame, {} had no place", ms(0), ms(1), ms(2), w[3] as f64 / of as f64, w[4]);
+        crate::far::tell(of as u64);
+        let h = crate::compute::hits();
+        if h[0] > 0 {
+            say!("  particles that may hit something: {:.1} systems a frame, {} of them read where they lie, {:.0} KB a frame brought over (at most {:.0})", h[0] as f64 / of as f64, h[1], h[2] as f64 / 1024.0 / of as f64, h[3] as f64 / 1024.0);
+        }
         if crate::files::TELL.load(Relaxed) {
             crate::memory::tell();
         }

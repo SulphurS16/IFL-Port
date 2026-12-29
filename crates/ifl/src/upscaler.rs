@@ -125,7 +125,7 @@ pub fn choose(name: &str) -> Result<(), String> {
         while sizes().0.0 == 0 {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        // (Sizes that change now are followed by another choice.)
+        // (Sizes that change now make this one void, `leaves`, and are followed by another choice, `sized`.)
         let t = Instant::now();
         let (out, render) = sizes();
         let step = match method {
@@ -135,30 +135,38 @@ pub fn choose(name: &str) -> Result<(), String> {
                 Err(e) => return say!("{}: {e}", m.vendor_name()),
             },
         };
-        // (Another wish since: its turn comes after this one.)
-        if CHOSEN.lock().unwrap().0 != turn {
-            return;
-        }
-        let ratio = out.0 as f32 / render.0.max(1) as f32;
-        PHASES.store((8.0 * ratio * ratio).ceil() as u32, Relaxed);
-        if step.is_some() {
+        let shifts = step.is_some();
+        let (at, own) = match step {
+            Some((step, flat)) => (places(false, Some(flat), true), Crisper::behind(k, Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false })))),
+            None => (places(true, None, false), Crisper::behind(k, Plain::new(k))),
+        };
+        // (With the turn held: the targets it was made for are let go of as soon as the sizes change, and that makes the turn another one first. Until 2026-12-29 one that was still being made then could
+        // come behind the new one and draw into what was no longer there, above all "off", which nothing followed.)
+        let wish = {
+            let now = CHOSEN.lock().unwrap();
+            // (Another wish since, or another size: its turn comes after this one.)
+            if now.0 != turn {
+                return;
+            }
+            let ratio = out.0 as f32 / render.0.max(1) as f32;
+            PHASES.store((8.0 * ratio * ratio).ceil() as u32, Relaxed);
+            // (Its frames are drawn a little off and say where their camera is: from before its first to after its last.)
+            if shifts {
+                ON.store(true, Relaxed);
+            }
+            STANDS.store(own.is_some(), Relaxed);
+            k.wish_instead(at, own)
+        };
+        if shifts {
             say!("{} for pictures of {}x{} from {}x{}, ready after {} ms", method.name_for(render, out), out.0, out.1, render.0, render.1, t.elapsed().as_millis());
         }
-        // (Its frames are drawn a little off and say where their camera is: from before its first to after its last.)
-        let old = match step {
-            Some((step, flat)) => {
-                ON.store(true, Relaxed);
-                STANDS.store(true, Relaxed);
-                k.put_instead(places(false, Some(flat)), Crisper::behind(k, Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false }))))
-            }
-            None => {
-                let own = Crisper::behind(k, Plain::new(k));
-                STANDS.store(own.is_some(), Relaxed);
-                let old = k.put_instead(places(true, None), own);
+        let old = k.instead_came(wish);
+        if !shifts {
+            let now = CHOSEN.lock().unwrap();
+            if now.0 == turn {
                 ON.store(false, Relaxed);
-                old
             }
-        };
+        }
         // (What it was may still be at work on the card.)
         if old.is_some() {
             k.g.wait(k.g.next_submission() - 1);
@@ -169,15 +177,16 @@ pub fn choose(name: &str) -> Result<(), String> {
 
 /// The game's steps by their programs: edges found and weighed (SMAA), blended, put together with the frame before. (`kept`: all of them are made, and
 /// what comes in is behind them.)
-fn places(kept: bool, flat: Option<Arc<Flat>>) -> Places {
+/// `shifts`: the frames are drawn a little off, each a little differently.
+fn places(kept: bool, flat: Option<Arc<Flat>>, shifts: bool) -> Places {
     let out = if kept { Vec::new() } else { vec!["3ddf85b3b5b529b7", "e6b8894ecd195846", "0a1257b1a0d96422"] };
-    Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger(), flat, glow: glow() }
+    Places { out, at: "5ec50125440a821e", kept, color: ("0a1257b1a0d96422", 0), motion: ("0a1257b1a0d96422", 1), depth: "3ddf85b3b5b529b7", larger: crate::display::larger(), flat, glow: glow(shifts) }
 }
 /// The game takes the bright parts its glow is made of right out of the picture the scene is drawn as. Where that is drawn a little off its place in every frame, or isn't four times as large as what they go
 /// into, they jump from frame to frame, and the glow with them: they are steadied (`draw::steady`). In the game's own picture, unscaled and with its own smoothing, they stay as the game has them.
-fn glow() -> Option<draw::instead::Glow> {
+fn glow(shifts: bool) -> Option<draw::instead::Glow> {
     let (out, render) = sizes();
-    if !ON.load(Relaxed) && out == render {
+    if !shifts && out == render {
         return None;
     }
     let steady = draw::steady::Steady::new(draw::card()?.g).map(Arc::new).map_err(|e| say!("the glow can't be steadied: {e}")).ok()?;
@@ -187,8 +196,10 @@ fn glow() -> Option<draw::instead::Glow> {
 
 /// The pictures are about to get another size, and all frames before are through: what was made for the size before goes at once.
 pub fn leaves() {
+    // (Whatever is being made for the size before is not put in any more.)
+    CHOSEN.lock().unwrap().0 += 1;
     if let Some(k) = draw::card() {
-        drop(k.put_instead_now(places(true, None), None));
+        drop(k.put_instead_now(places(true, None, false), None));
         (ON.store(false, Relaxed), STANDS.store(false, Relaxed));
     }
 }
@@ -197,7 +208,7 @@ pub fn sized() {
     let Some(k) = draw::card() else { return };
     let own = Crisper::behind(k, Plain::new(k));
     STANDS.store(own.is_some(), Relaxed);
-    drop(k.put_instead_now(places(true, None), own));
+    drop(k.put_instead_now(places(true, None, false), own));
     let now = CHOSEN.lock().unwrap().1;
     if now != Method::Off
         && let Err(e) = choose(["off", "dlss", "fsr", "xess"][now as usize])
@@ -210,7 +221,7 @@ pub fn scaled() {
     if let Some(k) = draw::card() {
         let own = Crisper::behind(k, Plain::new(k));
         STANDS.store(own.is_some(), Relaxed);
-        k.put_instead(places(true, None), own);
+        k.put_instead(places(true, None, false), own);
     }
 }
 

@@ -478,7 +478,7 @@ impl Programs {
             formats_on: AtomicBool::new(std::env::var_os("IFL_NO_FORMATS").is_none()),
             store,
             mark,
-            prepared: folder.map(|f| f.join("prepared").join(format!("{}-{:016x}", g.same(), known.used.iter().copied().chain([known.formats, RULES]).flat_map(str::bytes).fold(mark, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))))),
+            prepared: folder.map(|f| f.join(crate::store::PREPARED).join(format!("{}-{:016x}", g.same(), known.used.iter().copied().chain([known.formats, RULES]).flat_map(str::bytes).fold(mark, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))))),
             listed: !known.used.is_empty(),
             translated_now: AtomicUsize::new(0),
             seen: Mutex::new(seen),

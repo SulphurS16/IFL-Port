@@ -14,6 +14,16 @@ const FORMS: std::ops::RangeInclusive<u32> = 0x7c..=0x8a;
 pub const BACKUPS: &str = "saves-backups";
 pub const IMPORT: &str = "saves-import";
 
+/// Whether a folder of this name is one of this game's saves (`infamousssAuto0`, `infamousssUser3`, `infamousssDpref0`). Nothing else in the folder the player chose is looked at, copied or removed.
+pub fn ours(name: &str) -> bool {
+    name.starts_with("infamousss")
+}
+/// The folder for the saves where the player points at `picked`: that one if it is empty or has saves of this game, else one of their own in it.
+pub fn place(picked: &Path) -> PathBuf {
+    let names: Vec<String> = std::fs::read_dir(picked).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let its = names.is_empty() || names.iter().any(|n| ours(n)) || picked.file_name().is_some_and(|n| n == NAME);
+    if its { picked.into() } else { picked.join(NAME) }
+}
 /// Where the saves lie: in the player's folder, or in the one they chose (a whole path).
 pub fn folder(user: &Path, chosen: &str) -> PathBuf {
     Some(PathBuf::from(chosen.trim())).filter(|p| p.is_absolute()).unwrap_or_else(|| user.join("saves"))
@@ -122,6 +132,13 @@ mod tests {
         }
         std::fs::write(from.join(FILE), "sealed").unwrap();
         assert!(taken(&from, &to).is_err() && !to.join("infamousssUser2").exists());
+        // A folder with other things in it gets one for them; an empty one, one with saves and that one itself are taken as they are.
+        std::fs::create_dir_all(t.join("documents/letters")).unwrap();
+        std::fs::create_dir_all(t.join("empty")).unwrap();
+        let own = t.join("documents").join(NAME);
+        assert_eq!([place(&t.join("documents")), place(&t.join("empty")), place(&to)], [own.clone(), t.join("empty"), to.clone()]);
+        std::fs::create_dir_all(own.join("a folder")).unwrap();
+        assert_eq!(place(&own), own);
         std::fs::remove_dir_all(&t).unwrap();
     }
 }

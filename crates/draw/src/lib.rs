@@ -61,8 +61,11 @@ pub struct Card {
     pub uniform_align: usize,
     /// Memory for small numbers the card has for the processor, which reads it quickly (`ANSWERS` bytes).
     pub answers: &'static Piece,
-    /// Where the memory lies that both write (`Layout::both`).
+    /// What the card brings over whole for the processor to go through: the particles that may hit something (`ifl`, `compute.rs`).
+    pub hits: &'static Piece,
+    /// Where the memory lies that both write (`Layout::both`), and how long it is where that is the card's own: the processor reads it at a crawl.
     pub both: usize,
+    pub far: Option<(usize, usize)>,
     /// Memory for the records of draws and runs (`RECORDS`), and how much of it was given out.
     pub records: &'static Piece,
     records_next: std::sync::atomic::AtomicUsize,
@@ -344,8 +347,9 @@ pub static RECORDS: gnm::arena::Arena = gnm::arena::Arena::new(records_block);
 /// What `RECORDS` has of memory of its own: the busy city takes some 4 MB a frame for records and a few for what is carried along,
 /// kept for `gnm::arena::KEPT` frames.
 const RECORDS_ROOM: usize = 64 << 20;
-/// Bytes of `Card::answers`.
+/// Bytes of `Card::answers`, and of `Card::hits`.
 pub const ANSWERS: usize = 256 << 10;
+pub const HITS: usize = 4 << 20;
 /// For development: whether what lists bring along keeps to memory of its own (`IFL_ROWS=check`).
 fn check_apart(lists: &[Made]) {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -489,12 +493,13 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         let at = b.ptr() as usize;
         Box::leak(Box::new(Piece { from: at, to: at + RECORDS_ROOM, buffer: b, twin: false }))
     };
-    let answers: &'static Piece = {
-        let b = g.readback_buffer(ANSWERS as u64)?;
+    let read = |size: usize| -> Result<&'static Piece, String> {
+        let b = g.readback_buffer(size as u64)?;
         let at = b.ptr() as usize;
-        Box::leak(Box::new(Piece { from: at, to: at + ANSWERS, buffer: b, twin: false }))
+        Ok(Box::leak(Box::new(Piece { from: at, to: at + size, buffer: b, twin: false })))
     };
-    let shared: Vec<_> = l.shared.iter().copied().chain([both, records, answers].map(|p| (p.from, p.to))).collect();
+    let (answers, hits) = (read(ANSWERS)?, read(HITS)?);
+    let shared: Vec<_> = l.shared.iter().copied().chain([both, records, answers, hits].map(|p| (p.from, p.to))).collect();
     let a = zeros.buffer.address;
     let k: &'static Card = Box::leak(Box::new(Card {
         g,
@@ -508,8 +513,10 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         head: [a as u32, (a >> 32) as u32, g.table_size() - 1, 0],
         uniform_align: g.caps.uniform_align as usize,
         both: both.from,
+        far: both.buffer.direct().then_some((both.from, both.to - both.from)),
         records,
         answers,
+        hits,
         records_next: std::sync::atomic::AtomicUsize::new(0),
         records_on: AtomicBool::new(true),
         carry_on: AtomicBool::new(std::env::var_os("IFL_NO_CARRY").is_none()),
@@ -594,6 +601,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     k.space.add(both);
     k.space.add(records);
     k.space.add(answers);
+    k.space.add(hits);
     g.when_lost(|| {
         if let Some(k) = card() {
             (k.lost)()
