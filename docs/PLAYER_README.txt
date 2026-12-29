@@ -67,7 +67,8 @@ TESTED
 @TESTED@
 
 
-The port is free software under the GNU General Public License,
-version 3 or later. That is for its own code, not
-for the game. All licenses are in the folder licenses. The port is not
-affiliated with Sony Interactive Entertainment or Sucker Punch Productions.
+The port is free software under the GNU General Public License, version 3 or
+later, with an added permission for DLSS and XeSS. That is for its own code, not
+for the game. All licenses are in the folder licenses. The source code is at
+github.com/SulphurS16/IFL-Port. The port is not affiliated with Sony Interactive
+Entertainment or Sucker Punch Productions.

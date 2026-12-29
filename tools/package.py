@@ -7,14 +7,14 @@ The game's program is built by what it does most, once that was counted (`local/
   python tools/package.py --count       the program with counters in it, in a test run; every run of it that ends in order (a tour, `--prepare`) leaves its counts in local/pgo/raw
   python tools/package.py --counted     puts those together for the next build (llvm-profdata of Rust's own version, from the folder of tools: PORT_TOOLS)
 
-Only what is listed here goes in: launcher, game, SDL, FFmpeg's decoder, AMD's and Intel's upscalers with their licences, README.txt, licences, and the list of all that (files.txt, by which
+Only what is listed here goes in: launcher, game, SDL, FFmpeg's decoder, AMD's and Intel's upscalers with their licences, README.txt, licences (the port's own, the GPL and the permission added to it, first), and the list of all that (files.txt, by which
 the launcher updates and removes the port). Nothing of the game, no keys, nothing of this PC; NVIDIA's DLSS isn't in it (the launcher fetches it from NVIDIA). It is refused when a program
 holds a path of this PC or its user's name, needs a library that isn't Windows' own or in the download, or when anything else lies in the folder. With the author's signing key there
 (`tools/key.sh`) the zip is signed for the launcher's updates. Nothing is published: a release is prepared in the release folder and only when the author asks for it.
 
 Built with Cargo's `dist` profile (one piece; it takes a while). Beside it `<name>-debug` keeps what turns the addresses of a player's report into places in the code
 (`tools/symbols.py`). (After another port of the author's, `tools/build/package.py`.)"""
-import glob, hashlib, os, re, shutil, struct, subprocess, sys, tomllib, zipfile
+import glob, hashlib, os, re, shutil, struct, subprocess, sys, textwrap, tomllib, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'local', 'package')
@@ -89,6 +89,19 @@ def counted(profile):
     print(f'{len(raw)} runs counted: {COUNTS}, {os.path.getsize(COUNTS) / 1e6:.1f} MB')
 
 
+def permission():
+    """The port's own license as the download has it beside the GPL's text: what the page `docs/license.md` says, as plain text."""
+    page = next((p for p in (os.path.join(ROOT, 'release', 'docs', 'license.md'), os.path.join(ROOT, 'docs', 'license.md')) if os.path.isfile(p)), None) or stop('license.md is missing')
+    t = open(page, encoding='utf-8').read().replace('\r\n', '\n').replace('[LICENSE](../LICENSE)', 'LICENSE.txt')
+    out = []
+    for p in re.split(r'\n{2,}', t.strip()):
+        if p.startswith('[Back to'): continue
+        head = re.match(r'(#+) (.+)$', p)
+        p = head[2] if head else textwrap.fill(re.sub(r'\[([^\]]+)\]\([^)]*\)', r'\1', p).replace('`', ''), 78)
+        out.append(p + ('\n' + '=-'[len(head[1]) > 1] * len(p) if head else ''))
+    return '\n\n'.join(out) + '\n'
+
+
 def imports(path):
     """The libraries a program names (its import table and the one for later)."""
     b = open(path, 'rb').read()
@@ -138,9 +151,10 @@ def main(a):
         put(src, f'upscalers/{f}')
     # Licences: the port's own, and those of all it is built with.
     put(os.path.join(ROOT, 'LICENSE'), 'licenses/LICENSE.txt')
+    open(os.path.join(d, 'licenses', 'LICENSE-PERMISSION.txt'), 'w', encoding='utf-8', newline='\n').write(permission())
     put(os.path.join(ROOT, 'THIRD_PARTY.md'), 'licenses/THIRD_PARTY.md')
     put(os.path.join(ROOT, 'assets', 'fonts', 'Inter-LICENSE.txt'), 'licenses/Inter.txt')
-    for f, to in (('sdl.txt', 'SDL3.txt'), ('ffmpeg-LGPL-2.1.txt', 'FFmpeg-LGPL-2.1.txt'), ('libatrac9.txt', 'LibAtrac9.txt')): put(os.path.join(ROOT, 'licenses', f), f'licenses/{to}')
+    for f, to in (('sdl.txt', 'SDL3.txt'), ('hidapi.txt', 'hidapi.txt'), ('ffmpeg-LGPL-2.1.txt', 'FFmpeg-LGPL-2.1.txt'), ('mingw-w64-runtime.txt', 'MinGW-w64.txt'), ('libatrac9.txt', 'LibAtrac9.txt')): put(os.path.join(ROOT, 'licenses', f), f'licenses/{to}')
     subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools', 'notices.py'), os.path.join(d, 'licenses', 'NOTICES.txt')], cwd=ROOT, check=True)
     t = open(os.path.join(ROOT, 'docs', 'PLAYER_README.txt'), encoding='utf-8').read().replace('@VERSION@', version).replace('@TESTED@', TESTED)
     open(os.path.join(d, 'README.txt'), 'w', encoding='utf-8', newline='\r\n').write(t)
@@ -170,7 +184,7 @@ def main(a):
     open(z + '.sha256', 'w', newline='\n').write(f'{sha}  {name}.zip\n')
     # (Which commit it is of, for `tools/release/release.py`: none where the sources hold something that isn't committed.)
     git = lambda *a: subprocess.run([GIT, '--no-optional-locks', *a], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
-    changed = git('status', '--short', '--untracked-files=no', '--', 'crates', 'assets', 'res', 'licenses', 'docs/PLAYER_README.txt', 'Cargo.toml', 'Cargo.lock', 'THIRD_PARTY.md')
+    changed = git('status', '--short', '--untracked-files=no', '--', 'crates', 'assets', 'res', 'licenses', 'docs/PLAYER_README.txt', 'Cargo.toml', 'Cargo.lock', 'THIRD_PARTY.md', 'LICENSE', 'release/docs/license.md', 'tools/package.py', 'tools/notices.py')
     open(z + '.commit', 'w', newline='\n').write(('changed since ' if changed else '') + git('rev-parse', 'HEAD') + '\n')
     if changed: print('not committed yet:\n' + changed)
     # (Signed with the author's key, which lies outside Git: the launcher takes no other update.)
