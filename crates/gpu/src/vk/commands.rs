@@ -393,6 +393,10 @@ impl Gpu {
         Ok(n)
     }
 
+    /// Whether pictures are handed to the display on a queue of its own, beside the one that draws them.
+    pub fn shows_beside(&self) -> bool {
+        self.shows.is_some()
+    }
     /// The queue pictures are handed to the display on.
     pub(crate) fn with_shows<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
         match &self.shows {

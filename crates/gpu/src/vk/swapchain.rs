@@ -261,14 +261,20 @@ impl Swapchain {
         }
     }
 
-    /// Hands an image over, its work submitted. May wait for the display. `number`: the picture's (`on_screen`), each higher than the one before.
-    pub fn present(&mut self, i: usize, number: u64) -> Result<(), Refusal> {
+    /// Hands an image over, its work submitted. May wait for the display. `number`: the picture's (`on_screen`), each higher than the one before. `behind`: on the queue that drew it, right
+    /// behind that; else on the one for the display alone (`Gpu::shows_beside`), and the image has to be finished by then.
+    ///
+    /// Overlays and recorders of other programs put themselves into this call, and draw on the image or copy it by the queue it is handed over on. RivaTuner's takes the picture for finished once
+    /// all that came on that queue before is, and doesn't wait for what the picture itself waits for. Until 2026-12-30 pictures went out on the display's queue while the other one still drew
+    /// them: they came down on top of the overlay, now and then where the card had little to do, always in the city (the author: "works on launch but starts flickering and turns off ingame").
+    pub fn present(&mut self, i: usize, number: u64, behind: bool) -> Result<(), Refusal> {
         let (w, s, k, n) = ([self.ready[i]], [self.raw], [i as u32], [number]);
         let mut numbers = vk::PresentIdKHR::default().present_ids(&n);
         let info = vk::PresentInfoKHR::default().wait_semaphores(&w).swapchains(&s).image_indices(&k);
         let info = if self.gpu.caps.present_wait { info.push_next(&mut numbers) } else { info };
         // SAFETY: the queue is held; the image was taken and drawn.
-        let suboptimal = self.gpu.with_shows(|q| unsafe { self.gpu.swap.queue_present(q, &info) }).map_err(|e| refusal(e, "present"))?;
+        let hand = |q| unsafe { self.gpu.swap.queue_present(q, &info) };
+        let suboptimal = if behind { self.gpu.with_queue(hand) } else { self.gpu.with_shows(hand) }.map_err(|e| refusal(e, "present"))?;
         if suboptimal {
             // (Shown, but not as well as it could be. Some say so for good: made again only for another size.)
             // SAFETY: plain query.

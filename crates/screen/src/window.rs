@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 /// For tests: as if the display took no pictures.
 pub static ASLEEP: AtomicBool = AtomicBool::new(false);
+/// (To compare, `switch finished off`: whether a picture is handed over only once the card has finished it, `Shared::run`.)
+pub static FINISHED: AtomicBool = AtomicBool::new(true);
 
 pub struct Window {
     g: &'static Gpu,
@@ -54,8 +56,8 @@ const PATIENCE: Duration = Duration::from_millis(150);
 struct Shared {
     g: &'static Gpu,
     images: Mutex<Swapchain>,
-    /// Pictures drawn, in their order: the images' version, which of them, its moment, and its place among all.
-    drawn: Mutex<VecDeque<(u64, usize, Instant, Place)>>,
+    /// Pictures drawn, in their order: the images' version, which of them, its moment, its place among all, and the submission that draws it.
+    drawn: Mutex<VecDeque<(u64, usize, Instant, Place, u64)>>,
     more: Condvar,
     stale: AtomicBool,
     /// The driver has lost the window's surface; the system has the display set to HDR.
@@ -160,10 +162,10 @@ impl Shared {
     fn run(&self) {
         let mut number = 0;
         loop {
-            let (version, i, when, of) = {
+            let (version, i, when, of, drawn) = {
                 let mut q = self.drawn.lock().unwrap();
                 loop {
-                    let Some(&(_, _, when, _)) = q.front() else {
+                    let Some(&(_, _, when, ..)) = q.front() else {
                         q = self.more.wait(q).unwrap();
                         continue;
                     };
@@ -182,6 +184,14 @@ impl Shared {
                     q = self.drawn.lock().unwrap();
                 }
             };
+            // (**Finished first**, where the display has a queue of its own: what other programs draw on the picture as it is handed over, RivaTuner's overlay for one, would come under it else
+            // (`Swapchain::present`). NVIDIA's Reflex and AMD's Anti-Lag count on pictures going out at once: there they go behind what draws them, on the same queue, as in most games. The wait is
+            // another port's, `crates/iss/src/graphics/screen.rs`, whose pictures have it for their even steps.)
+            let first = FINISHED.load(Relaxed) && self.g.shows_beside();
+            let makers = first && (self.marks.load(Relaxed) || self.lag.load(Relaxed) != 0);
+            if first && !makers {
+                self.g.wait(drawn);
+            }
             let now = Instant::now();
             let between = of.1 != 0;
             {
@@ -199,7 +209,7 @@ impl Shared {
                 if number <= self.lag.load(Relaxed) && !between {
                     self.g.anti_lag(Some((LagStep::Present, number)));
                 }
-                let r = images.present(i, number);
+                let r = images.present(i, number, makers);
                 if marks {
                     images.reflex_mark(number, Mark::PresentEnd);
                 }
@@ -460,10 +470,10 @@ impl Window {
         self.screen.draw(&mut c, p.number, p.size, view, window, place(p.size, window, true), &look)?;
         c.image(to, Access::Color, Access::Present);
         c.barriers();
-        self.g.submit(vec![c.finish()], &[], Some(images.signal(next)))?;
+        let drawn = self.g.submit(vec![c.finish()], &[], Some(images.signal(next)))?;
         let version = images.version;
         drop(images);
-        shared.drawn.lock().unwrap().push_back((version, next, when, of));
+        shared.drawn.lock().unwrap().push_back((version, next, when, of, drawn));
         shared.more.notify_one();
         Ok(true)
     }
