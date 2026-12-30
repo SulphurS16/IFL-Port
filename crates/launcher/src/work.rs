@@ -39,6 +39,8 @@ pub enum Told {
     /// The game has ended, with this code.
     Ended(u32),
     Release(Result<Option<Offer>, String>),
+    /// Whether the Reshelve Launcher is out.
+    Reshelve(bool),
     /// How far the download is.
     Far(f32),
     Fetched(Offer, Result<Vec<String>, String>),
@@ -215,6 +217,9 @@ impl Work {
 
     pub fn release(&self) {
         self.on(|t| t.tell(Told::Release(update::check())));
+    }
+    pub fn reshelve(&self) {
+        self.on(|t| t.tell(Told::Reshelve(crate::reshelve::out())));
     }
     pub fn fetch(&self, root: &Path, o: &Offer) {
         let (root, o) = (root.to_path_buf(), o.clone());

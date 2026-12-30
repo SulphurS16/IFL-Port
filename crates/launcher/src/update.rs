@@ -1,4 +1,4 @@
-//! Updates. At its start the launcher asks GitHub for the newest release (one request, which can be turned off); a newer one is offered, and nothing is downloaded or changed until
+//! Updates. At its start the launcher asks GitHub for the newest release (one request, which can be turned off, and with it the one of `reshelve`); a newer one is offered, and nothing is downloaded or changed until
 //! the player says so. Then: the release's signature and its zip are fetched, the signature is checked against the key built in here, the files are unpacked beside the
 //! installed ones and must be of the version offered (the zip's README says it, so an old zip can't pass for a new one), the installed files go into a folder of their own
 //! and the new ones in their place, written down before the first and after the last so that a start after an interruption puts everything back. The new launcher then says
@@ -123,6 +123,13 @@ pub fn check() -> Result<Option<Offer>, String> {
     let url = test().map_or(LATEST.to_string(), |t| t.0);
     let v = serde_json::from_slice(&get(&url, 1 << 20)?).map_err(|e| e.to_string())?;
     Ok(offer(&v, env!("CARGO_PKG_VERSION")))
+}
+
+/// Whether GitHub has a release at that address, for the way to another program (`reshelve`). `by`: where a test names one on this PC; a test that has only the port's own release there asks nobody else.
+pub fn released(url: &str, by: &str) -> bool {
+    let Some(url) = here_only(by).or_else(|| test().is_none().then(|| url.to_string())) else { return false };
+    let said = get(&url, 1 << 20).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    said.is_some_and(|v| v.get("tag_name").and_then(|t| t.as_str()).is_some_and(|t| !t.is_empty()))
 }
 
 fn offer(v: &serde_json::Value, now: &str) -> Option<Offer> {

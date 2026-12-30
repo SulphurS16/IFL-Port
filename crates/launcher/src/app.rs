@@ -4,6 +4,7 @@
 //! (Laid out as another port's `crates/launcher/src/app.rs`, with this port's settings. Since 2026-12-29 its pages, names and words are those of another port of theirs, as in all
 //! of their ports.)
 
+use crate::reshelve;
 use crate::shortcuts::{self, Where};
 use crate::ui::{BAD, DIM, Key, TEXT, Ui, id};
 use crate::update::{self, Offer};
@@ -19,8 +20,10 @@ use settings::{Kind, Settings};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Where the launcher leads. (The author's shared launcher, Reshelve, gets a place here once it is out.)
-const LINKS: [(&str, &str); 1] = [("Join the Discord", "https://discord.gg/rSr5JhxxtZ")];
+/// Where the launcher leads. (The last, at the row's end as in all of the author's ports, stays away until there is something to be had: `reshelve`.)
+const LINKS: [(&str, &str); 2] = [("Join the Discord", "https://discord.gg/rSr5JhxxtZ"), (reshelve::NAME, reshelve::PAGE)];
+/// How wide the links' buttons are, one alone and two.
+const LINK: [f32; 2] = [150.0, 120.0];
 
 const TABS: [&str; 9] = ["Game", "Display", "Graphics", "Effects", "Audio", "Interface", "Controls", "Key Bindings", "Saves"];
 
@@ -199,6 +202,8 @@ pub struct App {
     /// Where the last save was imported from.
     imported: String,
     release: Release,
+    /// The Reshelve Launcher is out.
+    reshelve: bool,
     /// How far NVIDIA's file for DLSS is, while it is fetched.
     dlss: Option<f32>,
     /// The control whose new key or button is waited for (`keys.jump`).
@@ -214,13 +219,37 @@ fn when(t: SystemTime) -> String {
 fn percent(part: f32) -> String {
     ((part * 100.0) as u32).to_string()
 }
+/// The row of buttons at the bottom: what stands on each and how wide it would like to be becomes how wide it is; how far they are from each other. A language's longer words make theirs wider, and where
+/// that is too much for the row all give the same part of what they have around their words. Not even then is there room for all of them: Discord goes by its name alone, and at the last they move together.
+/// (From another port of the author's, 4c315fb, so that every button has the same place in all of their launchers.)
+fn bottom_row(l: &mut [(&str, f32)], discord: usize, width: impl Fn(&str, bool) -> f32) -> f32 {
+    let mut ways = [(false, 8.0, 12.0), (true, 8.0, 12.0), (true, 4.0, 8.0)].into_iter().peekable();
+    while let Some((short, gap, around)) = ways.next() {
+        if short {
+            l[discord].0 = reshelve::DISCORD;
+        }
+        let words: Vec<f32> = l.iter().enumerate().map(|(i, b)| width(b.0, i == 0)).collect();
+        let (room, least) = (WIDE - gap * (l.len() - 1) as f32, words.iter().sum::<f32>() + around * l.len() as f32);
+        if least > room && ways.peek().is_some() {
+            continue;
+        }
+        l.iter_mut().zip(&words).for_each(|(b, w)| b.1 = b.1.max(w + 24.0));
+        let all = l.iter().map(|b| b.1).sum::<f32>();
+        if all > room {
+            let part = ((room - least) / (all - least)).max(0.0);
+            l.iter_mut().zip(&words).for_each(|(b, w)| b.1 = w + around + (b.1 - w - around) * part);
+        }
+        return gap;
+    }
+    unreachable!()
+}
 
 impl App {
     pub fn new(paths: Paths, own: PathBuf, here: Here, opened: Opened, work: Work) -> App {
         let root = own.parent().map(Path::to_path_buf).unwrap_or_default();
         let (settings, wrong) = list::open(&paths.settings());
         crate::words::choose(&settings.get("game.language"));
-        let first = settings.first();
+        let (first, reshelve) = (settings.first(), reshelve::seen(&paths.user));
         let mut a = App {
             program: update::program(&root, update::GAME),
             root,
@@ -248,6 +277,7 @@ impl App {
             backups: Vec::new(),
             imported: String::new(),
             release: Release::None,
+            reshelve,
             dlss: None,
             catching: None,
             work,
@@ -276,6 +306,9 @@ impl App {
         }
         if a.updates() && update::possible(&a.root) {
             a.work.release();
+            if !a.reshelve {
+                a.work.reshelve();
+            }
         }
         a
     }
@@ -479,6 +512,13 @@ impl App {
                 }
             }
             Told::Release(_) => {}
+            Told::Reshelve(out) => {
+                self.reshelve |= out;
+                // (Not into the folder of a port that was removed meanwhile.)
+                if out && self.package() {
+                    reshelve::remember(&self.paths.user);
+                }
+            }
             Told::Far(f) => {
                 if let Release::Fetching(_, far) = &mut self.release {
                     *far = f;
@@ -739,8 +779,6 @@ impl App {
         }
     }
     fn bottom(&mut self, ui: &mut Ui) {
-        let (said, colour) = self.line(&ui.hint);
-        ui.label((LEFT, 518.0, WIDE, 20.0), &said, colour);
         let busy = matches!(self.release, Release::Fetching(..) | Release::Installing);
         let mut l: Vec<(&str, &str, f32, bool)> = vec![("play", "Play", 120.0, self.can_play()), ("reset", "Reset Settings...", 130.0, !self.running), ("logs", "Open Logs", 100.0, true)];
         if self.package() {
@@ -752,26 +790,24 @@ impl App {
             _ => {}
         }
         // (At the row's right end.)
-        l.extend(LINKS.iter().map(|(n, _)| (*n, *n, 150.0, true)));
-        // (Wider where a language's words are longer, narrower where they then don't fit in the row.)
-        let mut wide: Vec<f32> = l.iter().map(|(_, n, w, _)| w.max(ui.width(say(n)) + 24.0)).collect();
-        let (room, all) = (WIDE - 8.0 * (l.len() - 1) as f32, wide.iter().sum::<f32>());
-        if all > room {
-            let words: Vec<f32> = l.iter().map(|(_, n, ..)| ui.width(say(n)) + 12.0).collect();
-            let spare = (room - words.iter().sum::<f32>()).max(0.0) / l.len() as f32;
-            wide = words.iter().map(|w| w + spare).collect();
-        }
+        let (first, links) = (l.len(), &LINKS[..1 + self.reshelve as usize]);
+        l.extend(links.iter().map(|(n, _)| (*n, *n, LINK[links.len() - 1], true)));
+        let mut places: Vec<(&str, f32)> = l.iter().map(|b| (say(b.1), b.2)).collect();
+        let gap = bottom_row(&mut places, first, |t, large| if large { ui.width_large(t) } else { ui.width(t) });
         let mut x = LEFT;
-        let links = l.len() - LINKS.len();
-        for (i, ((k, n, _, works), w)) in l.iter().zip(&wide).enumerate() {
-            if i == links {
-                x = x.max(LEFT + WIDE - wide[links..].iter().sum::<f32>() - 8.0 * (LINKS.len() - 1) as f32);
+        for (i, ((k, _, _, works), (n, w))) in l.iter().zip(&places).enumerate() {
+            if i == first {
+                x = x.max(LEFT + WIDE - places[first..].iter().map(|b| b.1).sum::<f32>() - gap * (links.len() - 1) as f32);
             }
-            if ui.button(id(k), (x, 548.0, *w, 36.0), say(n), i == 0, *works) {
+            let help = if *k == reshelve::NAME { reshelve::about() } else { "" };
+            if ui.button_for(id(k), (x, 548.0, *w, 36.0), n, i == 0, *works, help) {
                 self.pressed(k);
             }
-            x += w + 8.0;
+            x += w + gap;
         }
+        // (The line above them: what one of them is for is said there too.)
+        let (said, colour) = self.line(&ui.hint);
+        ui.label((LEFT, 518.0, WIDE, 20.0), &said, colour);
     }
 
     fn pressed(&mut self, k: &str) {
@@ -1197,5 +1233,37 @@ impl App {
     /// For tests: what is said at the bottom, and what is asked.
     pub fn said(&self) -> String {
         format!("{}{}", self.line(&None).0, self.ask.as_ref().map_or(String::new(), |a| format!(" [{}]", a.text.replace('\n', " / "))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row with everything that can be in it (an update to be had, or one to be taken back, and both links) has room for all its words in every language, with the system's letters and with ours.
+    #[test]
+    fn the_fullest_row_has_room_in_every_language() {
+        let mut bad = Vec::new();
+        for (number, (name, _, file)) in config::texts::LANGUAGES.iter().enumerate() {
+            let said = |t: &'static str| file.lines().filter_map(|l| l.split_once('\t')).find(|l| l.0 == t).map_or(t, |l| l.1);
+            for k in [1.0, 1.25, 1.5, 2.0] {
+                for (font, width) in crate::words::widths(number, k).iter().enumerate() {
+                    for more in [None, Some(("Update", 88.0)), Some(("Undo Update", 100.0))] {
+                        for links in 1..=2 {
+                            let first = [("Play", 120.0), ("Reset Settings...", 130.0), ("Open Logs", 100.0), ("Uninstall...", 110.0)];
+                            let mut l: Vec<(&str, f32)> = first.into_iter().chain(more).chain(LINKS[..links].iter().map(|b| (b.0, LINK[links - 1]))).map(|b| (said(b.0), b.1)).collect();
+                            let n = l.len();
+                            let gap = bottom_row(&mut l, n - links, width);
+                            let all = l.iter().map(|b| b.1).sum::<f32>() + gap * (n - 1) as f32;
+                            // (Words that have less than that beside them end in dots.)
+                            if all > WIDE + 0.1 || l.iter().enumerate().any(|(i, b)| b.1 < width(b.0, i == 0) + 7.9) {
+                                bad.push(format!("{name}, {more:?}, {links}, {font}, {k}: {all:.0} of {WIDE:.0}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

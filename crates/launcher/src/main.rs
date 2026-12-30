@@ -17,6 +17,7 @@ mod app;
 mod dlss;
 mod icon;
 mod remove;
+mod reshelve;
 mod shortcuts;
 mod ui;
 mod update;
