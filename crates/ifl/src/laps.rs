@@ -52,6 +52,8 @@ pub fn passed(begun: u64, ended: u64) {
 }
 /// The lap under way ends and is told, the next begins.
 pub fn lap(name: &str) {
+    // (Its first call takes 50 ms to learn how fast the processor counts: here, not at a frame.)
+    sys::time::of_this_thread();
     let now = sys::worked().zip(sys::worked_by_all()).map(|(own, all)| (own, all, Instant::now()));
     let [draws, gathers] = [&DRAWS, &GATHERS].map(|x| x.swap(0, Relaxed) as f64 * 1e-6);
     let was = NOW.lock().unwrap().replace(Lap { from: now, each: Vec::with_capacity(4096), ..Default::default() });
@@ -70,10 +72,11 @@ pub fn lap(name: &str) {
     let (frames, work, rest, _) = l.card;
     let card = |x: f64| x / frames.max(1) as f64;
     crate::say!(
-        "lap {name}: {n} frames, {mean:.2} ms each, the middle one {:.2}, a tenth under {:.2}, a hundredth over {:.2}; the main thread at work {main:.2} ms a frame; the card at work {:.2} ms and at rest {:.2} before each; {own:.1} threads of the processor, others had {others:.1}{}; draws written down in {:.3} ms of all threads, gathered in {:.3}",
+        "lap {name}: {n} frames, {mean:.2} ms each, the middle one {:.2}, a tenth under {:.2}, a hundredth over {:.2}, the longest {:.1}; the main thread at work {main:.2} ms a frame; the card at work {:.2} ms and at rest {:.2} before each; {own:.1} threads of the processor, others had {others:.1}{}; draws written down in {:.3} ms of all threads, gathered in {:.3}",
         l.each[n / 2],
         l.each[n / 10],
         l.each[n - 1 - n / 100],
+        l.each[n - 1],
         card(work),
         card(rest),
         if long.is_empty() { String::new() } else { format!("; long ones {}", long.join(", ")) },

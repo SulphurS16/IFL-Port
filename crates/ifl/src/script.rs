@@ -103,7 +103,7 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 32] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 34] = [
     ("strands", &draw::play::STRANDS_ON),
     ("voices", &crate::scenes::VOICES),
     ("runs_later", &crate::runs::ON),
@@ -125,6 +125,8 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 32] = [
     ("ways", &crate::often::WAYS_IN_TURN),
     ("obstacles", &crate::obstacles::OURS),
     ("casters", &crate::casters::ON),
+    ("waves", &crate::waves::SHARED),
+    ("waves_checked", &crate::waves::CHECKED),
     ("both", &draw::programs::BOTH),
     ("asks_ahead", &draw::list::ASKS_AHEAD),
     ("small", &display::SMALL),

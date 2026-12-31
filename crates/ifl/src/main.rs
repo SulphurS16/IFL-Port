@@ -116,6 +116,7 @@ mod trophies;
 mod upgrades;
 mod warp;
 mod watching;
+mod waves;
 mod weather;
 mod window;
 
@@ -141,7 +142,7 @@ struct Takes {
 impl Takes {
     /// `things`: with what tells of things (`--tell-things`); `test`: with what only test runs need.
     fn new(things: bool, test: bool) -> Takes {
-        let mut table = [begins::table(), between::table(), blasts::table(), boom::table(), buttons::table(), casters::table(), cloth::table(), compute::table(), display::table(), effects::table(), eye::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), obstacles::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+        let mut table = [begins::table(), between::table(), blasts::table(), boom::table(), buttons::table(), casters::table(), cloth::table(), compute::table(), display::table(), effects::table(), eye::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), obstacles::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), waves::table(), weather::table()].concat();
         // (`IFL_POOLS=0`: the game's own, for comparing.)
         if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
             table.extend(pools::table());

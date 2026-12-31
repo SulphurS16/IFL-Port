@@ -5,6 +5,8 @@
 //! front of its faces, takes the numbers of corners from there and goes for corners up to 64 KB further on. On the PS4 all of that is memory of the game's, and nothing comes of it; here it ended the
 //! owner's game after six minutes (2026-12-26, in the docks: a read 49 KB behind the thing, where nothing lies). So the answer to that is what it should be: no corners. Who has such a place, and how
 //! often, stands in the log.
+//!
+//! **What a wave goes over is looked for in one frame** (`waves.rs` shares that out).
 
 use crate::say;
 use host::{for_game, ours};
@@ -36,7 +38,10 @@ fn words(at: usize, n: usize) -> Vec<u64> {
 }
 
 for_game! {
-    fn found(list: usize, hit: usize) {
+    pub fn found(list: usize, hit: usize) {
+        if crate::waves::kept(hit) {
+            return;
+        }
         FOUND.fetch_add(1, Relaxed);
         NOW.set((list, hit));
         own::found()(list, hit);
