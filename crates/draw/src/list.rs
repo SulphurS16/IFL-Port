@@ -356,6 +356,39 @@ fn uniform(k: &'static Card, a: usize, n: u64) -> Option<Uniform> {
     let p = if (k.records.from..k.records.to).contains(&a) { k.records_now() } else { k.space.find(a, &k.work)? };
     Some(Uniform { piece: p, at: (a - p.from) as u64, size: n })
 }
+/// Memory that will be written soon: the core that read it last gives it up meanwhile.
+#[inline(always)]
+fn soon(at: usize) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a hint: nothing is read or written, whatever lies there.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(at as *const i8, std::arch::x86_64::_MM_HINT_ET0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = at;
+}
+/// Off (`switch asks_ahead off` in a list of steps): to compare.
+pub static ASKS_AHEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Where a list writes on, some draws further. What it hands over is some ten small pieces a draw, in as many places, and all of that memory was last read by the threads that make the commands, by the processor's other
+/// half: each new line of it was a wait of its own, more than everything else a draw costs.
+#[inline]
+fn ask_ahead(m: &Made, along: &Along) {
+    #[inline(always)]
+    fn behind<T>(v: &Vec<T>, lines: [usize; 2]) {
+        let at = v.as_ptr() as usize + std::mem::size_of_val(v.as_slice());
+        (lines[0]..lines[1]).for_each(|i| soon(at + i * 64));
+    }
+    if !ASKS_AHEAD.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    behind(&m.draws, [3, 5]);
+    behind(&m.buffers, [4, 7]);
+    behind(&m.uniforms, [3, 5]);
+    behind(&m.sets, [3, 5]);
+    behind(&along.copies, [2, 3]);
+    let at = along.now.bytes.as_ptr() as usize + along.now.used;
+    (4..8).for_each(|i| soon(at + i * 64));
+}
 /// The constants a program reads, as uniform buffers behind its record.
 fn constants(k: &'static Card, c: &mut Context, along: &mut Along, m: &mut Made, slots: &gnm::record::Slots, shader: &shaders::Shader, s: Stage) {
     // (Memory the card reads across the bus: the game's, but not the card's own, the frame's records nor what both write.)
@@ -934,6 +967,8 @@ impl List {
         };
         self.made.draws.push(Draw { pipeline, stand: self.stand, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
         self.c.ops.push(Op::Draw { made: self.made.draws.len() as u32 - 1 });
+        soon(self.c.ops.as_ptr() as usize + self.c.ops.len() * size_of::<Op>() + 192);
+        ask_ahead(&self.made, &self.along);
     }
     /// With numbers the memory holds, at an offset from where the state says.
     pub fn draw_indirect(&mut self, offset: u32, indexed: bool) {

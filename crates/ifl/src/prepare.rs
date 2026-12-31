@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 const PLACES: &str = include_str!("known/places.txt");
 const FORMATS: &str = include_str!("known/formats.txt");
+/// What test runs have met since those two were made, as names and as forms (`tools/known-more.py`). They stay as they are, so that nobody has to prepare again for a few hundred small programs.
+const MORE: &str = include_str!("known/more.txt");
 
 /// The packages' names, and the programs: name, number of the package, where its record lies there.
 fn places() -> (Vec<&'static str>, Vec<(&'static str, usize, u64)>) {
@@ -40,11 +42,12 @@ fn places() -> (Vec<&'static str>, Vec<(&'static str, usize, u64)>) {
 pub fn known() -> Known {
     // (`IFL_LISTS=0`, a test of the rules: everything that is made ahead is made without what test runs saw, so that a tour shows what a place none of them reached would lack.)
     if std::env::var_os("IFL_LISTS").is_some_and(|v| v == "0") {
-        return Known { used: Vec::new(), formats: "" };
+        return Known::default();
     }
     let mut used: Vec<&str> = places().1.iter().map(|p| p.0).collect();
     used.dedup();
-    Known { used, formats: FORMATS }
+    let (names, forms) = MORE.split_once("\n\n").unwrap_or_default();
+    Known { used, formats: FORMATS, more: [names, forms] }
 }
 fn name_of(p: &shaders::Program) -> String {
     format!("{:016x}", shaders::program::hash(&p.code))

@@ -74,6 +74,9 @@ impl Gpu {
                 }
             };
             err("begin copies", self.dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))?;
+            // (A little of what lies between two stretches is copied along, and may come once more with what is copied next: in their order, then.)
+            let before = [vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            self.dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before));
             self.dev.cmd_copy_buffer(cmd, from.raw, to.raw, &regions);
             err("copies", self.dev.end_command_buffer(cmd))?;
             let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];

@@ -103,7 +103,7 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 31] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 32] = [
     ("strands", &draw::play::STRANDS_ON),
     ("voices", &crate::scenes::VOICES),
     ("runs_later", &crate::runs::ON),
@@ -126,6 +126,7 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 31] = [
     ("obstacles", &crate::obstacles::OURS),
     ("casters", &crate::casters::ON),
     ("both", &draw::programs::BOTH),
+    ("asks_ahead", &draw::list::ASKS_AHEAD),
     ("small", &display::SMALL),
     ("finished_lists", &display::FINISHED),
     ("flights", &crate::flights::ON),
@@ -220,6 +221,8 @@ enum Step {
     /// As if a program outside held the pictures to so many a second.
     Limiter(f64),
     Finer(u32),
+    /// Programs used for the first time are noted from here on (`begin`), or go into a file.
+    Firsts(String),
     Set(String, String),
     /// Pressed, let go.
     Key(Vec<keys::Bound>, (bool, bool)),
@@ -412,6 +415,7 @@ fn step(line: &str) -> Result<Step, String> {
         "frames" => Step::Frames(number(1, None)? as u64),
         "limit" => Step::Limit(number(1, None)?),
         "limiter" => Step::Limiter(number(1, None)?),
+        "firsts" => Step::Firsts(word(1)?.into()),
         "finer" => Step::Finer(number(1, None)? as u32),
         // (Settings as the player changes them: at once, and in the run's own file.)
         "set" => Step::Set(word(1)?.into(), w[2..].join(" ")),
@@ -840,6 +844,13 @@ fn play(line: &str, s: Step) {
         Step::Frames(n) => frames_until(display::frames() + n),
         Step::Limiter(rate) => screen::outside::test(rate),
         // (How far an upscaler's picture is made finer, in hundredths, whichever it is: to compare.)
+        Step::Firsts(to) => match draw::programs::FIRSTS.lock().replace(Vec::new()) {
+            Some(l) if to != "begin" => {
+                say!("{} programs were used for the first time: {to}", l.len());
+                _ = std::fs::write(crate::places::own().join(to), l.join("\n") + "\n");
+            }
+            _ => {}
+        },
         Step::Finer(hundredths) => upscale::step::FINER.store(hundredths, std::sync::atomic::Ordering::Relaxed),
         Step::Limit(rate) => {
             crate::settings::LIMIT_SET.store(true, std::sync::atomic::Ordering::Relaxed);

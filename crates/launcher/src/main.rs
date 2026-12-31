@@ -226,7 +226,7 @@ fn window(own: &Path, opened: Opened, updated: bool) -> Result<(), String> {
     let mut pads: Vec<sdl::Pad> = Vec::new();
     let mut last_pad = 0;
     let (mut pointer, mut held, mut shown, mut hidden, mut writing) = (None, false, false, false, false);
-    // Since when the window is to go: once the game's is in front. (Gone before that, another program's would be, and the game's comes up behind it. From the author's First Light port.)
+    // Since when the window is to go: once the game's is in front. (Gone before that, another program's would be, and the game's comes up behind it.)
     let mut leaves = None::<Instant>;
     let (mut catch, mut shift, mut ctrl) = (None::<Catch>, false, false);
     let mut before = 0u32;

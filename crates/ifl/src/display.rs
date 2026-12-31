@@ -776,6 +776,7 @@ for_game! {
                 }
                 // (What the next frame writes over is what the one before this was drawn from: some of it from its beginning on, most of it once it comes to its lists.)
                 crate::begins::handed(k, count);
+                crate::attacks::look(k, count);
             }
             None => all.iter().for_each(|c| alone(of(c + 8))),
         }

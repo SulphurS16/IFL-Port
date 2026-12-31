@@ -339,6 +339,8 @@ pub struct Programs {
 pub struct Known {
     pub used: Vec<&'static str>,
     pub formats: &'static str,
+    /// Names and lines met since those two were made. What a player has prepared counts as complete by the two alone: these are made along with them, or in the background as the place is loaded that uses them.
+    pub more: [&'static str; 2],
 }
 #[derive(Default)]
 struct Seen {
@@ -426,6 +428,8 @@ fn in_place(p: &shaders::Program, s: &Shader, theirs: &[u32]) -> Option<Vec<u32>
     }
     crate::nearer::nearer(theirs, s.constants.iter().find(|c| c.slot == crate::nearer::EYE)?.binding)
 }
+/// For development (`firsts begin`, then `firsts <name>`): the programs drawn or run with for the first time meanwhile.
+pub static FIRSTS: Mutex<Option<Vec<String>>> = Mutex::new(None);
 /// For development (`switch both on`, then `look both <name>`): flat particles are drawn by the game's programs and by the port's own on the very same picture, each written into a file.
 pub static BOTH: AtomicBool = AtomicBool::new(false);
 /// The same for one of `FLAT` as it was translated (`examples/flat.rs`). None: it isn't laid out as those written by hand count on.
@@ -469,10 +473,10 @@ impl Programs {
         let folder = folder.filter(|_| std::env::var_os("GPU_COLD").is_none());
         let mut seen = Seen { folder: folder.map(|f| f.to_path_buf()), ..Default::default() };
         let read = |f: &str| folder.and_then(|d| std::fs::read_to_string(d.join(f)).ok()).unwrap_or_default();
-        for l in known.formats.lines().chain(read(FORMATS).lines()) {
+        for l in known.formats.lines().chain(known.more[1].lines()).chain(read(FORMATS).lines()) {
             seen.formats_line(l);
         }
-        seen.used = known.used.iter().map(|n| n.to_string()).chain(read(USED).lines().map(str::to_string)).collect();
+        seen.used = known.used.iter().copied().chain(known.more[0].lines()).chain(read(USED).lines()).map(str::to_string).collect();
         // (Of what the card can do only what makes a program or a pipeline another one. All of it was in there until 2026-12-26: a driver that can do one thing more would have had every program made
         // anew. Which card and driver it is, the store's folder says.)
         let can = (c.lanes, c.usual_lanes, c.parts, c.dynamic_clamp, c.depth_bounds, c.one_layout, c.loops, c.loops_told, c.exact_samples, c.storage_read_any, c.robust);
@@ -716,6 +720,9 @@ impl Programs {
     /// Something is drawn or run with it.
     fn is_used(&self, p: &Program) {
         if !p.used.load(Relaxed) && !p.used.swap(true, Relaxed) {
+            if let Some(l) = FIRSTS.lock().as_mut() {
+                l.push(p.name.clone());
+            }
             self.seen.lock().uses(&p.name);
         }
     }
@@ -1369,6 +1376,17 @@ impl Programs {
             _ => FRONT_PART,
         };
         LEAVE.load(Relaxed) > 0 && self.store.as_ref().is_some_and(|s| s.has_key(&self.name(&Use::plain(p), kind, &[])))
+    }
+    /// These, by name, are about to be used: those that wait on the disk (`LEAVE`) are taken from there by the helpers. How many that are.
+    pub fn soon_by_name(&self, names: impl Iterator<Item = &'static str>) -> usize {
+        let names: HashSet<&str> = names.collect();
+        let l: Vec<&'static Program> = self.by_hash.lock().values().copied().filter(|p| !p.hand && !p.cut && p.images.is_empty() && names.contains(&p.name[..])).collect();
+        let left = l.iter().filter(|p| !p.used.load(Relaxed) && !p.there.load(Relaxed));
+        let asked = left.map(|p| {
+            p.asked.store(true, Relaxed);
+            self.ask(Task::Program(p), 1);
+        });
+        asked.count()
     }
     /// A program the game will use soon.
     pub fn soon(&self, p: &'static Program) {

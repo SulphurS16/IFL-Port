@@ -232,7 +232,7 @@ pub fn worked() -> Option<std::time::Duration> {
     own::worked()
 }
 
-/// The same for every program together: what others had of the processor meanwhile is that less `worked`. (From the author's First Light port, `crates/sys/src/cores.rs`.)
+/// The same for every program together: what others had of the processor meanwhile is that less `worked`.
 pub fn worked_by_all() -> Option<std::time::Duration> {
     own::worked_by_all()
 }
