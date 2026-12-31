@@ -2,6 +2,7 @@
 
 mod anti_lag;
 mod commands;
+mod copier;
 mod fault;
 mod layout;
 mod memory;
@@ -17,6 +18,7 @@ mod swapchain;
 mod wide;
 
 pub use anti_lag::Step as LagStep;
+pub use copier::joined as joined_stretches;
 pub use commands::{Commands, Pass, Submission, broken, left_out, owed};
 pub use memory::{MappedRange, Memory, SPARING, blocks_asked};
 pub use pipeline::{Module, Part, Pipeline};
@@ -78,6 +80,8 @@ pub struct Gpu {
     finished: AtomicU64,
     /// A second queue of the same family, where it is (`Lane::Apart`): work that mustn't wait behind the frames.
     pub(crate) apart: Option<Apart>,
+    /// A queue that only copies (`copy_beside`), where the device has a family for that alone.
+    pub(crate) copier: Option<copier::Copier>,
     /// A queue of that family that only puts memory behind buffers (`wide`), where it has one to spare.
     pub(crate) binds_queue: Option<Mutex<vk::Queue>>,
     /// What to free once nothing names it.
@@ -677,6 +681,17 @@ impl Gpu {
             if let Some(f) = apart_family.filter(|f| *f != family) {
                 queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[1..2 + binds_too as usize]));
             }
+            // (And a queue that only copies, `copier`.) **On NVIDIA's cards alone**: what it brings was measured there, and nobody here has another maker's card to see that it brings anything on it. The others keep
+            // the ways they have had. (`GPU_WITHOUT=copy_queue`: as they have it.)
+            let moving = vk::QueueFlags::VIDEO_DECODE_KHR | vk::QueueFlags::VIDEO_ENCODE_KHR | vk::QueueFlags::OPTICAL_FLOW_NV;
+            let copier_family = families
+                .iter()
+                .position(|q| q.queue_flags.contains(vk::QueueFlags::TRANSFER) && !q.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | moving) && q.queue_count > 0)
+                .map(|i| i as u32)
+                .filter(|f| p.vendor_id == 0x10de && !pretended && *f != family && Some(*f) != apart_family && !without("copy_queue"));
+            if let Some(f) = copier_family {
+                queues.push(vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio[1..2]));
+            }
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_features(&want).push_next(&mut w11).push_next(&mut w12).push_next(&mut w13);
             if robust {
                 names.push(ash::ext::robustness2::NAME.as_ptr());
@@ -833,6 +848,15 @@ impl Gpu {
                 }
                 None => None,
             };
+            let copier = match copier_family {
+                Some(f) => {
+                    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+                    let s = err("timeline", dev.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None))?;
+                    gpu_log!(0, "copies on a queue of family {f}, for copies alone");
+                    Some(copier::Copier::new(dev.get_device_queue(f, 0), f, s))
+                }
+                None => None,
+            };
             let binds_queue = apart_family.filter(|_| binds_too && !pretended).map(|f| Mutex::new(dev.get_device_queue(f, 1)));
             let fault = fault::Fault::new(&instance, &dev, faults, points);
             let miles = miles.then(|| miles::Miles::new(&instance, &dev));
@@ -923,6 +947,7 @@ impl Gpu {
                 submitted: AtomicU64::new(0),
                 finished: AtomicU64::new(0),
                 apart,
+                copier,
                 binds_queue,
                 garbage: rest::Rest::new(),
                 free_commands: Mutex::new(Vec::new()),
@@ -1037,13 +1062,14 @@ impl Gpu {
             // SAFETY: the device's own semaphore.
             unsafe { self.dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&s).values(&v), MOST) }.is_ok()
         };
-        if !through(self.timeline, self.submitted.load(Acquire)) || self.apart.as_ref().is_some_and(|a| !through(a.timeline, a.submitted.load(Acquire))) {
+        if !through(self.timeline, self.submitted.load(Acquire)) || self.apart.as_ref().is_some_and(|a| !through(a.timeline, a.submitted.load(Acquire))) || self.copier.as_ref().is_some_and(|c| !through(c.timeline, c.submitted.load(Acquire))) {
             gpu_log!(1, "the device doesn't come to rest: it is left as it is");
             return false;
         }
         // SAFETY: all queues are held (in the order `alone` has them).
         let _binds = self.binds_queue.as_ref().map(|q| q.lock());
         let _apart = self.apart.as_ref().map(|a| a.queue.lock());
+        let _copies = self.copier.as_ref().map(|c| c.queue.lock());
         let _shows = self.shows.as_ref().map(|q| q.lock());
         let _ = self.with_queue(|_| unsafe { self.dev.device_wait_idle() });
         true
@@ -1056,6 +1082,16 @@ impl Gpu {
     /// Both families, where the second queue is of another: what both use is shared by them.
     pub(crate) fn families(&self) -> Option<[u32; 2]> {
         self.apart.as_ref().filter(|a| a.family != self.family).map(|a| [self.family, a.family])
+    }
+    /// The families of all queues, each once: for buffers that all of them use (`copied_buffers`).
+    pub(crate) fn all_families(&self) -> Vec<u32> {
+        let mut l = vec![self.family];
+        for f in self.apart.iter().map(|a| a.family).chain(self.copier.iter().map(|c| c.family)) {
+            if !l.contains(&f) {
+                l.push(f);
+            }
+        }
+        l
     }
     /// Whether the second queue can't do what only drawing queues can (depth and stencil written by copies and clears).
     pub fn apart_compute_only(&self) -> bool {

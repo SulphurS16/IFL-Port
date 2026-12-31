@@ -297,7 +297,7 @@ const STRETCH: usize = 16 << 10;
 /// What the card's programs wrote themselves isn't: the copy would be made of what the game had there (`Space::card_wrote`). `sure`: this is of a kind they never write.
 fn carry(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n: usize, constants: bool, sure: bool) -> Option<usize> {
     use std::sync::atomic::Ordering::Relaxed;
-    if x.twin || n > CARRIED_MOST || std::ptr::eq(x, k.records) || x.from == k.both || !k.carry_on.load(Relaxed) || !k.records_on.load(Relaxed) || !sure && k.space.card_wrote(a, a + n) {
+    if x.twin || n > CARRIED_MOST || x.from == k.records.from || x.from == k.both || !k.carry_on.load(Relaxed) || !k.records_on.load(Relaxed) || !sure && k.space.card_wrote(a, a + n) {
         return None;
     }
     let frame = crate::RECORDS.frame();
@@ -353,13 +353,13 @@ fn piece_of(k: &'static Card, near: &mut Option<&'static Piece>, a: usize, n: us
 /// A uniform buffer that lies there.
 #[inline]
 fn uniform(k: &'static Card, a: usize, n: u64) -> Option<Uniform> {
-    let p = if (k.records.from..k.records.to).contains(&a) { k.records } else { k.space.find(a, &k.work)? };
+    let p = if (k.records.from..k.records.to).contains(&a) { k.records_now() } else { k.space.find(a, &k.work)? };
     Some(Uniform { piece: p, at: (a - p.from) as u64, size: n })
 }
 /// The constants a program reads, as uniform buffers behind its record.
 fn constants(k: &'static Card, c: &mut Context, along: &mut Along, m: &mut Made, slots: &gnm::record::Slots, shader: &shaders::Shader, s: Stage) {
     // (Memory the card reads across the bus: the game's, but not the card's own, the frame's records nor what both write.)
-    let across = |x: &Piece| !x.twin && !std::ptr::eq(x, k.records) && x.from != k.both;
+    let across = |x: &Piece| !x.twin && x.from != k.records.from && x.from != k.both;
     for d in shader.constants.iter().map(|x| (x.slot as usize, &slots.constants[x.slot as usize & 15 | x.slot as usize & 16])) {
         let (slot, d) = d;
         let (a, n) = (d.address(), d.size().min(shaders::CONSTANT_BYTES as u64));
@@ -377,17 +377,22 @@ fn constants(k: &'static Card, c: &mut Context, along: &mut Along, m: &mut Made,
                 Some(x) => match carry_at(k, along, x, a, n as usize, (s as usize, slot)) {
                     Some(to) => to,
                     None if a % k.uniform_align != 0 => {
-                        // (The card wants them at round places.)
+                        // (The card wants them at round places. A number the processor wrote into the card's memory isn't read there again: some 900 draws a frame of things that fly about take one,
+                        // and that was a tenth of what all draws cost the processor until 2026-12-31.)
                         let (at, to) = record_memory(c, along, m, k, n as usize);
+                        let known = if n == 16 { k.number_there(a) } else { None };
                         // SAFETY: as above.
-                        unsafe { std::ptr::copy_nonoverlapping(a as *const u8, to, n as usize) };
+                        match known {
+                            Some(number) => unsafe { (to as *mut [u32; 4]).write_unaligned([number, 0, 0, 0]) },
+                            None => unsafe { std::ptr::copy_nonoverlapping(a as *const u8, to, n as usize) },
+                        }
                         at
                     }
                     None => {
                         if across(x) {
                             m.across[3] += n;
                         }
-                        if !x.twin && !std::ptr::eq(x, k.records) && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                        if !x.twin && x.from != k.records.from && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
                             READ.lock().push((a, n as usize, 3));
                         }
                         a
@@ -424,6 +429,8 @@ fn carry_at(k: &'static Card, along: &mut Along, x: &'static Piece, a: usize, n:
 pub struct List {
     c: Context,
     made: Made,
+    /// What was handed over by whoever wrote it, until it is asked for (`ifl`, `display.rs`).
+    pub done: Option<Made>,
     /// What was found last for each stage, and the state: valid while nothing was told anew.
     bound: [Option<(&'static Program, u32)>; 3],
     /// For each stage the number of the format words its program reads buffers by, as its record has them (`Programs::formats_of`).
@@ -468,11 +475,12 @@ unsafe impl Send for Made {}
 
 impl List {
     pub fn new(arena: &'static Arena) -> List {
-        List { c: Context::new(arena), made: Made::default(), bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, cut: None, along: Along::default(), record: Vec::new(), found_at: (0, 0), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 }, known: Known { programs: [(0, None); 3], fetch: (0, None), seen: u64::MAX, formats: [([0; 16], usize::MAX, 0); 3] } }
+        List { c: Context::new(arena), made: Made::default(), done: None, bound: [None; 3], formats: [0; 3], stand: NONE, pipeline: None, lost: 0, cut: None, along: Along::default(), record: Vec::new(), found_at: (0, 0), targets: Targets { kept: [([u32::MAX; 17], None); TARGETS_KEPT], seen: u64::MAX, next: 0 }, known: Known { programs: [(0, None); 3], fetch: (0, None), seen: u64::MAX, formats: [([0; 16], usize::MAX, 0); 3] } }
     }
     /// As if new.
     pub fn reset(&mut self) {
         self.c.reset();
+        self.done = None;
         self.let_go();
     }
     /// Nothing it found or took goes anywhere; how things stand stays.
@@ -608,7 +616,7 @@ impl List {
             f
         };
         // (Memory the card reads across the bus: the game's, but not the card's own, the frame's records nor what both write.)
-        let across = |x: &Piece| !x.twin && !std::ptr::eq(x, k.records) && x.from != k.both;
+        let across = |x: &Piece| !x.twin && x.from != k.records.from && x.from != k.both;
         let buffer = |m: &mut Made, along: &mut Along, d: &gnm::Buffer, writes: bool, loose: bool, what: usize| -> [u32; 4] {
             let (a, n) = (d.address(), d.size());
             let none = [k.head[0], k.head[1] | d.0[1] & 0x3FFF_0000, 0, d.0[3]];
@@ -636,7 +644,7 @@ impl List {
             if carried.is_none() && across(x) {
                 m.across[what] += n;
             }
-            if carried.is_none() && !x.twin && !std::ptr::eq(x, k.records) && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            if carried.is_none() && !x.twin && x.from != k.records.from && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
                 READ.lock().push((a, n as usize, if writes { 9 } else { what as u8 }));
             }
             let card = carried.unwrap_or_else(|| x.card(a));
@@ -873,10 +881,10 @@ impl List {
         let corners = match shape {
             Shape::Count(n) => Some(Corners::Count(n)),
             Shape::Indices { count, at } => k.space.find_all(at, count as usize * if now.wide_indices { 4 } else { 2 }, &k.work).map(|p| (p, (at - p.from) as u64)).map(|(piece, at)| {
-                if !piece.twin && !std::ptr::eq(piece, k.records) && piece.from != k.both {
+                if !piece.twin && piece.from != k.records.from && piece.from != k.both {
                     self.made.across[0] += count as u64 * if now.wide_indices { 4 } else { 2 } * now.instances.max(1) as u64;
                 }
-                if !piece.twin && !std::ptr::eq(piece, k.records) && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
+                if !piece.twin && piece.from != k.records.from && READ_ON.load(std::sync::atomic::Ordering::Relaxed) {
                     READ.lock().push((piece.from + at as usize, count as usize * if now.wide_indices { 4 } else { 2 }, 0));
                 }
                 Corners::Indices { piece, at, count, wide: now.wide_indices }
@@ -887,11 +895,35 @@ impl List {
             }),
         };
         let Some(corners) = corners else { return self.lose("a draw", "the card can't reach its numbers") };
+        // (Flat particles: programs of the port's own, and the card tests a depth that throws away nothing but what has faded out. The state is as the game has it again behind them.)
+        let flat = matches!(corners, Corners::Indirect { indices: None, .. }) && stand.quads && !stand.raster.depth_test && !stand.clamp && stand.depth.is_some() && self.cut.is_none() && crate::programs::HANDS.load(std::sync::atomic::Ordering::Relaxed);
+        let ours = pixel.filter(|_| flat).and_then(|p| Some((k.programs.by_hand(vertex)?, k.programs.by_hand(p.0)?)));
         let mut key = stand.key;
         key.vertex = vertex as *const Program as usize;
         key.pixel = pixel.map_or(0, |p| p.0 as *const Program as usize);
         key.formats = [self.formats[Stage::Vertex as usize], if pixel.is_some() { self.formats[Stage::Pixel as usize] } else { 0 }];
         let instances = now.instances;
+        // (As long as the pipeline of ours isn't there, the game's is drawn with: nobody waits.)
+        let ours = ours.and_then(|(v, p)| {
+            let pipeline = k.programs.graphics(&Key { vertex: v as *const Program as usize, pixel: p as *const Program as usize, ..key });
+            pipeline.is_made().then(|| {
+                let mut s = stand.clone();
+                (s.raster.depth_test, s.raster.depth_write, s.raster.depth_compare) = (true, false, gpu::Compare::GreaterEqual);
+                // (Cut by the program's own word instead: `nearer.rs`.)
+                s.clamp = true;
+                (pipeline, s)
+            })
+        });
+        if let Some((pipeline, s)) = ours {
+            if crate::programs::BOTH.load(std::sync::atomic::Ordering::Relaxed) {
+                self.made.draws.push(Draw { pipeline: k.programs.graphics(&key), stand: self.stand, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
+                self.c.ops.push(Op::Draw { made: self.made.draws.len() as u32 - 1 });
+            }
+            let at = self.made.stands.len() as u32;
+            self.made.stands.push(s);
+            self.made.draws.push(Draw { pipeline, stand: at, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
+            return self.c.ops.push(Op::Draw { made: self.made.draws.len() as u32 - 1 });
+        }
         let pipeline = match self.pipeline {
             Some((of, p)) if of == key => p,
             _ => {

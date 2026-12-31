@@ -765,13 +765,75 @@ impl Words {
     }
 }
 
+pub fn worked_by_all() -> Option<std::time::Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 3];
+    let [idle, kernel, user] = &mut t;
+    // SAFETY: room for each of the three it writes.
+    let ok = unsafe { GetSystemTimes(idle, kernel, user) };
+    let ticks = |t: &FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    // (100 ns each. Being idle counts among the system's own.)
+    (ok != 0).then(|| std::time::Duration::from_nanos((ticks(&t[1]) + ticks(&t[2])).saturating_sub(ticks(&t[0])) * 100))
+}
+pub fn worked() -> Option<std::time::Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [a, b, c, d] = &mut t;
+    // SAFETY: room for each of the four it writes: begun, ended, in the system, in the program (100 ns each).
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), a, b, c, d) };
+    let of = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    (ok != 0).then(|| std::time::Duration::from_nanos((of(&t[2]) + of(&t[3])) * 100))
+}
+
 // --- The steady clock -----------------------------------------------------------------------------------------------------
 
+/// (After another port of the author's, `crates/runtime/src/hle/kernel/time.rs`.)
+pub fn exact() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        SetProcessInformation,
+    };
+    let asked = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: a record of the size it says it has, for this program's own process. (Windows 10 knows no such thing as the second: it forgets nothing.)
+    unsafe {
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &raw const asked as *const _, size_of_val(&asked) as u32);
+        windows_sys::Win32::Media::timeBeginPeriod(1) == 0
+    }
+}
 pub fn ticks() -> u64 {
     let mut t = 0i64;
     // SAFETY: a place of ours.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
     t as u64
+}
+/// (The system counts it in the processor's steady ticks; how many of those make a second is learned from its clock, over at least a twentieth of one.)
+#[cfg(target_arch = "x86_64")]
+pub fn of_this_thread() -> Option<f64> {
+    static FROM: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    // SAFETY: a counter every such processor has, and the system's own question about the calling thread.
+    let now = || (unsafe { std::arch::x86_64::_rdtsc() }, ticks());
+    let from = *FROM.get_or_init(now);
+    let (mut a, mut t) = now();
+    while (t - from.1) * 20 < per_second() {
+        std::thread::yield_now();
+        (a, t) = now();
+    }
+    let mut used = 0;
+    if unsafe { windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(GetCurrentThread(), &mut used) } == 0 {
+        return None;
+    }
+    let second = (a - from.0) as f64 / ((t - from.1) as f64 / per_second() as f64);
+    Some(used as f64 / second)
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn of_this_thread() -> Option<f64> {
+    None
 }
 pub fn per_second() -> u64 {
     static PER_SECOND: OnceLock<u64> = OnceLock::new();

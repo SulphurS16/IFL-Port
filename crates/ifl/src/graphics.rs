@@ -24,12 +24,20 @@ pub fn of(commands: usize) -> &'static mut List {
     // SAFETY: the engine clears the memory of a context before it uses one; a context is used by one thread at a time.
     unsafe {
         if (*p).is_null() {
-            *p = Box::into_raw(Box::new(List::new(&FRAMES)));
+            first(p);
         }
         &mut **p
     }
 }
-fn stage_of(stage: u32) -> Stage {
+/// (By itself: a list is made on the stack before it goes where it stays, and is 15 KB long. Until 2026-12-31 that stood in each of the many small functions the engine calls for every draw, and each call of each of
+/// them had the system's `__chkstk` look at four pages of stack for a case that comes once.)
+#[cold]
+#[inline(never)]
+unsafe fn first(p: *mut *mut List) {
+    // SAFETY: as in `of`.
+    unsafe { *p = Box::into_raw(Box::new(List::new(&FRAMES))) };
+}
+pub fn stage_of(stage: u32) -> Stage {
     Stage::of(stage).unwrap_or_else(|| crate::end(Err(&format!("it uses a program of kind {stage}"))))
 }
 /// Changes a stage's slots: `with` says whether anything is another than before. (What is put there again as it was is nothing new: the next draw needs nothing found
@@ -59,7 +67,7 @@ pub fn fetch_program(table: usize, p: usize) {
     slots(table, 2, |s| set(&mut s.fetch, p));
 }
 /// Puts `n` descriptions into slots from `first` on; what is beyond the last slot is said. Whether any is another than before.
-fn put<T: Copy + PartialEq, const N: usize>(into: &mut [T; N], first: u32, n: u32, from: *const T) -> bool {
+pub fn put<T: Copy + PartialEq, const N: usize>(into: &mut [T; N], first: u32, n: u32, from: *const T) -> bool {
     let mut new = false;
     for i in 0..n as usize {
         match into.get_mut(first as usize + i) {
@@ -74,7 +82,7 @@ fn put<T: Copy + PartialEq, const N: usize>(into: &mut [T; N], first: u32, n: u3
     new
 }
 /// Buffers share their slots with textures, which are twice as long.
-fn put_buffers<const N: usize>(into: &mut [[u32; 8]; N], first: u32, n: u32, from: *const [u32; 4]) -> bool {
+pub fn put_buffers<const N: usize>(into: &mut [[u32; 8]; N], first: u32, n: u32, from: *const [u32; 4]) -> bool {
     let mut new = false;
     for i in 0..n as usize {
         match into.get_mut(first as usize + i) {

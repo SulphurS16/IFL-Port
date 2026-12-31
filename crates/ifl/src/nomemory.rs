@@ -1,7 +1,7 @@
 //! What the port asks of the PC's memory. The standard library ends a program without a word where there is none; here it is asked again for a moment, as the system may just be
-//! making its page file larger, and then the player is told. (After another port of the author's, `mem.rs`.)
+//! making its page file larger, and then the player is told. (After another port of the author's, `mem.rs`.) Small pieces come from a store of the port's own (`sys::pieces`).
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
@@ -40,21 +40,22 @@ fn again(size: usize, ask: impl Fn() -> *mut u8) -> *mut u8 {
     }
     none_left()
 }
-// SAFETY: the system's own allocator, asked more than once.
+static PIECES: sys::pieces::Pieces = sys::pieces::Pieces;
+// SAFETY: that store, and the system's own allocator behind it, asked more than once.
 unsafe impl GlobalAlloc for Asked {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(l) };
-        if p.is_null() { again(l.size(), || unsafe { System.alloc(l) }) } else { p }
+        let p = unsafe { PIECES.alloc(l) };
+        if p.is_null() { again(l.size(), || unsafe { PIECES.alloc(l) }) } else { p }
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(l) };
-        if p.is_null() { again(l.size(), || unsafe { System.alloc_zeroed(l) }) } else { p }
+        let p = unsafe { PIECES.alloc_zeroed(l) };
+        if p.is_null() { again(l.size(), || unsafe { PIECES.alloc_zeroed(l) }) } else { p }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
+        unsafe { PIECES.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, size: usize) -> *mut u8 {
-        let q = unsafe { System.realloc(p, l, size) };
-        if q.is_null() { again(size, || unsafe { System.realloc(p, l, size) }) } else { q }
+        let q = unsafe { PIECES.realloc(p, l, size) };
+        if q.is_null() { again(size, || unsafe { PIECES.realloc(p, l, size) }) } else { q }
     }
 }

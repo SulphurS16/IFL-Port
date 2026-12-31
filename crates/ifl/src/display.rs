@@ -433,6 +433,33 @@ fn take_part(d: usize, part: usize, size: u32, align: u32, keep: usize) -> Optio
     let next = unsafe { AtomicUsize::from_ptr((p + 0x10) as *mut usize) };
     next.fetch_update(AcqRel, Acquire, |n| Some(place(n) + size as usize).filter(|to| *to <= end)).ok().map(place)
 }
+/// Little pieces of what the processor writes, out of a stretch the calling thread has to itself. (They all counted up one number, some thousand times a frame, and each time a core had to fetch it from the one that had
+/// counted last: 5 to 8 % of what the jobs did that write draws down, 2026-12-31. After another port of the author's, `placement.rs`.)
+fn small_room(d: usize, size: u32, align: u32) -> Option<usize> {
+    const STRETCH: usize = 8 << 10;
+    // (The frame and its part of the memory, where the stretch goes on, where it ends.)
+    thread_local!(static MINE: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([usize::MAX; 4]) });
+    let (size, align) = (size as usize, align.max(1) as usize);
+    if size == 0 || size > STRETCH / 8 || align > 256 || !SMALL.load(Relaxed) {
+        return None;
+    }
+    let (frame, part) = (frames() as usize, PART.load(Relaxed) as usize);
+    let [f, p, at, end] = MINE.get();
+    let from = at.wrapping_add(align - 1) & !(align - 1);
+    if (f, p) == (frame, part) && from + size <= end {
+        MINE.set([f, p, from + size, end]);
+        return Some(from);
+    }
+    let at = take_part(d, 0, STRETCH as u32, 256, 0)?;
+    MINE.set([frame, part, at + size, at + STRETCH]);
+    Some(at)
+}
+/// Off (`switch small off` in a list of steps): from the common place each time, to compare.
+pub static SMALL: AtomicBool = AtomicBool::new(true);
+/// The same for the port's own (0: there is none left).
+pub fn memory_of_frame(size: usize, align: usize) -> usize {
+    frame_memory(host::at(0x11362d0), size as u32, align as u32)
+}
 /// Moving things' hints (in which cell of the light probes each corner lies) are one buffer for the engine, and what it draws knows its
 /// own ones by their distance from that buffer's beginning. So all of them have to come from one part, the one the card's programs write;
 /// this much of its end is theirs alone.
@@ -482,6 +509,9 @@ for_game! {
     }
     /// What the processor writes for the card; then what both write, if it isn't enough. (None: the engine leaves the thing out.)
     fn frame_memory(d: usize, size: u32, align: u32) -> usize {
+        if let Some(at) = small_room(d, size, align) {
+            return at;
+        }
         let there = || take_part(d, 0, size, align, 0).or_else(|| take_part(d, 1, size, align, FOR_HINTS));
         if size == 0 { 0 } else { there().unwrap_or_else(|| { full("what it draws"); 0 }) }
     }
@@ -565,6 +595,26 @@ for_game! {
         for f in [0xd189, 0xd2e9, 0xd389, 0xd459, 0xd7a9, 0xd839, 0xd889, 0xd939, 0xd989, 0xda11] {
             put(c + f, 1u8);
         }
+    }
+    /// A job writes down a pass's draws, or a piece of them, in a context. It finishes the list itself, while it still has all of it at hand: the main thread, and who helped it, had to fetch it from the core
+    /// that had written it (0.1 ms of each frame, `taken`; 2026-12-31, after another port of the author's, `calls.rs`). **Before it counts as done**: the main thread goes on by that count alone (`jobs::drawn`),
+    /// whatever the job still does. (For an hour it was finished behind it: two threads were at one list, its records went over others', and the card was lost, a test run.)
+    fn draws(c: usize) {
+        let since = Instant::now();
+        let write: usize = get(c + 0xde98);
+        if write != 0 {
+            // SAFETY: the pass's own function, for this context, as the engine calls it (0x236050).
+            unsafe { std::mem::transmute::<usize, host::game_fn!(fn(usize))>(write)(c) };
+        }
+        if FINISHED.load(Relaxed) && let Some(k) = draw::card() {
+            let l = of(c + 8);
+            if !l.ops.is_empty() && l.done.is_none() {
+                l.done = Some(l.hand_over(k.empty()));
+            }
+        }
+        crate::laps::DRAWS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+        // SAFETY: the engine's own count of contexts that are done, which its jobs count up together.
+        unsafe { &*((host::at(0x11362d0) + 0xdf0ef4) as *const AtomicU32) }.fetch_add(1, SeqCst);
     }
     /// Into how large pieces a pass's draws are cut, each a job with a context of its own (0x1cb2a0 and three like it; the cut comes between two materials).
     /// The game takes 1,000 for nearly every pass, for a console's six processors: the largest pass was one or two long jobs, and the main thread waited for them (0x2398d0)
@@ -706,7 +756,9 @@ for_game! {
         match draw::card() {
             Some(k) => {
                 let s = sys::spans::span("its lists taken", 0);
+                let since = Instant::now();
                 let (lists, draws, layered) = taken(k, &all, d);
+                crate::laps::GATHERS.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
                 drop(s);
                 let mut b = BEGINS.lock().unwrap();
                 *b = match b.take() {
@@ -843,10 +895,11 @@ fn taken(k: &'static draw::Card, all: &[usize], d: usize) -> (Vec<draw::list::Ma
     const AT_ONCE: usize = 12;
     let mut lists = Vec::with_capacity(all.len());
     let (to, draws, layered) = (lists.spare_capacity_mut().as_mut_ptr() as usize, AtomicU32::new(0), AtomicBool::new(false));
-    let last = all.len() - 1;
+    let (last, behind) = (all.len() - 1, Mutex::new(Vec::new()));
     crate::jobs::share(all.len().div_ceil(AT_ONCE), |piece| {
         for i in piece * AT_ONCE..((piece + 1) * AT_ONCE).min(all.len()) {
             let l = of(all[i] + 8);
+            let done = l.done.take();
             let m = if l.ops.is_empty() {
                 let x = l.leaves();
                 if x != (0, 0) && crate::window::TEST.load(Relaxed) {
@@ -857,9 +910,19 @@ fn taken(k: &'static draw::Card, all: &[usize], d: usize) -> (Vec<draw::list::Ma
                     }
                 }
                 l.let_go();
-                draw::list::Made::default()
+                done.unwrap_or_default()
             } else {
-                l.hand_over(k.empty())
+                let rest = l.hand_over(k.empty());
+                match done {
+                    None => rest,
+                    // (Somebody wrote on behind the job.)
+                    Some(first) => {
+                        draws.fetch_add(rest.draws.len() as u32, Relaxed);
+                        layered.fetch_or(rest.layered, Relaxed);
+                        behind.lock().unwrap().push((i, rest));
+                        first
+                    }
+                }
             };
             draws.fetch_add(m.draws.len() as u32, Relaxed);
             if m.layered {
@@ -875,8 +938,13 @@ fn taken(k: &'static draw::Card, all: &[usize], d: usize) -> (Vec<draw::list::Ma
     });
     // SAFETY: all of them are written.
     unsafe { lists.set_len(all.len()) };
+    let mut behind = behind.into_inner().unwrap();
+    behind.sort_by_key(|b| std::cmp::Reverse(b.0));
+    behind.into_iter().for_each(|(i, m)| lists.insert(i + 1, m));
     (lists, draws.into_inner(), layered.into_inner())
 }
+/// Off (`switch finished_lists off` in a list of steps): they are finished as the frame is handed over, to compare.
+pub static FINISHED: AtomicBool = AtomicBool::new(true);
 /// Those that hold what an earlier frame left in them.
 static USED: [AtomicBool; OTHERS + BEYOND] = [const { AtomicBool::new(false) }; OTHERS + BEYOND];
 fn contexts_used() -> u32 {
@@ -989,6 +1057,7 @@ fn pace(_d: usize) {
     let p = p.get_or_insert_with(|| Pace { next: now, since: now, draws: 0, runs: 0, longest: Duration::ZERO, last: now });
     p.longest = p.longest.max(now - p.last);
     crate::hitches::frame(now - p.last);
+    crate::laps::frame();
     if n.is_power_of_two() && n < step || n.is_multiple_of(step) {
         let mut c = NOBODY.lock().unwrap();
         let c = c.get_or_insert_with(|| Nobody::new(card_time));
@@ -1029,7 +1098,7 @@ fn pace(_d: usize) {
         if let Some(m) = crate::shake::report() {
             say!("{m}");
         }
-        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::cloth::told(), crate::flights::told(), crate::packages::told()].into_iter().flatten() {
+        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::cloth::told(), crate::flights::told(), crate::packages::told(), crate::scenes::told()].into_iter().flatten() {
             say!("{m}");
         }
         let (pieces, loudest) = crate::audio::played();
@@ -1054,6 +1123,7 @@ fn pace(_d: usize) {
             p.next = if by < 0 { p.next.checked_sub(much).unwrap_or(p.next) } else { p.next + much };
         }
         sys::time::sleep_until(p.next);
+        screen::outside::flipped();
         WAITED_ALL.fetch_add(now.elapsed().as_micros() as u64, Relaxed);
     }
     if !crate::begins::goes_through() {
@@ -1091,6 +1161,7 @@ ours! {
     context_from: 0x2397a0, fn(usize, usize, usize) -> usize, context_from;
     context_after: 0x239720, fn(usize, usize) -> usize, context_after;
     context_next: 0x239700, fn(usize) -> usize, context_next_one;
+    draws: 0x236050, fn(usize), draws;
     passes_begin: 0x239810, fn(usize, usize), passes_begin;
     light_used: 0x196160, fn(usize, i32) -> bool, light_used;
 }

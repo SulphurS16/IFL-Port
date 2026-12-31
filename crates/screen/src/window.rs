@@ -56,8 +56,8 @@ const PATIENCE: Duration = Duration::from_millis(150);
 struct Shared {
     g: &'static Gpu,
     images: Mutex<Swapchain>,
-    /// Pictures drawn, in their order: the images' version, which of them, its moment, its place among all, and the submission that draws it.
-    drawn: Mutex<VecDeque<(u64, usize, Instant, Place, u64)>>,
+    /// Pictures drawn, in their order: the images' version, which of them, its moment, its place among all, the submission that draws it, and what its frame was told of a limit from outside.
+    drawn: Mutex<VecDeque<(u64, usize, Instant, Place, u64, i64)>>,
     more: Condvar,
     stale: AtomicBool,
     /// The driver has lost the window's surface; the system has the display set to HDR.
@@ -164,14 +164,15 @@ impl Shared {
     fn run(&self) {
         let mut number = 0;
         loop {
-            let (version, i, when, of, drawn) = {
+            let (version, i, when, of, drawn, told) = {
                 let mut q = self.drawn.lock().unwrap();
                 loop {
                     let Some(&(_, _, when, ..)) = q.front() else {
                         q = self.more.wait(q).unwrap();
                         continue;
                     };
-                    let left = when.saturating_duration_since(Instant::now());
+                    // (Behind a limit from outside each goes as soon as it is ready: that one lets them go evenly by itself.)
+                    let left = if crate::outside::rate().is_some() { Duration::ZERO } else { when.saturating_duration_since(Instant::now()) };
                     // (Not for longer than there are images for others: with pictures between two frames these and the next frame wait at the same time.)
                     if left.is_zero() || q.len() > self.wait.load(Relaxed) as usize {
                         break q.pop_front().unwrap();
@@ -216,7 +217,7 @@ impl Shared {
                 crate::outside::hold();
                 let r = images.present(i, number, makers);
                 if r.is_ok() {
-                    crate::outside::handed(began, Instant::now(), (images.mode == Present::Wait).then(|| Duration::from_nanos(self.step.load(Relaxed))).filter(|s| !s.is_zero()));
+                    crate::outside::handed(began, Instant::now(), (images.mode == Present::Wait).then(|| Duration::from_nanos(self.step.load(Relaxed))).filter(|s| !s.is_zero()), told);
                 }
                 if marks {
                     images.reflex_mark(number, Mark::PresentEnd);
@@ -489,7 +490,7 @@ impl Window {
         next.wait.into_iter().for_each(|s| images.waits(s, drawn));
         let version = images.version;
         drop(images);
-        shared.drawn.lock().unwrap().push_back((version, next.index, when, of, drawn));
+        shared.drawn.lock().unwrap().push_back((version, next.index, when, of, drawn, crate::outside::told()));
         shared.more.notify_one();
         Ok(true)
     }

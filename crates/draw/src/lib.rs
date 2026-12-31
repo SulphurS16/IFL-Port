@@ -12,6 +12,7 @@ pub mod images;
 pub mod flat;
 pub mod instead;
 pub mod list;
+mod nearer;
 pub mod picture;
 mod places;
 pub mod play;
@@ -40,7 +41,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 /// How many shapes of four corners without indices a draw can have (as many as the game's particles have records: 0x20000).
 pub const QUADS: u32 = 1 << 17;
@@ -66,8 +67,16 @@ pub struct Card {
     /// Where the memory lies that both write (`Layout::both`), and how long it is where that is the card's own: the processor reads it at a crawl.
     pub both: usize,
     pub far: Option<(usize, usize)>,
+    /// Numbers the processor wrote there that draws take as constants, one for every 256 bytes and one more than each is (0: none).
+    numbers_there: Box<[AtomicU32]>,
     /// Memory for the records of draws and runs (`RECORDS`), and how much of it was given out.
     pub records: &'static Piece,
+    /// The same where the processor writes it, in the PC's memory, if it is copied over from there: before what reads it goes to the card (`send_due`, `apart`). None: the processor writes `records` itself.
+    near: Option<&'static Piece>,
+    /// (To compare, `records near` in a list of steps: the card reads it there, across the bus, as wherever the processor can't write the card's memory and nobody copies.)
+    records_near: AtomicBool,
+    /// Stretches of it written for drawing's queue that aren't on their way yet.
+    due: Mutex<Vec<(u64, u64)>>,
     records_next: std::sync::atomic::AtomicUsize,
     /// Whether records go to `RECORDS` (else to the frames' memory, as before 2026-12-22: for comparing, `records` in a list of steps).
     pub records_on: AtomicBool,
@@ -486,12 +495,21 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     // The records of draws and runs and the constants copied for them: written only by the processor, once, and read only by the card,
     // by every one of its programs at work. In memory the card has itself and the processor writes directly where there is some (it
     // is read across the bus otherwise, again and again: on 2026-12-22 a quarter of the busy city's frame went into waiting for it).
-    let records: &'static Piece = {
+    // Where there is none (many PCs have a window of 256 MB for all programs together), a queue of the card's that does nothing else copies it over. (`IFL_RECORDS=card|copied|near`, to compare.)
+    let (records, near): (&'static Piece, Option<&'static Piece>) = {
         let b = g.upload_buffer(RECORDS_ROOM as u64)?;
+        let wish = std::env::var("IFL_RECORDS").unwrap_or_default();
         let place = |b: &Buffer| if b.direct() { "in the card's memory" } else { "in the processor's memory, read across the bus" };
-        gpu::say(0, &format!("records of draws: {} MiB {}; what both write: {} MiB {}", RECORDS_ROOM >> 20, place(&b), both.buffer.size >> 20, place(&both.buffer)));
-        let at = b.ptr() as usize;
-        Box::leak(Box::new(Piece { from: at, to: at + RECORDS_ROOM, buffer: b, twin: false }))
+        let piece = |at: usize, buffer: Buffer| -> &'static Piece { Box::leak(Box::new(Piece { from: at, to: at + RECORDS_ROOM, buffer, twin: false })) };
+        let copied = (g.copies_apart() && wish != "card" && wish != "near" && (!b.direct() || wish == "copied")).then(|| g.copied_buffers(RECORDS_ROOM as u64).inspect_err(|e| gpu::say(1, &format!("records of draws can't be copied over: {e}"))).ok()).flatten();
+        gpu::say(0, &format!("records of draws: {} MiB {}; what both write: {} MiB {}", RECORDS_ROOM >> 20, if copied.is_some() { "in the card's memory, copied over beside drawing" } else { place(&b) }, both.buffer.size >> 20, place(&both.buffer)));
+        match copied {
+            Some((from, to)) => {
+                let at = from.ptr() as usize;
+                (piece(at, to), Some(piece(at, from)))
+            }
+            None => (piece(b.ptr() as usize, b), None),
+        }
     };
     let read = |size: usize| -> Result<&'static Piece, String> {
         let b = g.readback_buffer(size as u64)?;
@@ -514,7 +532,11 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         uniform_align: g.caps.uniform_align as usize,
         both: both.from,
         far: both.buffer.direct().then_some((both.from, both.to - both.from)),
+        numbers_there: (0..l.both.div_ceil(256)).map(|_| AtomicU32::new(0)).collect(),
         records,
+        near,
+        records_near: AtomicBool::new(false),
+        due: Mutex::default(),
         answers,
         hits,
         records_next: std::sync::atomic::AtomicUsize::new(0),
@@ -894,6 +916,86 @@ impl Card {
             one(&all);
         }
     }
+    /// The processor wrote a number into what both write, 8 bytes behind a round place, that draws will take from there as constants. Kept here as well: there it can only be read again across the bus.
+    pub fn wrote_number(&self, at: usize, number: u32) {
+        if at % 256 == 8
+            && let Some(n) = self.numbers_there.get(at.wrapping_sub(self.both) / 256)
+        {
+            n.store(number.wrapping_add(1), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[inline]
+    pub(crate) fn number_there(&self, at: usize) -> Option<u32> {
+        let n = if at % 256 == 8 { self.numbers_there.get(at.wrapping_sub(self.both) / 256)?.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
+        n.checked_sub(1)
+    }
+    /// The memory of records as the card reads it.
+    #[inline]
+    pub(crate) fn records_now(&self) -> &'static Piece {
+        match self.near {
+            Some(n) if self.records_near.load(std::sync::atomic::Ordering::Relaxed) => n,
+            _ => self.records,
+        }
+    }
+    /// For comparing: whether the card reads the records where the processor writes them, though they are copied over. False: nobody copies here.
+    pub fn read_near(&self, on: bool) -> bool {
+        let Some(n) = self.near else { return false };
+        self.records_near.store(on, std::sync::atomic::Ordering::Relaxed);
+        self.space.add(if on { n } else { self.records });
+        true
+    }
+    /// Whether what is read again and again of a frame's records lies in the card's own memory.
+    pub(crate) fn records_at_hand(&self) -> bool {
+        self.near.is_some() || self.records.buffer.direct()
+    }
+    /// Stretches of the records' memory, as far as they lie in it and are copied over from there.
+    pub(crate) fn to_copy(&self, l: impl Iterator<Item = (usize, usize)>) -> Vec<(u64, u64)> {
+        let Some(n) = self.near else { return Vec::new() };
+        l.filter(|x| x.0 >= n.from && x.1 <= n.to).map(|x| ((x.0 - n.from) as u64, (x.1 - n.from) as u64)).collect()
+    }
+    /// All that these lists have there.
+    fn written_for(&self, lists: &[Made]) -> Vec<(u64, u64)> {
+        if self.near.is_none() {
+            return Vec::new();
+        }
+        let of = |l: &Made| l.records.iter().map(|r| (r.to, r.to + r.used)).chain(l.carried.iter().map(|c| (c.1, c.1 + c.2))).collect::<Vec<_>>();
+        self.to_copy(lists.iter().flat_map(Made::all).flat_map(of))
+    }
+    /// Something was written there for drawing's queue: it goes over with what is due next.
+    pub(crate) fn is_due(&self, from: usize, to: usize) {
+        if self.near.is_some() {
+            let l = self.to_copy(std::iter::once((from, to)));
+            self.due.lock().extend(l);
+        }
+    }
+    /// What was written for drawing's queue goes over to the card, before what reads it goes there. False: it can't (it is still due then), and none of that may go.
+    pub(crate) fn send_due(&'static self) -> bool {
+        let Some(n) = self.near else { return true };
+        let mut l = std::mem::take(&mut *self.due.lock());
+        if l.is_empty() {
+            return true;
+        }
+        gpu::joined_stretches(&mut l, 1 << 10);
+        if let Err(e) = self.g.copy_beside(&n.buffer, &self.records.buffer, &l) {
+            gpu::say(2, &e);
+            // (Drawing's own queue then.)
+            let went = self.copies_first(gpu::Lane::Main, &l).is_some_and(|c| !gpu::broken(std::slice::from_ref(&c)) && self.g.submit(vec![c], &[], None).inspect_err(|e| gpu::say(2, e)).is_ok());
+            if !went {
+                self.due.lock().extend(l);
+            }
+            return went;
+        }
+        true
+    }
+    /// A recording that does so, for what comes behind it on that queue.
+    fn copies_first(&'static self, lane: gpu::Lane, l: &[(u64, u64)]) -> Option<gpu::Submission> {
+        let n = self.near?;
+        let mut c = self.g.commands_on(lane).inspect_err(|e| gpu::say(2, e)).ok()?;
+        c.copy_places(&n.buffer, l.iter().map(|x| (&self.records.buffer, x.0, x.0, x.1 - x.0)));
+        c.buffers(gpu::Access::CopyTo, gpu::Access::All);
+        c.barriers();
+        Some(c.finish())
+    }
     /// What bringing things together touches (`Op::Gather`).
     pub(crate) fn gathers(&self, table: usize, parts: u32, to: [usize; 2], places: u32, words: [u32; 2]) -> Vec<BufferUse> {
         let one = |from: u64, n: u64, writes: bool| BufferUse { from, to: from + n, writes, loose: false, stride: 0 };
@@ -1145,6 +1247,10 @@ impl Card {
             let _going = self.going.lock();
             let _s = sys::spans::span("a frame's commands", j.id);
             self.bring_along(&j.lists, makers() > 1);
+            // (On their way while the commands are made. Whether that can't be is seen by whoever sends those.)
+            let l = self.written_for(&j.lists);
+            self.due.lock().extend(l);
+            self.send_due();
             if let Some(to) = j.frame.as_mut().and_then(|f| f.tell.take()) {
                 match tell::frame(self, &j.lists, &to) {
                     Ok(()) => gpu::say(0, &format!("the frame is written down in {}", to.display())),
@@ -1215,6 +1321,10 @@ impl Card {
                     }
                 }
             };
+            // (What was written while they were made.)
+            if !self.send_due() {
+                commands.push(gpu::Submission::missing(self.g));
+            }
             let mut marks = marks;
             marks.extend(play::owed(&commands, gpu::broken(&commands)));
             if let (Some(at), Some((f, _)), Some(frame)) = (cut, &found, &j.frame) {
@@ -1393,6 +1503,7 @@ impl Card {
             let _s = sys::spans::span("commands apart", j.id);
             let t = std::time::Instant::now();
             self.bring_along(&j.lists, false);
+            let mut over = self.written_for(&j.lists);
             let (waiting, flying) = j.taken.take().unwrap_or_default();
             // (What it sends needs what lists on the main queue still send to the same places: their memory and images.)
             let (sends, sends_images) = waiting.targets();
@@ -1433,7 +1544,14 @@ impl Card {
                     };
                     let need = flying.iter().filter(|f| meets(f)).map(|f| f.job).max().unwrap_or(0);
                     let after = self.submission_of(need);
-                    (p.parts.into_iter().map(|x| x.0).collect(), p.marks, if self.g.finished() < self.opening { after.max(self.opening) } else { after })
+                    let mut commands: Vec<gpu::Submission> = p.parts.into_iter().map(|x| x.0).collect();
+                    // (Its records and what was written meanwhile go over first, on its own queue: they are few.)
+                    over.append(&mut p.brought);
+                    if !over.is_empty() {
+                        gpu::joined_stretches(&mut over, 256);
+                        commands.insert(0, self.copies_first(gpu::Lane::Apart, &over).unwrap_or_else(|| gpu::Submission::missing(self.g)));
+                    }
+                    (commands, p.marks, if self.g.finished() < self.opening { after.max(self.opening) } else { after })
                 }
                 Err(e) => {
                     // (Even a list that failed is submitted, so that the frames know which to wait for.)

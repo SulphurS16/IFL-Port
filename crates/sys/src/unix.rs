@@ -317,13 +317,36 @@ pub fn library_place(l: usize, name: &std::ffi::CStr) -> Option<usize> {
     (!p.is_null()).then_some(p as usize)
 }
 
+pub fn worked_by_all() -> Option<std::time::Duration> {
+    // (`cpu`, then hundredths of a second: at work for programs, for polite ones, for the system, idle, waiting for a disk, interrupts of both kinds, ...)
+    let l = std::fs::read_to_string("/proc/stat").ok()?;
+    let n: Vec<u64> = l.lines().next()?.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    (n.len() >= 5).then(|| std::time::Duration::from_millis((n.iter().take(8).sum::<u64>() - n[3] - n[4]) * 10))
+}
+pub fn worked() -> Option<std::time::Duration> {
+    // SAFETY: plain numbers in and out.
+    unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        (libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) == 0).then(|| std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+    }
+}
+
 // --- The steady clock -----------------------------------------------------------------------------------------------------
 
+/// (These systems wake whoever waits when it is due.)
+pub fn exact() -> bool {
+    true
+}
 pub fn ticks() -> u64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: a place of ours.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+pub fn of_this_thread() -> Option<f64> {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the system fills it.
+    (unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0).then_some(t.tv_sec as f64 + t.tv_nsec as f64 / 1e9)
 }
 pub fn per_second() -> u64 {
     1_000_000_000

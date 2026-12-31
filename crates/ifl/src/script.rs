@@ -62,6 +62,8 @@
 //!   moving [<metres>] [<frames>] [<table>]  (what moves near the hero, seen twice so many frames apart, the farthest first: `object<n>` in a place)
 //!   stand <table> [<metres>]  (the hero put where the nearest thing of a class is, by its table as `near` tells it: +e6fc10 the signs where races and the like start)
 //!   film <name> <pictures> [<every n frames>] [<shrink>]   (pictures of frames shown: <own folder>/<name>/, with times.txt)
+//!   rest <seconds>                (as `wait`, but real seconds even while a rate is pretended)
+//!   lap <name>                    (how the frames were since the last one of these, `laps.rs`)
 //!   watch on|off                  (the watch over the pictures shown, on in test runs: `watching.rs`)
 //!   lost                          (as if the card stopped answering now: the port has to end in order, with code 1)
 //!   mistake [aside]               (the port makes a mistake, in something the game calls or on a thread of its own: the log has to say which)
@@ -101,11 +103,13 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 23] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 31] = [
     ("strands", &draw::play::STRANDS_ON),
+    ("voices", &crate::scenes::VOICES),
     ("runs_later", &crate::runs::ON),
     ("joins", &draw::play::JOINS),
     ("share", &crate::jobs::SHARES),
+    ("leads", &crate::jobs::LEADS),
     ("cuts_runs", &display::CUTS_RUNS),
     ("even_steps", &crate::evenly::ON),
     ("even_shown", &crate::window::EVENLY),
@@ -118,6 +122,12 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 23] = [
     ("looks_stay", &crate::looks::KEEP),
     ("shutter", &crate::shutter::ON),
     ("minds", &crate::often::MINDFUL),
+    ("ways", &crate::often::WAYS_IN_TURN),
+    ("obstacles", &crate::obstacles::OURS),
+    ("casters", &crate::casters::ON),
+    ("both", &draw::programs::BOTH),
+    ("small", &display::SMALL),
+    ("finished_lists", &display::FINISHED),
     ("flights", &crate::flights::ON),
     ("steady", &draw::steady::ON),
     ("turns", &crate::window::TURNS),
@@ -128,6 +138,7 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 23] = [
 ];
 enum Step {
     Wait(f64),
+    Rest(f64),
     Press(u32, f64),
     Hold(u32),
     Let(u32),
@@ -145,12 +156,14 @@ enum Step {
     Picture(String, bool),
     Begins(String, u32, usize),
     Say(String),
+    Lap(String),
     Still(bool),
     Trail(bool),
     Skip(Vec<String>),
     Empty(u8),
     Formats(bool),
     Records(bool),
+    RecordsNear(bool),
     Carry(bool),
     OneMaker(bool),
     CardMarks(bool),
@@ -160,6 +173,8 @@ enum Step {
     Programs(u8),
     /// How many draws one of the engine's jobs writes down at most (0: as the game has it).
     Early(bool),
+    Lookouts(bool),
+    ByHand(bool),
     Ahead(u32),
     Split(u32, bool),
     /// How many further threads help with the game's jobs, with its own and beside them (`jobs::help`).
@@ -293,6 +308,7 @@ fn step(line: &str) -> Result<Step, String> {
     let rest = || w[1..].join(" ");
     Ok(match w[0] {
         "wait" => Step::Wait(number(1, None)?),
+        "rest" => Step::Rest(number(1, None)?),
         "press" => Step::Press(buttons(word(1)?)?, number(2, Some(0.12))?),
         "hold" => Step::Hold(buttons(word(1)?)?),
         "let" => Step::Let(buttons(word(1)?)?),
@@ -305,6 +321,7 @@ fn step(line: &str) -> Result<Step, String> {
         "targets" => Step::Picture(rest(), true),
         "begins" => Step::Begins(word(1)?.into(), number(2, Some(3.0))? as u32, number(3, Some(100.0))? as usize),
         "say" => Step::Say(rest()),
+        "lap" => Step::Lap(rest()),
         "images" => Step::Images,
         "trophy" => Step::Trophy(number(1, None)? as u32),
         "alone" => Step::Alone(number(1, Some(600.0))?),
@@ -316,6 +333,7 @@ fn step(line: &str) -> Result<Step, String> {
         "carry" => Step::Carry(word(1)? == "on"),
         "trace" => Step::Trace(word(1)? == "on"),
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, "none" => draw::APART_NONE, w => return Err(format!("apart all, one, batch, hold or none, not {w}")) }),
+        "by_hand" => Step::ByHand(word(1)? == "on"),
         "switch" => {
             let on = matches!(word(2)?, "on");
             match (word(1)?, SWITCHES.iter().find(|s| s.0 == w[1])) {
@@ -328,6 +346,7 @@ fn step(line: &str) -> Result<Step, String> {
         "spoken" => Step::Spoken,
         "tongue" => Step::Tongue(word(1)?.into()),
         "since" => Step::Since(w[1..].iter().map(|x| x.to_string()).collect()),
+        "lookouts" => Step::Lookouts(word(1)? == "on"),
         "early" => Step::Early(match word(1)? { "on" => true, "off" => false, w => return Err(format!("early on or off, not {w}")) }),
         "ahead" => Step::Ahead(number(1, None)? as u32),
         "helpers" => Step::Helpers(crate::jobs::many(word(1)?).ok_or("helpers <n>+<m>, 8 of each at most")?),
@@ -365,7 +384,8 @@ fn step(line: &str) -> Result<Step, String> {
         "eye" => Step::Eye(w[1..].iter().map(|x| x.to_string()).collect()),
         "cores" => Step::Cores(cores(word(1)?)?),
         "makers" => Step::OneMaker(match word(1)? { "one" => true, "all" => false, w => return Err(format!("makers one or all, not {w}")) }),
-        "records" => Step::Records(match word(1)? { "card" => true, "frames" => false, w => return Err(format!("records card or frames, not {w}")) }),
+        "records" if matches!(w.get(1), Some(&"near") | Some(&"over")) => Step::RecordsNear(word(1)? == "near"),
+        "records" => Step::Records(match word(1)? { "card" => true, "frames" => false, w => return Err(format!("records card, frames, near or over, not {w}")) }),
         "empty" => Step::Empty(match word(1)? { "off" => 0, "pixels" => 1, "corners" => 2, w => return Err(format!("empty off, pixels or corners, not {w}")) }),
         "skip" => Step::Skip(word(1)?.split(',').filter(|w| *w != "none").map(str::to_string).collect()),
         "look" => {
@@ -597,6 +617,7 @@ fn play(line: &str, s: Step) {
     }
     match s {
         Step::Wait(n) => sleep(n),
+        Step::Rest(n) => std::thread::sleep(Duration::from_secs_f64(n.max(0.0))),
         Step::Press(b, n) => {
             static LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             seen_since(LET_GO.load(std::sync::atomic::Ordering::Relaxed));
@@ -693,6 +714,7 @@ fn play(line: &str, s: Step) {
             ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             say!("  {}", if OTHERS.load(std::sync::atomic::Ordering::Relaxed) { "others were at work meanwhile: these numbers don't count" } else { "alone all the while" });
         }
+        Step::Lap(name) => crate::laps::lap(&name),
         Step::Say(text) => {
             if text.starts_with("==") {
                 crate::watching::part();
@@ -704,6 +726,11 @@ fn play(line: &str, s: Step) {
         Step::Skip(l) => drop(draw::card().map(|k| *k.skip.lock() = l)),
         Step::Empty(e) => drop(draw::card().map(|k| k.bare.store(e, std::sync::atomic::Ordering::Relaxed))),
         Step::Formats(on) => drop(draw::card().map(|k| k.programs.formats_on.store(on, std::sync::atomic::Ordering::Relaxed))),
+        Step::RecordsNear(on) => {
+            if !draw::card().is_some_and(|k| k.read_near(on)) {
+                say!("  records aren't copied over here");
+            }
+        }
         Step::Records(on) => drop(draw::card().map(|k| k.records_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::Carry(on) => drop(draw::card().map(|k| k.carry_on.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::OneMaker(on) => drop(draw::card().map(|k| k.one_maker.store(on, std::sync::atomic::Ordering::Relaxed))),
@@ -789,6 +816,8 @@ fn play(line: &str, s: Step) {
         Step::Tongue(l) => crate::speak(&l).unwrap_or_else(|e| say!("tongue: {e}")),
         Step::Spoken => say!("the game's letters are enough for {}", (0..config::texts::LANGUAGES.len()).filter(|n| crate::paper::writes(*n)).map(|n| config::texts::LANGUAGES[n].0).collect::<Vec<_>>().join(", ")),
         Step::NamesAll(on) => drop(draw::card().map(|k| k.names_all.store(on, std::sync::atomic::Ordering::Relaxed))),
+        Step::ByHand(on) => draw::programs::HANDS.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Lookouts(on) => sync::lookouts(on as u32),
         Step::Early(on) => crate::begins::EARLY.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Ahead(n) => crate::ahead::LEFT.store(n, std::sync::atomic::Ordering::Relaxed),
         Step::Helpers(n) => crate::jobs::help(n),

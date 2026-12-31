@@ -143,6 +143,8 @@ pub fn waited() -> [u64; 5] {
 /// The one queue there is; the frame's lamps.
 const QUEUE: u32 = 0x7f9a3a0;
 const LAMPS: u32 = 0xf2eaa0;
+/// How many records the frame's particles have places for so far.
+const RECORDS: u32 = 0x7f9c008;
 /// Words of a lamp in the two lists.
 const LAMP: [usize; 2] = [44, 20];
 fn timed(which: usize, f: impl FnOnce()) {
@@ -492,6 +494,17 @@ for_game! {
         own::ends()(particles);
         go(At::Elsewhere);
     }
+    /// A system's births for this frame, and where its results go and its records begin. The engine writes the latter into the results (+8), in the card's own memory, and each draw of what flies about takes
+    /// it from there as a constant: the renderer is told the number too (`draw::Card::wrote_number`).
+    fn born(s: usize) -> u8 {
+        let first: u32 = get(host::at(RECORDS));
+        let any = own::born()(s);
+        let results: usize = get(s + system::RESULTS);
+        if results != 0 && let Some(k) = draw::card() {
+            k.wrote_number(results + 8, first);
+        }
+        any
+    }
     /// One system's.
     fn take_in_one(s: usize) {
         let mut t = TAKING.lock().unwrap();
@@ -602,6 +615,7 @@ for_game! {
 ours! {
     wait (also): 0x18de50, fn(usize, usize), wait;
     take_in (also): 0x4809a0, fn(usize), take_in;
+    born (also): 0x482d70, fn(usize) -> u8, born;
     take_in_one (also): 0x486ff0, fn(usize), take_in_one;
     system_gone (also): 0x485f50, fn(usize), system_gone;
     ends (also): 0x480f20, fn(usize), ends;

@@ -10,7 +10,9 @@
 //!
 //! `test` is such a limit, for tests (`limiter <pictures a second>` in a list of steps); `ON` leaves it to itself.
 //!
-//! (From that port, `crates/runtime/src/render/outside.rs`, 4bb6dac4.)
+//! (From that port, `crates/runtime/src/render/outside.rs`, 4bb6dac4. When the pictures come is another port's since 2026-12-31, `crates/iss/src/graphics/outside.rs`, be183c2. Until then it went by how long
+//! the window took for the last one, and where that takes 2 ms by itself, on a busy PC or under an overlay, the game stepped back from the limit for good: 58.3 a second behind one of 60. On a very busy one it was let go of
+//! and learned anew every few seconds. Now it goes by the limit's own rule, which is always the same.)
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -19,33 +21,62 @@ use std::time::{Duration, Instant};
 
 /// Pictures looked back over.
 const PAST: usize = 16;
-/// A picture held for so long was held by somebody (ms); one that isn't takes a quarter of a millisecond, so long at the most as a rule.
-const HELD: f64 = 1.5;
-const TAKES: f64 = 0.6;
-/// So long the window is to take for each while there is a limit (ms).
-const AHEAD: f64 = 1.2;
-/// By so much each picture comes sooner than the limit allows while none is held: to see whether it is still there. So many of them in a row, and it isn't.
+/// Handing a picture over takes a quarter of a millisecond as a rule, and more on some PCs (`Outside::own`). One that took so much longer than that was held by somebody (ms).
+const OWN: f64 = 0.25;
+const HELD: f64 = 1.25;
+/// So much before it is let go each picture is to come at least (ms).
+const AHEAD: f64 = 1.0;
+/// By so much a picture comes sooner after the last one than the limit allows, at the most, while they come too late (ms).
 const SOONER: f64 = 0.4;
-const FREE: u32 = 8;
-
+/// To see whether there is a limit at all, for the first so many of so many pictures each comes earlier by so much (ms). (Where the window takes 4 ms by itself, "held for one and let go in three" and "not held at all" look
+/// alike until then.)
+const LOOKS: (u32, u32, f64) = (40, 480, 5.0);
+/// So many pictures that went sooner than it lets them, by more than so much (ms): it isn't. (Three that didn't take one back: those that took the window long say nothing.)
+const FREE: (f64, f64) = (8.0, 0.5);
 /// What the last pictures tell.
-#[derive(Default)]
 struct Outside {
     /// When the window had each of them, and how long that took (ms).
     past: VecDeque<(Instant, f64)>,
-    /// From one picture to the next by the limit (ms; 0: there is none).
+    /// From one picture to the next by the limit (ms; 0: there is none), and as it was learned.
     each: f64,
-    /// So many came too early for it and weren't held, one after the other.
-    free: u32,
+    first: f64,
+    /// When it let the last one go, by its own rule: at once, or `each` after the one before.
+    went: Option<Instant>,
+    /// So long the window takes for one that nobody holds (ms).
+    own: f64,
+    /// So much before the moment it can go at the earliest each picture is to be handed over, and by how much the last ones came later than that moment on average (ms).
+    ahead: f64,
+    late: f64,
+    /// Pictures since the limit was learned, and how many of the last went sooner than it lets them.
+    seen: u32,
+    soon: f64,
+    /// How early each of the last ones came, as many as there are from one of the game's frames to the next (ms): of those between two frames and the later one the first is the one that comes too late, if any does.
+    came: VecDeque<f64>,
+    /// So much later than the last ones the next ones may come (ms, below 0: sooner), and the longest step the last ones were told.
+    room: f64,
+    asked: f64,
+}
+impl Default for Outside {
+    fn default() -> Outside {
+        Outside { past: VecDeque::new(), each: 0.0, first: 0.0, went: None, own: OWN, ahead: AHEAD, late: 0.0, seen: 0, soon: 0.0, came: VecDeque::new(), room: 0.0, asked: 0.0 }
+    }
 }
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
+/// From `a` to `b` (ms, below 0 where `b` comes first), and `a` later by so much.
+fn apart(a: Instant, b: Instant) -> f64 {
+    ms(b.saturating_duration_since(a)) - ms(a.saturating_duration_since(b))
+}
+fn after(a: Instant, by: f64) -> Instant {
+    let d = Duration::from_secs_f64(by.abs() / 1e3);
+    if by < 0.0 { a.checked_sub(d).unwrap_or(a) } else { a + d }
+}
 
 impl Outside {
-    /// A picture was handed over, from `began` to `ended`. Whether the limit is another one now.
-    fn picture(&mut self, began: Instant, ended: Instant) -> bool {
+    /// A picture was handed over, from `began` to `ended`, one of `pictures` for each of the game's frames. Whether the limit is another one now.
+    fn picture(&mut self, began: Instant, ended: Instant, pictures: u32) -> bool {
         let took = ms(ended.saturating_duration_since(began));
         let last = self.past.back().map(|p| p.0);
         // (It stood still: what was before says nothing of the pictures' step.)
@@ -57,65 +88,111 @@ impl Outside {
             self.past.pop_front();
         }
         let Some(last) = last.filter(|_| self.past.len() > 1) else { return false };
-        if let Some(each) = self.learned().filter(|e| (e / self.each.max(0.01) - 1.0).abs() > 0.02) {
-            (self.each, self.free) = (each, 0);
+        if took < self.own {
+            self.own += (took - self.own) * 0.2;
+        }
+        // (While one is kept, a new one is a lower one: pictures that come as late as they were told to say nothing. Without this a window that takes 4 ms for each looks like a limit, the game steps back from it, the next
+        // pictures come later, which looks like a lower one, and so on: 74 pictures a second instead of 200.)
+        if let Some(each) = self.learned().filter(|e| *e > self.asked * 1.03) {
+            *self = Outside { past: std::mem::take(&mut self.past), each, first: each, own: self.own, went: Some(after(ended, -self.own)), asked: each, ..Default::default() };
             return true;
         }
         if self.each == 0.0 {
             return false;
         }
-        let (gap, came) = (ms(ended.saturating_duration_since(last)), ms(began.saturating_duration_since(last)));
-        if took > TAKES {
-            self.free = 0;
-            if (gap / self.each - 1.0).abs() < 0.02 {
-                self.each += (gap - self.each) * 0.02;
-            }
-        } else if came < self.each - SOONER * 0.6 {
-            // (One that came later than that wouldn't have been held anyway.)
-            self.free += 1;
-            if self.free >= FREE {
-                *self = Outside::default();
-                return true;
+        // **When it can go at the earliest** follows from the limit's own rule, whatever the window takes for each: on a busy PC several in a row take long. What is seen puts that right, by very little where one took
+        // longer, which says next to nothing, and by a good part where one went sooner than it could have. The limit's step the same way.
+        let due = after(self.went.unwrap_or(last), self.each);
+        let early = apart(began, due);
+        let went = due.max(began);
+        let off = apart(went, ended) - self.own;
+        let (moment, step) = if off < 0.0 { (off * 0.3, off.max(-1.0) * 0.05) } else { (off.min(2.0) * 0.02, off.min(2.0) * 0.002) };
+        self.went = Some(after(went, moment));
+        self.each = (self.each + step).min(self.first * 1.01);
+        self.seen += 1;
+        self.soon = (self.soon + if off < -FREE.1 { 1.0 } else { -1.0 / 3.0 }).max(0.0);
+        if self.soon >= FREE.0 {
+            // (What it took for the quickest of these it takes by itself. Others may be held by a higher limit that is there now.)
+            *self = Outside { own: self.past.iter().rev().take(FREE.0 as usize).map(|p| p.1).fold(f64::MAX, f64::min), ..Default::default() };
+            return true;
+        }
+        // **How much earlier** follows from what is lost: a limit counts from the picture before, so what one comes too late every later one is late. As long as they are, the next ones come earlier, and slowly less so
+        // once none is. (Where the game itself is slower than the limit nothing would help.)
+        let late = (-early).max(0.0);
+        if late < self.each * 0.2 {
+            self.late += (late - self.late) * 0.25;
+            if self.late > 0.02 {
+                self.ahead += 0.15 * self.late;
             }
         }
+        self.ahead = (self.ahead * 0.998).min(self.each * 0.4).max(AHEAD);
+        let ahead = self.ahead + if self.seen % LOOKS.1 < LOOKS.0 { LOOKS.2 } else { 0.0 };
+        self.came.push_back(early);
+        while self.came.len() > pictures.max(1) as usize {
+            self.came.pop_front();
+        }
+        self.room = self.came.iter().fold(f64::MAX, |a, c| a.min(*c)) - ahead;
+        self.asked = (self.asked * 0.99).max(self.each);
         false
     }
-    /// The step in which the last pictures were let go, where three in four were held, and let go evenly. (Everything else that takes the window long comes at random.)
+    /// By how much the engine's next frame comes later than the limit's step (ms, below 0: sooner), with so many pictures for each. `told`: by how much later those that weren't seen yet come than the last that was, by
+    /// what they were told. (Without that every picture on its way is told the same once more: with pictures between the frames they came 0.2 ms before their moment, then 8.3, then one was missing. a test run.)
+    fn by(&mut self, told: f64, pictures: u32) -> f64 {
+        let n = pictures.max(1) as f64;
+        let by = ((self.room - told) * 0.5).max(-SOONER * n).min(self.each * n * 0.25);
+        self.asked = self.asked.max(self.each + by / n);
+        by
+    }
+    /// The step in which the last pictures were let go, where three in four were held, and let go evenly. (Everything else that takes the window long comes at random. The game's frames pile up behind a limit it doesn't
+    /// know of, so each is held for most of the step.)
     fn learned(&self) -> Option<f64> {
         if self.past.len() <= PAST {
             return None;
         }
-        let held = self.past.iter().skip(1).filter(|p| p.1 >= HELD).count();
         let mut gaps: Vec<f64> = self.past.iter().zip(self.past.iter().skip(1)).map(|(a, b)| ms(b.0.saturating_duration_since(a.0))).collect();
         gaps.sort_by(f64::total_cmp);
         let middle = gaps[gaps.len() / 2];
         gaps.retain(|g| (g - middle).abs() <= 0.04 * middle + 0.1);
-        (held * 4 >= PAST * 3 && gaps.len() * 4 >= PAST * 3 && (1.8..=110.0).contains(&middle)).then(|| gaps.iter().sum::<f64>() / gaps.len() as f64)
+        let held = self.past.iter().skip(1).filter(|p| p.1 >= (self.own + HELD).max(middle * 0.5)).count();
+        // (The middle half of them: one that took the window long shifts two.)
+        let l = &gaps[gaps.len() / 4..gaps.len() - gaps.len() / 4];
+        (held * 4 >= PAST * 3 && gaps.len() * 4 >= PAST * 3 && (1.8..=110.0).contains(&middle)).then(|| l.iter().sum::<f64>() / l.len() as f64)
     }
 }
 
 static STATE: Mutex<Option<Outside>> = Mutex::new(None);
+/// The limit's step as it is kept (ns; 0: none), by how much more the next frame waits once (ns); limits learned.
+static EACH: AtomicU64 = AtomicU64::new(0);
+static ONCE: AtomicI64 = AtomicI64::new(0);
+static LEARNED: AtomicU32 = AtomicU32::new(0);
+/// By how much later all frames so far came than the limit's steps (ns): what the next one is told, and the sum up to the last one, and up to the last whose picture the window has taken.
+static NEXT: AtomicI64 = AtomicI64::new(0);
+static TOLD: AtomicI64 = AtomicI64::new(0);
+static SEEN: AtomicI64 = AtomicI64::new(0);
 /// (To compare, `switch outside off`: such a limit is left to itself, as until 2026-12-31.)
 pub static ON: AtomicBool = AtomicBool::new(true);
 /// Something is being loaded: pictures come as they like then, and say nothing of a limit.
 pub static LOADS: AtomicBool = AtomicBool::new(false);
-/// The limit's step as it is kept (ns; 0: none), how long the window took the last picture (ns), by how much more the next frame waits, once (ns); limits learned.
-static EACH: AtomicU64 = AtomicU64::new(0);
-static TOOK: AtomicU64 = AtomicU64::new(0);
-static ONCE: AtomicI64 = AtomicI64::new(0);
-static LEARNED: AtomicU32 = AtomicU32::new(0);
+/// Pictures from one of the game's frames to the next, as `shift` was last told.
+static PICTURES: AtomicU32 = AtomicU32::new(1);
 
-/// Pictures a second that a limit from outside lets through. (To a tenth: whoever goes by it would begin to count anew with another one.)
+/// The time from one picture to the next by a limit from outside.
+pub fn each() -> Option<Duration> {
+    Some(Duration::from_nanos(EACH.load(Relaxed))).filter(|e| !e.is_zero())
+}
+/// The same as pictures a second. (To a tenth: whoever goes by it would begin to count anew with another one.)
 pub fn rate() -> Option<f64> {
-    match EACH.load(Relaxed) {
-        0 => None,
-        ns => Some((10.0 * 1e9 / ns as f64).round() / 10.0),
-    }
+    each().map(|e| (10.0 / e.as_secs_f64()).round() / 10.0)
 }
 
-/// The window has taken a picture, from `began` to `ended`. `display`: the display's own step, where the window keeps each picture for one of them (V-Sync): that is no limit from outside.
-pub(crate) fn handed(began: Instant, ended: Instant, display: Option<Duration>) {
-    TOOK.store(ended.saturating_duration_since(began).as_nanos() as u64, Relaxed);
+/// What the frames were told so far, kept with each picture as it is drawn. (`handed`)
+pub fn told() -> i64 {
+    TOLD.load(Relaxed)
+}
+
+/// The window has taken a picture, from `began` to `ended`. `display`: the display's own step, where the window keeps each picture for one of them (V-Sync): that is no limit from outside. `told`: as its frame was told.
+pub(crate) fn handed(began: Instant, ended: Instant, display: Option<Duration>, told: i64) {
+    SEEN.store(told, Relaxed);
     if !ON.load(Relaxed) || LOADS.load(Relaxed) {
         if EACH.swap(0, Relaxed) != 0 {
             *STATE.lock().unwrap() = None;
@@ -124,7 +201,7 @@ pub(crate) fn handed(began: Instant, ended: Instant, display: Option<Duration>) 
     }
     let mut g = STATE.lock().unwrap();
     let s = g.get_or_insert_default();
-    let other = s.picture(began, ended);
+    let other = s.picture(began, ended, PICTURES.load(Relaxed));
     let its = display.is_some_and(|d| (s.each / ms(d).max(0.01) - 1.0).abs() < 0.03);
     let (new, kept) = (if its { 0.0 } else { s.each }, EACH.load(Relaxed) as f64 / 1e6);
     if other || (new - kept).abs() > 0.002 * kept {
@@ -143,16 +220,20 @@ pub(crate) fn handed(began: Instant, ended: Instant, display: Option<Duration>) 
     }
 }
 
-/// By how much the game's next frame comes later (below 0: sooner) than the limit's step after the last (ns), `share` pictures for each of its frames: so that the window takes a little longer for each than it would by
-/// itself.
+/// By how much the engine's next frame comes sooner or later than the limit's step after the last (ns), with `share` pictures for each of its frames.
 pub fn shift(share: u32) -> i64 {
-    let each = EACH.load(Relaxed) as f64 / 1e6;
-    if each == 0.0 {
-        return 0;
-    }
-    let took = TOOK.load(Relaxed) as f64 / 1e6;
-    let by = if took <= TAKES { -SOONER * share as f64 } else { ((took - AHEAD) * 0.5).clamp(-SOONER, each * 0.25) };
-    (by * 1e6) as i64 + ONCE.swap(0, Relaxed)
+    PICTURES.store(share, Relaxed);
+    let by = match STATE.lock().unwrap().as_mut() {
+        Some(s) if s.each > 0.0 && EACH.load(Relaxed) != 0 => (s.by((TOLD.load(Relaxed) - SEEN.load(Relaxed)) as f64 / 1e6, share) * 1e6) as i64,
+        _ => 0,
+    };
+    NEXT.store(by, Relaxed);
+    by + ONCE.load(Relaxed)
+}
+/// The engine's frame that waited for it is shown, and the next one begins.
+pub fn flipped() {
+    ONCE.store(0, Relaxed);
+    TOLD.fetch_add(NEXT.swap(0, Relaxed), Relaxed);
 }
 
 // --- For tests -----------------------------------------------------------------------------------------------------------------
@@ -183,69 +264,121 @@ pub(crate) fn hold() {
 mod tests {
     use super::*;
 
-    /// A game whose pictures would come every `own` ms, and somebody who lets one go every `limit` ms at the most (0: nobody) and takes as long as that takes; by `each` and `shift` as the game's frames have it.
+    /// A game that keeps to what is learned here, behind a limit that counts from the last picture it let go.
     struct Play {
         s: Outside,
+        /// The window has taken the last picture, and the limit had let it go then.
         now: Instant,
-        /// When the last was due by the game's line, and when the outside let the last one go.
-        line: Instant,
         gone: Instant,
-        took: f64,
+        /// The last frame, by the game's line.
+        line: Instant,
+        /// What handing one over takes by itself, how much the drawing and that are off, at random (ms), and how often five in a row take up to 8 ms more, as on a PC with too much to do.
+        call: f64,
+        off: (f64, f64, f64),
+        busy: u32,
+        /// Pictures from one frame to the next.
+        pictures: u32,
+        /// How often another limit was learned, or none, in the last half.
+        turns: u32,
+        /// Whether anything is learned at all. (What a busy PC costs the game by itself.)
+        learns: bool,
+        /// Frames whose pictures the window hasn't yet: when, and what all up to them were told; the same for the last one it has.
+        on_the_way: VecDeque<(Instant, f64)>,
+        told: f64,
+        seen: f64,
+        dice: u32,
+    }
+    fn step(x: f64) -> Duration {
+        Duration::from_secs_f64(x.max(0.0) / 1e3)
     }
     impl Play {
-        fn new() -> Play {
+        fn new(call: f64, off: (f64, f64, f64), pictures: u32) -> Play {
             let now = Instant::now() + Duration::from_secs(1);
-            Play { s: Outside::default(), now, line: now, gone: now, took: 0.0 }
+            Play { s: Outside::default(), now, gone: now, line: now, call, off, busy: 0, pictures, turns: 0, learns: true, on_the_way: VecDeque::new(), told: 0.0, seen: 0.0, dice: 1 }
         }
-        /// So many pictures: how long each of the last half was held, and the pictures a second.
-        fn go(&mut self, n: usize, own: f64, limit: f64) -> (f64, f64) {
-            let step = |x: f64| Duration::from_secs_f64(x / 1e3);
-            let (mut held, mut first) = (0.0, self.now);
-            for k in 0..n {
-                let each = self.s.each;
-                let by = if each == 0.0 { 0.0 } else if self.took <= TAKES { -SOONER } else { ((self.took - AHEAD) * 0.5).clamp(-SOONER, each * 0.25) };
-                let line = self.line + step(own.max(each + by));
-                // (It is handed over when it is due, and the window is free again.)
-                let began = line.max(self.now);
-                self.line = if self.s.each > 0.0 { line } else { began };
-                let ended = if limit > 0.0 { began.max(self.gone + step(limit)) } else { began } + step(0.25);
-                self.gone = ended - step(0.25);
-                self.took = ms(ended - began);
-                self.s.picture(began, ended);
-                self.now = ended;
-                if k == n / 2 {
-                    first = ended;
-                }
-                if k > n / 2 {
-                    held += self.took;
+        fn roll(&mut self) -> f64 {
+            self.dice = self.dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.dice >> 8) as f64 / (1 << 24) as f64
+        }
+        /// One frame, `own` ms after the last at the soonest, and the pictures of the one two before it, behind a limit of so many ms: how long that held them.
+        fn frame(&mut self, own: f64, limit: f64) -> f64 {
+            let n = self.pictures;
+            let by = if self.s.each > 0.0 { self.s.by(self.told - self.seen, n) } else { 0.0 };
+            self.line += step(own.max(if self.s.each > 0.0 { self.s.each * n as f64 + by } else { 0.0 }));
+            // (There is room for so many pictures only.)
+            self.line = self.line.max(self.now.checked_sub(step(8.0)).unwrap());
+            self.told += by;
+            self.on_the_way.push_back((self.line, self.told));
+            let mut held = 0.0;
+            if self.on_the_way.len() > 2 {
+                let (line, told) = self.on_the_way.pop_front().unwrap();
+                let ready = line + step(8.0 + self.roll() * self.off.0);
+                for k in 0..n {
+                    self.busy = if self.roll() < self.off.2 { 5 } else { self.busy.saturating_sub(1) };
+                    let more = self.roll() * self.off.1 + if self.busy > 0 { self.roll() * 8.0 } else { 0.0 };
+                    let began = (ready + step(0.3 * k as f64)).max(self.now);
+                    self.gone = if limit > 0.0 { began.max(self.gone + step(limit)) } else { began };
+                    if k == 0 {
+                        held = ms(self.gone - began);
+                    }
+                    self.now = self.gone + step(self.call + more);
+                    if self.learns && self.s.picture(began, self.now, n) {
+                        self.turns += 1;
+                    }
+                    self.seen = told;
                 }
             }
-            (held / (n - n / 2 - 1) as f64, (n - n / 2 - 1) as f64 * 1e3 / ms(self.now - first))
+            held
+        }
+        /// So many pictures: how long the limit held each frame's first in the last half, and the pictures a second.
+        fn go(&mut self, n: usize, own: f64, limit: f64) -> (f64, f64) {
+            let half = n / self.pictures as usize / 2;
+            (0..half).for_each(|_| _ = self.frame(own, limit));
+            let from = self.now;
+            self.turns = 0;
+            let held: f64 = (0..half).map(|_| self.frame(own, limit)).sum();
+            (held / half as f64, half as f64 * self.pictures as f64 * 1e3 / ms(self.now - from))
         }
     }
 
     #[test]
     fn a_limit_from_outside_is_kept_as_ones_own() {
-        let mut p = Play::new();
-        // Nobody holds anything: nothing is learned.
-        p.go(200, 7.0, 0.0);
-        assert_eq!(p.s.each, 0.0);
-        // Sixty a second: soon every picture comes a moment before it is let go, and none is lost.
-        let (held, rate) = p.go(400, 7.0, 1e3 / 60.0);
-        assert!((held - AHEAD).abs() < 0.3 && (rate - 60.0).abs() < 0.1, "{held} {rate}");
-        assert!((p.s.each - 1e3 / 60.0).abs() < 0.05);
-        // A place where the game is slower than that changes nothing, and it holds again after.
-        p.go(100, 22.0, 1e3 / 60.0);
-        assert!(p.s.each > 0.0);
-        let (held, rate) = p.go(200, 7.0, 1e3 / 60.0);
-        assert!((held - AHEAD).abs() < 0.3 && (rate - 60.0).abs() < 0.1, "{held} {rate}");
-        // Another one, higher or lower, is learned; without any the game is as fast as it can be.
-        for limit in [144.0, 30.0, 120.0] {
-            let (held, rate) = p.go(500, 5.0, 1e3 / limit);
-            assert!((held - AHEAD).abs() < 0.3 && (rate / limit - 1.0).abs() < 0.003, "{limit}: {held} {rate}");
+        // Handing a picture over takes a moment, or as long as on a PC with much else to do, or now and then very long; the frames come evenly, or not quite; with pictures between them and without.
+        let kinds = [(0.25, (0.0, 0.0, 0.0)), (0.25, (0.5, 0.05, 0.0)), (0.25, (1.0, 0.3, 0.05)), (2.0, (0.0, 0.0, 0.0)), (2.0, (0.5, 0.8, 0.0)), (4.0, (0.5, 0.8, 0.0))];
+        for ((call, off), pictures) in kinds.into_iter().flat_map(|k| [1, 2, 4].map(|n| (k, n))) {
+            let mut p = Play::new(call, off, pictures);
+            let n = pictures as f64;
+            // (What the window takes very long for costs the game something by itself. One that takes a good part of every frame looks so much like a limit that finding out costs a little too.)
+            let lost = 0.012 + off.2 * 0.3 + if call > 3.0 { 0.04 } else if call > 1.0 { 0.015 } else { 0.0 };
+            let alone = |own: f64| Play { learns: false, ..Play::new(call, off, pictures) }.go(4000, own, 0.0).1;
+            let near = |rate: f64, own: f64| (rate / alone(own) - 1.0).abs() < lost + off.2 * 0.4;
+            // Nobody holds anything: nothing is learned, or nothing is lost by it. (Where the window takes long by itself it may look like it at first. It is given up as soon as the game could be faster.)
+            p.go(600, 7.0 * n, 0.0);
+            let (_, rate) = p.go(600, 7.0 * n, 0.0);
+            assert!(near(rate, 7.0 * n) && (p.s.each == 0.0 || call > 1.0), "{call} {off:?} {pictures}: {} {rate}", p.s.each);
+            p.go(100, 5.0 * n, 0.0);
+            let (_, rate) = p.go(600, 5.0 * n, 0.0);
+            assert!(near(rate, 5.0 * n), "{call} {off:?} {pictures}: {} {rate}", p.s.each);
+            // Limits, one after the other: soon every picture comes a moment before it is let go, and next to none is lost. A place where the game is slower than that changes nothing, and it holds again after.
+            for (limit, own) in [(60.0, 7.0), (144.0, 5.0), (30.0, 5.0), (90.0, 5.0)] {
+                for slower in [false, true] {
+                    if slower {
+                        p.go(100, 1.3e3 * n / limit, 1e3 / limit);
+                    } else {
+                        // (A higher one than before may show only at the next look, where the window takes long by itself.)
+                        p.go(LOOKS.1 as usize + 100, own * n, 1e3 / limit);
+                    }
+                    let (held, rate) = p.go(1200, own * n, 1e3 / limit);
+                    let what = format!("{call} {off:?} {pictures}, {limit} {slower}: held {held}, {rate} a second, {} times another, {}", p.turns, p.s.each);
+                    assert!(held < 4.0 && (rate / limit - 1.0).abs() < lost, "{what}");
+                    assert!(p.turns <= if call > 1.0 { 2 } else { 0 }, "{what}");
+                    assert!((p.s.each * limit / 1e3 - 1.0).abs() < if call > 1.0 { 0.025 } else { 0.01 }, "{what}");
+                }
+            }
+            p.go(LOOKS.1 as usize + 100, 7.0 * n, 0.0);
+            let (_, rate) = p.go(800, 7.0 * n, 0.0);
+            assert!(near(rate, 7.0 * n), "{call} {off:?} {pictures}: {} {rate} of {}", p.s.each, alone(7.0 * n));
         }
-        let (_, rate) = p.go(200, 7.0, 0.0);
-        assert!(p.s.each == 0.0 && (rate - 1e3 / 7.0).abs() < 6.0, "{rate}");
     }
 
     #[test]
@@ -256,7 +389,7 @@ mod tests {
         for k in 0..400u32 {
             let took = if k % 2 == 0 { 9.0 } else { 0.2 };
             let ended = t + Duration::from_secs_f64((took + (k * 7 % 5) as f64) / 1e3);
-            assert!(!s.picture(t + Duration::from_secs_f64((k * 7 % 5) as f64 / 1e3), ended));
+            assert!(!s.picture(t + Duration::from_secs_f64((k * 7 % 5) as f64 / 1e3), ended, 1));
             t = ended;
         }
         assert_eq!(s.each, 0.0);

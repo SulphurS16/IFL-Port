@@ -13,7 +13,12 @@
 //! made sure of: that the opponent is there for one, or the line somebody stands in (0x125390 looks their place in it up). So the conditions of what is on, and of all it is part of, are asked in every frame, as the
 //! engine does it, and only the search for something better waits. Without that a fight ended the game (another port). Asking them changes nothing and throws no dice in any of the 66 classes.
 //!
-//! `IFL_OFTEN=0`: once a frame, as the engine has it (to compare); `switch minds off` in a list of steps: the minds alone.
+//! **Ways through the city** (0x40bf80 on the object at 0x1f841d0, once a frame): whoever wants to go somewhere asks for a way, and one after the other is looked for until 1.67 ms are over, a twentieth
+//! of one of the console's frames of 30 a second (0x37a5b0). Many ask again in every frame, those who find none above all, so at some hundred frames a second it was a good part of each. Here each wish
+//! has its turn 60 times a second as well: of those that wait as many a frame as that needs, the oldest first as the engine has it, and one that comes after a while without any at once. No search is any
+//! shorter: one that is cut off isn't gone on with later, it takes the way that came nearest. (Found in another port of the author's, `crates/iss/src/often.rs` there, 1a80d94, 2026-12-30.)
+//!
+//! `IFL_OFTEN=0`: once a frame, as the engine has it (to compare); `switch minds off`, `switch ways off` in a list of steps: the minds or the ways alone.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -78,6 +83,22 @@ fn still(tree: usize, is_on: usize) -> bool {
     from_the_top(is_on, |b| get(b + PART_OF)).is_some_and(|(way, n)| way[..n].iter().all(|b| theirs::can_be()(*b, by) != 0))
 }
 pub static MINDFUL: AtomicBool = AtomicBool::new(true);
+/// The object that finds ways: how many wishes were looked at, and how many there are; how much time is left for them in this frame (0: the rest waits).
+const WAYS: u32 = 0x1f841d0;
+const WISHES: usize = 0x288;
+const TIME_LEFT: u32 = 0x1f84770;
+/// The clock of `rdtsc`, ticks a second.
+const TICKS: u32 = 0x8222818;
+pub static WAYS_IN_TURN: AtomicBool = AtomicBool::new(true);
+/// Wishes that may be looked at now, and parts of one (the bits of a float); since this was last told: how many there were, how many were looked at, and frames.
+static MAY: AtomicU32 = AtomicU32::new(0);
+static LOOKED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// How many of so many wishes may be looked at in a frame of so many seconds, if so many could have been before it: each has its turn sixty times a second.
+fn turns(may: f32, wishes: u32, frame: f32) -> f32 {
+    let n = wishes.max(1) as f32;
+    // (What is over of one stays for the next frame, or a single wish at 165 frames a second had 55.)
+    (may + n * (frame * 60.0).clamp(0.0, 1.0)).min(n + 0.999)
+}
 /// When each mind is to be made up next.
 #[derive(Default)]
 struct Minds {
@@ -113,7 +134,9 @@ static MINDS: LazyLock<Mutex<Minds>> = LazyLock::new(Default::default);
 static MADE_UP: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 pub fn told() -> Option<String> {
     let [made, stayed, over] = MADE_UP.each_ref().map(|n| n.swap(0, Relaxed));
-    (made + stayed + over > 0).then(|| format!("  minds were made up {made} times and stayed as they were {stayed} times, {over} times what was on was over early"))
+    let [asked, looked, frames] = LOOKED.each_ref().map(|n| n.swap(0, Relaxed));
+    let a_frame = |n: u32| n as f64 / frames.max(1) as f64;
+    (made + stayed + over > 0).then(|| format!("  minds were made up {made} times and stayed as they were {stayed} times, {over} times what was on was over early; {:.1} wishes for a way a frame, {:.1} looked at", a_frame(asked), a_frame(looked)))
 }
 
 /// For tests: each second how many cars and people are about (`about on|off` in a list of steps).
@@ -128,6 +151,36 @@ host::for_game! {
         let stays = waits && still(tree, is_on);
         MADE_UP[if stays { 1 } else if waits { 2 } else { 0 }].fetch_add(1, Relaxed);
         if stays { is_on } else { own::mind()(tree) }
+    }
+    /// The time for ways in this frame, as the engine has it.
+    fn time_for_ways(left: *mut i64) {
+        // SAFETY: the engine's own numbers, on its main thread.
+        unsafe {
+            *left = ((*(host::at(TICKS) as *const i64) / 30) as f32 * 0.05) as i64;
+            let [done, all] = *((host::at(WAYS) + WISHES) as *const [i32; 2]);
+            let n = (all - done).max(0) as u32;
+            let ours = WAYS_IN_TURN.load(Relaxed) && !*THEIRS;
+            let may = if ours { turns(f32::from_bits(MAY.load(Relaxed)), n, *(host::at(FRAME) as *const f32)) } else { n as f32 };
+            MAY.store(may.to_bits(), Relaxed);
+            LOOKED[0].fetch_add(n, Relaxed);
+            LOOKED[2].fetch_add(1, Relaxed);
+        }
+    }
+    /// One of them is looked for.
+    fn way(o: usize, wish: usize) -> u8 {
+        // (Who works through them goes on while there is time. One that wasn't looked at waits with the rest, as where the time was over.)
+        let may = f32::from_bits(MAY.load(Relaxed));
+        let mut found = 0;
+        if may > 0.999 {
+            found = own::way()(o, wish);
+            LOOKED[1].fetch_add(1, Relaxed);
+            MAY.store((may - 1.0).to_bits(), Relaxed);
+        }
+        if may < 1.999 {
+            // SAFETY: as above.
+            unsafe { *(host::at(TIME_LEFT) as *mut i64) = 0 };
+        }
+        found
     }
     fn cars(o: usize) {
         static PACE: Often = Often::new();
@@ -152,12 +205,43 @@ host::for_game! {
     }
 }
 host::ours! {
+    time_for_ways: 0x37a5b0, fn(*mut i64), time_for_ways;
+    way(also): 0x415260, fn(usize, usize) -> u8, way;
     cars(also): 0x6172b0, fn(usize), cars;
     mind(also): 0xc0b00, fn(usize) -> usize, mind;
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn each_wish_has_its_turn_sixty_times_a_second() {
+        // (After a while without any the first is looked at when it comes.)
+        let l = [turns(1.0, 0, 0.005), turns(1.9, 0, 0.005), turns(0.0, 10, 1.0 / 60.0), turns(3.0, 10, 0.2)];
+        assert_eq!(l.map(|n| n as u32), [1, 1, 10, 10], "{l:?}");
+        // Some who ask again at once: how long each waits at most, and how many are looked at.
+        for (rate, all) in [30.0f32, 60.0, 165.0, 300.0].into_iter().flat_map(|r| [(r, 1), (r, 3), (r, 10)]) {
+            let mut waits = vec![0u32; all];
+            let (mut longest, mut may, mut looked) = (0, 1.0, 0);
+            for _ in 0..(20.0 * rate) as u32 {
+                let mut l: Vec<usize> = (0..all).collect();
+                l.sort_by_key(|i| std::cmp::Reverse(waits[*i]));
+                waits.iter_mut().for_each(|w| *w += 1);
+                may = turns(may, all as u32, 1.0 / rate);
+                for i in l {
+                    if may <= 0.999 {
+                        break;
+                    }
+                    may -= 1.0;
+                    looked += 1;
+                    waits[i] = 0;
+                }
+                longest = longest.max(*waits.iter().max().unwrap());
+            }
+            assert!(longest as f32 / rate <= 1.0 / 60.0 + 1.0 / rate + 1e-3, "{all} at {rate}: {longest}");
+            let most = all as f32 * rate.min(60.0);
+            assert!((looked as f32 / 20.0 - most).abs() <= most * 0.02 + 1.0, "{all} at {rate}: {looked}");
+        }
+    }
     #[test]
     fn minds_are_made_up_sixty_times_a_second() {
         for rate in [30.0f64, 60.0, 90.0, 165.0, 240.0, 450.0] {

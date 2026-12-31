@@ -368,6 +368,15 @@ impl Gpu {
     pub(crate) fn tree_buffer(&'static self, size: u64) -> Result<Buffer, String> {
         self.buffer_for(size, Kind::Device, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
     }
+    /// Two buffers of one size for what the processor writes and `copy_beside`, or a recording, copies: the PC's memory, and the card's. All queues may use both.
+    pub fn copied_buffers(&'static self, size: u64) -> Result<(Buffer, Buffer), String> {
+        use vk::BufferUsageFlags as U;
+        let all = self.all_families();
+        let usage = U::TRANSFER_DST | U::TRANSFER_SRC | U::SHADER_DEVICE_ADDRESS | U::STORAGE_BUFFER | U::INDEX_BUFFER | U::UNIFORM_BUFFER | U::INDIRECT_BUFFER;
+        // (Not "on its way": it stays.)
+        let near = self.buffer_with(size, Kind::Staging, usage, &all)?;
+        Ok((near, self.buffer_with(size, Kind::Device, usage, &all)?))
+    }
     fn buffer_for(&'static self, size: u64, kind: Kind, usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let size = size.max(16).next_multiple_of(16);
         let staging = kind == Kind::Staging;
@@ -375,12 +384,18 @@ impl Gpu {
             self.staging.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
             return Err(format!("more than {} MiB on their way to the device", MOST_STAGING >> 20));
         }
+        let both = self.families();
+        let mut b = self.buffer_with(size, kind, usage, both.as_ref().map_or(&[], |f| &f[..]))?;
+        b.staging = staging;
+        Ok(b)
+    }
+    /// `shared`: the families of the queues that use it, where they are several.
+    fn buffer_with(&'static self, size: u64, kind: Kind, usage: vk::BufferUsageFlags, shared: &[u32]) -> Result<Buffer, String> {
         // SAFETY: as for images.
         unsafe {
-            let both = self.families();
             let mut info = vk::BufferCreateInfo::default().size(size).usage(usage);
-            if let Some(f) = &both {
-                info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f);
+            if shared.len() > 1 {
+                info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(shared);
             }
             let raw = err("buffer", self.dev.create_buffer(&info, None))?;
             let req = self.dev.get_buffer_memory_requirements(raw);
@@ -392,9 +407,7 @@ impl Gpu {
                 }
             };
             err("bind buffer", self.dev.bind_buffer_memory(raw, memory.raw, memory.offset))?;
-            let mut b = self.made(raw, memory, size, ["device", "upload", "staging", "readback"][kind as usize]);
-            b.staging = staging;
-            Ok(b)
+            Ok(self.made(raw, memory, size, ["device", "upload", "staging", "readback"][kind as usize]))
         }
     }
 

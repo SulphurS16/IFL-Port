@@ -2,7 +2,7 @@
 
 use crate::names;
 use host::for_game;
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::{GlobalAlloc, Layout, System, alloc_zeroed, dealloc};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use sys::{Access, memory};
 
@@ -27,6 +27,39 @@ pub fn given_out() -> usize {
 static ALONE_OUT: AtomicUsize = AtomicUsize::new(0);
 pub fn given_out_alone() -> usize {
     ALONE_OUT.load(Relaxed)
+}
+
+/// Pieces up to this size come from where the port's own do (`sys::pieces`): the engine asks for a thousand a frame, and for tens of thousands as people come in. What was a small piece once stays
+/// one, so larger ones are the system's heap's: those of a part of the city that is gone make room for others. (After another port of the author's, `crates/clib/src/heap.rs`, 1a80d94.)
+const SMALL: usize = 1 << 10;
+/// Memory for one that has no pages of its own, all zeroes.
+fn ask(l: Layout) -> *mut u8 {
+    // SAFETY, for all of these: never of size zero.
+    if l.size() <= SMALL {
+        return unsafe { alloc_zeroed(l) };
+    }
+    let own = || unsafe { System.alloc_zeroed(l) };
+    // (The system may just be making its page file larger.)
+    let p = own();
+    if !p.is_null() {
+        return p;
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let p = own();
+        if !p.is_null() {
+            return p;
+        }
+    }
+    if let Some(end) = NONE_LEFT.get() { end() } else { p }
+}
+/// And back.
+///
+/// # Safety
+/// From `ask`, of the same layout, and nobody uses it any more.
+unsafe fn away(p: *mut u8, l: Layout) {
+    // SAFETY: the caller's word.
+    unsafe { if l.size() <= SMALL { dealloc(p, l) } else { System.dealloc(p, l) } }
 }
 
 /// For finding who writes where it shouldn't (development): behind each piece stands a mark that must stay, and what is given back is held for a while, filled
@@ -257,7 +290,7 @@ pub fn take(size: usize, align: usize) -> *mut u8 {
     }
     // SAFETY: never of size zero; `Before` lies within the first step.
     unsafe {
-        let p = if behind == 0 && far::takes(size) { far::take(size + align) } else { None }.unwrap_or_else(|| alloc_zeroed(l));
+        let p = if behind == 0 && far::takes(size) { far::take(size + align) } else { None }.unwrap_or_else(|| ask(l));
         if p.is_null() {
             return p;
         }
@@ -301,14 +334,14 @@ pub unsafe fn give(piece: *mut u8) {
         }
         if checked::is_on() {
             for (at, size, align) in checked::given(piece, size, align) {
-                dealloc((at as *mut u8).sub(align), Layout::from_size_align_unchecked(size + align + checked::MARK, align));
+                away((at as *mut u8).sub(align), Layout::from_size_align_unchecked(size + align + checked::MARK, align));
             }
             return;
         }
         if far::is(piece as usize) {
             return far::give(piece.sub(back), size + align);
         }
-        dealloc(piece.sub(back), Layout::from_size_align_unchecked(size + align, align));
+        away(piece.sub(back), Layout::from_size_align_unchecked(size + align, align));
     }
 }
 /// # Safety

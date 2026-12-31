@@ -186,6 +186,8 @@ pub struct Player {
     /// Copies of a few words that wait for each other in the same way: from where, to where, how many words.
     few_words: Vec<[u32; 6]>,
     tables: gnm::arena::Piece,
+    /// What was written into the frame's records for commands that go to the other queue (`wrote_there`).
+    brought: Vec<(u64, u64)>,
     /// Samples being counted.
     counting: Option<Counting>,
     /// Counts that go into memory as soon as no pass is open: where to, the questions whose answers together are the count.
@@ -272,6 +274,8 @@ pub struct Played {
     /// For the other queue: what its steps touched.
     pub touched: Vec<(u64, u64)>,
     pub touched_images: Vec<usize>,
+    /// For the other queue: what was written into the frame's records for them meanwhile (`Card::apart` copies it over).
+    pub brought: Vec<(u64, u64)>,
 }
 
 /// The game's program that puts particles that hang together in order: each of up to several hundred reads all others from memory, one after the other. It takes few of the card's cores for long,
@@ -303,7 +307,7 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, small: Vec::new(), small_binds: Vec::new(), few_words: Vec::new(), tables: Default::default(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, moves: None, blurs: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, small: Vec::new(), small_binds: Vec::new(), few_words: Vec::new(), tables: Default::default(), brought: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, moves: None, blurs: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
     }
     /// For the trail: when the card comes to this recording, all it waits for behind it.
     pub(crate) fn begins(&mut self) {
@@ -452,7 +456,7 @@ impl Player {
         }
         let when = self.when;
         let mut parts = std::mem::take(&mut self.done);
-        let last = Played { parts: Vec::new(), cut: self.cut, once: self.once, now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images) };
+        let last = Played { parts: Vec::new(), cut: self.cut, once: self.once, now: self.now, marks: std::mem::take(&mut self.marks), counts: self.counts, trail: std::mem::take(&mut self.trail), looked: std::mem::take(&mut self.looked), asked: std::mem::take(&mut self.asked), touched: std::mem::take(&mut self.touched), touched_images: std::mem::take(&mut self.touched_images), brought: std::mem::take(&mut self.brought) };
         parts.push((self.c.finish().owes(owes), when));
         Played { parts, ..last }
     }
@@ -664,6 +668,34 @@ impl Player {
         }
         self.begin(s.colors, s.depth);
     }
+    /// For development (`programs::BOTH`): the picture as it is in front of the game's particles.
+    fn keep(&mut self, s: &Stand) -> Option<&'static gpu::Image> {
+        let from = s.colors[0]?.held.image;
+        let size = (from.desc.width, from.desc.height);
+        let kept: &'static gpu::Image = Box::leak(Box::new(self.k.g.image(&crate::flat::desc(size, gpu::Format::RGBA16F)).ok()?));
+        let all = gpu::Region { size: [size.0, size.1, 1], layers: 1, ..Default::default() };
+        self.outside();
+        self.c.image(kept, gpu::Access::Nothing, gpu::Access::All);
+        crate::flat::wait(&mut self.c);
+        self.c.copy_image(from, &all, kept, &all);
+        crate::flat::wait(&mut self.c);
+        self.begin(s.colors, s.depth);
+        Some(kept)
+    }
+    /// What it is behind them; `kept`: these were the game's, and the picture is as it was for the port's own.
+    fn both(&mut self, s: &Stand, kept: Option<&'static gpu::Image>) {
+        let (Some(l), Some(t)) = (self.look.clone(), s.colors[0]) else { return };
+        self.outside();
+        let file = l.name.with_file_name(format!("{}-{:05}-{}.half", l.name.file_name().unwrap_or_default().display(), self.counts.draws + kept.is_some() as u32, if kept.is_some() { "theirs" } else { "ours" }));
+        self.looked.extend(Picture::ask(self.k.g, &mut self.c, t.held, 0).map(|p| (p, file, l.bright, 1)));
+        if let Some(kept) = kept {
+            let all = gpu::Region { size: [kept.desc.width, kept.desc.height, 1], layers: 1, ..Default::default() };
+            crate::flat::wait(&mut self.c);
+            self.c.copy_image(kept, &all, t.held.image, &all);
+            crate::flat::wait(&mut self.c);
+        }
+        self.begin(s.colors, s.depth);
+    }
     /// For development: what a point of the draw's targets holds behind it.
     fn pick(&mut self, s: &Stand, p: &crate::programs::Planned) {
         let Some((point, file)) = self.look.as_ref().filter(|l| l.program == "*").and_then(|l| Some((*l.points.first()?, l.name.clone()))) else { return };
@@ -780,7 +812,7 @@ impl Player {
         self.copied = self.lane == gpu::Lane::Apart;
         // (Those of a few words go as one, `together`.)
         // (Where their table would be read across the bus, not: `together`.)
-        if n <= 16 && JOINS.load(Relaxed) && self.phase == Phase::Compute && self.k.records.buffer.direct() {
+        if n <= 16 && JOINS.load(Relaxed) && self.phase == Phase::Compute && self.k.records_at_hand() {
             let (f, t) = (a.address + f, b.address + at);
             if (f | t) & 3 == 0 {
                 return self.few_words.push([f as u32, (f >> 32) as u32, t as u32, (t >> 32) as u32, n as u32 / 4, 0]);
@@ -986,6 +1018,15 @@ impl Player {
         self.small_binds = binds;
         self.small_binds.clear();
     }
+    /// Something was written into the frame's records for these commands: where they are copied over, it has to be on its way before they are (`Card::send_due`, `Card::apart`).
+    fn wrote_there(&mut self, at: usize, n: usize) {
+        if self.lane == gpu::Lane::Main {
+            self.k.is_due(at, at + n);
+        } else {
+            let l = self.k.to_copy(std::iter::once((at, at + n)));
+            self.brought.extend(l);
+        }
+    }
     /// The copies of a few words as one run of a program of the port's own (`own/copies.comp`).
     fn copies(&mut self) {
         let l = std::mem::take(&mut self.few_words);
@@ -995,6 +1036,7 @@ impl Player {
             Some(a) => {
                 // SAFETY: new memory of the frame's records, taken for as many rows; only written here.
                 unsafe { std::ptr::copy_nonoverlapping(l.as_ptr() as *const u32, at as *mut u32, l.len() * 6) };
+                self.wrote_there(at, l.len() * 24);
                 self.c.pipeline(&self.k.own.copies);
                 self.told.runs_anew();
                 self.c.words(0, &[a as u32, (a >> 32) as u32, l.len() as u32]);
@@ -1030,6 +1072,7 @@ impl Player {
                 k += 1;
             }
         }
+        self.wrote_there(at, words * 4);
         let behind = address + (some.len() * row * 4) as u64;
         self.told.runs_anew();
         self.c.mile(program.hash);
@@ -1324,7 +1367,9 @@ impl Player {
                 if (which.0 || which.1) && i.held.image.desc.usage & gpu::usage::OWN == 0 {
                     self.k.images.found_looped(i.held, &d.pipeline.names());
                 } else {
-                    own = (own.0 | which.0, own.1 | which.1);
+                    // (A depth that is only looked at and tested against isn't drawn to: said otherwise, a card may leave the test for later. The port's own programs for particles count on it, `programs::FLAT`.)
+                    let looks_only = which.1 && d.pipeline.programs().1.is_some_and(|p| p.hand);
+                    own = (own.0 | which.0, own.1 | which.1 && !looks_only);
                 }
             }
         }
@@ -1348,6 +1393,15 @@ impl Player {
             self.counts.lost += 1;
             return;
         };
+        let flat = if crate::programs::BOTH.load(Relaxed) { d.pipeline.programs().1.filter(|p| p.hand || p.name == crate::programs::FLAT[1]).map(|p| p.hand) } else { None };
+        let both = flat.is_some() && self.look.as_ref().is_some_and(|l| l.program == "both");
+        let mut kept = None;
+        if flat == Some(false) {
+            if !both {
+                return;
+            }
+            kept = self.keep(s);
+        }
         // (At most ten draws of a frame: their pictures take room.)
         let looks = self.looked.len() < 40 && self.look.as_ref().is_some_and(|l| d.pipeline.names().contains(&l.program));
         if looks {
@@ -1431,6 +1485,9 @@ impl Player {
         }
         if looks {
             self.look(s, "b");
+        }
+        if both {
+            self.both(s, kept);
         }
         self.pick(s, d.pipeline);
         self.step_done(|p| {

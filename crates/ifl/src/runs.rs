@@ -57,6 +57,9 @@ struct Tape {
     list: List,
 }
 impl Tape {
+    /// (By itself, as `graphics::first`: 34 KB of stack for something `run` does a few times, and it is called for each of 900 runs a frame.)
+    #[cold]
+    #[inline(never)]
     fn new() -> *mut Tape {
         Box::into_raw(Box::new(Tape { job: [0; 6], slots: Slots::NONE, words: Vec::new(), runs: 0, list: List::new(&crate::graphics::FRAMES) }))
     }

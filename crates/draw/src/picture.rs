@@ -182,6 +182,13 @@ impl Picture {
     }
     /// Into a PNG file; `shrink` pixels each way become one (their mean), for films.
     pub fn write(&self, to: &Path, bright: f32, shrink: u32) -> std::io::Result<()> {
+        // (For numbers that are to be held against others: as they are, behind a line with the size and the format.)
+        if to.extension().is_some_and(|e| e == "half") {
+            let mut all = format!("{} {} {}\n", self.width, self.height, self.format.0).into_bytes();
+            // SAFETY: mapped, as large, and the card is done with it.
+            all.extend_from_slice(unsafe { std::slice::from_raw_parts(self.b.ptr(), (self.width * self.height * self.format.bytes()) as usize) });
+            return std::fs::write(to, all);
+        }
         let all = self.pixels(bright);
         let k = shrink.max(1) as usize;
         if k == 1 {

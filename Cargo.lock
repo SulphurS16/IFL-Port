@@ -110,6 +110,7 @@ dependencies = [
  "gpu",
  "latency",
  "parking_lot",
+ "rspirv",
  "shaders",
  "sys",
 ]

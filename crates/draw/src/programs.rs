@@ -69,6 +69,11 @@ pub struct Program {
     images: Images,
     /// A vertex program whose triangles are cut by a plane (`shaders::Variant::cut`).
     pub cut: bool,
+    /// One of the port's own that stands in for the game's of this name (`FLAT`): it takes and gives the same, and what a translation says of the game's holds for it.
+    pub hand: bool,
+    /// Of the game's: that one; of that one: whether all of it is ready to be drawn with.
+    by_hand: OnceLock<Option<&'static Program>>,
+    there: AtomicBool,
     /// Its translation, but for the words: those are the driver's to have, and let go then.
     shader: OnceLock<Option<Shader>>,
     words: Mutex<Vec<u32>>,
@@ -158,6 +163,10 @@ impl Planned {
         // SAFETY: programs are never freed; the key was made from references to them.
         let (v, p) = unsafe { (&*(self.key.vertex as *const Program), (self.key.pixel as *const Program).as_ref()) };
         format!("{} {}", v.name, p.map_or("-", |p| &p.name))
+    }
+    /// Whether it can be drawn with at once.
+    pub fn is_made(&self) -> bool {
+        self.made.get().is_some_and(|x| x.is_some())
     }
     /// The pipeline, made now if nobody has begun it; None: it can't be made.
     pub fn get(&self, p: &Programs) -> Option<&Pipeline> {
@@ -382,9 +391,9 @@ fn fnv(h: u64, w: &[u32]) -> u64 {
 }
 /// What tells a program of the game's from all others: its code, and with which registers, slots and inputs it comes. (The game has the same code with several of these.)
 pub fn own(p: &shaders::Program) -> u64 {
-    hash(p, &Vec::new(), false)
+    hash(p, &Vec::new(), false, false)
 }
-fn hash(p: &shaders::Program, images: &Images, cut: bool) -> u64 {
+fn hash(p: &shaders::Program, images: &Images, cut: bool, hand: bool) -> u64 {
     // (The same code with other registers, slots or inputs is another program.)
     let mut h = fnv(0xcbf2_9ce4_8422_2325, &p.image);
     h = fnv(h, &p.registers[2..]);
@@ -394,7 +403,51 @@ fn hash(p: &shaders::Program, images: &Images, cut: bool) -> u64 {
         h = fnv(h, &[p.semantic as u32 | (p.index as u32) << 8 | (p.flat as u32) << 16 | (p.custom as u32) << 17 | (p.linear as u32) << 18 | (p.default as u32) << 20]);
     }
     images.iter().for_each(|i| h = fnv(h, &[i.0, i.1 as u32, i.2 as u32]));
-    if cut { fnv(h, &[1]) } else { h }
+    let h = if cut { fnv(h, &[1]) } else { h };
+    if hand { fnv(h, &[2, BY_HAND]) } else { h }
+}
+
+/// Programs of the game's that ones of the port's own stand in for: those of flat particles (smoke, steam, dust, rain, sparks), a frame's largest draw wherever there is much of that. The vertex program, with a depth that
+/// lets the card throw away what is hidden (`nearer.rs`), and the pixel program, written by hand (`own/flat.frag`).
+pub const FLAT: [&str; 2] = ["7ec6fc1f63c8c731", "4d558e4cf617aa8c"];
+/// Another number with each change of them: what is kept of them goes by it.
+const BY_HAND: u32 = 2;
+/// (`by_hand off` in a list of steps, `IFL_BY_HAND=0`: the game's, to compare.)
+pub static HANDS: std::sync::LazyLock<AtomicBool> = std::sync::LazyLock::new(|| AtomicBool::new(std::env::var("IFL_BY_HAND").map_or(true, |v| v != "0")));
+/// The pixel program's words. (`IFL_BY_HAND=<file>`: another version of it, while one is being worked on.)
+fn flat_pixel() -> Vec<u32> {
+    let tried = std::env::var("IFL_BY_HAND").ok().and_then(|f| std::fs::read(f).ok());
+    tried.as_deref().unwrap_or(include_bytes!("own/flat.frag.spv")).chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+}
+/// What stands in for the game's words, `theirs`.
+fn in_place(p: &shaders::Program, s: &Shader, theirs: &[u32]) -> Option<Vec<u32>> {
+    if p.stage == Stage::Pixel {
+        return Some(flat_pixel());
+    }
+    crate::nearer::nearer(theirs, s.constants.iter().find(|c| c.slot == crate::nearer::EYE)?.binding)
+}
+/// For development (`switch both on`, then `look both <name>`): flat particles are drawn by the game's programs and by the port's own on the very same picture, each written into a file.
+pub static BOTH: AtomicBool = AtomicBool::new(false);
+/// The same for one of `FLAT` as it was translated (`examples/flat.rs`). None: it isn't laid out as those written by hand count on.
+pub fn flat_words(p: &shaders::Program, s: &Shader) -> Option<Vec<u32>> {
+    if fits(p, false, s) { in_place(p, s, &s.spirv) } else { None }
+}
+/// Whether a program is laid out as those written by hand count on.
+fn fits(p: &shaders::Program, cut: bool, s: &Shader) -> bool {
+    let constants = |l: &[(u8, u32, u32)]| l.iter().all(|x| s.constants.iter().any(|c| c.slot == x.0 && c.binding == x.1 && c.bytes.is_none_or(|b| b >= x.2)));
+    match p.stage {
+        Stage::Vertex => !cut && s.constants.iter().any(|c| c.slot == crate::nearer::EYE && c.bytes.is_none_or(|b| b >= 40)),
+        Stage::Pixel => {
+            use shaders::Kind::*;
+            const RECORD: [(shaders::Kind, u8, u16); 10] = [(Buffer, 14, 4), (Image, 0, 8), (Image, 8, 9), (Image, 9, 10), (Image, 16, 11), (Image, 17, 12), (Image, 18, 13), (Sampler, 0, 14), (Sampler, 8, 15), (Sampler, 9, 16)];
+            let shape = |slot: u8| if matches!(slot, 0 | 9) { Shape::D2 } else { Shape::D2Array };
+            s.record.len() == RECORD.len()
+                && RECORD.iter().all(|x| s.record.iter().any(|e| (e.kind, e.slot, e.at) == *x))
+                && constants(&[(12, 10, 40), (5, 11, 112), (6, 12, 200)])
+                && s.images.iter().all(|(slot, u)| u.shape == shape(*slot) && u.class == Class::Float)
+        }
+        _ => false,
+    }
 }
 
 impl Programs {
@@ -549,7 +602,9 @@ impl Programs {
                 Task::Program(p) => {
                     self.shader(p);
                     self.tell();
-                    self.ready(p);
+                    if self.ready(p) {
+                        p.there.store(true, Release);
+                    }
                     self.tell();
                     self.ready_as_seen(p);
                 }
@@ -643,7 +698,8 @@ impl Programs {
     }
     /// As play was seen to have it: with images of other kinds, cut, its parts for formats and special uses.
     pub fn ready_as_seen(&self, p: &'static Program) {
-        let (its, l) = self.as_seen(p);
+        let (its, l) = if p.hand { (vec![p], self.as_seen(p).1) } else { self.as_seen(p) };
+        its.iter().filter(|p| self.shader(p).is_some()).for_each(|p| _ = self.hand_of(p));
         for p in its {
             self.ready(p);
             for (part, words) in &l {
@@ -691,13 +747,13 @@ impl Programs {
         (self.by_hash.lock().len(), self.pipelines.read().len(), self.better_made.load(Relaxed))
     }
 
-    fn new_one(&self, name: String, source: Arc<shaders::Program>, images: Images, cut: bool) -> &'static Program {
-        let h = hash(&source, &images, cut);
+    fn new_one(&self, name: String, source: Arc<shaders::Program>, images: Images, cut: bool, hand: bool) -> &'static Program {
+        let h = hash(&source, &images, cut, hand);
         let mut l = self.by_hash.lock();
         if let Some(p) = l.get(&h) {
             return p;
         }
-        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name, source, images, cut, shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), corners: OnceLock::new(), corners_asked: AtomicBool::new(false), many: OnceLock::new(), many_asked: AtomicBool::new(false), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
+        let p: &'static Program = Box::leak(Box::new(Program { hash: h, name, source, images, cut, hand, by_hand: OnceLock::new(), there: AtomicBool::new(false), shader: OnceLock::new(), words: Mutex::default(), module: OnceLock::new(), compute: OnceLock::new(), corners: OnceLock::new(), corners_asked: AtomicBool::new(false), many: OnceLock::new(), many_asked: AtomicBool::new(false), others: RwLock::default(), asked: AtomicBool::new(false), used: AtomicBool::new(false) }));
         l.insert(h, p);
         p
     }
@@ -710,7 +766,7 @@ impl Programs {
                 _ => gpu::say(2, &format!("the program {name} has no {:#x} at its word {}", n.was, n.word)),
             }
         }
-        self.new_one(name, Arc::new(source), Vec::new(), false)
+        self.new_one(name, Arc::new(source), Vec::new(), false, false)
     }
     /// The program whose record the game keeps at `place`. None: there is none this can read.
     ///
@@ -794,7 +850,7 @@ impl Programs {
         if let Some(o) = p.others.read().iter().find(|o| o.images == images && o.cut == p.cut) {
             return o;
         }
-        let o = self.new_one(p.name.clone(), p.source.clone(), images.to_vec(), p.cut);
+        let o = self.new_one(p.name.clone(), p.source.clone(), images.to_vec(), p.cut, false);
         p.others.write().push(o);
         let words = images.iter().map(|i| format!("{:x} {:x} {:x}", i.0, i.1 as u32, i.2 as u32)).collect::<Vec<_>>().join(" ");
         self.seen.lock().sees([format!("{} images {words}", p.name)]);
@@ -807,7 +863,7 @@ impl Programs {
         let jump = 0xBF82_0000 | ((to as i32 - from as i32 - 4) / 4) as i16 as u16 as u32;
         *source.code.get_mut(from as usize / 4)? = jump;
         *source.image.get_mut(from as usize / 4)? = jump;
-        self.runs(self.new_one(format!("{}-{from:x}-{to:x}", p.name), Arc::new(source), p.images.clone(), p.cut))
+        self.runs(self.new_one(format!("{}-{from:x}-{to:x}", p.name), Arc::new(source), p.images.clone(), p.cut, false))
     }
     /// The same vertex program where its triangles are cut by a plane.
     pub fn cut(&self, p: &'static Program) -> &'static Program {
@@ -817,12 +873,32 @@ impl Programs {
         if let Some(o) = p.others.read().iter().find(|o| o.cut && o.images == p.images) {
             return o;
         }
-        let o = self.new_one(p.name.clone(), p.source.clone(), p.images.clone(), true);
+        let o = self.new_one(p.name.clone(), p.source.clone(), p.images.clone(), true, false);
         p.others.write().push(o);
         self.seen.lock().sees([format!("{} cut 1", p.name)]);
         o
     }
 
+    /// The one of the port's own that stands in for a program of the game's (`FLAT`). None: there is none for it, or it isn't ready yet. (Nobody waits for it: the game's is drawn with until a helper has it.)
+    pub fn by_hand(&self, p: &'static Program) -> Option<&'static Program> {
+        let o = self.hand_of(p)?;
+        o.there.load(Acquire).then_some(o)
+    }
+    fn hand_of(&self, p: &'static Program) -> Option<&'static Program> {
+        let s = p.shader.get()?.as_ref()?;
+        *p.by_hand.get_or_init(|| {
+            if p.hand || !FLAT.contains(&&p.name[..]) {
+                return None;
+            }
+            if !fits(&p.source, p.cut, s) {
+                gpu::say(1, &format!("the program {} isn't laid out as the one written by hand for it: the game's is drawn with", p.name));
+                return None;
+            }
+            let o = self.new_one(p.name.clone(), p.source.clone(), p.images.clone(), false, true);
+            self.ask(Task::Program(o), 1);
+            Some(o)
+        })
+    }
     /// The name in the store of a program's pipeline or part of pipelines, for these values of its specialization constants.
     fn name(&self, u: &Use, kind: u8, values: &[u32]) -> [u8; 32] {
         let mut n = [0; 32];
@@ -867,10 +943,13 @@ impl Programs {
                     return Some(s);
                 }
                 self.translated_now.fetch_add(1, Relaxed);
-                self.tell_new(|| format!("the program {} ({:016x}, {} of its pictures of other shapes{}) is translated", p.name, p.hash, p.images.len(), if p.cut { ", cut" } else { "" }));
+                if !p.hand {
+                    self.tell_new(|| format!("the program {} ({:016x}, {} of its pictures of other shapes{}) is translated", p.name, p.hash, p.images.len(), if p.cut { ", cut" } else { "" }));
+                }
                 let v = Variant { images: p.images.clone(), cut: p.cut, ..Default::default() };
                 let mut s = p.source.translate(&self.options, &v).map_err(|e| gpu::say(1, &format!("program {} can't be translated: {e} (three of the game's can't, and nothing draws with those)", p.name))).ok()?;
-                *p.words.lock() = std::mem::take(&mut s.spirv);
+                let words = std::mem::take(&mut s.spirv);
+                *p.words.lock() = if p.hand { self.hand_words(p, &s, words)? } else { words };
                 if let Some(x) = &self.store {
                     x.keep_said(&name, &s.said());
                 }
@@ -892,7 +971,17 @@ impl Programs {
     /// The same, translated once more.
     pub fn words_anew(&self, p: &Program) -> Option<Vec<u32>> {
         let v = Variant { images: p.images.clone(), cut: p.cut, ..Default::default() };
-        p.source.translate(&self.options, &v).map(|s| s.spirv).ok()
+        let mut s = p.source.translate(&self.options, &v).ok()?;
+        let words = std::mem::take(&mut s.spirv);
+        if p.hand { self.hand_words(p, &s, words) } else { Some(words) }
+    }
+    /// The words of one written by hand; `theirs`: the game's, translated.
+    fn hand_words(&self, p: &Program, s: &Shader, theirs: Vec<u32>) -> Option<Vec<u32>> {
+        let w = in_place(&p.source, s, &theirs);
+        if w.is_none() {
+            gpu::say(1, &format!("the program {} isn't built as it was: its depth stays its own", p.name));
+        }
+        w
     }
     fn module<'a>(&self, p: &'a Program) -> Option<&'a Module> {
         p.module.get_or_init(|| self.g.module(&self.words(p)?).map_err(|e| gpu::say(2, &format!("program {}: {e}", p.name))).ok()).as_ref()
@@ -968,7 +1057,7 @@ impl Programs {
         if !self.g.caps.parts && p.source.stage != Stage::Compute {
             return;
         }
-        let form = |images: Images, cut: bool| self.new_one(p.name.clone(), p.source.clone(), images, cut);
+        let form = |images: Images, cut: bool| self.new_one(p.name.clone(), p.source.clone(), images, cut, false);
         match p.source.stage {
             Stage::Vertex => _ = self.keep(form(p.images.clone(), true)),
             Stage::Pixel => {
@@ -1052,7 +1141,10 @@ impl Programs {
     }
     /// All that `ready_as_seen` makes, for a first start: each is let go of once the store has it.
     pub fn keep_as_seen(&self, p: &'static Program) {
-        let (its, l) = self.as_seen(p);
+        let (mut its, l) = self.as_seen(p);
+        // (And those of ours that stand in for some of them.)
+        let hands: Vec<_> = its.iter().filter(|p| self.shader(p).is_some()).filter_map(|p| self.hand_of(p)).collect();
+        its.extend(hands);
         for p in its {
             self.keep(p);
             for (part, words) in &l {

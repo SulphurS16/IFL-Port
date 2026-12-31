@@ -38,6 +38,7 @@ mod blasts;
 mod boom;
 mod buttons;
 mod upscaler;
+mod casters;
 mod cloth;
 mod compute;
 #[cfg(feature = "counted")]
@@ -62,6 +63,7 @@ mod hud;
 mod inhand;
 mod jobs;
 mod keeping;
+mod laps;
 mod lens;
 mod letters;
 mod log;
@@ -76,6 +78,7 @@ mod moves;
 mod movies;
 mod nomemory;
 mod notice;
+mod obstacles;
 mod often;
 mod packages;
 mod pads;
@@ -137,7 +140,7 @@ struct Takes {
 impl Takes {
     /// `things`: with what tells of things (`--tell-things`); `test`: with what only test runs need.
     fn new(things: bool, test: bool) -> Takes {
-        let mut table = [begins::table(), between::table(), blasts::table(), boom::table(), buttons::table(), cloth::table(), compute::table(), display::table(), effects::table(), eye::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
+        let mut table = [begins::table(), between::table(), blasts::table(), boom::table(), buttons::table(), casters::table(), cloth::table(), compute::table(), display::table(), effects::table(), eye::table(), files::table(), flights::table(), graphics::table(), held::table(), hud::table(), lens::table(), marks::table(), memory::table(), menus::table(), mouse::table(), movies::table(), obstacles::table(), often::table(), packages::table(), paper::table(), physics::table(), pointer::table(), saves::table(), scenes::table(), shake::table(), signs::table(), sorts::hooks(), shutter::table(), sounds::table(), steps::table(), system::table(), targets::table(), threads::table(), ticks::table(), tiles::table(), trophies::table(), upscaler::table(), weather::table()].concat();
         // (`IFL_POOLS=0`: the game's own, for comparing.)
         if std::env::var_os("IFL_POOLS").is_none_or(|v| v != "0") {
             table.extend(pools::table());
@@ -625,6 +628,10 @@ fn main() {
     counted::large();
     // (Before any thread of the game's begins; IFL_CORES=all|home|split|near for comparing, `cores` in a list of steps.)
     say!("{}", sys::cores::settle(std::env::var("IFL_CORES").ok().and_then(|c| script::cores(&c).ok()).unwrap_or(sys::cores::Plan::Near)));
+    // (`IFL_EXACT=0`: as it was, to compare.)
+    if std::env::var("IFL_EXACT").is_ok_and(|v| v == "0") || !sys::time::exact() {
+        say!("whoever waits in this program is woken by the system's coarse beat");
+    }
 
     if let Some(p) = &w.play {
         script::start(p).unwrap_or_else(|e| cant_start(exit::ARGUMENTS, &e));

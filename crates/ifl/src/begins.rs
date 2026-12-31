@@ -143,6 +143,9 @@ impl State {
     fn learn(&mut self, k: &draw::Card) {
         for p in std::mem::take(&mut *k.passed.lock()) {
             sys::spans::was(if p.between { "between" } else { "frame" }, p.frame, p.begun, p.ended);
+            if !p.between {
+                crate::laps::passed(p.begun, p.ended);
+            }
             self.learned.passed(p);
         }
     }

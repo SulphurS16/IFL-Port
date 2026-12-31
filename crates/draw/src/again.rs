@@ -362,7 +362,10 @@ impl Card {
             let mut all: Vec<Option<Submission>> = kept.parts.drain(..).map(|p| Some(p.0)).collect();
             line(0, &mut |i| all[i].take())
         };
-        let commands: Vec<Submission> = std::iter::once(kept.head).chain(parts).chain([kept.tail]).collect();
+        let mut commands: Vec<Submission> = std::iter::once(kept.head).chain(parts).chain([kept.tail]).collect();
+        if !self.send_due() {
+            commands.push(Submission::missing(g));
+        }
         let owed = crate::play::owed(&commands, gpu::broken(&commands));
         let submitted = sys::time::ticks();
         let main = match g.submit_on(Lane::Main, commands, &[], None, j.apart_before) {
@@ -591,6 +594,7 @@ impl Card {
         let to = crate::RECORDS.take(piece, bytes.len().max(16), 16);
         // SAFETY: new memory of the frame's records, as large.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
+        self.is_due(to as usize, to as usize + bytes.len());
         self.address(to as usize)
     }
     fn brought_rows(&'static self, piece: &mut gnm::arena::Piece, r: &Rows) -> Option<Gathered> {
@@ -661,7 +665,10 @@ impl Card {
         if let Some((_, b)) = times {
             e.note_time(b);
         }
-        let l: Vec<Submission> = std::iter::once(c.finish()).chain(parts).chain([e.finish()]).collect();
+        let mut l: Vec<Submission> = std::iter::once(c.finish()).chain(parts).chain([e.finish()]).collect();
+        if !self.send_due() {
+            l.push(Submission::missing(g));
+        }
         Ok((g.submit(l, &[], None)?, pictures))
     }
 }

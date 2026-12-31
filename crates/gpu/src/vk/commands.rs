@@ -353,6 +353,10 @@ impl Gpu {
         if bound != 0 {
             waits.push(vk::SemaphoreSubmitInfo::default().semaphore(self.binds).value(bound).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
         }
+        // (And what was copied for it beside: only drawing's queue reads that.)
+        if apart.is_none() {
+            waits.extend(self.after_copies());
+        }
         let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(timeline).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         if let Some(s) = signal {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
@@ -409,13 +413,13 @@ impl Gpu {
     }
     /// For a library that uses a queue of the device by itself: `f` runs while nobody else uses `q` (one that isn't known here: any of them).
     pub fn alone<T>(&self, q: vk::Queue, f: impl FnOnce() -> T) -> T {
-        for l in [Some(&self.queue), self.apart.as_ref().map(|a| &a.queue), self.shows.as_ref(), self.binds_queue.as_ref()].into_iter().flatten() {
+        for l in [Some(&self.queue), self.apart.as_ref().map(|a| &a.queue), self.copier.as_ref().map(|c| &c.queue), self.shows.as_ref(), self.binds_queue.as_ref()].into_iter().flatten() {
             let g = l.lock();
             if *g == q {
                 return f();
             }
         }
-        let _all = (self.binds_queue.as_ref().map(|q| q.lock()), self.apart.as_ref().map(|a| a.queue.lock()), self.shows.as_ref().map(|q| q.lock()), self.queue.lock());
+        let _all = (self.binds_queue.as_ref().map(|q| q.lock()), self.apart.as_ref().map(|a| a.queue.lock()), self.copier.as_ref().map(|c| c.queue.lock()), self.shows.as_ref().map(|q| q.lock()), self.queue.lock());
         f()
     }
     /// The queue memory is put behind buffers by: one of its own where the device has it, so that neither side waits for the other.
