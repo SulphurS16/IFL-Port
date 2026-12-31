@@ -2,6 +2,17 @@
 
 What changed for players, newest first.
 
+## 0.1.2
+
+- The open city runs faster. On the test PC that is about 15 % more FPS, on a rooftop and while running and dashing.
+- Smoke, dust and sparks cost the graphics card about half as much and look the same. That helps most in fights and with the Neon Singularity. This isn't tested on smaller cards yet.
+- The Neon Singularity's shaders are ready before it begins. On a new install some fifty of them were still made in the middle of it.
+- The Neon Singularity had one long frame every second. On the test PC it took 16 to 17 ms and takes 10 to 14 now.
+- People and enemies no longer look for new ways around everything an attack throws about in nearly every frame.
+- Subtitles no longer vanish early. At high FPS a line could lose its subtitle at once or halfway through.
+- NVIDIA Reflex can no longer hold the game at about 64 FPS when the graphics card is at its limit.
+- With a limit set in RivaTuner or the NVIDIA app the game reaches that limit on a busy PC too. This isn't tested with the two themselves yet.
+
 ## 0.1.1
 
 - The game starts when NVIDIA's driver refuses DLSS. It asks the driver again, and FSR takes over if DLSS stays off.
