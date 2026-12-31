@@ -72,9 +72,12 @@ struct Thumb {
     /// Whether the key was down when last looked at; the key that drew it presses nothing more until it was let go: the door is open, and it may still be held.
     held: bool,
     spent: bool,
+    /// Two of them lie there: the game wanted both. They stay for as long as the key is held, whether the prompt still stands there or not. (Until 2026-12-31 the second one went with the prompt. In the
+    /// other ports of the author's that kept players from the first thing they had to lift, whose prompt goes away as the hero puts his hands to it.)
+    both: bool,
 }
 impl Thumb {
-    const AWAY: Thumb = Thumb { began: None, wanted: None, held: false, spent: false };
+    const AWAY: Thumb = Thumb { began: None, wanted: None, held: false, spent: false, both: false };
 }
 static THUMB: Mutex<Thumb> = Mutex::new(Thumb::AWAY);
 /// A place on the pad, from 0 to 1 each way, in its steps.
@@ -92,6 +95,7 @@ impl Thumb {
         // (Whoever holds the key already as they come to a door, to drain some neon there, has to press it anew, as on the console.)
         let anew = !std::mem::replace(&mut self.held, pressed) && pressed;
         self.spent &= pressed;
+        self.both = pressed && (self.both || wants == Some(Wants::BothThumbs));
         if wants == Some(Wants::Stroke) {
             self.wanted = Some(now);
             if anew {
@@ -115,7 +119,7 @@ impl Thumb {
         if self.spent {
             s.buttons &= !button::TOUCH;
         } else if pressed {
-            s.fingers = if wants == Some(Wants::BothThumbs) { [on_pad([0.25, 0.5]), on_pad([0.75, 0.5])] } else { [on_pad([0.5, 0.5]), None] };
+            s.fingers = if self.both { [on_pad([0.25, 0.5]), on_pad([0.75, 0.5])] } else { [on_pad([0.5, 0.5]), None] };
         }
     }
 }
@@ -206,6 +210,12 @@ mod tests {
         assert_eq!(look(0, 0, None), (0, [None; 2]));
         assert_eq!(look(10, button::TOUCH, Some(Wants::Press)), (button::TOUCH, [middle, None]));
         assert_eq!(look(20, button::TOUCH, Some(Wants::BothThumbs)).1.iter().flatten().count(), 2);
+        // Both stay for as long as the key is held, though the prompt is gone or another one is there; with the next press it is one again.
+        for (ms, wants) in [(22, None), (24, Some(Wants::Press)), (26, None)] {
+            assert_eq!(look(ms, button::TOUCH, wants).1.iter().flatten().count(), 2);
+        }
+        assert_eq!(look(28, 0, None), (0, [None; 2]));
+        assert_eq!(look(29, button::TOUCH, None), (button::TOUCH, [middle, None]));
         assert_eq!(look(30, 0, None), (0, [None; 2]));
         // At a door: the button with the finger in the middle, then the finger alone, for as long as the key is held and the prompt is there.
         assert_eq!(look(100, button::TOUCH, Some(Wants::Stroke)), (button::TOUCH, [middle, None]));
