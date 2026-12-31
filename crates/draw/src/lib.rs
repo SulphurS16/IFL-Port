@@ -604,6 +604,8 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
     k.space.add(hits);
     g.when_lost(|| {
         if let Some(k) = card() {
+            // (Before anything else: what is being compiled right now had no part in it, and would be left out for good after a second time. 0.1.0 did that. After another port of the author's.)
+            k.g.ended();
             (k.lost)()
         }
     });
@@ -1108,8 +1110,8 @@ impl Card {
         self.ending.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Before the program ends: the driver gets nothing more to do, finishes what it is at, and the card comes to rest. (A program that
-    /// ends in the middle of all that leaves it to the system to clean up everything at once.)
-    pub fn close(&self) {
+    /// ends in the middle of all that leaves it to the system to clean up everything at once.) False: the driver is still at some program.
+    pub fn close(&self) -> bool {
         let most = std::time::Duration::from_secs(3);
         self.ending.store(true, std::sync::atomic::Ordering::Relaxed);
         self.g.ended();
@@ -1125,6 +1127,7 @@ impl Card {
         if !quiet {
             gpu::say(1, "programs were still being made at the end");
         }
+        quiet
     }
 
     fn player(&'static self) {

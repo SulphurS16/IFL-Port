@@ -120,6 +120,8 @@ struct Load {
     worked: Duration,
     waited: Duration,
     frames: u32,
+    /// How many pictures had been shown as it began.
+    shown: u64,
     busy_until: Instant,
 }
 thread_local! {
@@ -261,7 +263,7 @@ for_game! {
         }
         match (held, LOAD.get()) {
             (true, l) => {
-                let mut l = l.unwrap_or(Load { began: now, worked: Duration::ZERO, waited: Duration::ZERO, frames: 0, busy_until: now });
+                let mut l = l.unwrap_or(Load { began: now, worked: Duration::ZERO, waited: Duration::ZERO, frames: 0, shown: crate::window::SHOWN.load(Relaxed), busy_until: now });
                 (l.worked, l.waited, l.frames) = (l.worked + worked, l.waited + waited, l.frames + 1);
                 if any {
                     l.busy_until = Instant::now();
@@ -271,7 +273,7 @@ for_game! {
             (false, Some(l)) => {
                 LOAD.set(None);
                 let s = |d: Duration| d.as_secs_f64();
-                say!("a load held the game for {:.2} s ({} frames), the last package under way until {:.2} s; the main thread worked {:.2} s of it and waited {:.2} s", s(now - l.began), l.frames, s(l.busy_until - l.began), s(l.worked), s(l.waited));
+                say!("a load held the game for {:.2} s ({} frames, {} of them shown), the last package under way until {:.2} s; the main thread worked {:.2} s of it and waited {:.2} s", s(now - l.began), l.frames, crate::window::SHOWN.load(Relaxed) - l.shown, s(l.busy_until - l.began), s(l.worked), s(l.waited));
             }
             (false, None) => {}
         }

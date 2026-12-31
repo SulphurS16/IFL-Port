@@ -27,72 +27,161 @@ pub static MUTE_BEHIND: AtomicBool = AtomicBool::new(false);
 /// Tests play to nobody; with `sound on` in a list of steps they open a device all the same, and give it silence.
 pub static UNHEARD: AtomicBool = AtomicBool::new(false);
 
-/// The device that plays: what was wished for (`sound.device`, `sound.speakers`), which there were then, how many channels it gets.
-struct Playing {
-    wish: (String, String),
-    there: Vec<(u32, String)>,
-    channels: usize,
-    /// (Closing it would stop the sound. None: nothing is heard.)
-    sound: Option<sdl::Sound>,
-    /// When it was last looked whether all is as wished.
-    looked: Instant,
-    changes: u32,
-}
-static PLAYING: Mutex<Option<Playing>> = Mutex::new(None);
-/// So often a device that is gone, or another one that has come, is looked for.
-const LOOK: Duration = Duration::from_secs(2);
+/// The device's channels while one plays; 0: none does, and pieces are taken at the pace a device takes them.
+static PLAYS: AtomicUsize = AtomicUsize::new(0);
+/// It takes nothing any more: that pace instead, until it asks again.
+static STALLED: AtomicBool = AtomicBool::new(false);
+/// How long the library waits for the device to take something.
+const PATIENCE: Duration = Duration::from_millis(250);
+/// Whose turn it is to play: a thread that isn't any more ends without touching anything (`keep_playing`). When the one that plays began to let its device go; none: it plays, or looks for one.
+static TURN: AtomicU32 = AtomicU32::new(0);
+static LEAVING: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// The device's channels: the one the settings name, opened anew when they or the devices change. The system's own choice is followed by SDL.
-fn device() -> Option<usize> {
-    if crate::window::TEST.load(Relaxed) && !UNHEARD.load(Relaxed) {
-        return None;
+/// Begins to play, once: tests don't, unless they are to give a device silence.
+fn begin() {
+    static ON: std::sync::Once = std::sync::Once::new();
+    if !crate::window::TEST.load(Relaxed) || UNHEARD.load(Relaxed) {
+        ON.call_once(|| _ = std::thread::Builder::new().name("sound".into()).spawn(keep_playing));
     }
-    let mut p = PLAYING.lock().unwrap();
-    let changes = crate::settings::get().changes();
-    if let Some(p) = p.as_mut() {
-        if p.changes == changes && p.looked.elapsed() < LOOK {
-            return p.sound.as_ref().map(|_| p.channels);
-        }
-        (p.changes, p.looked) = (changes, Instant::now());
-        let same = p.wish == wish() && if p.sound.is_none() || !p.wish.0.is_empty() { sdl::sounds() == p.there } else { true };
-        if same {
-            return p.sound.as_ref().map(|_| p.channels);
+}
+/// Sees to it that there is a thread that plays. One that doesn't come back from letting a device go (a driver that hangs) is left alone after a while, and another one takes over. (After another port of the author's.
+/// Until 2026-12-31 the library's own thread opened and closed the device: a device that dropped out for a moment could stop all sound for good, and the game with it.)
+fn keep_playing() {
+    loop {
+        let turn = TURN.fetch_add(1, Relaxed) + 1;
+        *LEAVING.lock().unwrap() = None;
+        let Ok(t) = std::thread::Builder::new().name("sound device".into()).spawn(move || look_after(turn)) else {
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        while !t.is_finished() {
+            std::thread::sleep(Duration::from_millis(500));
+            if LEAVING.lock().unwrap().is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+                say!("sound: a device isn't let go: another thread plays from now on");
+                break;
+            }
         }
     }
-    // (The old one first: some devices can be open once only.)
-    let first = p.take().is_none();
-    let (wish, there) = (wish(), sdl::sounds());
-    if first {
-        say!("sound: devices {}", there.iter().map(|d| format!("\"{}\"", d.1)).collect::<Vec<_>>().join(", "));
+}
+/// From now on nobody waits for the device: before it is let go, which can take long where it is gone already.
+fn leaves(turn: u32) {
+    if TURN.load(Relaxed) == turn {
+        PLAYS.store(0, Relaxed);
+        WAITING.lock().unwrap().clear();
+        TAKEN.notify_all();
+        *LEAVING.lock().unwrap() = Some(Instant::now());
     }
-    let named = named(&wish.0, &there);
-    if named.is_none() && !wish.0.is_empty() {
-        say!("sound: there is no device \"{}\" now: the system's own choice plays", wish.0);
+}
+/// Looks after the device: opens it, again when the settings ask for another one or it is gone, and until one works.
+fn look_after(turn: u32) {
+    let mut failures = 0u32;
+    while TURN.load(Relaxed) == turn {
+        let begun = Instant::now();
+        let r = play(turn);
+        if TURN.load(Relaxed) != turn {
+            return;
+        }
+        leaves(turn);
+        *LEAVING.lock().unwrap() = None;
+        match r {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                // (One that played and is gone: at once on what is there now.)
+                if begun.elapsed() >= Duration::from_secs(5) {
+                    failures = 0;
+                }
+                if failures == 0 {
+                    say!("sound: no device: {e}. The game goes on without sound until one works");
+                }
+                failures += 1;
+                std::thread::sleep(Duration::from_millis(if failures == 1 { 300 } else { 2000 }));
+            }
+        }
     }
-    let id = named.map_or(sdl::DEFAULT, |d| d.0);
-    let has = sdl::channels(id).unwrap_or(2);
-    let channels = speakers(&wish.1, has);
-    WAITING.lock().unwrap().clear();
-    CHANNELS.store(channels, Relaxed);
-    let sound = match sdl::Sound::open(id, channels as u32, 48_000, give) {
-        Ok(s) => {
-            say!("sound: {} with {has} channels gets {channels}", named.map_or("the system's own choice".into(), |d| format!("\"{}\"", d.1)));
-            Some(s)
-        }
-        Err(e) => {
-            say!("sound: no device: {e}");
-            None
-        }
-    };
-    let plays = sound.is_some();
-    *p = Some(Playing { wish, there, channels, sound, looked: Instant::now(), changes });
-    plays.then_some(channels)
 }
 fn wish() -> (String, String) {
     let s = crate::settings::get();
     (s.get("sound.device"), s.get("sound.speakers"))
 }
+/// The channels a wish names; none: as many as are heard.
+fn speakers(wish: &str) -> Option<usize> {
+    match wish {
+        "stereo" => Some(2),
+        "surround" => Some(8),
+        _ => None,
+    }
+}
+/// Which devices there are, once a run.
+fn listed(names: impl Iterator<Item = String>) {
+    static LISTED: AtomicBool = AtomicBool::new(false);
+    if !LISTED.swap(true, Relaxed) {
+        say!("sound: devices {}", names.map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(", "));
+    }
+}
+/// It plays: what, for the log, and the game's sound goes there from now on.
+fn plays(turn: u32, name: &str, channels: usize, about: &str) {
+    if TURN.load(Relaxed) != turn {
+        return;
+    }
+    say!("sound: \"{name}\" ({about}) gets {channels}{}", if UNHEARD.load(Relaxed) { ", all of it silence" } else { "" });
+    WAITING.lock().unwrap().clear();
+    STALLED.store(false, Relaxed);
+    PLAYS.store(channels, Relaxed);
+}
+/// Whether something else is wanted than what plays, or another thread plays: looked at whenever a setting has changed.
+fn another(turn: u32, wish: &(String, String), changes: &mut u32) -> bool {
+    let now = crate::settings::get().changes();
+    TURN.load(Relaxed) != turn || std::mem::replace(changes, now) != now && *wish != self::wish()
+}
+/// Plays on the wanted device until another one is wanted, or the one to play on is another one now (Ok), or it fails (Err).
+#[cfg(windows)]
+fn play(turn: u32) -> Result<(), String> {
+    use sys::sound::{self, Opened};
+    let (wish, mut changes) = (wish(), crate::settings::get().changes());
+    listed(sound::look().unwrap_or_default().all.into_iter().map(|d| d.0));
+    let mut opened = |o: &Opened| {
+        if !o.asked {
+            say!("sound: there is no device \"{}\" now: the system's own choice plays", wish.0);
+        }
+        plays(turn, &o.name, o.channels, &format!("{} channels, {} samples a second, {} at a time", o.device.0, o.device.1, o.device.2));
+    };
+    let mut mix = |to: &mut [f32], n: usize| if TURN.load(Relaxed) == turn { give(to, n) } else { to.fill(0.0) };
+    sound::play(Some(wish.0.as_str()).filter(|w| !w.is_empty()), speakers(&wish.1), 48_000, &mut mix, &mut opened, &mut || another(turn, &wish, &mut changes), &mut || leaves(turn))
+}
+/// The same by SDL, where the system has no way of its own here.
+#[cfg(not(windows))]
+fn play(turn: u32) -> Result<(), String> {
+    static CHANNELS: AtomicUsize = AtomicUsize::new(2);
+    let (wish, mut changes) = (wish(), crate::settings::get().changes());
+    let there = sdl::sounds();
+    listed(there.iter().map(|d| d.1.clone()));
+    let device = named(&wish.0, &there).cloned();
+    if device.is_none() && !wish.0.is_empty() {
+        say!("sound: there is no device \"{}\" now: the system's own choice plays", wish.0);
+    }
+    let id = device.as_ref().map_or(sdl::DEFAULT, |d| d.0);
+    let has = sdl::channels(id).unwrap_or(2);
+    let channels = speakers(&wish.1).unwrap_or(match has {
+        8.. => 8,
+        6..=7 => 6,
+        _ => 2,
+    });
+    CHANNELS.store(channels, Relaxed);
+    let _sound = sdl::Sound::open(id, channels as u32, 48_000, |to| give(to, CHANNELS.load(Relaxed)))?;
+    plays(turn, device.as_ref().map_or("the system's own choice", |d| d.1.as_str()), channels, &format!("{has} channels"));
+    let mut elsewhere = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        // (The system's own choice is followed by SDL; a device that was picked and is gone, or back again, is ours to see. Seen for a second, so that one that flickers settles first.)
+        elsewhere = if !wish.0.is_empty() && named(&wish.0, &sdl::sounds()).cloned() != device { elsewhere + 1 } else { 0 };
+        if elsewhere >= 5 || another(turn, &wish, &mut changes) {
+            leaves(turn);
+            return Ok(());
+        }
+    }
+}
 /// The device meant by a name: the whole of it, or a part, whatever the letters' size.
+#[cfg(any(not(windows), test))]
 fn named<'a>(name: &str, there: &'a [(u32, String)]) -> Option<&'a (u32, String)> {
     let name = name.to_lowercase();
     if name.is_empty() {
@@ -100,17 +189,6 @@ fn named<'a>(name: &str, there: &'a [(u32, String)]) -> Option<&'a (u32, String)
     }
     there.iter().find(|d| d.1.to_lowercase() == name).or_else(|| there.iter().find(|d| d.1.to_lowercase().contains(&name)))
 }
-/// Two channels, or all eight the game mixes: for more than two speakers, and where the system makes such sound for headphones (it says the device has
-/// eight channels then). What the device has fewer of SDL puts together.
-fn speakers(wish: &str, has: u32) -> usize {
-    match wish {
-        "stereo" => 2,
-        "surround" => 8,
-        _ => if has >= 6 { 8 } else { 2 },
-    }
-}
-/// The device's channels, for the thread that gives it its samples.
-static CHANNELS: AtomicUsize = AtomicUsize::new(2);
 /// So many moments are kept ready for the device: one piece, as on the console, and more once that didn't do.
 static AHEAD: AtomicUsize = AtomicUsize::new(SAMPLES);
 /// How often the device ran dry in the middle of something so far: a crackle each.
@@ -118,10 +196,13 @@ static GAPS: AtomicU32 = AtomicU32::new(0);
 pub fn gaps() -> u32 {
     GAPS.load(Relaxed)
 }
-/// The device's thread asks for its next samples.
-fn give(to: &mut [f32]) {
+/// The device's thread asks for its next samples, in so many channels.
+fn give(to: &mut [f32], n: usize) {
     static LEVEL: Mutex<Level> = Mutex::new(Level { last: [0.0; 8], there: 0.0, loud: 1.0, held: 1.0 });
-    let n = CHANNELS.load(Relaxed).clamp(1, 8);
+    let n = n.clamp(1, 8);
+    if STALLED.swap(false, Relaxed) {
+        say!("sound: the device takes sound again");
+    }
     let loud = if UNHEARD.load(Relaxed) || MUTE_BEHIND.load(Relaxed) && crate::window::behind() { 0.0 } else { VOLUME.load(Relaxed) as f32 / 100.0 };
     let mut l = LEVEL.lock().unwrap();
     let lacked = l.fill(&mut WAITING.lock().unwrap(), to, n, loud);
@@ -193,8 +274,7 @@ impl Level {
 const PART: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// A piece for the device, in its channels: front left and right, centre, deep, behind left and right, beside left and right. `hand`: what the game has for the
 /// speaker in the controller, one channel, heard from the middle (short, or empty, where there is nothing).
-fn put(s: &[f32], has: usize, wants: usize, hand: &[f32]) {
-    let mut w = WAITING.lock().unwrap();
+fn put(w: &mut VecDeque<f32>, s: &[f32], has: usize, wants: usize, hand: &[f32]) {
     for (k, f) in s.chunks_exact(has).enumerate() {
         let from = w.len();
         match (has, wants) {
@@ -204,6 +284,8 @@ fn put(s: &[f32], has: usize, wants: usize, hand: &[f32]) {
                 let side = |i: usize| f[i] + PART * (f[2] + f[4 + i] + f[6 + i]);
                 w.extend([side(0), side(1)]);
             }
+            // (Five speakers and a deep one: what is behind and beside comes from the two that are left for it.)
+            (8, 6) => w.extend([f[0], f[1], f[2], f[3], f[6] + PART * f[4], f[7] + PART * f[5]]),
             (h, n) if h == n => w.extend(f),
             _ => w.extend((0..wants).map(|i| if i < 2 { f[i.min(has - 1)] } else { 0.0 })),
         }
@@ -271,6 +353,7 @@ for_game! {
         if samples as usize != SAMPLES || rate != 48_000 {
             return BAD;
         }
+        begin();
         let mut o = OUT.lock().unwrap();
         o.ports.push(Some(Port { kind, channels }));
         say!("sound: port {} of kind {kind} with {channels} channels", o.ports.len());
@@ -310,7 +393,12 @@ for_game! {
                     if !HEARD.load(Relaxed) {
                         hand.clear();
                     }
-                    heard = device().inspect(|n| put(unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) }, p.channels, *n, &hand));
+                    // (Asked with the queue held: another device may take over with other channels.)
+                    let mut w = WAITING.lock().unwrap();
+                    heard = Some(PLAYS.load(Relaxed)).filter(|n| *n > 0 && !STALLED.load(Relaxed));
+                    if let Some(n) = heard {
+                        put(&mut w, unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) }, p.channels, n, &hand);
+                    }
                 }
                 if p.kind == 0 {
                     let s = unsafe { std::slice::from_raw_parts(piece, SAMPLES * p.channels) };
@@ -320,13 +408,17 @@ for_game! {
             }
             o.pieces += 1;
             if let Some(n) = heard {
-                // One piece stays ahead of the device, as on the console, or as many moments as it has shown to need. (A device that stops asking doesn't stop the game.)
+                // One piece stays ahead of the device, as on the console, or as many moments as it has shown to need. A device that stops asking doesn't stop the game: the pieces go on at their pace without it.
                 drop(o);
-                let most = Duration::from_millis(200);
                 let w = WAITING.lock().unwrap();
                 let ahead = AHEAD.load(Relaxed);
-                let mut w = TAKEN.wait_timeout_while(w, most, |w| w.len() > ahead * n).unwrap().0;
-                if w.len() > (3 * SAMPLES + ahead) * n {
+                let (mut w, r) = TAKEN.wait_timeout_while(w, PATIENCE, |w| w.len() > ahead * n && PLAYS.load(Relaxed) == n).unwrap();
+                if r.timed_out() {
+                    w.clear();
+                    if !STALLED.swap(true, Relaxed) {
+                        say!("sound: the device takes nothing any more: the game goes on without sound until it does");
+                    }
+                } else if w.len() > (3 * SAMPLES + ahead) * n {
                     w.clear();
                 }
                 return 0;
@@ -543,12 +635,18 @@ mod tests {
         assert_eq!(named("realtek", &l).map(|d| d.0), Some(1));
         assert_eq!((named("", &l), named("tv", &l)), (None, None));
         // The speaker in the hand: heard from the middle, by two speakers or the centre one. (What is louder than can be played `Level::keep` turns down.)
-        put(&[0.5; 16], 8, 2, &[0.2]);
-        let w: Vec<f32> = WAITING.lock().unwrap().drain(..).collect();
+        let put = |s: &[f32], wants: usize| -> Vec<f32> {
+            let mut w = VecDeque::new();
+            self::put(&mut w, s, 8, wants, &[0.2]);
+            w.into()
+        };
+        let w = put(&[0.5; 16], 2);
         assert!((w[0] - w[2] - 0.2 * PART).abs() < 1e-6 && (w[0] - 0.5 - PART * 1.7).abs() < 1e-6, "{w:?}");
-        put(&[0.1; 16], 8, 8, &[0.2]);
-        let w: Vec<f32> = WAITING.lock().unwrap().drain(..).collect();
+        let w = put(&[0.1; 16], 8);
         assert_eq!((w[1], w[2], w[10]), (0.1, 0.1 + 0.2, 0.1));
-        assert_eq!((speakers("auto", 2), speakers("auto", 6), speakers("auto", 8), speakers("stereo", 8), speakers("surround", 2)), (2, 8, 8, 2, 8));
+        // By six: nothing of what is behind is lost.
+        let w = put(&[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], 6);
+        assert_eq!((w.len(), w[4], w[5]), (6, PART, 1.0));
+        assert_eq!((speakers("auto"), speakers("stereo"), speakers("surround")), (None, Some(2), Some(8)));
     }
 }

@@ -1401,7 +1401,7 @@ fn own_time(alone: bool, over: f64, each: f64, waited: [f64; 2], card: f64) -> (
 }
 /// The most pictures a second: the limit that is set, and the display's own rate where frames wait for it.
 fn limit() -> f64 {
-    let set = match crate::display::LIMIT.load(Relaxed) {
+    let set = match crate::display::most() {
         0 => f64::MAX,
         n => n as f64 / 1e3,
     };
@@ -2566,6 +2566,8 @@ impl Between {
             };
         }
         let n = match MODE.load(Relaxed) {
+            // (None while something is loaded: the game's own frames are more than the limit allows then, and it goes on by them.)
+            _ if crate::display::loads() => 0,
             AUTO => self.room.frame(k),
             // (`between 1` and the like of a test: so many whatever comes.)
             n if FIXED.load(Relaxed) => {

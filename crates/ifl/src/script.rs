@@ -24,6 +24,7 @@
 //!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
 //!   pretend <frames a second>      (each frame lasts so long for the game's clock however long it takes; 0: as long as it takes;
 //!                                   meanwhile every time in seconds here, `wait` and how long `press` holds, is the game's)
+//!   limiter <pictures a second>    (as if RivaTuner or the graphics driver held them to so many; 0: nobody does)
 //!   frames <n>                     limit <frames a second> (0: none)      follow <n> (the hero's place into the log every n frames; 0: not)
 //!   steps <name> [<low> <high>]    (what goes on by the frame instead of by time, at two pretended rates: <own folder>/<name>.txt)
 //!   find start|fell|rose|same|changed|near [%<within>] <number>...   (a number found by how it changes: into the log)
@@ -100,7 +101,7 @@ const BUTTONS: [(&str, u32); 17] = [
 ];
 
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 22] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 23] = [
     ("strands", &draw::play::STRANDS_ON),
     ("runs_later", &crate::runs::ON),
     ("joins", &draw::play::JOINS),
@@ -122,6 +123,7 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 22] = [
     ("turns", &crate::window::TURNS),
     ("television", &crate::window::TELEVISION),
     ("finished", &screen::window::FINISHED),
+    ("outside", &screen::outside::ON),
     ("hits_brought", &crate::compute::BRINGS),
 ];
 enum Step {
@@ -200,6 +202,9 @@ enum Step {
     Pretend(Vec<u32>),
     Frames(u64),
     Limit(f64),
+    /// As if a program outside held the pictures to so many a second.
+    Limiter(f64),
+    Finer(u32),
     Set(String, String),
     /// Pressed, let go.
     Key(Vec<keys::Bound>, (bool, bool)),
@@ -386,6 +391,8 @@ fn step(line: &str) -> Result<Step, String> {
         "cloth" => Step::Cloth(w[1..].iter().map(|x| x.to_string()).collect()),
         "frames" => Step::Frames(number(1, None)? as u64),
         "limit" => Step::Limit(number(1, None)?),
+        "limiter" => Step::Limiter(number(1, None)?),
+        "finer" => Step::Finer(number(1, None)? as u32),
         // (Settings as the player changes them: at once, and in the run's own file.)
         "set" => Step::Set(word(1)?.into(), w[2..].join(" ")),
         // (Keys, mouse buttons and the wheel as the window tells them: `key down W`, `key up W`, `key press Mouse1`, `key press WheelUp`.)
@@ -802,6 +809,9 @@ fn play(line: &str, s: Step) {
         },
         Step::Pretend(rates) => crate::steps::pretend(&rates),
         Step::Frames(n) => frames_until(display::frames() + n),
+        Step::Limiter(rate) => screen::outside::test(rate),
+        // (How far an upscaler's picture is made finer, in hundredths, whichever it is: to compare.)
+        Step::Finer(hundredths) => upscale::step::FINER.store(hundredths, std::sync::atomic::Ordering::Relaxed),
         Step::Limit(rate) => {
             crate::settings::LIMIT_SET.store(true, std::sync::atomic::Ordering::Relaxed);
             display::LIMIT.store((rate * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);

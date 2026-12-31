@@ -17,10 +17,12 @@ fn able(g: &'static gpu::Gpu) -> &'static Can {
     CAN.get_or_init(|| {
         // (Whether NVIDIA's can be had goes by the card.)
         upscale::attach(g);
-        let is = |m| upscale::available(m).is_ok();
-        let dlss = is(upscale::Method::Dlss);
+        // (One the device couldn't be made with this time stands in the lists all the same: `upscaler::left_out`.)
+        let left = |m| upscale::lack(m) == Some(upscale::Lack::Start);
+        let is = |m| upscale::available(m).is_ok() || left(m);
         // (NVIDIA's own file for it isn't part of the download.)
-        Can { dlss, dlss_file: !dlss && upscale::lacks_only_the_file(), fsr: is(upscale::Method::Fsr), xess: is(upscale::Method::Xess), rays: g.caps.rays, reflex: g.caps.reflex, anti_lag: g.caps.anti_lag }
+        let dlss = is(upscale::Method::Dlss) && upscale::has_dlss_file();
+        Can { dlss, dlss_file: !dlss && (dlss_lacks_its_file() || left(upscale::Method::Dlss)), fsr: is(upscale::Method::Fsr), xess: is(upscale::Method::Xess), rays: g.caps.rays, reflex: g.caps.reflex, anti_lag: g.caps.anti_lag }
     })
 }
 /// Whether this one can do what a setting offers (`config::shown::Here`); as long as there is no card, everything.
@@ -29,7 +31,7 @@ pub fn can(what: &str) -> bool {
 }
 /// NVIDIA's own file for DLSS is all that DLSS lacks here (`fetch`): asked anew, it may have come since.
 pub fn dlss_lacks_its_file() -> bool {
-    draw::card().is_some() && upscale::available(upscale::Method::Dlss).is_err() && upscale::lacks_only_the_file()
+    upscale::lack(upscale::Method::Dlss) == Some(upscale::Lack::File)
 }
 /// Whether DLSS is to stand in the list: it can run, or could with that file, which the page offers to fetch.
 pub fn has_dlss() -> bool {

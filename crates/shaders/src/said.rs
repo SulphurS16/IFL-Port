@@ -3,8 +3,10 @@
 
 use crate::{Class, Constants, Entry, ImageUse, Kind, Shader, Shape, Stage};
 
-/// What the translator is made of, sixteen digits (`build.rs`).
+/// What the translator is made of, sixteen digits; or, where it makes the same as an earlier one, that one's (`build.rs`, `same.txt`).
 pub const TRANSLATOR: &str = env!("TRANSLATOR");
+/// What it is made of in any case.
+pub const TRANSLATOR_CODE: &str = env!("TRANSLATOR_CODE");
 
 const STAGES: [Stage; 3] = [Stage::Vertex, Stage::Pixel, Stage::Compute];
 

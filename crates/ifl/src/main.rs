@@ -75,6 +75,7 @@ mod mouse;
 mod moves;
 mod movies;
 mod nomemory;
+mod notice;
 mod often;
 mod packages;
 mod pads;
@@ -271,17 +272,41 @@ pub fn leave(code: u8) -> ! {
         sys::fault::leave(code as i32)
     };
     let _ = std::thread::Builder::new().name("the end".into()).spawn(in_any_case);
+    ENDS.store(code as i32, std::sync::atomic::Ordering::SeqCst);
     // (What of the player's is being written just now is on the disk before the program ends.)
     saves::at_the_end();
     trophies::at_the_end();
+    WRITTEN.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Some(k) = draw::card() {
-        prepare::keep_cache(k.g, k.programs, places::made());
-        k.close();
+        // (What the driver keeps is asked for once it compiles nothing any more: Intel's faulted there on a player's PC, in another port of the author's.)
+        if k.close() {
+            prepare::keep_cache(k.g, k.programs, places::made());
+        }
         watching::finish();
         hitches::finish();
     }
     tell_the_player(code);
     over(code)
+}
+/// The code the program is ending with (-1: it isn't), and that all of the player's is on the disk.
+static ENDS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A fault while the program ends (a graphics driver on its way out, as Intel's did there) is nobody's crash any more: it ends as it was going to, once what is the player's is written.
+pub fn ends_anyway() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let code = ENDS.load(SeqCst);
+    if code < 0 {
+        return;
+    }
+    let from = Instant::now();
+    while !WRITTEN.load(SeqCst) && from.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    say!("something faulted while the program ended: it ends all the same");
+    if code != exit::FINE as i32 {
+        tell_the_player(code as u8);
+    }
+    sys::fault::leave(code)
 }
 /// The program's end, once all is said. (In the build that counts what it does most, `tools/package.py --count`, the counts are written first: Rust's own end goes past the step of the C library that would.)
 fn over(code: u8) -> ! {

@@ -291,6 +291,7 @@ Choose the folder that holds the game and its update.	اختر المجلد ال
 The game isn't in this folder.	اللعبة ليست في هذا المجلد.
 Update {} is missing. Put it in a folder named {}.	التحديث {} مفقود. ضعه في مجلد باسم {}.
 {} is missing.	الملف {} مفقود.
+{} is missing. Unzip the whole download again.	الملف {} مفقود. فك ضغط التنزيل كله مرة أخرى.
 {} is still encrypted. The port needs decrypted files.	لا يزال الملف {} مشفرا. تحتاج نسخة الكمبيوتر إلى ملفات مفكوكة التشفير.
 {} is damaged.	الملف {} تالف.
 {} was changed. The port needs the original file.	تم تغيير الملف {}. تحتاج نسخة الكمبيوتر إلى الملف الأصلي.
@@ -355,6 +356,12 @@ Download	تنزيل
 DLSS needs a file from NVIDIA. Download it now? By doing so you accept NVIDIA's license.	يحتاج DLSS إلى ملف من NVIDIA. هل تريد تنزيله الآن؟ بذلك تقبل ترخيص NVIDIA.
 License	الترخيص
 Not Now	ليس الآن
+It stays off for now.	يبقى متوقفا حاليا.
+{} is used instead.	يستخدم {} بدلا منه.
+{} can't be used here.	لا يمكن استخدام {} هنا.
+DLSS couldn't start. Choose it again to try it once more.	تعذر تشغيل DLSS. اختره مجددا لإعادة المحاولة.
+{} couldn't start. Try it again at the next start?	تعذر تشغيل {}. هل تريد المحاولة مجددا عند التشغيل القادم؟
+Try Again	إعادة المحاولة
 Downloading DLSS, {} %	جار تنزيل DLSS، اكتمل {} %
 DLSS is ready.	أصبحت DLSS جاهزة.
 There are no logs yet.	لا توجد سجلات بعد.

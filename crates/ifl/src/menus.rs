@@ -435,6 +435,10 @@ const FAR_SQUARE: f32 = 256.0;
 const DEEDS: u64 = 0x033b_c57c_c3f2_2a42;
 const SQUARE: f32 = 20.0;
 const LINES: [usize; 2] = [0x5c8, 0x5d8];
+/// The one of the story's last fight ("PUNISH", "END HIM"). Where a trigger is wanted its words hold the sign themselves. Where the touchpad's button is to be held, a touchpad with a thumb on it stands over
+/// this label. (Until 2026-12-31 that thumb was all a player without a touchpad saw there, at the very end of the story.)
+const PUNISH: u64 = 0xc304_748b_e65a_9fb3;
+const PUNISH_LABEL: u64 = 0x41f0_16e3_7a16_249f;
 /// The picture of the console's controller being turned about, beside the words that say how graffiti is aimed.
 const TURNED: u64 = 0xaea9_5333_da4c_3ae1;
 /// The prompt that was drawn in this frame: where its text begins, how strong the picture is drawn, and which sign belongs there.
@@ -462,7 +466,8 @@ fn prompts([_, view, _, range]: [usize; 4]) {
         }
         let starts = name == STARTS && crate::pads::shown() == crate::pads::Hand::Keys;
         let stroke = name == STROKE || name == ARROW;
-        if name != PROMPT && !starts && !stroke {
+        let punish = name == PUNISH;
+        if name != PROMPT && !starts && !stroke && !punish {
             continue;
         }
         let strong = theirs::strong()(owner, get(get::<usize>(entry + 0x10) + 0xec));
@@ -473,6 +478,8 @@ fn prompts([_, view, _, range]: [usize; 4]) {
             1
         } else if stroke {
             0
+        } else if punish {
+            0x40000
         } else {
             (0..32).find(|b| get::<u64>(owner + FOR_BUTTONS + 16 * b) != u64::MAX).map_or(LAST.load(Relaxed), |b| 1 << b)
         };
@@ -500,7 +507,7 @@ fn prompts([_, view, _, range]: [usize; 4]) {
         if owner == 0 || (name != ARROW && r.right - r.left > (r.top - r.bottom) * 2.5) {
             continue;
         }
-        let Some(text) = texts_of(owner).into_iter().find(|t| get::<i32>(t + 0x170) > 0) else { continue };
+        let Some(text) = texts_of(owner).into_iter().find(|t| get::<i32>(t + 0x170) > 0 && (!punish || get::<u64>(t + 0x1a0) == PUNISH_LABEL)) else { continue };
         let mut m = [[0f32; 4]; 4];
         theirs::stands()(&mut m, text);
         let left = match get::<i32>(text + 0x1cc) {

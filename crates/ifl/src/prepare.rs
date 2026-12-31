@@ -241,6 +241,14 @@ pub fn run(paths: &Paths, folder: &Path, threads: Option<usize>, listens: bool) 
             return exit::GRAPHICS;
         }
     };
+    // (Whatever the driver was at then had no part in it.)
+    static OPENED: std::sync::OnceLock<&gpu::Gpu> = std::sync::OnceLock::new();
+    let _ = OPENED.set(g);
+    g.when_lost(|| {
+        OPENED.get().into_iter().for_each(|g| g.ended());
+        println!("the graphics card stopped working");
+        sys::fault::leave(exit::CARD_LOST as i32)
+    });
     let p = Programs::new(g, 0, Some(&paths.made.join("programs")), Some(memory::MOVES), &tiles::NUMBERS, known());
     let say_so = || {
         println!("ready");

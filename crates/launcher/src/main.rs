@@ -15,6 +15,7 @@
 
 mod app;
 mod dlss;
+mod ended;
 mod icon;
 mod remove;
 mod reshelve;

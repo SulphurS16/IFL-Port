@@ -204,7 +204,80 @@ pub fn word() -> usize {
     unsafe { TlsGetValue(slot()) as usize }
 }
 
+/// Whether a program with this number runs just now.
+pub fn runs(process: u32) -> bool {
+    // SAFETY: a question about a program, its handle closed.
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if p.is_null() {
+            return false;
+        }
+        let mut code = 0;
+        let there = GetExitCodeProcess(p, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(p);
+        there
+    }
+}
+
+pub fn events(list: &str, which: &str, most: usize) -> Vec<String> {
+    use windows_sys::Win32::System::EventLog::{EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender, EvtRenderEventXml};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (list, which, mut out) = (wide(list), wide(which), Vec::new());
+    // SAFETY: the system's own calls with buffers of the sizes told; every handle is closed.
+    unsafe {
+        let q = EvtQuery(0, list.as_ptr(), which.as_ptr(), EvtQueryChannelPath | EvtQueryReverseDirection);
+        if q == 0 {
+            return out;
+        }
+        let (mut e, mut n) = (0, 0);
+        while out.len() < most && EvtNext(q, 1, &mut e, 1000, 0, &mut n) != 0 {
+            let (mut used, mut parts) = (0, 0);
+            EvtRender(0, e, EvtRenderEventXml, 0, std::ptr::null_mut(), &mut used, &mut parts);
+            let mut b = vec![0u16; used as usize / 2 + 1];
+            if used > 0 && EvtRender(0, e, EvtRenderEventXml, 2 * b.len() as u32, b.as_mut_ptr().cast(), &mut used, &mut parts) != 0 {
+                out.push(String::from_utf16_lossy(&b).trim_end_matches('\0').to_string());
+            }
+            EvtClose(e);
+        }
+        EvtClose(q);
+    }
+    out
+}
+
+/// Every thread keeps so much of its stack back for the report of having used it up. Without it that runs on the page Windows leaves, faults there, and the program is gone without a word: so a player's session of the
+/// other ports of the author's ended, whatever its cause was. The threads the graphics driver starts are among them. (After that port, ee2faa7f.)
+const ROOM_FOR_THE_REPORT: u32 = 64 << 10;
+/// Windows calls this at the start of each thread, on it.
+#[cfg(target_env = "msvc")]
+#[used]
+#[unsafe(link_section = ".CRT$XLD")]
+static AT_A_THREADS_START: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = {
+    unsafe extern "system" fn begins(_: *mut c_void, why: u32, _: *mut c_void) {
+        const THREAD: u32 = 2;
+        if why == THREAD {
+            keep_room();
+        }
+    }
+    begins
+};
+/// (Not on small stacks: they were made for little, and have no use for it.)
+fn keep_room() {
+    let (mut low, mut high, mut room) = (0, 0, ROOM_FOR_THE_REPORT);
+    // SAFETY: this thread's own stack.
+    unsafe {
+        GetCurrentThreadStackLimits(&mut low, &mut high);
+        if high - low >= 8 * ROOM_FOR_THE_REPORT as usize {
+            SetThreadStackGuarantee(&mut room);
+        }
+    }
+}
+
 pub fn watch_faults() {
+    // (Named here, or the linker leaves it out.)
+    #[cfg(target_env = "msvc")]
+    // SAFETY: a place of ours.
+    std::hint::black_box(unsafe { std::ptr::read_volatile(&raw const AT_A_THREADS_START) });
+    keep_room();
     // SAFETY: both only look at what they are given.
     unsafe {
         AddVectoredExceptionHandler(1, Some(at_once));

@@ -9,8 +9,14 @@
 //!
 //! The pictures between the game's frames (`between.rs`) get theirs from instances of their own, each of which sees one picture a frame, as the
 //! game's own does.
+//!
+//! **One that can't be had never keeps the game from starting** (since 2026-12-31, after two other ports of the author's). NVIDIA's driver says no now
+//! and then to a device with what DLSS asks for, and yes a moment later: it is asked up to three times. A device that can't be made with what they ask for is made with less, on the same card: without DLSS
+//! first, then without XeSS; AMD's asks for nothing and always stays. Where the driver ended the program in that call, the next start goes without DLSS (`config::trials`). In the place of one that can't be had
+//! AMD's makes the picture, else the game's own smoothing, and the player is told. It stays in the lists, and chosen again it is tried again at the next start.
 
 use crate::between::{self, CUT, View};
+use config::trials::{DLSS, Trials};
 use crate::display::sizes;
 use crate::say;
 use draw::flat::Flat;
@@ -32,11 +38,13 @@ static PHASES: AtomicU32 = AtomicU32::new(8);
 static FRAME: AtomicU32 = AtomicU32::new(0);
 /// The one chosen last (a slow start of one before mustn't come after it).
 static CHOSEN: Mutex<(u32, Method)> = Mutex::new((0, Method::Off));
+/// The one at work: that, or what stands in for it.
+static WORKS: Mutex<Method> = Mutex::new(Method::Off);
 
 /// What makes the picture from what was drawn now, with its mode.
 pub fn name() -> String {
     let (out, render) = sizes();
-    let by = if on() { CHOSEN.lock().unwrap().1.name_for(render, out) } else { "the game's own".into() };
+    let by = if on() { WORKS.lock().unwrap().name_for(render, out) } else { "the game's own".into() };
     match CRISPER.load(Relaxed) {
         0 => by,
         n => format!("{by} sharpened {n} %"),
@@ -56,7 +64,57 @@ pub fn extras(made: &std::path::Path) -> Option<&'static dyn gpu::Extras> {
     let libraries = folders(made);
     let there = libraries.iter().any(|d| d.is_dir());
     upscale::set_folders(libraries, made.join("ngx"));
-    there.then_some(&upscale::Wishes as &dyn gpu::Extras)
+    if !there {
+        return None;
+    }
+    let kept = &*Box::leak(Box::new(Kept(Trials::at(made))));
+    kept.0.lacks(DLSS, None);
+    if let Some(driver) = upscale::dlss::driver()
+        && let Some(step) = kept.0.ended(DLSS, &format!("{driver} {}", config::VERSION), sys::runs)
+    {
+        let why = format!("the last start with it ended in NVIDIA's driver ({step})");
+        upscale::refuse(Method::Dlss, &why);
+        upscale::Notes::left_out(kept, Method::Dlss, &why);
+    }
+    Some(Box::leak(Box::new(upscale::Wishes(kept))))
+}
+/// The notes about them, on the disk.
+struct Kept(Trials);
+impl upscale::Notes for Kept {
+    fn begins(&self) {
+        self.0.begin(DLSS, "the graphics device made with what DLSS asks for");
+    }
+    fn over(&self) {
+        self.0.over(DLSS);
+    }
+    fn left_out(&self, m: Method, why: &str) {
+        if m == Method::Dlss {
+            self.0.lacks(DLSS, Some(why));
+        }
+    }
+}
+/// The player has the next start try one again as if nothing had been. Until then another goes on in its place.
+static NEXT: AtomicU32 = AtomicU32::new(0);
+pub fn next_time(m: Method) {
+    NEXT.fetch_or(1 << m as u32, Relaxed);
+    if m == Method::Dlss {
+        Trials::at(crate::places::made()).again(DLSS);
+    }
+}
+/// The one a setting's word names, where the device was made without it and the player hasn't said yet what is to be done about it.
+pub fn left_out(word: &str) -> Option<Method> {
+    Method::parse(word).filter(|m| upscale::lack(*m) == Some(upscale::Lack::Start) && NEXT.load(Relaxed) & 1 << *m as u32 == 0)
+}
+/// Another one works in the place of the one that was chosen, or none: the player is told once.
+fn told(chosen: Method, works: Method) {
+    static LAST: Mutex<Option<(Method, Method)>> = Mutex::new(None);
+    let now = (works != chosen).then_some((chosen, works));
+    if std::mem::replace(&mut *LAST.lock().unwrap(), now) == now || now.is_none() || NEXT.load(Relaxed) & 1 << chosen as u32 != 0 {
+        return;
+    }
+    let of = |t: &str, m: Method| config::texts::fill(t, &[m.vendor_name()]);
+    let instead = if works == Method::Off { config::texts::say("It stays off for now.").to_string() } else { of("{} is used instead.", works) };
+    crate::notice::say(vec![of("{} can't be used here.", chosen), instead]);
 }
 /// (Windows' long form of a path isn't taken by every library.)
 fn plain(p: std::path::PathBuf) -> std::path::PathBuf {
@@ -128,13 +186,20 @@ pub fn choose(name: &str) -> Result<(), String> {
         // (Sizes that change now make this one void, `leaves`, and are followed by another choice, `sized`.)
         let t = Instant::now();
         let (out, render) = sizes();
+        // (The one that was chosen, or AMD's, which every card can do.)
+        let made = |m: Method| Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0).and_then(|s| Ok((s, Arc::new(Flat::new(k.g, render, 1 + draw::again::MOST)?)))).map_err(|e| say!("{}: {e}", m.vendor_name())).ok();
         let step = match method {
             Method::Off => None,
-            m => match Step::new(k.g, m, render, out, 1 + draw::again::MOST, 0).and_then(|s| Ok((s, Arc::new(Flat::new(k.g, render, 1 + draw::again::MOST)?)))) {
-                Ok(s) => Some(s),
-                Err(e) => return say!("{}: {e}", m.vendor_name()),
-            },
+            Method::Fsr => made(method),
+            m => made(m).or_else(|| made(Method::Fsr)),
         };
+        let works = step.as_ref().map_or(Method::Off, |s| s.0.method);
+        if CHOSEN.lock().unwrap().0 == turn {
+            told(method, works);
+        }
+        if works == Method::Off && method != Method::Off {
+            return;
+        }
         let shifts = step.is_some();
         let (at, own) = match step {
             Some((step, flat)) => (places(false, Some(flat), true), Crisper::behind(k, Some(Box::new(InPlace { step, last: None, dt: 16.7, said: false })))),
@@ -155,10 +220,11 @@ pub fn choose(name: &str) -> Result<(), String> {
                 ON.store(true, Relaxed);
             }
             STANDS.store(own.is_some(), Relaxed);
+            *WORKS.lock().unwrap() = works;
             k.wish_instead(at, own)
         };
         if shifts {
-            say!("{} for pictures of {}x{} from {}x{}, ready after {} ms", method.name_for(render, out), out.0, out.1, render.0, render.1, t.elapsed().as_millis());
+            say!("{} for pictures of {}x{} from {}x{}, ready after {} ms{}", works.name_for(render, out), out.0, out.1, render.0, render.1, t.elapsed().as_millis(), if works == method { String::new() } else { format!(", in the place of {}", method.vendor_name()) });
         }
         let old = k.instead_came(wish);
         if !shifts {

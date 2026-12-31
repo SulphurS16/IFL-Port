@@ -164,6 +164,8 @@ pub fn begin(frame: u64) {
     }
     let mut later = 0.0;
     let way = way(k);
+    // (While something is loaded nobody plays, and the load goes on with every frame: none is held up, by the display either.)
+    let loads = crate::display::loads();
     // (What NVIDIA's driver is to do follows the way there is now: the clocks are kept up with pictures between too.)
     static TOLD: Mutex<gpu::Late> = Mutex::new(gpu::Late { says: false, boost: false });
     let how = gpu::Late { says: matches!(way, Way::Reflex | Way::Boost), boost: WAY.load(Relaxed) == Way::Boost as u8 };
@@ -172,7 +174,8 @@ pub fn begin(frame: u64) {
         SAYS.store(how.says, Relaxed);
         w.reflex(how);
     }
-    if how.says && let Some(w) = shows {
+    if loads && way != Way::AntiLag {
+    } else if how.says && let Some(w) = shows {
         let from = Instant::now();
         w.reflex_waits(Duration::from_millis(100));
         WAITED[0].fetch_add(from.elapsed().as_micros() as u64, Relaxed);

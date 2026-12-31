@@ -1,9 +1,15 @@
 //! An upscaler as one step of a frame: what it needs of its own (the depth as single numbers, an image to write), and one instance for the
 //! frame and for each picture between it and the next: an instance keeps the last picture it made, so each place's pictures are a
 //! sequence of their own, as the game's frames are.
+//!
+//! **XeSS's picture is softer than the game's own**, and is made as fine as that (`finer`). DLSS's and FSR's need nothing of the kind here.
 
 use crate::{Backend, Frame, Img, Key, Method};
 use gpu::{Access, Commands, Format, Gpu, Image, ImageDesc, ImageKind, Pipeline, Region, Slots, View, ViewDesc, ViewKind, usage};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+/// How far a maker's picture is made finer behind it, in hundredths, instead of as `finer` has it. (`finer <hundredths>` in a list of steps, to compare.)
+pub static FINER: AtomicU32 = AtomicU32::new(u32::MAX);
 
 pub struct Step {
     g: &'static Gpu,
@@ -14,7 +20,10 @@ pub struct Step {
     depth: (Image, View, Slots),
     /// How far each point went, without what is no number (`own/depth.comp`).
     moved: (Image, View, Slots),
-    out: (Image, View),
+    out: (Image, View, Slots),
+    /// The same made finer (`own/finer.comp`), from the first picture on that needs it.
+    fine: Option<(Image, View, Slots)>,
+    makes_finer: Pipeline,
     begun: bool,
     places: Vec<Place>,
     /// Views of the game's images, by where the image is kept.
@@ -50,6 +59,15 @@ pub struct Ask<'a> {
     pub fov_y: f32,
 }
 
+/// How far a maker's picture is made finer, so that it has the fine contrast of the game's own. `ratio`: how many times as high the picture shown is as the one drawn.
+///
+/// Measured on 2026-12-31 at 2560x1440 in three places standing still (a test run), against the same view drawn at twice the size. Of that one's fine contrast the game's own smoothing leaves
+/// 1.00, 0.94 and 0.92 at full size, DLSS and FSR as much (0.98 to 1.01, 0.94), XeSS 0.95, 0.87 and 0.83. Made finer by a half it has 0.98, 0.94 and 0.89, by a whole 0.99, 0.99 and 0.94. Drawn at two
+/// thirds it needs half as much again. Above that it gains no detail, only contrast.
+fn finer(m: Method, ratio: f32) -> f32 {
+    if m == Method::Xess { 0.75 * ratio } else { 0.0 }
+}
+
 fn flat(format: Format) -> ViewDesc {
     ViewDesc { kind: ViewKind::D2, format, mip: 0, mips: 1, layer: 0, layers: 1, stencil: false, swizzle: gpu::IDENTITY, usage: usage::SAMPLED }
 }
@@ -76,8 +94,13 @@ impl Step {
         g.put(&[(moved_slots.first, &moved_view, true)]);
         let out = image(Format::RGBA8, output)?;
         let out_view = both(&out, Format::RGBA8)?;
-        let words: Vec<u32> = include_bytes!("own/depth.comp.spv").chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        let program = g.compute(&g.module(&words)?, 0)?;
+        let out_slots = g.slots(1)?;
+        g.put(&[(out_slots.first, &out_view, false)]);
+        let program = |b: &[u8]| {
+            let words: Vec<u32> = b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+            g.compute(&g.module(&words)?, 0)
+        };
+        let (program, makes_finer) = (program(include_bytes!("own/depth.comp.spv"))?, program(include_bytes!("own/finer.comp.spv"))?);
         let mut l = Vec::new();
         for _ in 0..places {
             l.push(Place { with: crate::make(method, key)?, last: None });
@@ -90,7 +113,7 @@ impl Step {
         if !g.wait(n) {
             return Err("the card doesn't answer".into());
         }
-        Ok(Step { g, method, key, program, depth: (depth, depth_view, slots), moved: (moved, moved_view, moved_slots), out: (out, out_view), begun: false, places: l, seen: Vec::new() })
+        Ok(Step { g, method, key, program, depth: (depth, depth_view, slots), moved: (moved, moved_view, moved_slots), out: (out, out_view, out_slots), fine: None, makes_finer, begun: false, places: l, seen: Vec::new() })
     }
 
     fn view(&mut self, i: &'static Image) -> Result<usize, String> {
@@ -155,8 +178,31 @@ impl Step {
         done?;
         c.buffers(Access::All, Access::All);
         c.barriers();
-        let r = Region { size: [self.key.output.0, self.key.output.1, 1], layers: 1, ..Default::default() };
-        c.copy_image(&self.out.0, &r, a.to, &r);
+        let (w, h) = self.key.output;
+        let by = match FINER.load(Relaxed) {
+            u32::MAX => finer(self.method, h as f32 / self.key.render.1.max(1) as f32),
+            hundredths => hundredths as f32 / 100.0,
+        };
+        if by > 0.0 && self.fine.is_none() {
+            let image = self.g.image(&self.out.0.desc)?;
+            let view = self.g.view(&image, &ViewDesc { usage: usage::SAMPLED | usage::STORAGE, ..flat(image.desc.format) })?;
+            let slots = self.g.slots(1)?;
+            self.g.put(&[(slots.first, &view, true)]);
+            c.image(&image, Access::Nothing, Access::All);
+            c.barriers();
+            self.fine = Some((image, view, slots));
+        }
+        let made = match &self.fine {
+            Some(fine) if by > 0.0 => {
+                c.compute(&self.makes_finer, &[w, h, self.out.2.first, fine.2.first, by.to_bits()], w.div_ceil(8), h.div_ceil(8), 1);
+                c.buffers(Access::All, Access::All);
+                c.barriers();
+                &fine.0
+            }
+            _ => &self.out.0,
+        };
+        let r = Region { size: [w, h, 1], layers: 1, ..Default::default() };
+        c.copy_image(made, &r, a.to, &r);
         Ok(())
     }
 }

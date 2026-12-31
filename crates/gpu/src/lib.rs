@@ -84,6 +84,8 @@ pub struct Caps {
     pub loops_told: bool,
     /// Buffers may have memory behind some of their pages only, and reads of the others give zeros (`Gpu::wide`).
     pub sparse: bool,
+    /// The card waits for the window's images, not the processor (`vk::swapchain`).
+    pub window_by_card: bool,
     /// It can be told when a picture handed to the window is on the screen (`Swapchain::on_screen`).
     pub present_wait: bool,
     /// Its driver says when a frame is to begin, and keeps the device's clocks up if told to: NVIDIA's Reflex (`Swapchain::reflex`). AMD's Anti-Lag 2 (`Gpu::anti_lag`).

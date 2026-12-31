@@ -20,7 +20,10 @@ pub enum Access {
 
 /// Memory in pieces of `PAGE`: address space is taken first, and filled where it is used.
 pub mod cores;
+#[cfg(windows)]
+pub mod sound;
 pub mod spans;
+pub mod web;
 
 pub mod memory {
     use super::{Access, own};
@@ -137,6 +140,17 @@ pub fn quiet(c: &mut std::process::Command) {
     }
     #[cfg(unix)]
     let _ = c;
+}
+
+/// Whether a program with this number runs just now.
+pub fn runs(process: u32) -> bool {
+    own::runs(process)
+}
+
+/// The newest entries of one of Windows' lists of events that a question of its own kind fits, `most` of them, as they are written (XML).
+#[cfg(windows)]
+pub fn events(list: &str, which: &str, most: usize) -> Vec<String> {
+    own::events(list, which, most)
 }
 
 /// Words as the system itself writes them in its dialogs: its font, with the player's own settings for text. Only Windows has a way that needs no window's toolkit.
@@ -483,6 +497,34 @@ pub fn fonts_for(language: &str, bold: bool) -> Vec<(std::path::PathBuf, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads of whatever start have the room for a report of a full stack, but for those with next to none.
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn every_thread_keeps_room_for_the_report() {
+        use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, SetThreadStackGuarantee, WaitForSingleObject};
+        fault::tell(|_| ());
+        unsafe extern "system" fn asks(to: *mut std::ffi::c_void) -> u32 {
+            // (Asked with nothing: it says what there is.)
+            let mut n = 0;
+            // SAFETY: the place of whoever waits for this thread.
+            unsafe {
+                SetThreadStackGuarantee(&mut n);
+                *(to as *mut u32) = n;
+            }
+            0
+        }
+        for (stack, room) in [(1 << 20, true), (128 << 10, false)] {
+            let mut n = u32::MAX;
+            // SAFETY: a thread that writes to a place that waits for it. (0x10000: the size is what is put aside, not what is there at once.)
+            unsafe {
+                let t = CreateThread(std::ptr::null(), stack, Some(asks), &raw mut n as *mut _, 0x10000, std::ptr::null_mut());
+                assert!(!t.is_null());
+                WaitForSingleObject(t, INFINITE);
+            }
+            assert_eq!(n >= 64 << 10 && n < u32::MAX, room, "{stack}: {n}");
+        }
+    }
 
     #[test]
     fn memory_is_taken_filled_and_given_back() {

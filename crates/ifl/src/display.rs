@@ -943,10 +943,23 @@ fn between(card: u64, pictures: u32, following: u64, of: u64, k: &draw::Card) ->
 
 /// (To compare, `switch loads_wait on|off`: loads keep to the limit, as until 2026-12-24.)
 pub static WAITS_FOR_LOADS: AtomicBool = AtomicBool::new(false);
+/// A load goes on by the frames now, as many as there can be: only so many of them are shown as the limit allows (`window`).
+pub fn loads() -> bool {
+    crate::packages::hurries() && !WAITS_FOR_LOADS.load(Relaxed)
+}
+/// The most pictures a second, in thousandths (0: as many as there can be): the player's limit, or one from outside that lets fewer through (`screen::outside`).
+pub fn most() -> u32 {
+    let own = LIMIT.load(Relaxed);
+    outside(own).unwrap_or(own)
+}
+/// The one from outside, where it is what holds the pictures.
+fn outside(own: u32) -> Option<u32> {
+    screen::outside::rate().map(|r| (r * 1e3) as u32).filter(|r| own == 0 || *r < own)
+}
 /// How long a frame lasts by the limit, if one holds the game: the pictures between frames count too. (With V-Sync the display itself holds the frames, where the limit isn't lower than its
 /// rate: two clocks that nearly agree would show a frame twice now and then, or drop one.)
 pub fn step_of() -> Option<Duration> {
-    let limit = LIMIT.load(Relaxed);
+    let limit = most();
     let held = crate::window::rate().is_some_and(|r| limit as f64 >= r * 1e3 - 500.0) && crate::window::SHOWS.get().is_some_and(|s| s.paces());
     (limit > 0 && !held).then(|| Duration::from_secs_f64(crate::between::share() as f64 * 1e3 / limit as f64))
 }
@@ -1026,7 +1039,7 @@ fn pace(_d: usize) {
         }
         (p.since, p.draws, p.runs, p.longest) = (now, c.draws, c.runs, Duration::ZERO);
     }
-    if crate::packages::hurries() && !WAITS_FOR_LOADS.load(Relaxed) {
+    if loads() {
         // (Nobody plays, and a load goes on by one small step after another, many of them one a frame: with a limit of 60 one of 80 frames took 1.35 s, of which it worked a tenth. So it
         // has no limit; but no frame is shorter than a millisecond, which no part of the game is made for.)
         sys::time::sleep_until(p.last + Duration::from_millis(1));
@@ -1034,6 +1047,12 @@ fn pace(_d: usize) {
     } else if let Some(step) = step_of().or(crate::packages::HOLDS.load(Relaxed).then_some(Duration::from_micros(8_333))) {
         // (Nor more than 120 a second behind a cover or a movie, where nothing is to be seen of them.)
         p.next = (p.next + step).max(now - step);
+        // (With a limit from outside a moment sooner or later, by how long that one held the last picture.)
+        if outside(LIMIT.load(Relaxed)).is_some() {
+            let by = screen::outside::shift(crate::between::share());
+            let much = Duration::from_nanos(by.unsigned_abs());
+            p.next = if by < 0 { p.next.checked_sub(much).unwrap_or(p.next) } else { p.next + much };
+        }
         sys::time::sleep_until(p.next);
         WAITED_ALL.fetch_add(now.elapsed().as_micros() as u64, Relaxed);
     }

@@ -18,7 +18,7 @@ mod said;
 pub mod slots;
 pub use emit::{CORNER_WORDS, Class, Shape};
 pub use program::{Parameter, Program, Stage};
-pub use said::TRANSLATOR;
+pub use said::{TRANSLATOR, TRANSLATOR_CODE};
 pub use slots::{Constants, Entry, Kind};
 
 pub const SET_TABLES: u32 = 0;

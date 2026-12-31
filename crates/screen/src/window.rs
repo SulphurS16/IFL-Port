@@ -99,6 +99,8 @@ pub struct Shown<'a> {
     pub image: &'a Image,
     pub number: u32,
     pub size: (u32, u32),
+    /// It is worth waiting for one of the window's images. (Not while something is loaded: the game goes on by its frames, and whoever waits there loads longer.)
+    pub waits: bool,
 }
 
 impl Shared {
@@ -209,7 +211,13 @@ impl Shared {
                 if number <= self.lag.load(Relaxed) && !between {
                     self.g.anti_lag(Some((LagStep::Present, number)));
                 }
+                // (How long the window takes for it tells of a limit from outside: `outside`.)
+                let began = Instant::now();
+                crate::outside::hold();
                 let r = images.present(i, number, makers);
+                if r.is_ok() {
+                    crate::outside::handed(began, Instant::now(), (images.mode == Present::Wait).then(|| Duration::from_nanos(self.step.load(Relaxed))).filter(|s| !s.is_zero()));
+                }
                 if marks {
                     images.reflex_mark(number, Mark::PresentEnd);
                 }
@@ -409,10 +417,10 @@ impl Window {
         // (One between two frames is worth waiting for until a step of the display's behind its moment: the thread that shows holds the images for as long as the display takes to accept one. Until
         // 2026-12-26 it was left out at once, and three of four were made for nothing.)
         let step = Duration::from_nanos(self.shared.step.load(Relaxed));
-        let until = if self.rests { Instant::now() } else if between { when.max(Instant::now()) + step } else { Instant::now() + PATIENCE };
+        let until = if self.rests || !p.waits { Instant::now() } else if between { when.max(Instant::now()) + step } else { Instant::now() + PATIENCE };
         let shared = self.shared.clone();
         let (images, next) = loop {
-            let Some(mut images) = shared.images(until) else { return self.nothing(between) };
+            let Some(mut images) = shared.images(until) else { return self.nothing(between || !p.waits) };
             self.stale |= size != (images.width, images.height);
             // (HDR is wished for, but the display wasn't set to it, or isn't any more: looked at again every two seconds, but only while the system says that the display is set to HDR. A driver may take
             // its time over the answer, up to 10 s where it hangs, and the picture waits: found by another port of the author's, f8526f1.)
@@ -447,21 +455,27 @@ impl Window {
                 Err(Refusal::Lost) => (lost, self.stale) = (true, true),
                 Err(Refusal::Other(e)) => return Err(e),
             }
+            let late = Instant::now() >= until;
+            // (Where none ever came the way they are asked for there is another: Intel's.)
+            if late && !between && p.waits && !ASLEEP.load(Relaxed) && images.another_way() {
+                self.stale = true;
+                return Ok(false);
+            }
             // (The thread that shows needs them meanwhile: it is what gives images back.)
             drop(images);
-            if Instant::now() >= until {
-                return self.nothing(between);
+            if late {
+                return self.nothing(between || !p.waits);
             }
             std::thread::sleep(Duration::from_micros(200));
         };
         if std::mem::take(&mut self.rests) {
             gpu::say(0, "the display takes pictures again");
         }
-        let (to, view): (&Image, &View) = (&images.images[next], &images.views[next]);
+        let (to, view): (&Image, &View) = (&images.images[next.index], &images.views[next.index]);
         let window = (images.width, images.height);
         let mut c = self.g.commands()?;
         c.image(p.image, Access::All, Access::Read);
-        c.image(to, Access::Nothing, Access::Color);
+        c.taken(to);
         c.barriers();
         // (What the display takes is known here.)
         let usual = Hdr { linear: false, paper: 200.0, peak: 200.0 };
@@ -470,16 +484,18 @@ impl Window {
         self.screen.draw(&mut c, p.number, p.size, view, window, place(p.size, window, true), &look)?;
         c.image(to, Access::Color, Access::Present);
         c.barriers();
-        let drawn = self.g.submit(vec![c.finish()], &[], Some(images.signal(next)))?;
+        let drawn = self.g.submit(vec![c.finish()], next.wait.as_slice(), Some(images.signal(next.index)))?;
+        let mut images = images;
+        next.wait.into_iter().for_each(|s| images.waits(s, drawn));
         let version = images.version;
         drop(images);
-        shared.drawn.lock().unwrap().push_back((version, next, when, of, drawn));
+        shared.drawn.lock().unwrap().push_back((version, next.index, when, of, drawn));
         shared.more.notify_one();
         Ok(true)
     }
-    /// No image came: a picture between two frames is left out; for a frame that waited, the display takes nothing now.
-    fn nothing(&mut self, between: bool) -> Result<bool, String> {
-        if !between && !std::mem::replace(&mut self.rests, true) {
+    /// No image came: a picture between two frames is left out, and so is one that isn't worth waiting for; for a frame that waited, the display takes nothing now.
+    fn nothing(&mut self, left_out: bool) -> Result<bool, String> {
+        if !left_out && !std::mem::replace(&mut self.rests, true) {
             gpu::say(1, "the display takes no pictures now: the game goes on without showing any");
         }
         Ok(false)

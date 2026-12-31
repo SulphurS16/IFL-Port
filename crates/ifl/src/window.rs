@@ -6,7 +6,7 @@ use draw::images::Held;
 use draw::{Card, Show};
 use gpu::{IDENTITY, Present, Slots, View, ViewDesc, ViewKind, usage};
 use screen::window::Shown;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -108,7 +108,7 @@ pub fn open() -> Result<(), String> {
     let Some(k) = draw::card() else { return Ok(()) };
     let window = screen::Window::new(k.g, Box::new(move || k.g.surface(w.surface(k.g.instance())?)), size, Present::Wait, false)?;
     let _ = SHOWS.set(window.shows());
-    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now(), even: Default::default(), moments: Moments::new(), rate: Rate::new(), before: None, evenly: Evenly::new() }));
+    *k.window.lock() = Some(Box::new(Frames { window, seen: Vec::new(), told: false, last: Instant::now(), even: Default::default(), moments: Moments::new(), rate: Rate::new(), before: None, evenly: Evenly::new(), due: None }));
     if test {
         sys::window_behind(w.handle());
     } else {
@@ -137,6 +137,18 @@ struct Frames {
     rate: Rate,
     before: Option<Instant>,
     evenly: Evenly,
+    /// When the next of the frames that come while something is loaded is to be seen (`due`).
+    due: Option<Instant>,
+}
+/// Whether one of the frames that come while something is loaded is to be seen now, one every `step` by the limit: they come as fast as they can then, and the others are drawn but never go to the window, which would hold
+/// them up as well. On a line of even steps, so that as many come as the limit allows whatever the game's own pace is: one that came late has the next come sooner, but no more is made up for.
+/// (After two other ports of the author's. Until 2026-12-31 all of them were shown: 300 and more a second under a limit of 60.)
+fn due(next: &mut Option<Instant>, now: Instant, step: Duration) -> bool {
+    let is = next.is_none_or(|d| now >= d);
+    if is {
+        *next = Some((next.unwrap_or(now) + step).max(now));
+    }
+    is
 }
 /// How evenly pictures came since the log last said so: how many, how far off in the mean (ms), how many by more than 2.5 ms.
 static UNEVEN: Mutex<Option<(u64, f64, u64)>> = Mutex::new(None);
@@ -152,6 +164,8 @@ pub static TELEVISION: AtomicBool = AtomicBool::new(true);
 pub static TURNS: AtomicBool = AtomicBool::new(true);
 /// When pictures are on the screen. None: there is no window.
 pub static SHOWS: OnceLock<screen::Shows> = OnceLock::new();
+/// Pictures handed to the window so far.
+pub static SHOWN: AtomicU64 = AtomicU64::new(0);
 /// How frames wait for the display (`shows` in a list of steps, to compare).
 pub static MODE: Mutex<Present> = Mutex::new(Present::Wait);
 /// Whether they really do: a driver may not have the way asked for.
@@ -175,6 +189,12 @@ impl Frames {
 }
 impl Show for Frames {
     fn show(&mut self, k: &'static Card, h: &'static Held, of: (u64, u32), after: Duration) {
+        let loads = crate::display::loads();
+        screen::outside::LOADS.store(loads, Relaxed);
+        let most = crate::display::LIMIT.load(Relaxed);
+        if loads && most > 0 && !due(&mut self.due, Instant::now(), Duration::from_secs_f64(1e3 / most as f64)) {
+            return;
+        }
         let d = h.image.desc;
         self.window.set(*MODE.lock().unwrap(), crate::display::HDR_WANTED.load(Relaxed), if k.between_on.load(Relaxed) { draw::again::MOST as u32 + 1 } else { 0 }, ALONE.load(Relaxed), HDR_ON.load(Relaxed));
         // (With pictures between, every one is shown the same time after the moment it shows, or at once where the display's own steps pace them.)
@@ -207,11 +227,12 @@ impl Show for Frames {
             }
         };
         crate::meter::picture(when);
+        SHOWN.fetch_add(1, Relaxed);
         crate::hitches::picture(when.max(Instant::now()), of.1);
         // (Ten bits a colour: the game's HDR, in HDR10's terms.)
         let coded = d.format.family().0 == 23;
         let look = screen::Look { coded, light: crate::display::light(coded), television: !coded && TELEVISION.load(Relaxed), ..Default::default() };
-        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height) }, &look, when, of));
+        let r = self.number(k, h).and_then(|number| self.window.show(&Shown { image: h.image, number, size: (d.width, d.height), waits: !loads }, &look, when, of));
         crate::display::HDR_TAKEN.store(self.window.takes_hdr(), Relaxed);
         WAITS.store(self.window.waits(), Relaxed);
         // (The driver has to offer it, and the system to have the display set to it: else it would be HDR's terms on an ordinary desktop, about half as bright as it
@@ -506,6 +527,25 @@ mod tests {
         // A size the screen hasn't got keeps the desktop's.
         assert_eq!(way("exclusive", [3840, 1600], Some(120)), How::Alone(MODES[1]));
         assert_eq!(super::way("exclusive", [1920, 1080], None, DESKTOP, &[]), How::Over);
+    }
+    #[test]
+    fn a_loading_screen_shows_as_many_as_the_limit_and_no_more() {
+        // How many of the frames that come every `each` seconds are seen in two seconds at a limit of 60, and the most of them within any one second.
+        let seen = |each: f64| {
+            let (from, mut next, mut l) = (Instant::now(), None, Vec::new());
+            for t in (0..(2.0 / each) as usize).map(|k| k as f64 * each) {
+                if due(&mut next, from + Duration::from_secs_f64(t), Duration::from_secs_f64(1.0 / 60.0)) {
+                    l.push(t);
+                }
+            }
+            (l.len(), l.iter().map(|a| l.iter().filter(|b| (*a..*a + 1.0).contains(*b)).count()).max().unwrap_or(0))
+        };
+        for each in [0.0011, 0.0043, 0.0077, 0.0109, 0.0151] {
+            let (all, most) = seen(each);
+            assert!((118..=121).contains(&all) && most <= 61, "{each}: {all}, {most} in a second");
+        }
+        // (Slower than the limit: every one of them.)
+        assert_eq!(seen(0.02).0, 100);
     }
     #[test]
     fn a_screen_is_found_by_its_name() {

@@ -507,6 +507,14 @@ impl Commands {
         );
     }
 
+    /// An image of a window's, taken to be drawn to: whatever was on it before doesn't matter, but the card may wait for it (`Taken::wait`), so it changes behind that.
+    pub fn taken(&mut self, i: &Image) {
+        self.image(i, Access::Nothing, Access::Color);
+        if let Some(b) = self.images.last_mut() {
+            b.src_stage_mask = vk::PipelineStageFlags2::ALL_COMMANDS;
+        }
+    }
+
     /// An image goes out of the layout of its own for a copy, if it has one and isn't out already: whether it did, and so has to go back (`home`).
     fn leaves(&mut self, i: &Image, to: Access) -> bool {
         let goes = i.apart() && !self.out.contains(&i.raw);
