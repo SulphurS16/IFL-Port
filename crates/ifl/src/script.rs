@@ -37,8 +37,8 @@
 //!   upgrade <name>|0x<number> [<flags>]   (gives the hero an upgrade through the game's own setter: its flags and 7, or those given)
 //!   peek <place> [x|q|d|f|b|s] [<how many>]     poke <place> <kind> <values>...     call <function> <arguments>...
 //!   play <seconds>                 (the test player goes after the mission: fights, goes where its sign stands, does what prompts ask for; hit points and neon kept full)
-//!   fight <seconds> [alive]     words on|off     (a test player that aims and fires at who is after the hero, by the game's clock; `alive`: hit points and
-//!                                  neon are kept full. The texts of menus and HUD into the log as they change)
+//!   fight <seconds> [alive [<how many>]]     words on|off     (a test player that aims and fires at who is after the hero, by the game's clock, until so many are down; `alive`: hit
+//!                                  points and neon are kept full. The texts of menus and HUD into the log as they change)
 //!   spans <name> [<frames>]        (who did what when in so many frames, 20 if not said: <own folder>/<name>-spans.txt, `tools/spans.py`)
 //!   bodies [<metres>]     throw <thing> <x> <y> <z>     (what the physics can throw about near the hero, `object0` the nearest; a thing gets a speed, in
 //!                                  centimetres a second, by the engine's own function)
@@ -240,7 +240,7 @@ enum Step {
     Peek(String, String, u32),
     Poke(String, String, Vec<String>),
     /// The test player fights for so many seconds of the game's; the texts on the screen into the log as they change (`fighter`).
-    Fight(f32, bool, bool),
+    Fight(f32, bool, bool, u32),
     Words(bool),
     Signs(String),
     People(f32),
@@ -441,9 +441,9 @@ fn step(line: &str) -> Result<Step, String> {
         "fight" => Step::Fight(number(1, None)? as f32, match w.get(2) {
             None => false,
             Some(&"alive") => true,
-            Some(w) => return Err(format!("fight <seconds> [alive], not {w}")),
-        }, false),
-        "play" => Step::Fight(number(1, None)? as f32, true, true),
+            Some(w) => return Err(format!("fight <seconds> [alive [<how many>]], not {w}")),
+        }, false, number(3, Some(f64::MAX))? as u32),
+        "play" => Step::Fight(number(1, None)? as f32, true, true, u32::MAX),
         "words" => Step::Words(word(1)? == "on"),
         "bodies" => Step::Bodies(number(1, Some(40.0))? as f32),
         "throw" => Step::Throw(word(1)?.into(), [number(2, None)? as f32, number(3, None)? as f32, number(4, None)? as f32]),
@@ -913,7 +913,7 @@ fn play(line: &str, s: Step) {
                 say!("poke: {e}");
             }
         }
-        Step::Fight(n, alive, goals) => crate::fighter::fight(n, alive, goals),
+        Step::Fight(n, alive, goals, most) => crate::fighter::fight(n, alive, goals, most),
         Step::Words(on) => crate::fighter::tell_words(on),
         Step::Bodies(metres) => {
             if let Err(e) = crate::steps::bodies(metres) {

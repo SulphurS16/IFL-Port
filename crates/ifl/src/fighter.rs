@@ -76,6 +76,7 @@ struct Fight {
     shot: f32,
     side: f32,
     downs: u32,
+    most: u32,
     /// When the game's clock last went on.
     went: Instant,
     /// Whether she goes after the mission too: where its sign stood last, for how long she has been there, and for how long a button is held for a prompt.
@@ -361,11 +362,11 @@ pub fn walk(to: [f32; 2], within: f32, most: f32) {
     drop(n);
     say!("walk: {} after {:.1} s, held up {stuck} times", if left < within { "there".into() } else { format!("still {:.0} m away", left / 100.0) }, since(began));
 }
-/// Fights for so many seconds of the game's; `goals`: and goes after the mission.
-pub fn fight(seconds: f32, alive: bool, goals: bool) {
+/// Fights for so many seconds of the game's, or until `most` are down; `goals`: and goes after the mission.
+pub fn fight(seconds: f32, alive: bool, goals: bool, most: u32) {
     let mut f = FIGHT.lock().unwrap();
     *f = Some(Fight {
-        left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, went: Instant::now(), goals, goal: [0.0; 3], there: 0.0, held: 0.0, times: 0, tired: 0.0, leaps: 0, idle: 0.0, breakables: Vec::new(), looked: 0.0, drone: 0, chased: 0.0, thing: 0, wrecked: Default::default(),
+        left: seconds, clock: clock(), alive, at: 0, on: 0.0, points: 0.0, shot: 0.0, side: 0.0, downs: 0, most, went: Instant::now(), goals, goal: [0.0; 3], there: 0.0, held: 0.0, times: 0, tired: 0.0, leaps: 0, idle: 0.0, breakables: Vec::new(), looked: 0.0, drone: 0, chased: 0.0, thing: 0, wrecked: Default::default(),
     });
     let since = Instant::now();
     while f.is_some() && since.elapsed().as_secs_f32() < 60.0 + seconds * 30.0 {
@@ -401,7 +402,7 @@ pub fn frame() {
     let step = ((now - f.clock) as f32 / 1440.0).clamp(0.0, 0.1);
     f.clock = now;
     f.left -= step;
-    if f.left <= 0.0 {
+    if f.left <= 0.0 || f.downs >= f.most {
         say!("fight: over, {} down{}", f.downs, if f.goals { format!(", {} leaps to where the mission wanted her", f.leaps) } else { String::new() });
         *g = None;
         OVER.notify_all();
