@@ -76,6 +76,8 @@ fn steps(key: &str) -> &'static [i32] {
         "graphics.bloom" => &[0, 25, 50, 75, 100, 125, 150],
         "graphics.sharpening" | "sound.volume" => &[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
         "controls.mouse_sensitivity" | "controls.mouse_sensitivity_up_down" => &[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 175, 200, 250, 300, 400, 500],
+        "controls.dead_zone_left" => &[0, 5, 10, 15, 20, 25, 30, 40, 50],
+        "controls.dead_zone_right" => &[0, 5, 10, 13, 15, 20, 25, 30, 40, 50],
         "game.menu_size" => &[70, 80, 90, 100],
         "game.hud_size" => &[50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150],
         "game.hud_edges" => &[0, 2, 4, 6, 8, 10, 15, 20],
@@ -181,7 +183,8 @@ pub fn called(s: &Setting, value: &str, here: &dyn Here) -> String {
             "100" => fill("{} % (Native)", &[v]),
             _ => share(v),
         },
-        ("graphics.shadow_distance" | "graphics.detail_distance" | "graphics.camera_distance", "100") => fill("{} % (Original)", &[value]),
+        ("graphics.shadow_distance" | "graphics.detail_distance" | "graphics.camera_distance", "100") | ("controls.dead_zone_left", "10") | ("controls.dead_zone_right", "13") => fill("{} % (Original)", &[value]),
+        ("controls.dead_zone_left" | "controls.dead_zone_right", "0") => words("Off"),
         ("graphics.sharpening" | "graphics.motion_blur" | "graphics.depth_of_field" | "graphics.bloom" | "graphics.lens_flares" | "graphics.vignette" | "graphics.film_grain", "0") => words("Off"),
         ("game.hud_width", "0") => words("Centered"),
         ("game.hud_width", "100") => words("Full Width"),
@@ -207,7 +210,7 @@ pub fn called(s: &Setting, value: &str, here: &dyn Here) -> String {
 }
 /// A number the pages in the game show as a bar.
 pub fn is_bar(s: &Setting) -> bool {
-    matches!(s.kind, Kind::Number(..)) && !["display.frame_limit", "display.refresh_rate", "display.hdr_brightness", "saves.backups", "graphics.render_scale"].contains(&s.key)
+    matches!(s.kind, Kind::Number(..)) && !["display.frame_limit", "display.refresh_rate", "display.hdr_brightness", "saves.backups", "graphics.render_scale", "controls.dead_zone_left", "controls.dead_zone_right"].contains(&s.key)
 }
 /// What a setting does, in the player's language; with that it needs a restart, or why it can't be used here.
 pub fn help(s: &Setting, here: &dyn Here) -> String {
@@ -306,6 +309,8 @@ mod tests {
         assert_eq!(turned(&about("display.v_sync"), "off".into(), 1, &Nothing), "on");
         assert_eq!(turned(&about("graphics.sharpening"), "50".into(), -3, &Nothing), "47");
         assert_eq!(turned(&about("graphics.render_scale"), "100".into(), -1, &Nothing), "90");
+        // (In steps, with the game's own among them: a bar beside it leaves no room for their names in most languages.)
+        assert_eq!([1, -1].map(|by| turned(&about("controls.dead_zone_right"), "13".into(), by, &Nothing)), ["15", "10"]);
     }
     #[test]
     fn what_the_card_cant_do_isnt_offered() {

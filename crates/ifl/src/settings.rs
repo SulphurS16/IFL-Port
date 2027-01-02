@@ -191,6 +191,10 @@ fn put(key: &str) {
             crate::mouse::sensitivity([sideways * way("controls.mouse_invert_sideways"), up * way("controls.mouse_invert_up_down")]);
             Ok(())
         }
+        "controls.dead_zone_left" | "controls.dead_zone_right" => {
+            crate::pads::dead_zones([number("controls.dead_zone_left"), number("controls.dead_zone_right")].map(|n| n.clamp(0, 50) as u32));
+            Ok(())
+        }
         "sound.volume" => {
             crate::audio::VOLUME.store(number(key) as u32, Relaxed);
             Ok(())

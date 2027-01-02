@@ -423,9 +423,41 @@ fn controller() -> Stand {
     let Some((_, s)) = stands.iter().find(|s| s.0 == l.last).or(stands.first()) else { return Stand::REST };
     from_sdl(s, &layout())
 }
+/// How far each stick has to go before it counts, left and right, in hundredths of its way: the player's choice. (From another port of the author's, a965ec4, whose engine takes both sticks the same way.)
+static DEAD: [AtomicU8; 2] = [AtomicU8::new(OWN[0].0), AtomicU8::new(OWN[1].0)];
+/// The game's own, as the player reads it and as it is. What goes by the left one begins at the 13 of 127 that the PS4's controller says (0x2a4f50; `scePadGetControllerInformation`). The camera takes the right
+/// one past that (0x2a9bb0) and has a place of its own to begin at, 0.13 of the way both sideways and up (+0x228 and +0x238 of its rig, which 0x171410 is given; read in play 2027-01-02).
+const OWN: [(u8, f32); 2] = [(10, 13.0 / 127.0), (13, 0.13)];
+/// Off is this much: what a stick at rest says is 128, half a step beside the middle.
+const REST: f32 = 0.01;
+/// The player's choice, in hundredths.
+pub fn dead_zones(hundredths: [u32; 2]) {
+    (0..2).for_each(|i| DEAD[i].store(hundredths[i].min(90) as u8, Relaxed));
+}
+/// A stick (0 the left, 1 the right) from the edge of what counts for nothing on: how far past it, of 1.
+fn past(far: f32, which: usize) -> Option<f32> {
+    let dead = (DEAD[which].load(Relaxed) as f32 / 100.0).max(REST);
+    (far > dead).then(|| (far - dead) / (1.0 - dead))
+}
+/// A stick as the game is told it. It keeps its own dead zones, and the stick's way is laid out anew around them: where the player's ends, the game's does. With the game's own nothing is touched.
+fn told(x: f32, y: f32, which: usize) -> [f32; 2] {
+    let ((own, begins), far) = (OWN[which], x.hypot(y));
+    if DEAD[which].load(Relaxed) == own {
+        return [x, y];
+    }
+    past(far, which).map_or([0.0; 2], |p| [x, y].map(|v| v / far * (begins + p * (1.0 - begins))))
+}
+/// A controller's two sticks as the game's bytes.
+fn sticks(axes: [i16; 4]) -> [u8; 4] {
+    let one = |which: usize| {
+        let [x, y] = [0, 1].map(|i| axes[which * 2 + i]);
+        if DEAD[which].load(Relaxed) == OWN[which].0 { [x, y] } else { told(x as f32 / 32767.0, y as f32 / 32767.0, which).map(|v| (v * 32767.0).round() as i16) }
+    };
+    let ([a, b], [c, d]) = (one(0), one(1));
+    [a, b, c, d].map(|v| ((v as i32 + 32768) >> 8) as u8)
+}
 fn from_sdl(s: &sdl::Stand, layout: &Layout) -> Stand {
     let mut buttons = (0..BUTTONS).filter(|b| s.buttons >> b & 1 != 0).fold(0, |a, b| a | layout.pad[b]);
-    let stick = |v: i16| ((v as i32 + 32768) >> 8) as u8;
     let trigger = |v: i16| (v.max(0) >> 7) as u8;
     // (A trigger clicks a little way in. The game's triggers are read by how far they are in: a trigger that does what one of those does hands that on, a
     // button that does presses it all the way.)
@@ -449,7 +481,7 @@ fn from_sdl(s: &sdl::Stand, layout: &Layout) -> Stand {
     let finger = |f: Option<(f32, f32)>| f.map(|(x, y)| ((x.clamp(0.0, 1.0) * (TOUCH[0] - 1) as f32) as u16, (y.clamp(0.0, 1.0) * (TOUCH[1] - 1) as f32) as u16));
     Stand {
         buttons,
-        sticks: std::array::from_fn(|i| stick(s.axes[i])),
+        sticks: sticks(std::array::from_fn(|i| s.axes[i])),
         triggers,
         fingers: s.fingers.map(finger),
         turning: s.turning.unwrap_or_default(),
@@ -653,6 +685,31 @@ mod tests {
             q = held_after(q, [0.0; 3], [0.0, -1.0, 0.0], 0.01);
         }
         assert!(turned(q, [0.0, -1.0, 0.0])[1] > 0.999, "{q:?}");
+    }
+    #[test]
+    fn a_stick_that_hardly_moves_counts_for_nothing() {
+        // (As the game has it: handed on as it is.)
+        for (x, y) in [(0.03, 0.0), (0.2, -0.5), (1.0, 1.0)] {
+            assert_eq!([told(x, y, 0), told(x, y, 1)], [[x, y]; 2]);
+        }
+        assert_eq!(sticks([0, -32768, 900, 32767]), [128, 0, 131, 255]);
+        dead_zones([20, 30]);
+        assert_eq!([told(0.14, 0.14, 0), told(0.2, -0.2, 1)], [[0.0; 2]; 2]);
+        assert_eq!(sticks([4000, -4000, 6000, 6000]), [128; 4]);
+        assert_eq!(sticks([-32768, 0, 0, 32767]), [0, 128, 128, 255]);
+        // (Where the player's ends the game's does, and all the way is all the way.)
+        for (which, dead) in [(0, 0.2), (1, 0.3)] {
+            let (begins, [x, y]) = (OWN[which].1, told(dead + 0.001, 0.0, which));
+            assert!(x > begins && x < begins + 0.002 && y == 0.0);
+            assert!((told(0.0, -1.0, which)[1] + 1.0).abs() < 1e-6);
+        }
+        // (Off: what a stick at rest says still counts for nothing, the lightest push begins where the game does.)
+        dead_zones([0, 0]);
+        for which in 0..2 {
+            assert_eq!([told(0.5 / 127.5, -0.5 / 127.5, which), told(0.0, 0.0, which)], [[0.0; 2]; 2]);
+            assert!(told(0.02, 0.0, which)[0] > OWN[which].1);
+        }
+        dead_zones(OWN.map(|o| o.0 as u32));
     }
     #[test]
     fn keys_and_mouse_buttons_press_the_controllers_buttons() {

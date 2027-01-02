@@ -15,7 +15,7 @@ Upscaling, quality, ray tracing and the camera.	Upscaling والجودة وRay T
 Sharpening, blur, glow and other effects.	الحدة والضبابية والتوهج ومؤثرات أخرى.
 Volume and speakers.	مستوى الصوت ومكبرات الصوت.
 HUD, menus, overlay and language.	HUD والقوائم وOverlay واللغة.
-Mouse and button prompts.	الماوس ورموز الأزرار.
+Mouse, controller and button prompts.	الماوس ووحدة التحكم ورموز الأزرار.
 Every key, mouse button and controller button.	كل مفاتيح لوحة المفاتيح وأزرار الماوس ووحدة التحكم.
 Save folder, backups and PS4 saves.	مجلد الحفظ والنسخ الاحتياطية وملفات حفظ PS4.
 {} of {} trophies earned.	تم ربح {} من أصل {} جائزة.
@@ -123,6 +123,9 @@ Invert Mouse X	عكس محور X للماوس
 Moving the mouse right looks left.	تحريك الماوس إلى اليمين يوجه النظر إلى اليسار.
 Invert Mouse Y	عكس محور Y للماوس
 Moving the mouse forward looks down.	تحريك الماوس إلى الأمام يوجه النظر إلى الأسفل.
+Left Stick Dead Zone	المنطقة الميتة للعصا اليسرى
+Right Stick Dead Zone	المنطقة الميتة للعصا اليمنى
+How far the stick has to move before the game reacts.	المسافة التي يجب أن تتحركها العصا قبل أن تستجيب اللعبة.
 Button Prompts	رموز الأزرار
 The buttons the game shows. Automatic follows what you play with.	الأزرار التي تعرضها اللعبة. تلقائي يتبع ما تلعب به.
 Keyboard & Mouse	لوحة المفاتيح والماوس
