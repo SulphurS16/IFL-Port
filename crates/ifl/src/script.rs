@@ -136,7 +136,7 @@ impl Turn {
     }
 }
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 35] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 36] = [
     ("strands", &draw::play::STRANDS_ON),
     ("voices", &crate::scenes::VOICES),
     ("runs_later", &crate::runs::ON),
@@ -172,6 +172,7 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 35] = [
     ("outside", &screen::outside::ON),
     ("hits_brought", &crate::compute::BRINGS),
     ("hits_back", &crate::compute::BACK_AGAIN),
+    ("hits_split", &crate::compute::SPLITS),
 ];
 enum Step {
     Wait(f64),

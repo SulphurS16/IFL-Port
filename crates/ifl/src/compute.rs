@@ -182,7 +182,7 @@ mod system {
 ///
 /// At its end the job puts all of them back, those that hit something where they bounce to, and then goes through the system's squares of this frame (its part of the list of records, 0x60 bytes each) and moves each to
 /// where its particle is now. So what it has done to the copies goes back to the particles (`followed`): until 2027-01-02 it didn't, and sparks and shards fell through the ground. The squares are left alone: the frame they
-/// belong to is with the card long since, and the number in each that says whose it is was read across the bus one by one, a millisecond a frame within the Neon Singularity, for which the main thread waited.
+/// belong to is with the card long since, and the number in each that says whose it is would be read across the bus one by one.
 struct Brought {
     system: usize,
     particles: usize,
@@ -410,12 +410,20 @@ pub fn settle(late: bool) {
     WAITED[4].fetch_add(t.lights.saturating_sub(t.places) as u64, Relaxed);
     t.lately = (t.lights as f32).max(t.lately * 0.97);
 }
-/// Of a system's results: how many of the list of records are its own.
+/// Of a system's results: how many live, and how many of the list of records are its own.
+const LIVE: usize = 4;
 const SQUARES: usize = 0xc;
 /// What is behind a job's own two numbers, where it has copies: a system that names them, then where the particles lie themselves, how many bytes of them live, and the system they are of. (Each system has two places
 /// for its particles, and takes one frame's from one into the other.)
 const NAMES: usize = 0x10;
 const BACK: usize = 0x110;
+/// Behind that the results as its job is to see them: of so many particles, and without squares.
+const PIECES: usize = 0x130;
+/// So many of a system's particles are followed at once. Each takes some 2 microseconds, and the engine has all of a system's in one job: some 400 sparks of one took 0.75 to 1 ms in every frame, and everybody waited for
+/// that one job (found 2027-01-02 in the run `sg2`).
+const AT_ONCE: u32 = 48;
+/// Off (`switch hits_split off`, to compare): all in one job, as the engine has it.
+pub static SPLITS: AtomicBool = AtomicBool::new(true);
 for_game! {
     /// The engine's job for one system with copies (0x480c40), and what it did to them goes back to the particles themselves. (Into memory the processor writes well, it just doesn't read well there.)
     fn followed(what: usize) {
@@ -466,11 +474,14 @@ fn goes_on(l: &[(usize, [f32; 3], [f32; 3])], b: &Brought, kind: usize, live: us
 }
 /// What these systems' particles hit is looked through by the engine's jobs (0x480c40), as 0x4809a0 starts them; 0x480f20 waits for them. With each where its copy is, if there is one (`Brought`).
 fn look_through(particles: usize, l: &[(usize, Option<usize>)]) {
-    if l.is_empty() {
+    // (How many of the system's are followed by one job: all of them, where they are followed where they lie.)
+    let pieces = |copy: Option<usize>| copy.map_or(1, |to| get::<u32>(to + LIVE).div_ceil(if SPLITS.load(Relaxed) { AT_ONCE } else { u32::MAX }).max(1));
+    let all: u32 = l.iter().map(|x| pieces(x.1)).sum();
+    if all == 0 {
         return;
     }
     let jobs = host::at(JOBS);
-    let list = theirs::job_memory()(jobs, (l.len() * 0x18 + 0x18) as u32, 16);
+    let list = theirs::job_memory()(jobs, all * 0x18 + 0x18, 16);
     if list == 0 {
         return;
     }
@@ -478,28 +489,34 @@ fn look_through(particles: usize, l: &[(usize, Option<usize>)]) {
     unsafe {
         std::ptr::write_bytes(list as *mut u8, 0, 0x18);
         let mut n = 0;
-        for &(s, copy) in l {
-            let what = theirs::job_memory()(jobs, if copy.is_some() { BACK as u32 + 0x18 } else { 0x10 }, 16);
-            if what == 0 {
-                break;
-            }
-            // (Of the system the job reads three things alone: its kind, its results and where its particles are.)
-            *(what as *mut usize) = copy.map_or(s, |to| {
-                let (one, kind) = (what + NAMES, get::<usize>(s + system::KIND));
-                std::ptr::write_bytes(one as *mut u8, 0, BACK - NAMES);
-                for (o, v) in [(system::KIND, kind), (system::RESULTS, to), (system::PARTICLES, to + BEHIND)] {
-                    *((one + o) as *mut usize) = v;
+        'systems: for &(s, copy) in l {
+            for i in 0..pieces(copy) {
+                let what = theirs::job_memory()(jobs, if copy.is_some() { PIECES as u32 + TOLD_OF as u32 } else { 0x10 }, 16);
+                if what == 0 {
+                    break 'systems;
                 }
-                *((to + SQUARES) as *mut u32) = 0;
-                *((what + BACK) as *mut [usize; 3]) = [get(s + system::PARTICLES), get::<u32>(to + 4) as usize * get::<u32>(kind + BYTES) as usize, s];
-                one
-            });
-            *((what + 8) as *mut u32) = theirs::by_chance()(host::at(0x82228b0));
-            let one = list + 0x18 + n * 0x18;
-            *(one as *mut u32) = 0;
-            *((one + 8) as *mut usize) = if copy.is_some() { followed as *const () as usize } else { host::at(FOLLOWS) };
-            *((one + 0x10) as *mut usize) = what;
-            n += 1;
+                // (Of the system the job reads three things alone: its kind, its results and where its particles are. Of its results how many there are, which squares are its own, and the box around it.)
+                *(what as *mut usize) = copy.map_or(s, |to| {
+                    let (one, kind) = (what + NAMES, get::<usize>(s + system::KIND));
+                    let (each, first) = (get::<u32>(kind + BYTES) as usize, (i * AT_ONCE) as usize);
+                    let many = (get::<u32>(to + LIVE) as usize - first).min(if SPLITS.load(Relaxed) { AT_ONCE as usize } else { usize::MAX });
+                    std::ptr::write_bytes(one as *mut u8, 0, BACK - NAMES);
+                    std::ptr::copy_nonoverlapping(to as *const u8, (what + PIECES) as *mut u8, TOLD_OF);
+                    *((what + PIECES + LIVE) as *mut u32) = many as u32;
+                    *((what + PIECES + SQUARES) as *mut u32) = 0;
+                    for (o, v) in [(system::KIND, kind), (system::RESULTS, what + PIECES), (system::PARTICLES, to + BEHIND + first * each)] {
+                        *((one + o) as *mut usize) = v;
+                    }
+                    *((what + BACK) as *mut [usize; 3]) = [get::<usize>(s + system::PARTICLES) + first * each, many * each, s];
+                    one
+                });
+                *((what + 8) as *mut u32) = theirs::by_chance()(host::at(0x82228b0));
+                let one = list + 0x18 + n * 0x18;
+                *(one as *mut u32) = 0;
+                *((one + 8) as *mut usize) = if copy.is_some() { followed as *const () as usize } else { host::at(FOLLOWS) };
+                *((one + 0x10) as *mut usize) = what;
+                n += 1;
+            }
         }
         *((list + 4) as *mut i32) = n as i32;
         *((particles + 0x2f8) as *mut usize) = list;
