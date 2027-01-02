@@ -760,6 +760,10 @@ impl Joint {
             Joint { object, number, now: *((joints + 64 * number as usize) as *const [f32; 16]), joints, owner: word(0x88), count: *((object + 0x54) as *const u16) as u32, bones: word(8) }
         }
     }
+    /// What tells it from others.
+    pub fn name(&self) -> (usize, u32) {
+        (self.object, self.number)
+    }
     /// Where it is by now, wherever that is.
     fn looked_at(&self) -> Option<[f32; 16]> {
         look::<16>(self.joints + 64 * self.number as usize)
@@ -1606,6 +1610,8 @@ struct Between {
     sliding: Vec<(u64, Vec<f32>, [f32; 2])>,
     /// Where the letters' corners were carried along to (by where the game has them), each as often as it was.
     copies: Vec<(usize, usize)>,
+    /// How far each of them went in the last step, by the joint or the text.
+    slid: QuickMap<(usize, u32), f32>,
     /// People whose bones the frame doesn't say twice.
     others: Vec<Person>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
@@ -1877,8 +1883,16 @@ impl Between {
             a.lamps.fill(Goes::Unknown);
             a.bones.clear();
         }
+        let hud = &self.notes.hud;
+        let shapes = hud.slides.iter().zip(&a.slides).filter_map(|(s, d)| d.map(|d| (s.on.name(), d[12].abs().max(d[13].abs()))));
+        let texts = hud.texts.iter().zip(&a.texts).filter_map(|(t, d)| d.map(|d| (t.2.name(), d[0].abs().max(d[1].abs()))));
+        self.slid = shapes.chain(texts).collect();
         self.ahead = a;
         known
+    }
+    /// How far a shape or a text of the HUD may go until the next frame (`marks::far`).
+    fn far(&self, name: (usize, u32)) -> f32 {
+        crate::marks::far(self.slid.get(&name).copied().unwrap_or(0.0))
     }
     /// The same while the next frame is made.
     fn look_now(&self, k: &'static Card, world: &M4, back: &M4, people: &[Person], a: &mut Ahead) {
@@ -1909,8 +1923,8 @@ impl Between {
         a.bones.extend(people.iter().zip(bones).filter_map(|(p, b)| Some((p.bones, b.into_inner().unwrap()?))));
         (a.lamps, a.glows) = (lamps.into_inner().unwrap(), glows.into_inner().unwrap());
         a.signs = notes.hud.signs.iter().map(|s| s.looked_at()).collect();
-        a.slides = notes.hud.slides.iter().map(|s| s.on.looked_at().filter(|n| *n != s.on.now && s.on.is_there()).and_then(|n| s.goes(&n))).collect();
-        a.texts = notes.hud.texts.iter().map(|t| t.2.went()).collect();
+        a.slides = notes.hud.slides.iter().map(|s| s.on.looked_at().filter(|n| *n != s.on.now && s.on.is_there()).and_then(|n| s.goes(&n, self.far(s.on.name())))).collect();
+        a.texts = notes.hud.texts.iter().map(|t| t.2.went(self.far(t.2.name()))).collect();
     }
     /// The same by what was noted of the next frame.
     fn look_at(&self, next: &Notes, world: &M4, back: &M4, people: &[Person], a: &mut Ahead) {
@@ -1925,10 +1939,10 @@ impl Between {
         a.lamps = self.notes.lamps.iter().map(|l| goes(&l.of)).collect();
         a.glows = self.notes.glows.iter().map(|g| g.goes(next.glows.iter().find(|x| x.lamp == g.lamp)?)).collect();
         a.signs = self.notes.hud.signs.iter().map(|s| next.hud.signs.iter().find_map(|n| s.goes_to(n)).unwrap_or(s.now)).collect();
-        let slides: QuickMap<(usize, u32), &Joint> = next.hud.slides.iter().map(|s| ((s.on.object, s.on.number), &s.on)).collect();
-        let slid = |s: &crate::marks::Slide| s.goes(&slides.get(&(s.on.object, s.on.number)).filter(|n| n.is(&s.on))?.now);
+        let slides: QuickMap<(usize, u32), &Joint> = next.hud.slides.iter().map(|s| (s.on.name(), &s.on)).collect();
+        let slid = |s: &crate::marks::Slide| s.goes(&slides.get(&s.on.name()).filter(|n| n.is(&s.on))?.now, self.far(s.on.name()));
         a.slides = self.notes.hud.slides.iter().map(slid).collect();
-        a.texts = self.notes.hud.texts.iter().map(|t| next.hud.texts.iter().find_map(|n| t.2.goes_to(&n.2))).collect();
+        a.texts = self.notes.hud.texts.iter().map(|t| next.hud.texts.iter().find_map(|n| t.2.goes_to(&n.2, self.far(t.2.name())))).collect();
         a.bones.clear();
         // (Any joint of theirs says where the game has their bones. They stay as they are until the last picture of that frame is done.)
         let whose = |p: &Person| there.values().find(|j| j.object == p.of.object && j.joints == p.of.joints && j.owner == p.of.owner && j.count == p.of.count && j.bones != 0).map(|j| j.bones);

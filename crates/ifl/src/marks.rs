@@ -55,8 +55,11 @@ pub struct Slide {
     pub rows: [f32; 16],
     pub on: Joint,
 }
-/// Further than this from one frame to the next (in the menus' units, 1080 to the screen's height) something was put somewhere else.
-const FAR: f32 = 300.0;
+/// Further than this from one frame to the next (in the menus' units, 1080 to the screen's height) something was put somewhere else. `last`: how far it went in the step before, as what slides goes by much the same again: at 30
+/// frames a second a page of the pause menu does 450 a frame.
+pub fn far(last: f32) -> f32 {
+    (last * 2.5 + 100.0).max(300.0)
+}
 /// A text's box, and what where its letters stand goes by: what it is (its class, its text's number, what it hangs on); where it stands on the screen; how far its text is shifted in it, and the two rows that turn such
 /// a shift into one on the screen.
 #[derive(Clone)]
@@ -112,24 +115,28 @@ impl Text {
         flat.then(|| Some(Text { rows: [[m[0], m[1]], [m[4], m[5]]], ..Text::of(at, shifted)? })).flatten()
     }
     /// How far it has gone by now.
-    pub fn went(&self) -> Option<[f32; 2]> {
-        self.goes_to(&Text::of(self.at, self.shifted)?)
+    pub fn went(&self, far: f32) -> Option<[f32; 2]> {
+        self.goes_to(&Text::of(self.at, self.shifted)?, far)
     }
-    /// How far it goes to where the next frame has it, if that is the same text.
-    pub fn goes_to(&self, next: &Text) -> Option<[f32; 2]> {
+    /// What tells it from others.
+    pub fn name(&self) -> (usize, u32) {
+        (self.at, u32::MAX)
+    }
+    /// How far it goes to where the next frame has it, if that is the same text and no further than `far`.
+    pub fn goes_to(&self, next: &Text, far: f32) -> Option<[f32; 2]> {
         if (next.at, next.is) != (self.at, self.is) {
             return None;
         }
         let shift = [0, 1].map(|k| next.shift[k] - self.shift[k]);
         let d = [0, 1].map(|k| next.place[k] + shift[0] * self.rows[0][k] + shift[1] * self.rows[1][k] - self.place[k]);
-        (d.iter().all(|x| x.abs() < FAR) && d != [0.0; 2]).then_some(d)
+        (d.iter().all(|x| x.abs() < far) && d != [0.0; 2]).then_some(d)
     }
 }
 impl Slide {
-    /// What its rows change by until the next frame, which has its joint at `next`, in the menus' units. None: it stays, or was put somewhere else.
+    /// What its rows change by until the next frame, which has its joint at `next`, in the menus' units. None: it stays, or was put somewhere else (further than `far`).
     ///
     /// (In the plane alone: such a joint often has no third axis, so there is no way back from it as a whole.)
-    pub fn goes(&self, next: &[f32; 16]) -> Option<[f32; 16]> {
+    pub fn goes(&self, next: &[f32; 16], far: f32) -> Option<[f32; 16]> {
         let (now, r) = (&self.on.now, &self.rows);
         if now == next {
             return None;
@@ -150,7 +157,7 @@ impl Slide {
                 d[4 * i + k] = from[0] * turn[0][k] + from[1] * turn[1][k] + w * next[12 + k] - at[k];
             }
         }
-        (d.iter().all(|x| x.is_finite()) && d[12].abs() < FAR && d[13].abs() < FAR && d.iter().any(|x| x.abs() > 1e-4)).then_some(d)
+        (d.iter().all(|x| x.is_finite()) && d[12].abs() < far && d[13].abs() < far && d.iter().any(|x| x.abs() > 1e-4)).then_some(d)
     }
 }
 /// Whether they go along (`between signs on|off` in a list of steps, to compare).
@@ -320,12 +327,14 @@ mod tests {
         // A box of 30 by 20 that stands 10 to the right of its joint; the joint goes 200 to the left.
         let rows = [30.0, 0.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 110.0, 50.0, 0.0, 1.0];
         let s = Slide { rows, on: Joint::at(joint(1.0, 100.0)) };
-        let d = s.goes(&joint(1.0, -100.0)).unwrap();
+        let d = s.goes(&joint(1.0, -100.0), far(0.0)).unwrap();
         assert_eq!(d, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -200.0, 0.0, 0.0, 0.0]);
         // It grows to twice its size where it is: the box too, and what it stands off.
-        let d = s.goes(&joint(2.0, 100.0)).unwrap();
+        let d = s.goes(&joint(2.0, 100.0), far(0.0)).unwrap();
         assert_eq!([d[0], d[5], d[12], d[13]], [30.0, 20.0, 10.0, 0.0]);
-        assert_eq!(s.goes(&joint(1.0, 100.0)), None);
-        assert_eq!(s.goes(&joint(1.0, 900.0)), None);
+        assert_eq!(s.goes(&joint(1.0, 100.0), far(0.0)), None);
+        // (Much further than that it was put somewhere else, unless it was as fast before.)
+        assert_eq!(s.goes(&joint(1.0, 600.0), far(0.0)), None);
+        assert_eq!(s.goes(&joint(1.0, 600.0), far(400.0)).unwrap()[12], 500.0);
     }
 }
