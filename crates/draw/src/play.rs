@@ -166,6 +166,9 @@ pub struct Player {
     /// Whether the pass under way has a label (for profilers), and a stretch of its draws with one pipeline (`GPU_LABELS=switches`):
     /// the programs it has, and what kind they are.
     labelled: bool,
+    /// `Card::parted`, and the pass under way: its name, and what its last draws were drawn with where that is told apart.
+    parted: u8,
+    pass: Option<(String, String)>,
     switch: Option<(usize, usize, String)>,
     /// `Card::bare` as it was when the list began.
     bare: u8,
@@ -206,6 +209,8 @@ pub struct Player {
     pub trail: Vec<(u32, String)>,
     /// Where a step of the port's own comes in the place of some of the frame's (`instead`), and the recording up to there once it was met.
     known: Option<std::sync::Arc<Known>>,
+    /// What says where the large squares of the draw at hand may be worked out by blocks of points: it has a pass of its own for that (`blocks`).
+    rates: Option<std::sync::Arc<crate::blocks::Rates>>,
     /// The frame's motion and depth, for the motion blur's steps; while those are under way: the picture of the port's own they look at.
     moves: Option<crate::blur::Moves>,
     blurs: Option<std::sync::Arc<crate::blur::Ours>>,
@@ -307,7 +312,13 @@ impl Player {
     /// `now`: goes on counting from the last one's.
     pub fn new(k: &'static Card, now: u32, lane: gpu::Lane, job: u64, slot: usize) -> Result<Player, String> {
         let c = k.g.commands_on(lane)?;
-        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, small: Vec::new(), small_binds: Vec::new(), few_words: Vec::new(), tables: Default::default(), brought: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, moves: None, blurs: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+        Ok(Player { k, c, lane, job, slot, touched: Vec::new(), touched_images: Vec::new(), phase: Phase::Open, unsaid: false, now: now + 1, colors: [None; 8], depth: None, area: (0, 0, 0), told: Told::default(), read: Vec::new(), written: Vec::new(), wrote: false, numbers: true, reads_numbers: false, flushed: Vec::new(), depth_seen_before: false, labelled: false, parted: if lane == gpu::Lane::Main { k.parted.load(Relaxed) } else { 0 }, pass: None, switch: None, bare: k.bare.load(Relaxed), skip: k.skip.lock().clone(), copied: false, parts: Default::default(), changed: Vec::new(), once: false, small: Vec::new(), small_binds: Vec::new(), few_words: Vec::new(), tables: Default::default(), brought: Vec::new(), counting: None, counted: Vec::new(), asked: Vec::new(), marks: Vec::new(), on_card: Vec::new(), card_marks: lane == gpu::Lane::Apart && k.card_marks.load(Relaxed), counts: Counts::default(), ahead: Vec::new(), trail: Vec::new(), map: None, casts: (lane == gpu::Lane::Main).then(|| k.casts.lock().clone()).flatten(), known: None, rates: None, moves: None, blurs: None, cut: None, alone: None, done: Vec::new(), when: When::Always, after: false, look: k.look.lock().clone(), looked: Vec::new(), picked: None })
+    }
+    /// For the log (`Card::parted`): the card notes when this is done.
+    pub(crate) fn part_done(&mut self, name: &str) {
+        if self.parted > 0 && let Some(q) = self.note() {
+            self.trail.push((q, name.into()));
+        }
     }
     /// For the trail: when the card comes to this recording, all it waits for behind it.
     pub(crate) fn begins(&mut self) {
@@ -526,6 +537,9 @@ impl Player {
             }
             self.c.end();
             self.phase = Phase::Open;
+            if let Some((name, with)) = self.pass.take() {
+                self.part_done(&if with.is_empty() { name } else { format!("{name}|{with}") });
+            }
             if std::mem::take(&mut self.wrote) {
                 self.numbers = true;
                 self.wait_all();
@@ -1164,6 +1178,9 @@ impl Player {
         if label {
             self.c.label_end();
         }
+        if self.parted > 0 {
+            self.part_done(&format!("run {}", r.program.name));
+        }
         self.step_done(|_| format!("run {} {:?}\n      {}", r.program.name, if let Groups::Count(n) = r.groups { Some(n) } else { None }, m.notes.get(r.set as usize).map_or("", |n| n)));
         if self.k.trail.load(Relaxed) && let Groups::Count([x, y, z]) = r.groups {
             let leaves = Some(&*self.k.bench.lock()).filter(|b| b.0 == r.program.name).map(|b| b.1.clone());
@@ -1241,6 +1258,9 @@ impl Player {
         // (What it draws first is known in a moment: `draw`.)
         self.c.mile(0);
         self.unsaid = true;
+        if let Some(r) = &self.rates {
+            self.c.rate(&r.view, self.k.g.caps.coarse);
+        }
         self.c.begin(&p);
         self.phase = Phase::Pass;
         self.counts.passes += 1;
@@ -1321,6 +1341,13 @@ impl Player {
                 }
             }
         }
+        // (Flat particles: how long they take the card is asked each time, and where that is long enough their large squares are worked out by blocks.)
+        let smoke = d.pipeline.programs().1.filter(|p| (p.hand || p.name == crate::programs::FLAT[1]) && self.lane == gpu::Lane::Main && self.alone.is_none()).map(|p| p.hand);
+        let mut asked = [None; 3];
+        if smoke == Some(true) {
+            crate::blocks::DRAWN[0].fetch_add(1, Relaxed);
+            self.by_blocks(m, d, s, &mut asked);
+        }
         let images = |s: &Set| &m.images[s.images.0 as usize..s.images.1 as usize];
         // What is really looked at where another stands in its place: that one has to be finished. (Until 2026-12-26 the check went by the one the draw names, which nothing draws to any more from the
         // step on. With an upscaler and a scene smaller than the picture, what copies the picture came before the last of it was there: the overlay stood in shreds.)
@@ -1331,7 +1358,7 @@ impl Player {
         let uncounted = s.quads && matches!(d.corners, Corners::Indirect { indices: None, .. }) && !self.ahead.iter().any(|a| a.0 == made);
         // (Numbers written since the pass began, or before one that goes on from another list: a wait has to name them, and none can be within a pass.)
         let unread = self.numbers && matches!(d.corners, Corners::Indirect { .. });
-        let mut changes = uncounted || unread || self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
+        let mut changes = uncounted || unread || self.rates.is_some() || self.phase != Phase::Pass || !same(self.depth, s.depth) || (0..8).any(|i| !same(self.colors[i], s.colors[i]));
         // What it looks at must be finished; but what it reads of its own targets is what the console's card would read: what the
         // pass drew so far may or may not be there, all before the engine's last word that it must be finished is (`flush`). (Were
         // they drawn before the pass began, it begins after a wait.) In the same way it may write the depth target the pass read.
@@ -1349,13 +1376,27 @@ impl Player {
             self.count_ahead(m, op);
             self.begin(s.colors, s.depth);
             // (For profilers: the pass named by its size, its targets' formats and its first draw's programs.)
-            if self.c.labelled() {
+            if self.c.labelled() || self.parted > 0 {
                 let f = |t: &Target| format!("{:?}", t.format);
                 let targets: Vec<String> = s.colors.iter().flatten().map(|t| f(t)).chain(s.depth.map(|t| format!("depth {}", f(t)))).collect();
                 let name = format!("pass {}x{}x{} {}: {}", self.area.0, self.area.1, self.area.2, targets.join("+"), d.pipeline.names());
-                self.c.label(&name);
-                self.labelled = true;
+                if self.c.labelled() {
+                    self.c.label(&name);
+                    self.labelled = true;
+                }
+                if self.parted > 0 {
+                    let split = self.parted > 1 && self.k.split.lock().contains(&name);
+                    self.pass = Some((name, if split { d.pipeline.names() } else { String::new() }));
+                }
             }
+        }
+        // (In a pass that is told apart by what it draws with: what was drawn until now is done.)
+        if let Some((name, with)) = self.pass.as_mut().filter(|p| !p.1.is_empty())
+            && let now = d.pipeline.names()
+            && *with != now
+        {
+            let done = format!("{name}|{}", std::mem::replace(with, now));
+            self.part_done(&done);
         }
         let mut own = (false, false);
         for i in sets.iter().flatten().flat_map(|s| images(s)) {
@@ -1389,7 +1430,8 @@ impl Player {
         if self.skips(&d.pipeline) {
             return;
         }
-        let Some(pipeline) = d.pipeline.get(self.k.programs) else {
+        let planned = d.blocks.filter(|_| self.rates.is_some()).unwrap_or(d.pipeline);
+        let Some(pipeline) = planned.get(self.k.programs) else {
             self.counts.lost += 1;
             return;
         };
@@ -1408,7 +1450,7 @@ impl Player {
             self.look(s, "a");
         }
         let (c, told) = (&mut self.c, &mut self.told);
-        let a = d.pipeline as *const Planned as usize;
+        let a = planned as *const Planned as usize;
         let switched = told.pipeline != a;
         if std::mem::take(&mut self.unsaid) {
             let (v, p) = d.pipeline.programs();
@@ -1456,6 +1498,12 @@ impl Player {
         }
         self.count(true);
         let k = self.k;
+        if self.rates.is_some() {
+            self.c.words(0, &[(s.depth.map_or(0, |t| t.height) as f32 / 2.0).to_bits()]);
+        }
+        if smoke.is_some() {
+            asked[1] = self.note();
+        }
         let instances = if self.bare == 2 { 0 } else { d.instances };
         match d.corners {
             // (Fours without indices take them from a list of ours.)
@@ -1483,11 +1531,20 @@ impl Player {
                 self.c.draw_indirect(&piece.buffer, at, indices.is_some(), 1, 0);
             }
         }
+        if let Some(ours) = smoke {
+            asked[2] = self.note();
+            k.blocks.costs.lock().ask(k.g, ours, asked);
+        }
         if looks {
             self.look(s, "b");
         }
         if both {
             self.both(s, kept);
+        }
+        if self.rates.take().is_some() {
+            // (Nothing else is made for such a pass.)
+            self.end_pass();
+            self.told.pipeline = 0;
         }
         self.pick(s, d.pipeline);
         self.step_done(|p| {
@@ -1502,6 +1559,37 @@ impl Player {
             let notes = |i: u32| m.notes.get(i as usize).map_or("", |n| n);
             format!("draw {what} x {} with {} to {}; view {:?} cut {:?}; {:?}; blend {}{}\n      {}\n    pixels:\n      {}", d.instances, d.pipeline.names(), t.join(" "), s.view.0, s.view.1, s.raster, d.pipeline.blending(), if switched { "; switched" } else { "" }, notes(d.vertex), notes(d.pixel)) + &numbers
         });
+    }
+    /// The card's time once it is through with all so far.
+    fn note(&mut self) -> Option<u32> {
+        let q = self.k.g.query(gpu::Query::Time)?;
+        self.c.note_time(q);
+        Some(q)
+    }
+    /// In front of a draw of flat particles: where it pays, outlines are looked for, and the draw gets a pass of its own in which its large squares are worked out by blocks elsewhere (`blocks`).
+    fn by_blocks(&mut self, m: &Made, d: &crate::list::Draw, s: &Stand, asked: &mut [Option<u32>; 3]) {
+        let k = self.k;
+        let on = k.blocks.costs.lock().by_blocks(k.g) && k.g.caps.coarse > 0;
+        let Some(depth) = s.depth.filter(|t| on && d.blocks.is_some() && t.layers == 1 && (t.view.desc.mip, t.view.desc.layer) == (0, 0)) else { return };
+        // (Its number in the card's table, as the draw's own pixel program looks at it; the two numbers that lead from a depth to a distance, out of the vertex program's constants.)
+        let (Some(pixels), corners) = (m.sets.get(d.pixel as usize), &m.sets[d.vertex as usize]) else { return };
+        let record = |s: &Set| &m.uniforms[s.uniforms.0 as usize];
+        let Some(i) = m.images[pixels.images.0 as usize..pixels.images.1 as usize].iter().find(|i| !i.writes && std::ptr::eq(i.held, depth.held)) else { return };
+        let Some(eye) = crate::programs::eye(d.pipeline.programs().0).and_then(|at| m.uniforms.get(corners.uniforms.0 as usize + at)).filter(|u| !u.piece.twin && u.size >= 40) else { return };
+        // SAFETY: the stage's record and its constants, which the processor wrote for this frame and sees; the card reads them once this is handed over.
+        let (entry, way) = unsafe { (((record(pixels).piece.from + record(pixels).at as usize) as *const u32).add(i.word as usize).read(), ((eye.piece.from + eye.at as usize + 32) as *const [u32; 2]).read_unaligned()) };
+        let [a, b] = way.map(f32::from_bits);
+        if !(a.is_finite() && b.is_finite() && b > 0.0) {
+            return;
+        }
+        let Some(r) = k.blocks.rates(k.g, (depth.width, depth.height)) else { return };
+        self.outside();
+        asked[0] = self.note();
+        k.blocks.look(k, &mut self.c, entry, &r, way);
+        self.told.runs_anew();
+        self.step_done(|_| "outlines for smoke".into());
+        crate::blocks::DRAWN[1].fetch_add(1, Relaxed);
+        self.rates = Some(r);
     }
     /// For profilers: a label for each stretch of a pass's draws with one pipeline, saying which of its programs changed and what kind
     /// the programs before and now are (`k` its pixel program discards, `z` writes depth, `m` writes memory, `e` has its tests early,

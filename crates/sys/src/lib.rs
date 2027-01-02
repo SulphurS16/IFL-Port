@@ -19,6 +19,7 @@ pub enum Access {
 }
 
 /// Memory in pieces of `PAGE`: address space is taken first, and filled where it is used.
+pub mod card;
 pub mod cores;
 pub mod pieces;
 #[cfg(windows)]

@@ -1,3 +1,4 @@
 # A translator's own name (`TRANSLATOR_CODE`), the earlier one's it goes by, and why: every program play can use comes out the very same, word for word. Then what was prepared for that one stays good.
 # How that is shown: `cargo run --release -p shaders --example same -- <pack> <a list written by the earlier one>`, docs/TESTING.md.
 1de6ccc5b84aec3e 29ee23af43736120 2026-12-31, from 0.1.0: the lane of v_readlane_b32 and tables found by a program's own address. Of 10,977 programs one comes out otherwise, 038eedc80f8b1fc1, a view of how many lamps there are that nothing in play draws.
+3554238e28b21a93 29ee23af43736120 2027-01-02, from 0.1.0: `Options::blends`, for AMD's cards alone (the store goes by that besides this name). For all others the same one program of 10,977 comes out otherwise as above.

@@ -46,6 +46,8 @@ pub struct Commands {
     pub(crate) lane: Lane,
     /// What it said last of what it does (`miles`).
     pub(crate) mile: u32,
+    /// For the pass begun next: what says how large the blocks are in each tile of it, and how wide a tile is (`rate`).
+    rate: Option<(vk::ImageView, u32)>,
 }
 
 // SAFETY: a recording moves between threads only as a whole.
@@ -197,6 +199,7 @@ fn of(a: Access) -> (vk::PipelineStageFlags2, vk::AccessFlags2, vk::ImageLayout)
         Access::Host => (S::HOST, A::HOST_READ, L::GENERAL),
         Access::Build => (S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR | A::SHADER_READ, L::GENERAL),
         Access::Trace => (shaders, A::ACCELERATION_STRUCTURE_READ_KHR, L::GENERAL),
+        Access::Rate => (S::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR, A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR, L::GENERAL),
         Access::All => (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE, L::GENERAL),
     }
 }
@@ -224,7 +227,7 @@ impl Gpu {
                 g.iter().position(|x| x.0 == Lane::Apart && x.1 <= done).map(|i| g.swap_remove(i).2)
             };
             let r = self.begin_in(free, a.family)?;
-            return Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true, out: Vec::new(), lane, mile: 0 });
+            return Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: true, out: Vec::new(), lane, mile: 0, rate: None });
         }
         // (Those begun ahead before it was asked for recordings to submit more than once are of no use then.)
         let ready = self.ready_commands.lock().pop().and_then(|r| {
@@ -246,7 +249,7 @@ impl Gpu {
                 self.begin(free)?
             }
         };
-        Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false, out: Vec::new(), lane, mile: 0 })
+        Ok(Commands { gpu: self, begun: Begun::new(self), cmd: r.raw, r: Some(r), images: Vec::new(), memory: Default::default(), compute_only: false, out: Vec::new(), lane, mile: 0, rate: None })
     }
 
     /// Begins the recordings the device is done with again, ahead of who needs them.
@@ -575,6 +578,11 @@ impl Commands {
 
     // --- Passes and state ---------------------------------------------------------------------------------------------
 
+    /// The pass begun next has an image that says how large the blocks of pixels may be its pixel programs run for (`usage::RATE`), one number for each tile so many points wide. Every pipeline in it has to be made for that
+    /// (`PipelineDesc::coarse`).
+    pub fn rate(&mut self, v: &View, tile: u32) {
+        self.rate = Some((v.raw, tile));
+    }
     pub fn begin(&mut self, p: &Pass) {
         self.barriers();
         let load = |l: Load| match l {
@@ -616,6 +624,11 @@ impl Commands {
             if v.desc.format.depth().class() == crate::FormatClass::DepthStencil {
                 info = info.stencil_attachment(&s);
             }
+        }
+        let mut rate = vk::RenderingFragmentShadingRateAttachmentInfoKHR::default();
+        if let Some((v, tile)) = self.rate.take() {
+            rate = rate.image_view(v).image_layout(vk::ImageLayout::GENERAL).shading_rate_attachment_texel_size(vk::Extent2D { width: tile, height: tile });
+            info = info.push_next(&mut rate);
         }
         // SAFETY: recording.
         unsafe { self.gpu.dev.cmd_begin_rendering(self.cmd, &info) };

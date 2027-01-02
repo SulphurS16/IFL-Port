@@ -380,7 +380,13 @@ impl Gpu {
             .dynamic_state(&dy)
             .layout(self.layout)
             .push_next(&mut ri);
-        let flags = self.capture() | self.looped();
+        // (Each triangle's word takes the place of the pipeline's own; of that and the pass's image the smaller block counts.)
+        let mut rate = vk::PipelineFragmentShadingRateStateCreateInfoKHR::default().fragment_size(vk::Extent2D { width: 1, height: 1 }).combiner_ops([vk::FragmentShadingRateCombinerOpKHR::REPLACE, vk::FragmentShadingRateCombinerOpKHR::MIN]);
+        let coarse = d.coarse && self.caps.coarse > 0;
+        if coarse {
+            info = info.push_next(&mut rate);
+        }
+        let flags = self.capture() | self.looped() | if coarse { vk::PipelineCreateFlags::RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_KHR } else { vk::PipelineCreateFlags::empty() };
         info = info.flags(flags);
         if part.is_some() {
             // (Joined without link-time optimization only: nothing more is kept for it.)
@@ -418,6 +424,9 @@ fn number(l: impl IntoIterator<Item = u64>) -> u64 {
 fn of_a_pipeline(d: &PipelineDesc, part: Option<Lib>) -> u64 {
     let has = |l: Lib| part.is_none_or(|p| p == l);
     let mut w = vec![2, part.map_or(0, |p| p.as_raw() as u64), d.samples as u64, d.alpha_to_coverage as u64];
+    if d.coarse {
+        w.push(1);
+    }
     if has(Lib::PRE_RASTERIZATION_SHADERS) {
         w.extend([d.vertex.map_or(0, |m| m.number), d.wireframe as u64 | (d.clamp_depth as u64) << 1 | (d.undrawn as u64) << 2, topology(d.topology).as_raw() as u64]);
         w.extend(d.vertex_constants.iter().map(|x| *x as u64));

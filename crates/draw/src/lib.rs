@@ -4,6 +4,7 @@
 //! commands of the lists in their order (`play`) and hands them to the card; another tells the processor what the card has finished.
 
 pub mod again;
+pub mod blocks;
 pub mod blur;
 pub mod ahead;
 pub mod crew;
@@ -39,7 +40,7 @@ pub use programs::Number;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
@@ -171,6 +172,11 @@ pub struct Card {
     picked: Mutex<Option<picture::Picked>>,
     /// Whether each step's time on the card is noted (for development).
     pub trail: AtomicBool,
+    /// For the log: a frame's passes and runs are timed on the card, each as a whole (1), or those of the passes in `split` by what they are drawn with too (2). 0: nothing is.
+    pub parted: std::sync::atomic::AtomicU8,
+    pub split: Mutex<HashSet<String>>,
+    /// What came of it, by frames.
+    pub parts: Mutex<Vec<Parts>>,
     /// The card's time and the system's steady clock at one moment, and when that was taken (`host_ticks`).
     calibration: Mutex<(u64, u64, u64)>,
     /// What to do when the card doesn't answer any more.
@@ -205,6 +211,8 @@ pub struct Card {
     instead_next: Mutex<Option<instead::Next>>,
     /// What the motion blur looks at in the place of the engine's motion (`blur`).
     moves: Mutex<Option<Arc<blur::Ours>>>,
+    /// Smoke's large squares by blocks of points.
+    blocks: blocks::Blocks,
     /// How often that was worked out, and how often it couldn't be.
     pub blurred: [AtomicU64; 2],
     /// Rays in the place of one of the frame's steps, and what the frame under way has for them (`rays`).
@@ -467,6 +475,13 @@ pub const APART_HOLD: u8 = 3;
 /// None goes there: all on the main queue.
 pub const APART_NONE: u8 = 4;
 
+/// A frame on the card by its parts (`Card::parted`): from when to when the card was at it, by its own clock, and for how long at each part (milliseconds), in order.
+pub struct Parts {
+    pub frame: u64,
+    pub begun: u64,
+    pub ended: u64,
+    pub each: Vec<(f64, String)>,
+}
 /// Opens the card; from now on lists are drawn.
 pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card, String> {
     let leak = |b: Buffer| -> &'static Buffer { Box::leak(Box::new(b)) };
@@ -595,6 +610,9 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         look_points: Mutex::default(),
         picked: Mutex::default(),
         trail: AtomicBool::new(false),
+        parted: std::sync::atomic::AtomicU8::new(0),
+        split: Default::default(),
+        parts: Default::default(),
         calibration: Mutex::new((0, 0, 0)),
         lost: l.lost,
         own_folder: l.folder.clone(),
@@ -616,7 +634,7 @@ pub fn open(g: &'static Gpu, l: &Layout, helpers: usize) -> Result<&'static Card
         instead_on: AtomicBool::new(false),
         instead: Mutex::default(),
         instead_next: Mutex::default(),
-        moves: Mutex::default(), blurred: Default::default(),
+        moves: Mutex::default(), blocks: Default::default(), blurred: Default::default(),
         going: Mutex::default(),
         ending: AtomicBool::new(false),
     }));
@@ -944,6 +962,12 @@ impl Card {
         self.space.add(if on { n } else { self.records });
         true
     }
+    /// For the log: how many frames drew flat particles since this was last asked, how many of them by blocks of points, what that takes the card lately, and the look for outlines (milliseconds).
+    pub fn smoke(&self) -> (u32, u32, f64, f64) {
+        let [all, by] = blocks::DRAWN.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+        let (drawn, looked) = self.blocks.costs.lock().now();
+        (all, by, drawn, looked)
+    }
     /// Whether what is read again and again of a frame's records lies in the card's own memory.
     pub(crate) fn records_at_hand(&self) -> bool {
         self.near.is_some() || self.records.buffer.direct()
@@ -1267,7 +1291,7 @@ impl Card {
             let found = j.frame.as_ref().and_then(|f| self.instead_in(&j.lists, &f.notes)).map(|(f, k)| (f, Arc::new(k)));
             self.cast(j.frame.as_ref().map(|_| &j.lists[..]));
             let known = found.as_ref().map(|f| &f.1);
-            let whole = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none();
+            let whole = j.frame.as_ref().is_some_and(|f| f.steps.is_none()) && !self.trail.load(std::sync::atomic::Ordering::Relaxed) && self.look.lock().is_none() && self.parted.load(std::sync::atomic::Ordering::Relaxed) == 0;
             if whole
                 && self.between_on.load(std::sync::atomic::Ordering::Relaxed)
                 && let Some(kept) = self.make_kept(&mut j, &mut nows, times, known)
@@ -1429,6 +1453,21 @@ impl Card {
         }
     }
 
+    /// What a frame's parts took (`parted`): each was noted as it was done.
+    fn parts_of(&self, frame: u64, l: Vec<(u32, String)>) -> Option<Parts> {
+        let mut last = None;
+        let mut p = Parts { frame, begun: 0, ended: 0, each: Vec::with_capacity(l.len()) };
+        for (q, name) in l {
+            let Some(t) = self.g.answer(gpu::Query::Time, q) else { continue };
+            match last {
+                None => p.begun = t,
+                Some(b) => p.each.push((t.saturating_sub(b) as f64 * self.g.caps.timestamps_ns / 1e6, name)),
+            }
+            last = Some(last.map_or(t, |b: u64| b.max(t)));
+        }
+        p.ended = last?;
+        Some(p)
+    }
     /// `stuck`: where the card came to. `to`: a file for all steps, with the time between their ends (microseconds).
     fn tell_trail(&self, l: &[(u32, String)], stuck: bool, to: Option<PathBuf>) {
         let times: Vec<Option<u64>> = l.iter().map(|x| self.g.answer(gpu::Query::Time, x.0)).collect();
@@ -1499,6 +1538,11 @@ impl Card {
                 }
             };
             let popped = sys::time::ticks();
+            // (For tests, `IFL_HELD_UP=<ms>`: every seventh list comes so much late, as on a PC with no thread to spare. Nothing may be written meanwhile that it still reads.)
+            static HELD_UP: LazyLock<u64> = LazyLock::new(|| std::env::var("IFL_HELD_UP").ok().and_then(|n| n.parse().ok()).unwrap_or(0));
+            if *HELD_UP > 0 && j.id.is_multiple_of(7) {
+                std::thread::sleep(std::time::Duration::from_millis(*HELD_UP));
+            }
             let _going = self.apart_going.read();
             let _s = sys::spans::span("commands apart", j.id);
             let t = std::time::Instant::now();
@@ -1732,6 +1776,7 @@ impl Card {
             out.2.extend(p.marks);
             out.3.add(&p.counts);
             out.6.extend(p.asked);
+            out.4.extend(p.trail);
         }
         // Pictures of the frame, in a recording behind.
         if let Some(f) = j.frame.as_ref().filter(|f| !f.pictures.is_empty()) {
@@ -1780,6 +1825,10 @@ impl Card {
                 if let Some((a, _)) = times.filter(|_| i == 0) {
                     c.note_time(a);
                 }
+                if i == 0 {
+                    p.part_done("");
+                }
+                let c = p.commands();
                 if i == 0
                     && let Some((w, _)) = taken.lock().take()
                 {
@@ -1864,7 +1913,10 @@ impl Card {
                 self.tell_trail(&w.trail, true, Some(self.own_folder.join("stuck-steps.txt")));
                 (self.lost)()
             }
-            self.tell_trail(&w.trail, false, w.steps);
+            match w.frame.filter(|_| w.steps.is_none() && !w.trail.is_empty() && !self.trail.load(std::sync::atomic::Ordering::Relaxed)) {
+                Some(frame) => self.parts.lock().extend(self.parts_of(frame, w.trail)),
+                None => self.tell_trail(&w.trail, false, w.steps),
+            }
             w.asked.iter().for_each(|q| self.g.forget(gpu::Query::Samples, *q));
             // (Two queues, one count: a mark written late would take the game's count back, and it would wait for ever for what was there already.)
             self.reached(&self.apart_marked, w.after_apart);

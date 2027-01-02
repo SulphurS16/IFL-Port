@@ -13,6 +13,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_demote_to_helper_invocation : require
 
+// (What the card's test of depth throws away is never worked out. Nothing is written there, so it comes to the same as testing behind it.)
+layout(early_fragment_tests) in;
 layout(set = 0, binding = 0) uniform texture2D flats[];
 layout(set = 0, binding = 3) uniform texture2DArray layers[];
 layout(set = 0, binding = 2) uniform sampler samplers[];
@@ -83,20 +85,22 @@ void main() {
     float front = clamp(-fade, 0.0, 1.0);
     front *= front;
     float near = clamp(fade, -1.0, 1.0);
+    bool lighted = lit.x + lit.y > -lit.z || on.z < 1.0;
+    float alpha = lighted ? clamp((lit.w * a * front - edge.z) * edge.w, 0.0, 1.0) : lit.w;
+    // What shines by itself does so a little way into things as well.
+    float shines = more.x - 1.0, in_front = clamp(1.0 - near, 0.0, 1.0);
+    float glow = clamp((lit.w * a * (front + clamp(shines, 0.0, 1.0) * (in_front * in_front - front)) - edge.z) * edge.w, 0.0, 1.0);
+    // (Half of all points that come this far add nothing and hide nothing: known before the sun's map is asked.)
+    if (!(glow > 0.0 || lighted && alpha > 0.0)) discard;
     vec3 light = lit.xyz;
-    float alpha = lit.w;
-    if (lit.x + lit.y > -lit.z || on.z < 1.0) {
+    if (lighted && alpha > 0.0) {
         float turned = 0.5 - 0.5 * dot(sun[5].xyz, eye.xyz * inversesqrt(max(dot(eye.xyz, eye.xyz), 1e-20)));
         float through = clamp(more.z * (1.414 * turned * turned - 1.414) + 1.0, 0.0, 1.0);
         float beyond = clamp(ends[12].x * at.z + ends[12].y, 0.0, 1.0);
         vec3 m = shade.xyz * (1.0 / shade.w);
         float open = textureLod(sampler2DShadow(flats[picture(8u, rec[3].w)], compares[rec[3].w & 4095u]), m, 0.0);
         light *= c.xyz * (around.xyz + sun[6].xyz * (own.w * (open + beyond - beyond * open) * through));
-        alpha = clamp((lit.w * a * front - edge.z) * edge.w, 0.0, 1.0);
     }
-    // What shines by itself does so a little way into things as well.
-    float shines = more.x - 1.0, in_front = clamp(1.0 - near, 0.0, 1.0);
-    float glow = clamp((lit.w * a * (front + clamp(shines, 0.0, 1.0) * (in_front * in_front - front)) - edge.z) * edge.w, 0.0, 1.0);
     float close = 1.0 - abs(near);
     vec3 sum = light * alpha + glow * own.xyz * c.xyz * (close * close * shines + 1.0);
     float whole = max(alpha, glow) * (1.0 - on.z);

@@ -9,6 +9,8 @@ mod format;
 pub mod guard;
 /// What makes pipelines here, sixteen digits: changes with it (`build.rs`).
 pub const MADE_BY: &str = env!("MADE_BY");
+/// The same without what `same.txt` says.
+pub const MADE_BY_CODE: &str = env!("MADE_BY_CODE");
 mod vk;
 
 pub use format::{Format, FormatClass};
@@ -64,6 +66,13 @@ pub struct Caps {
     pub depth_bounds: bool,
     /// Pixel programs can read a triangle's three corners.
     pub barycentric: bool,
+    /// It blends between them as the console's card does, to the last bit: AMD's (`GPU_BLENDS=0|1` to force it). Others can be off by one there, which matters where a whole number comes that way.
+    pub blends: bool,
+    /// Pixel programs can run once for a block of pixels, as large as each triangle says and no larger than an image says of each tile of the picture (`PipelineDesc::coarse`, `Commands::rate`): how many points wide and high such a
+    /// tile is. Nought: they can't.
+    pub coarse: u32,
+    /// What the system knows the card by (its `LUID`), where it has such a number.
+    pub number: Option<[u8; 8]>,
     /// The fewest and most lanes a compute program's subgroup can be asked to have, and how many it has unasked.
     pub lanes: (u32, u32),
     pub usual_lanes: u32,
@@ -111,6 +120,8 @@ pub mod usage {
     pub const DEPTH: u32 = 8;
     /// Read by draws that draw to it (only with `Caps::loops`; some cards keep such an image unpacked).
     pub const OWN: u32 = 16;
+    /// Says for each tile of a picture how large the blocks are its pixel programs run for (only with `Caps::coarse`).
+    pub const RATE: u32 = 32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -185,6 +196,8 @@ pub enum Access {
     Build,
     /// Rays are sent, by programs of any stage.
     Trace,
+    /// The card reads how large the blocks are its pixel programs run for (`usage::RATE`).
+    Rate,
     /// Everything: a full stop between all that comes before and all that comes after.
     All,
 }
@@ -280,6 +293,8 @@ pub struct PipelineDesc<'a> {
     pub alpha_to_coverage: bool,
     /// Nothing goes on to the rasterizer: for programs that only write buffers.
     pub undrawn: bool,
+    /// Its pixel program runs once for a block of pixels where the vertex program says so of a triangle and the pass's image of rates lets it (`Caps::coarse`, `Commands::rate`).
+    pub coarse: bool,
     /// Values for the programs' specialization constants, numbered from 0 (none: they keep their own).
     pub vertex_constants: &'a [u32],
     pub pixel_constants: &'a [u32],

@@ -422,6 +422,11 @@ impl Gpu {
             if corners {
                 f2 = f2.push_next(&mut f_corners);
             }
+            let mut f_coarse = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
+            let coarse = dhas(khr::fragment_shading_rate::NAME) && !without("coarse");
+            if coarse {
+                f2 = f2.push_next(&mut f_coarse);
+            }
             let exclusive = has(khr::get_surface_capabilities2::NAME) && dhas(ash::ext::full_screen_exclusive::NAME) && !without("exclusive");
             let present_wait = dhas(khr::present_id::NAME) && dhas(khr::present_wait::NAME) && !without("present_wait");
             let reflexes = present_wait && dhas(ash::nv::low_latency2::NAME) && !without("reflex");
@@ -470,19 +475,24 @@ impl Gpu {
             let f = f2.features;
             let mut p_float = vk::PhysicalDeviceFloatControlsProperties::default();
             let mut p_driver = vk::PhysicalDeviceDriverProperties::default();
+            let mut p_number = vk::PhysicalDeviceIDProperties::default();
+            let mut p_coarse = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
             let mut p_parts = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
             let mut p_host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut p_lanes = vk::PhysicalDeviceSubgroupProperties::default();
             let mut p_sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
             let mut p_index = vk::PhysicalDeviceDescriptorIndexingProperties::default();
             let (mut p_piece, mut p_buffer) = (vk::PhysicalDeviceMaintenance3Properties::default(), vk::PhysicalDeviceMaintenance4Properties::default());
-            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index).push_next(&mut p_piece).push_next(&mut p_buffer);
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p_float).push_next(&mut p_driver).push_next(&mut p_number).push_next(&mut p_lanes).push_next(&mut p_sizes).push_next(&mut p_index).push_next(&mut p_piece).push_next(&mut p_buffer);
             let host = dhas(ash::ext::external_memory_host::NAME) && !without("import");
             if host {
                 p2 = p2.push_next(&mut p_host);
             }
             if parts {
                 p2 = p2.push_next(&mut p_parts);
+            }
+            if coarse {
+                p2 = p2.push_next(&mut p_coarse);
             }
             let mut p_trees = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
             if rays {
@@ -556,6 +566,14 @@ impl Gpu {
                 dynamic_clamp: dynamic && f_dynamic.extended_dynamic_state3_depth_clamp_enable != 0 && f.depth_clamp != 0,
                 depth_bounds: f.depth_bounds != 0 && !without("depth_bounds"),
                 barycentric: f_corners.fragment_shader_barycentric != 0,
+                blends: std::env::var("GPU_BLENDS").map_or(vendor == 0x1002, |v| v != "0"),
+                coarse: {
+                    let can = f_coarse.pipeline_fragment_shading_rate != 0 && f_coarse.primitive_fragment_shading_rate != 0 && f_coarse.attachment_fragment_shading_rate != 0 && p_coarse.fragment_shading_rate_non_trivial_combiner_ops != 0;
+                    let (least, most) = (p_coarse.min_fragment_shading_rate_attachment_texel_size, p_coarse.max_fragment_size);
+                    let tile = least.width.max(least.height).max(8);
+                    if can && tile <= 16 && most.width.min(most.height) >= 2 { tile } else { 0 }
+                },
+                number: (p_number.device_luid_valid != 0).then_some(p_number.device_luid),
                 lanes: if f13.subgroup_size_control != 0 && p_sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) { (p_sizes.min_subgroup_size, p_sizes.max_subgroup_size) } else { (p_lanes.subgroup_size, p_lanes.subgroup_size) },
                 usual_lanes: p_lanes.subgroup_size,
                 quads: p_lanes.supported_stages.contains(vk::ShaderStageFlags::FRAGMENT) && p_lanes.supported_operations.contains(vk::SubgroupFeatureFlags::QUAD) && !without("quads"),
@@ -714,6 +732,11 @@ impl Gpu {
             if caps.barycentric {
                 names.push(khr::fragment_shader_barycentric::NAME.as_ptr());
                 info = info.push_next(&mut w_corners);
+            }
+            let mut w_coarse = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default().pipeline_fragment_shading_rate(true).primitive_fragment_shading_rate(true).attachment_fragment_shading_rate(true);
+            if caps.coarse > 0 {
+                names.push(khr::fragment_shading_rate::NAME.as_ptr());
+                info = info.push_next(&mut w_coarse);
             }
             let mut w_trees = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
             let mut w_rays = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -893,6 +916,7 @@ impl Gpu {
                 ("dual_source", caps.dual_source),
                 ("depth_bounds", caps.depth_bounds),
                 ("corners", caps.barycentric),
+                ("coarse", caps.coarse > 0),
                 ("quads", caps.quads),
                 ("reconverge", caps.reconverge),
                 ("sparse", caps.sparse),
@@ -905,7 +929,7 @@ impl Gpu {
                 ("rays", caps.rays),
             ];
             let lacks: Vec<&str> = has.iter().filter(|x| !x.1).map(|x| x.0).collect();
-            gpu_log!(0, "the card's lanes {} to {}, usually {}; it does without {}", caps.lanes.0, caps.lanes.1, caps.usual_lanes, if lacks.is_empty() { "nothing".to_string() } else { lacks.join(",") });
+            gpu_log!(0, "the card's lanes {} to {}, usually {}{}; it does without {}", caps.lanes.0, caps.lanes.1, caps.usual_lanes, if caps.blends { ", blends as the console's" } else { "" }, if lacks.is_empty() { "nothing".to_string() } else { lacks.join(",") });
             let (instance_again, device_again) = (instance.clone(), dev.handle());
             let g: &'static Gpu = Box::leak(Box::new(Gpu {
                 swap: khr::swapchain::Device::new(&instance, &dev),

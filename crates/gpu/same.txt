@@ -1,0 +1,2 @@
+# A name of what makes pipelines here (`MADE_BY_CODE`), the earlier one's it goes by, and why: all pipelines there were before are made as they were. Then what players prepared stays good.
+824dabb2f5d0fb8c 39f149a17a4f5a47 2027-01-01, from 0.1.0: pipelines whose pixel programs run for blocks of points are new (`PipelineDesc::coarse`), everything without that is asked for word for word as before.

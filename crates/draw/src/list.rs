@@ -73,6 +73,8 @@ pub enum Corners {
 #[derive(Clone, Copy)]
 pub struct Draw {
     pub pipeline: &'static Planned,
+    /// Of flat particles drawn with the port's own programs: the pipeline for a pass in which their large squares are worked out by blocks of points (`blocks`), once it is made.
+    pub blocks: Option<&'static Planned>,
     pub stand: u32,
     pub vertex: u32,
     pub pixel: u32,
@@ -939,22 +941,23 @@ impl List {
         // (As long as the pipeline of ours isn't there, the game's is drawn with: nobody waits.)
         let ours = ours.and_then(|(v, p)| {
             let pipeline = k.programs.graphics(&Key { vertex: v as *const Program as usize, pixel: p as *const Program as usize, ..key });
+            let blocks = k.programs.by_blocks(vertex).map(|v| k.programs.graphics(&Key { vertex: v as *const Program as usize, pixel: p as *const Program as usize, formats: [0; 2], ..key })).filter(|x| x.is_made());
             pipeline.is_made().then(|| {
                 let mut s = stand.clone();
                 (s.raster.depth_test, s.raster.depth_write, s.raster.depth_compare) = (true, false, gpu::Compare::GreaterEqual);
                 // (Cut by the program's own word instead: `nearer.rs`.)
                 s.clamp = true;
-                (pipeline, s)
+                (pipeline, blocks, s)
             })
         });
-        if let Some((pipeline, s)) = ours {
+        if let Some((pipeline, blocks, s)) = ours {
             if crate::programs::BOTH.load(std::sync::atomic::Ordering::Relaxed) {
-                self.made.draws.push(Draw { pipeline: k.programs.graphics(&key), stand: self.stand, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
+                self.made.draws.push(Draw { pipeline: k.programs.graphics(&key), blocks: None, stand: self.stand, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
                 self.c.ops.push(Op::Draw { made: self.made.draws.len() as u32 - 1 });
             }
             let at = self.made.stands.len() as u32;
             self.made.stands.push(s);
-            self.made.draws.push(Draw { pipeline, stand: at, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
+            self.made.draws.push(Draw { pipeline, blocks, stand: at, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
             return self.c.ops.push(Op::Draw { made: self.made.draws.len() as u32 - 1 });
         }
         let pipeline = match self.pipeline {
@@ -965,7 +968,7 @@ impl List {
                 p
             }
         };
-        self.made.draws.push(Draw { pipeline, stand: self.stand, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
+        self.made.draws.push(Draw { pipeline, blocks: None, stand: self.stand, vertex: vs, pixel: pixel.map_or(NONE, |p| p.1), corners, instances });
         self.c.ops.push(Op::Draw { made: self.made.draws.len() as u32 - 1 });
         soon(self.c.ops.as_ptr() as usize + self.c.ops.len() * size_of::<Op>() + 192);
         ask_ahead(&self.made, &self.along);

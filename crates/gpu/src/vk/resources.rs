@@ -207,7 +207,7 @@ impl Gpu {
             return Err(format!("no format for {:?}", d.format));
         }
         let mut u = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::OWN, vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
+        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::OWN, vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT), (usage::RATE, vk::ImageUsageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
             if d.usage & bit != 0 {
                 u |= flag;
             }
@@ -302,7 +302,7 @@ impl Gpu {
         };
         let plain = target || d.usage & usage::STORAGE != 0;
         let mut u = vk::ImageUsageFlags::empty();
-        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::OWN, vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
+        for (bit, flag) in [(usage::SAMPLED, vk::ImageUsageFlags::SAMPLED), (usage::STORAGE, vk::ImageUsageFlags::STORAGE), (usage::OWN, vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT), (usage::RATE, vk::ImageUsageFlags::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR), (usage::COLOR, vk::ImageUsageFlags::COLOR_ATTACHMENT), (usage::DEPTH, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)] {
             if d.usage & bit != 0 {
                 u |= flag;
             }
