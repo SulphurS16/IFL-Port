@@ -32,7 +32,9 @@ theirs! {
     jobs_go: 0x29f6e0, fn(usize);
     jobs_wait: 0x29f9f0, fn(usize, usize);
     by_chance: 0x6f3e20, fn(usize) -> u32;
+    follow: 0x480c40, fn(usize);
 }
+const FOLLOWS: u32 = 0x480c40;
 const MARKS: u32 = 0xf2e0b0;
 /// The engine's jobs.
 const JOBS: u32 = 0x1f40f00;
@@ -97,6 +99,8 @@ fn put<const N: usize>(q: usize, what: Told, slot: u32, into: Option<&mut [u32; 
 pub static LATER: AtomicBool = AtomicBool::new(true);
 /// Off (`switch hits_brought off`): particles that may hit something are read where they lie.
 pub static BRINGS: AtomicBool = AtomicBool::new(true);
+/// Off (`switch hits_back off`, to compare): what hit something isn't sent back, as until 2027-01-02.
+pub static BACK_AGAIN: AtomicBool = AtomicBool::new(true);
 /// For development: every light the particles give off is looked up in the frame's lists.
 pub static CHECKED: AtomicBool = AtomicBool::new(false);
 /// Where the main thread is in it.
@@ -175,6 +179,10 @@ mod system {
 /// The engine's job for it (0x480c40, 0x492cb0) copies every living particle of the system and follows each one's way through the world. The console's processor and card share one memory; here they lie in the
 /// card's own, which the processor reads at some 90 MB a second: a few thousand sparks or shards took 20 ms, a dozen times a second for as long as they lay about (in arenas, behind a lost fight; found
 /// 2026-12-29 by `tools/stall.py` in the run `x2a`, and on the longest frames of older runs too). So the card copies them, and the job is given a system that names the copies.
+///
+/// At its end the job puts all of them back, those that hit something where they bounce to, and then goes through the system's squares of this frame (its part of the list of records, 0x60 bytes each) and moves each to
+/// where its particle is now. So what it has done to the copies goes back to the particles (`followed`): until 2027-01-02 it didn't, and sparks and shards fell through the ground. The squares are left alone: the frame they
+/// belong to is with the card long since, and the number in each that says whose it is was read across the bus one by one, a millisecond a frame within the Neon Singularity, for which the main thread waited.
 struct Brought {
     system: usize,
     particles: usize,
@@ -350,6 +358,7 @@ pub fn settle(late: bool) {
     let mut t = TAKING.lock().unwrap();
     t.at = At::End;
     let (turn, systems) = (t.turn, t.waits.len());
+    let before = std::mem::take(&mut *BOUNCED.lock().unwrap());
     for (i, &s) in t.waits.iter().enumerate().filter(|x| *x.1 != 0) {
         if checked && get::<usize>(s) != host::at(SYSTEM) {
             NOT_THERE.fetch_add(1, Relaxed);
@@ -375,6 +384,7 @@ pub fn settle(late: bool) {
                 // SAFETY: the engine's particles, so many bytes of them, and their copy, which has room for as many.
                 let same = unsafe { std::slice::from_raw_parts(b.particles as *const u8, n) == std::slice::from_raw_parts((b.to + BEHIND) as *const u8, n) };
                 wrong += !same as usize;
+                goes_on(&before, b, get(s + system::KIND), live as usize);
             }
             HITS[0].fetch_add(1, Relaxed);
             HITS[1].fetch_add((there.is_none() && live > 0) as u64, Relaxed);
@@ -400,6 +410,60 @@ pub fn settle(late: bool) {
     WAITED[4].fetch_add(t.lights.saturating_sub(t.places) as u64, Relaxed);
     t.lately = (t.lights as f32).max(t.lately * 0.97);
 }
+/// Of a system's results: how many of the list of records are its own.
+const SQUARES: usize = 0xc;
+/// What is behind a job's own two numbers, where it has copies: a system that names them, then where the particles lie themselves, how many bytes of them live, and the system they are of. (Each system has two places
+/// for its particles, and takes one frame's from one into the other.)
+const NAMES: usize = 0x10;
+const BACK: usize = 0x110;
+for_game! {
+    /// The engine's job for one system with copies (0x480c40), and what it did to them goes back to the particles themselves. (Into memory the processor writes well, it just doesn't read well there.)
+    fn followed(what: usize) {
+        let (to, bytes): (usize, usize) = (get(what + BACK), get(what + BACK + 8));
+        let [kind, from]: [usize; 2] = [system::KIND, system::PARTICLES].map(|o| get(what + NAMES + o));
+        // SAFETY: the engine's particles and their copy, each at least as large; the main thread waits for this job before anything else happens to either.
+        let all = || unsafe { std::slice::from_raw_parts(from as *const u8, bytes) };
+        let before = CHECKED.load(Relaxed).then(|| all().to_vec());
+        theirs::follow()(what);
+        if BACK_AGAIN.load(Relaxed) {
+            unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, bytes) }
+        }
+        if let Some(before) = before {
+            bounced(kind, get(what + BACK + 16), &before, all());
+        }
+    }
+}
+/// For the check: where the particles of each system that hit something were sent and how fast. And since last told: how many there were, how many of them went on from there a frame later.
+static BOUNCED: Mutex<Vec<(usize, [f32; 3], [f32; 3])>> = Mutex::new(Vec::new());
+static WENT_ON: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub fn went_on() -> Option<String> {
+    let [all, on] = WENT_ON.each_ref().map(|n| n.swap(0, Relaxed));
+    (all > 0).then(|| format!("  particles that hit something: {all}, of which {on} went on as they were sent"))
+}
+/// How fast a particle is, behind where it is.
+const FAST: usize = 0x10;
+fn bounced(kind: usize, system: usize, before: &[u8], after: &[u8]) {
+    let three = |b: &[u8], at: usize| std::array::from_fn(|k| f32::from_le_bytes(b[at + k * 4..at + k * 4 + 4].try_into().unwrap()));
+    let each = (get::<u32>(kind + BYTES) as usize).max(FAST + 12);
+    let l = before.chunks_exact(each).zip(after.chunks_exact(each)).filter(|(a, b)| a[..12] != b[..12]).map(|(_, b)| (system, three(b, 0), three(b, FAST)));
+    BOUNCED.lock().unwrap().extend(l);
+}
+/// A frame later: one of the system's particles came from where each was sent, a step or two ago, and is as fast. (Which one it is changes where one before it is gone meanwhile.)
+fn goes_on(l: &[(usize, [f32; 3], [f32; 3])], b: &Brought, kind: usize, live: usize) {
+    let (each, parts): (u32, usize) = (get(kind + BYTES), get(kind + 0xd0));
+    // (What a particle is made of: for each part which it is, where it begins. The one it came from is the first kind.)
+    let Some(from) = (0..get::<i32>(kind + 0xd8).max(0) as usize).find(|i| get::<u32>(parts + i * 12) == 0).map(|i| get::<u32>(parts + i * 12 + 4) as usize) else { return };
+    let far = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
+    for &(_, to, fast) in l.iter().filter(|x| x.0 == b.system) {
+        let goes = (0..live).any(|i| {
+            let at = b.to + BEHIND + i * each as usize;
+            let [now, came, is]: [[f32; 3]; 3] = [get(at), get(at + from), get(at + FAST)];
+            far(came, to) <= 1.5 * far(now, came) + 0.05 && far(is, fast) <= 0.15 * far(fast, [0.0; 3]) + 30.0
+        });
+        WENT_ON[0].fetch_add(1, Relaxed);
+        WENT_ON[1].fetch_add(goes as u64, Relaxed);
+    }
+}
 /// What these systems' particles hit is looked through by the engine's jobs (0x480c40), as 0x4809a0 starts them; 0x480f20 waits for them. With each where its copy is, if there is one (`Brought`).
 fn look_through(particles: usize, l: &[(usize, Option<usize>)]) {
     if l.is_empty() {
@@ -415,23 +479,25 @@ fn look_through(particles: usize, l: &[(usize, Option<usize>)]) {
         std::ptr::write_bytes(list as *mut u8, 0, 0x18);
         let mut n = 0;
         for &(s, copy) in l {
-            let what = theirs::job_memory()(jobs, if copy.is_some() { 0x110 } else { 0x10 }, 16);
+            let what = theirs::job_memory()(jobs, if copy.is_some() { BACK as u32 + 0x18 } else { 0x10 }, 16);
             if what == 0 {
                 break;
             }
             // (Of the system the job reads three things alone: its kind, its results and where its particles are.)
             *(what as *mut usize) = copy.map_or(s, |to| {
-                let one = what + 0x10;
-                std::ptr::write_bytes(one as *mut u8, 0, 0x100);
-                for (o, v) in [(system::KIND, get::<usize>(s + system::KIND)), (system::RESULTS, to), (system::PARTICLES, to + BEHIND)] {
+                let (one, kind) = (what + NAMES, get::<usize>(s + system::KIND));
+                std::ptr::write_bytes(one as *mut u8, 0, BACK - NAMES);
+                for (o, v) in [(system::KIND, kind), (system::RESULTS, to), (system::PARTICLES, to + BEHIND)] {
                     *((one + o) as *mut usize) = v;
                 }
+                *((to + SQUARES) as *mut u32) = 0;
+                *((what + BACK) as *mut [usize; 3]) = [get(s + system::PARTICLES), get::<u32>(to + 4) as usize * get::<u32>(kind + BYTES) as usize, s];
                 one
             });
             *((what + 8) as *mut u32) = theirs::by_chance()(host::at(0x82228b0));
             let one = list + 0x18 + n * 0x18;
             *(one as *mut u32) = 0;
-            *((one + 8) as *mut usize) = host::at(0x480c40);
+            *((one + 8) as *mut usize) = if copy.is_some() { followed as *const () as usize } else { host::at(FOLLOWS) };
             *((one + 0x10) as *mut usize) = what;
             n += 1;
         }

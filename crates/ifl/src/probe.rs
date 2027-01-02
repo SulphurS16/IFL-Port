@@ -474,6 +474,15 @@ pub fn in_world(o: usize) -> Result<[f32; 3], String> {
     on_joint(local, (word(parent + 0x288)? as usize).wrapping_add_signed(joint * 64))
 }
 
+/// Where a place of a list of steps is in the world: three numbers with commas between, or an object (`object0`).
+pub fn stands(at: &str) -> Result<[f32; 3], String> {
+    if let Ok(p) = <[f32; 3]>::try_from(at.split(',').filter_map(|n| n.parse().ok()).collect::<Vec<f32>>()) {
+        return Ok(p);
+    }
+    let at = at.to_string();
+    there(move || in_world(place(&at)?))?
+}
+
 /// The map (0x821e910): its layers from +0x20 on, the next at +0x198, each with the signs it is given (+0x130, how many +0x138, 0x60 bytes each: where twice, what it stands for +0x18, its number
 /// +0x38, its name +0x48, its kind the byte +0x59). (After another port of the author's, `crates/iss/src/probe.rs` there, 25fcb20.)
 const MAP: u32 = 0x821e910;

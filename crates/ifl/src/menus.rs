@@ -635,6 +635,11 @@ fn stretch(entry: usize, half: f32) {
     put(entry + 0x40, m);
     left.insert(entry, m);
 }
+/// Whether an entry of a view's list is as `stretch` has left it.
+pub fn is_stretched(entry: usize) -> bool {
+    let l = STRETCHED.lock().unwrap();
+    !l.is_empty() && l.get(&entry).is_some_and(|l| l.map(f32::to_bits) == get::<[f32; 16]>(entry + 0x40).map(f32::to_bits))
+}
 /// The matrices `stretch` has left, by where they stand.
 static STRETCHED: LazyLock<Mutex<HashMap<usize, [f32; 16]>>> = LazyLock::new(Default::default);
 // (`button_of`: the button of one of the engine's controls; `sign_of`: a button's letter.)

@@ -331,6 +331,11 @@ pub fn card_time() -> u64 {
     (clib::time::running().as_nanos() as u64).wrapping_mul(TIME_STEPS / 1_000_000) / 1000
 }
 /// Has a list done that isn't a frame's.
+/// What smoke and sparks take the card, for the log.
+fn smoke() -> Option<String> {
+    let (all, by, drawn, looked) = draw::card()?.smoke();
+    (all > 0).then(|| format!("  smoke and sparks in {all} frames, by blocks of points in {by}: {drawn:.2} ms of the card lately, {looked:.2} for outlines in front of them"))
+}
 pub fn play(l: &mut List) {
     match draw::card() {
         Some(k) => k.hand_over(vec![l.hand_over(k.empty())], None),
@@ -801,6 +806,7 @@ for_game! {
         put(d + at::IN_FRAME, 0u8);
         pace(d);
         let (t, before) = (Instant::now(), WAITED_ALL.load(Relaxed));
+        crate::trial::frame(count + 1);
         crate::begins::begin(count + 1);
         // (Its waits for the card have been counted already, `waited_for_the_card`. Counted twice, the overlay had nothing left for the processor.)
         let there = WAITED_ALL.load(Relaxed) - before;
@@ -834,13 +840,14 @@ pub static SPLIT: AtomicU32 = AtomicU32::new(150);
 /// For development (`split <n> each`): only one pass is cut so in a frame, for four frames each, so that a film shows which one doesn't bear it.
 pub static SPLIT_EACH: AtomicBool = AtomicBool::new(false);
 const PASSES: u64 = 42;
-const SPLIT_UNTIL: u32 = 400;
+const SPLIT_UNTIL: u32 = 800;
 /// With so many in use no pass is cut any further. (As many cuts as there are threads can be under way at that moment; what isn't cut from a pass takes a few more.)
-const CUT_UNTIL: u32 = 460;
+const CUT_UNTIL: u32 = 920;
 
 /// More contexts than the engine has. Its 254 lie in its display's object, and it never looks whether one is left. Cut into small pieces, a crowded street's passes want up to 300: with the
-/// engine's alone the passes that came last stayed whole, and in one place everybody waited 2.5 ms of a 6.7 ms frame for a single job (2026-12-25).
-const BEYOND: usize = 258;
+/// engine's alone the passes that came last stayed whole, and in one place everybody waited 2.5 ms of a 6.7 ms frame for a single job (2026-12-25). (As many again until 2027-01-02: a player of the
+/// other ports of the author's had 463 of its 512 in use, with shadows and detail at 300 %, and here the game ends where there are too few.) One takes memory only once it is wanted.
+const BEYOND: usize = 770;
 static BEYOND_AT: AtomicUsize = AtomicUsize::new(0);
 static BEYOND_READY: [AtomicBool; BEYOND] = [const { AtomicBool::new(false) }; BEYOND];
 /// Where the engine's context of a number lies, or the port's.
@@ -1058,6 +1065,7 @@ fn pace(_d: usize) {
     let p = p.get_or_insert_with(|| Pace { next: now, since: now, draws: 0, runs: 0, longest: Duration::ZERO, last: now });
     p.longest = p.longest.max(now - p.last);
     crate::hitches::frame(now - p.last);
+    crate::slowed::frame(now - p.last);
     crate::laps::frame();
     if n.is_power_of_two() && n < step || n.is_multiple_of(step) {
         let mut c = NOBODY.lock().unwrap();
@@ -1099,7 +1107,7 @@ fn pace(_d: usize) {
         if let Some(m) = crate::shake::report() {
             say!("{m}");
         }
-        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::cloth::told(), crate::flights::told(), crate::packages::told(), crate::scenes::told()].into_iter().flatten() {
+        for m in [crate::sounds::told(), crate::looks::told(), crate::shutter::told(), crate::often::told(), crate::cloth::told(), crate::flights::told(), crate::packages::told(), crate::scenes::told(), smoke(), crate::compute::went_on()].into_iter().flatten() {
             say!("{m}");
         }
         let (pieces, loudest) = crate::audio::played();

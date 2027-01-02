@@ -127,7 +127,7 @@ pub fn pretended() -> Option<f64> {
 }
 /// Each frame lasts `1/rate` s for the game from now on; 0: as long as it takes. Several: they take turns, a rate that jumps (`pretended` then gives their mean).
 pub fn pretend(rates: &[u32]) {
-    let long: Vec<f32> = rates.iter().filter(|&&r| r != 0).map(|&r| 1.0 / r.clamp(10, 2000) as f32).collect();
+    let long: Vec<f32> = rates.iter().filter(|&&r| r != 0).map(|&r| 1.0 / r.clamp(10, 100_000) as f32).collect();
     let mean = long.iter().sum::<f32>() / long.len().max(1) as f32;
     *TURNS.lock().unwrap() = (if long.len() > 1 { long } else { Vec::new() }, 0);
     PRETEND.store(if mean == 0.0 { 0 } else { mean.to_bits() }, Release);

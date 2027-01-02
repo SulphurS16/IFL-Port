@@ -228,14 +228,32 @@ for_game! {
         if pads::shown() != Hand::PlayStation {
             paper::caps(writer, batch, text, from);
         }
-        crate::marks::letters(text, paper::letters_at(writer, from), (paper::written(writer) - from).max(0) as usize);
+        let (box_, way) = WRITTEN.get();
+        crate::marks::letters(text, paper::letters_at(writer, from), (paper::written(writer) - from).max(0) as usize, (box_ == text - 0x140).then_some(way), matrix);
     }
+    /// The two ways a text's box is drawn, in the menus and on the HUD.
+    fn text(strength: f32, text: usize, how: usize) {
+        WRITTEN.set((text, 0));
+        own::text()(strength, text, how);
+        WRITTEN.set((0, 0));
+    }
+    fn plain(strength: f32, text: usize) {
+        WRITTEN.set((text, 1));
+        own::plain()(strength, text);
+        WRITTEN.set((0, 0));
+    }
+}
+thread_local! {
+    /// The text's box that is being drawn, and in which of the two ways (`marks::SHIFTED`).
+    static WRITTEN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 ours! {
     look_up (also): 0x6057d0, fn(usize, u64, usize) -> usize, look_up;
     lay_out (also): 0x608930, fn(usize), lay_out;
     measure (also): 0x20dda0, fn(f32, f32, usize, u32, u32, *mut Measured), measure;
     corners (also): 0x20f1d0, fn(usize, usize, usize, usize, usize, i32, i32, usize), corners;
+    text (also): 0x608be0, fn(f32, usize, usize), text;
+    plain (also): 0x609480, fn(f32, usize), plain;
 }
 
 /// Once a frame, before the menus' things are drawn: when other signs are to be shown than before, every text is measured again.

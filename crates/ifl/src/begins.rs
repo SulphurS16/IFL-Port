@@ -145,6 +145,7 @@ impl State {
             sys::spans::was(if p.between { "between" } else { "frame" }, p.frame, p.begun, p.ended);
             if !p.between {
                 crate::laps::passed(p.begun, p.ended);
+                crate::trial::passed(p.frame, p.ended.saturating_sub(p.begun) as f64 * 1e3 / sys::time::per_second() as f64);
             }
             self.learned.passed(p);
         }

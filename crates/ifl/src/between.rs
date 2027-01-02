@@ -693,7 +693,7 @@ struct Notes {
     /// The HUD's signs that hang on something, and what of them is drawn.
     hud: crate::marks::Drawn,
 }
-static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0, 0.0); 4], hand: [(0, 0.0); 4], cut: [(0, false); 4], known: [const { Notes { frame: 0, whole: false, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() } } }; 4] });
+static NEXT: Mutex<Next> = Mutex::new(Next { handed: 0, of: 0, view: Vec::new(), steps: [(0, 0.0, 0.0); 4], hand: [(0, 0.0); 4], cut: [(0, false); 4], known: [const { Notes { frame: 0, whole: false, drawn: Vec::new(), people: Vec::new(), lamps: Vec::new(), glows: Vec::new(), lit: Lit { count: 0, room: 0, lists: [0; 2], size: [0; 2], own: Vec::new() }, hud: crate::marks::Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new(), slides: Vec::new(), texts: Vec::new() } } }; 4] });
 static CAME: Condvar = Condvar::new();
 /// This long after a frame its pictures are given up when the next frame's camera hasn't come (or the next frame comes without one).
 const PATIENCE: Duration = Duration::from_millis(200);
@@ -735,11 +735,11 @@ host::for_game! {
 /// A joint of an object, as it is in a frame. (`docs/ENGINE.md`, "Where a draw's place comes from".) It lies there until the world is updated again: by the
 /// time the next frame's camera is known it is the next frame's.
 #[derive(Clone, Copy)]
-struct Joint {
+pub struct Joint {
     object: usize,
     number: u32,
     /// Where it is, in the world: three axes and its place, four numbers each.
-    now: [f32; 16],
+    pub now: [f32; 16],
     /// What tells the object from another one that may lie there by then: its joints, its owner, how many bones it has.
     joints: usize,
     owner: usize,
@@ -752,7 +752,7 @@ impl Joint {
     ///
     /// # Safety
     /// An object of the engine's while a frame's draws are made of it, and one of its parts.
-    unsafe fn of(object: usize, part: usize) -> Joint {
+    pub unsafe fn of(object: usize, part: usize) -> Joint {
         // SAFETY: as the caller says.
         unsafe {
             let word = |at: usize| *((object + at) as *const usize);
@@ -763,6 +763,10 @@ impl Joint {
     /// Where it is by now, wherever that is.
     fn looked_at(&self) -> Option<[f32; 16]> {
         look::<16>(self.joints + 64 * self.number as usize)
+    }
+    #[cfg(test)]
+    pub fn at(now: [f32; 16]) -> Joint {
+        Joint { object: 0, number: 0, now, joints: 0, owner: 0, count: 0, bones: 0 }
     }
     /// Whether its object is still the one it was.
     fn is_there(&self) -> bool {
@@ -1536,6 +1540,9 @@ struct Ahead {
     glows: Vec<Option<V3>>,
     /// Where the points are that the HUD's signs hang on.
     signs: Vec<V3>,
+    /// What the rows of its shapes that hang on none change by, and how far its texts go, in the menus' units.
+    slides: Vec<Option<[f32; 16]>>,
+    texts: Vec<Option<[f32; 2]>>,
 }
 impl Ahead {
     /// Where the next of the joints goes.
@@ -1594,6 +1601,11 @@ struct Between {
     /// The HUD's shapes that belong to signs: where the last row of each one's way to the picture is on the card, that row, the sign. Their letters: where those lie, their numbers, the sign.
     signs: Vec<(u64, [f32; 4], u32)>,
     written: Vec<(u64, Vec<f32>, u32)>,
+    /// The others that go on: where a shape's whole way to the picture is on the card, that way, and what it changes by until the next frame; letters, and how far they go (in the menus' units).
+    slides: Vec<(u64, [f32; 16], [f32; 16])>,
+    sliding: Vec<(u64, Vec<f32>, [f32; 2])>,
+    /// Where the letters' corners were carried along to (by where the game has them), each as often as it was.
+    copies: Vec<(usize, usize)>,
     /// People whose bones the frame doesn't say twice.
     others: Vec<Person>,
     grid: QuickMap<(i32, i32, i32), Vec<u32>>,
@@ -1897,6 +1909,8 @@ impl Between {
         a.bones.extend(people.iter().zip(bones).filter_map(|(p, b)| Some((p.bones, b.into_inner().unwrap()?))));
         (a.lamps, a.glows) = (lamps.into_inner().unwrap(), glows.into_inner().unwrap());
         a.signs = notes.hud.signs.iter().map(|s| s.looked_at()).collect();
+        a.slides = notes.hud.slides.iter().map(|s| s.on.looked_at().filter(|n| *n != s.on.now && s.on.is_there()).and_then(|n| s.goes(&n))).collect();
+        a.texts = notes.hud.texts.iter().map(|t| t.2.went()).collect();
     }
     /// The same by what was noted of the next frame.
     fn look_at(&self, next: &Notes, world: &M4, back: &M4, people: &[Person], a: &mut Ahead) {
@@ -1911,6 +1925,10 @@ impl Between {
         a.lamps = self.notes.lamps.iter().map(|l| goes(&l.of)).collect();
         a.glows = self.notes.glows.iter().map(|g| g.goes(next.glows.iter().find(|x| x.lamp == g.lamp)?)).collect();
         a.signs = self.notes.hud.signs.iter().map(|s| next.hud.signs.iter().find_map(|n| s.goes_to(n)).unwrap_or(s.now)).collect();
+        let slides: QuickMap<(usize, u32), &Joint> = next.hud.slides.iter().map(|s| ((s.on.object, s.on.number), &s.on)).collect();
+        let slid = |s: &crate::marks::Slide| s.goes(&slides.get(&(s.on.object, s.on.number)).filter(|n| n.is(&s.on))?.now);
+        a.slides = self.notes.hud.slides.iter().map(slid).collect();
+        a.texts = self.notes.hud.texts.iter().map(|t| next.hud.texts.iter().find_map(|n| t.2.goes_to(&n.2))).collect();
         a.bones.clear();
         // (Any joint of theirs says where the game has their bones. They stay as they are until the last picture of that frame is done.)
         let whose = |p: &Person| there.values().find(|j| j.object == p.of.object && j.joints == p.of.joints && j.owner == p.of.owner && j.count == p.of.count && j.bones != 0).map(|j| j.bones);
@@ -1996,6 +2014,15 @@ impl Between {
         drop(tried);
         (self.joints, self.whose) = joints.into_inner().unwrap();
         self.collect_bones(k, lists);
+        // (What the card reads of the letters is mostly a copy that went along with the frame.)
+        let mut at: Vec<(usize, usize)> = self.notes.hud.letters.iter().map(|l| (l.0, l.1)).chain(self.notes.hud.texts.iter().map(|t| (t.0, t.1))).collect();
+        at.sort_unstable();
+        self.copies.clear();
+        for c in lists.iter().filter(|_| !at.is_empty()).flat_map(|m| &m.carried) {
+            let first = at.partition_point(|a| a.0 < c.0);
+            self.copies.extend(at[first..].iter().take_while(|a| a.0 < c.0 + c.2).filter(|a| a.0 + a.1 * 4 <= c.0 + c.2).map(|a| (a.0, c.1 + a.0 - c.0)));
+        }
+        self.copies.sort_unstable();
     }
     /// What moves by itself and where it goes, by what is known of the next frame or else by what the frame says of the one before; and all that hangs on it.
     fn follow(&mut self, k: &'static Card, view: &View, rows: &mut Rows, aside: &mut Rows) {
@@ -2024,24 +2051,53 @@ impl Between {
     fn follow_signs(&mut self, k: &'static Card) {
         self.signs.clear();
         self.written.clear();
+        self.slides.clear();
+        self.sliding.clear();
         let hud = &self.notes.hud;
-        if hud.signs.is_empty() || !crate::marks::ON.load(Relaxed) {
+        if !crate::marks::ON.load(Relaxed) {
             return;
         }
         let wide = crate::display::wide() as f32;
-        for p in self.parts.iter().filter(|_| !hud.shapes.is_empty()).map(|p| p.lock().unwrap()) {
+        let goes: Vec<_> = hud.slides.iter().zip(&self.ahead.slides).filter_map(|(s, d)| Some((&s.rows, (*d)?))).collect();
+        // (A page of a menu has some 500 shapes that go at once, and a frame 12,000 ways to be looked through: by where they lead to, in squares far larger than what two that are the same differ by.)
+        let square = |x: f32, y: f32| [x, y].map(|v| (v * 256.0).floor() as i32);
+        let mut by_place: QuickMap<(i32, i32), Vec<u32>> = Default::default();
+        for (i, (r, _)) in goes.iter().enumerate() {
+            let [x, y] = square(r[12] * 2.0 / wide, r[13] * 2.0 / 1080.0);
+            by_place.entry((x, y)).or_default().push(i as u32);
+        }
+        let found = |m: &[f32; 16]| {
+            let ([x, y], [a, b]) = (square(m[12] - 2e-4, m[13] - 2e-4), square(m[12] + 2e-4, m[13] + 2e-4));
+            (x..=a).flat_map(|x| (y..=b).map(move |y| (x, y))).filter_map(|s| by_place.get(&s)).flatten().map(|i| &goes[*i as usize]).find(|s| crate::marks::is_drawn_as(s.0, m, wide))
+        };
+        for p in self.parts.iter().filter(|_| !hud.shapes.is_empty() || !goes.is_empty()).map(|p| p.lock().unwrap()) {
             for c in &p.casts {
                 // SAFETY: the frame's own constants, which stay as they are until its last picture is done.
                 let m = unsafe { &*(c.at as *const [f32; 16]) };
-                if m[3] == 0.0 && m[7] == 0.0 && m[15] == 1.0 && let Some(s) = hud.shapes.iter().find(|s| crate::marks::is_drawn_as(&s.0, m, wide)) {
+                if m[3] != 0.0 || m[7] != 0.0 || m[15] != 1.0 {
+                    continue;
+                }
+                if let Some(s) = hud.shapes.iter().find(|s| crate::marks::is_drawn_as(&s.0, m, wide)) {
                     self.signs.push((c.to + 48, [m[12], m[13], m[14], m[15]], s.1));
+                } else if let Some((_, d)) = found(m) {
+                    self.slides.push((c.to, *m, std::array::from_fn(|i| d[i] * [2.0 / wide, 2.0 / 1080.0, 0.0, 0.0][i % 4])));
                 }
             }
         }
-        for (at, n, s) in &hud.letters {
-            if let Some(to) = k.address(*at) {
-                // SAFETY: corners the engine's writer, or ours, has written for this frame; that memory is written again only once the frame is done.
-                self.written.push((to, unsafe { std::slice::from_raw_parts(*at as *const f32, *n) }.to_vec(), *s));
+        // SAFETY: corners the engine's writer, or ours, has written for this frame; that memory is written again only once the frame is done.
+        let corners = |at: usize, n: usize| unsafe { std::slice::from_raw_parts(at as *const f32, n) }.to_vec();
+        // (Their copies, or else where they are.)
+        let copies = &self.copies;
+        let there = |at: usize| {
+            let l = &copies[copies.partition_point(|c| c.0 < at)..copies.partition_point(|c| c.0 <= at)];
+            l.iter().map(|c| c.1).chain(l.is_empty().then_some(at)).filter_map(|at| k.address(at)).collect::<Vec<u64>>()
+        };
+        for &(at, n, s) in &hud.letters {
+            self.written.extend(there(at).into_iter().map(|to| (to, corners(at, n), s)));
+        }
+        for ((at, n, _), d) in hud.texts.iter().zip(&self.ahead.texts) {
+            if let Some(d) = *d {
+                self.sliding.extend(there(*at).into_iter().map(|to| (to, corners(*at, *n), d)));
             }
         }
     }
@@ -2658,7 +2714,7 @@ impl Between {
         COUNTS[5].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         // (Nothing would be different in them.)
         let still = (0..3).all(|i| (next.eye[i] - view.eye[i]).abs() < 1e-3 && (0..3).all(|c| (next.axes[i][c] - view.axes[i][c]).abs() < 1e-6));
-        if still && self.moving.is_empty() && self.bones.is_empty() {
+        if still && self.moving.is_empty() && self.bones.is_empty() && self.slides.is_empty() && self.sliding.is_empty() {
             COUNTS[3].fetch_add(1, Relaxed);
             return 0;
         }
@@ -2832,6 +2888,16 @@ impl Follow for Between {
                     out.rows.add(*at, l.as_chunks::<4>().0, None, false);
                 }
             }
+        }
+        // What else of it slides or grows.
+        for (at, m, d) in &self.slides {
+            let m: [f32; 16] = std::array::from_fn(|i| m[i] + f as f32 * d[i]);
+            out.rows.add(*at, m.as_chunks::<4>().0, None, false);
+        }
+        for (at, l, d) in &self.sliding {
+            let mut l = l.clone();
+            l.chunks_exact_mut(7).for_each(|c| (c[0], c[1]) = (c[0] + f as f32 * d[0], c[1] + f as f32 * d[1]));
+            out.rows.add(*at, l.as_chunks::<4>().0, None, false);
         }
         // Lamps and their glares.
         let places: Vec<V3> = self.lamps.iter().map(|l| self.lamp_at(l, f, on)).collect();

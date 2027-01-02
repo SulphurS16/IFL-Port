@@ -27,6 +27,15 @@ pub static GATHERS: AtomicU64 = AtomicU64::new(0);
 
 /// A frame was handed over. (On the game's main thread.)
 pub fn frame() {
+    let (most, now) = (HEAVY.load(Relaxed), draw::blocks::LAST.load(Relaxed) as u64);
+    if most != 0 && now > most {
+        HEAVY.store(0, Relaxed);
+        HELD.store(true, Relaxed);
+        if HOLDS.load(Relaxed) {
+            crate::steps::pretend(&[100_000]);
+        }
+        crate::say!("heavy: smoke takes the card {:.2} ms{}", now as f64 / 1e3, if HOLDS.load(Relaxed) { ", the game's time is held" } else { "" });
+    }
     if let Some(l) = NOW.lock().unwrap().as_mut() {
         let now = Instant::now();
         if let Some(last) = l.last.replace(now) {
@@ -37,6 +46,10 @@ pub fn frame() {
         }
     }
 }
+/// As soon as smoke and sparks take the card so many microseconds in a frame, the game's time is held (`heavy` in a list of steps; 0: never).
+pub static HEAVY: AtomicU64 = AtomicU64::new(0);
+pub static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static HOLDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// The card was at a frame of the game's from then to then, by the steady clock.
 pub fn passed(begun: u64, ended: u64) {
     if let Some(l) = NOW.lock().unwrap().as_mut() {

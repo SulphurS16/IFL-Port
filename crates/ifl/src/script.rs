@@ -24,6 +24,9 @@
 //!   more                           (the list goes on while the game runs: what is written behind is played as it comes; tools/do.sh)
 //!   pretend <frames a second>      (each frame lasts so long for the game's clock however long it takes; 0: as long as it takes;
 //!                                   meanwhile every time in seconds here, `wait` and how long `press` holds, is the game's)
+//!   heavy <ms>                     (as soon as smoke and sparks take the card so long in a frame, a blast right before the camera say, the game's time is held as by `pretend 100000`, and
+//!                                  the list goes on behind its next `held` or `more`; `heavy <ms> go`: the same with time going on)
+//!   slowed off | on | now          (what the card was busy with where the rate falls far, into the log as in play: not, or now: `slowed.rs`)
 //!   limiter <pictures a second>    (as if RivaTuner or the graphics driver held them to so many; 0: nobody does)
 //!   frames <n>                     limit <frames a second> (0: none)      follow <n> (the hero's place into the log every n frames; 0: not)
 //!   steps <name> [<low> <high>]    (what goes on by the frame instead of by time, at two pretended rates: <own folder>/<name>.txt)
@@ -57,7 +60,9 @@
 //!   signs <name>                   (every sign of the map: <own folder>/signs-<name>.txt)     people [<metres>]   (who is about, `object<n>` in a place)
 //!   kind <number> [<metres>]       (everything of one of the engine's kinds, nearest first: `probe.rs`)
 //!   alive on | off                 (the hero's hit points and neon stay full)     weaken <points>   (nobody after her has more hit points; 0: as they are)
-//!   face <x>,<y>,<z>               (the view turned there with the mouse)
+//!   face <x>,<y>,<z> | <place> [<cm up>]   (the view turned there with the mouse; `object0` as the last `objects` told them)
+//!   blocks off | on | always      (smoke's large squares by blocks of points: never, where it pays, in any case: `draw::blocks`)
+//!   trial <one step> | <another>   (two ways by turns from frame to frame, switches and the like; `trial off`: what both took goes into the log, `trial.rs`)
 //!   put <x> <y> <z> [<heading> [<pitch>]]  (the hero put there; both the hero and the camera turned so, in radians)
 //!   moving [<metres>] [<frames>] [<table>]  (what moves near the hero, seen twice so many frames apart, the farthest first: `object<n>` in a place)
 //!   stand <table> [<metres>]  (the hero put where the nearest thing of a class is, by its table as `near` tells it: +e6fc10 the signs where races and the like start)
@@ -102,8 +107,36 @@ const BUTTONS: [(&str, u32); 17] = [
     ("none", 0),
 ];
 
+/// What a trial's two ways may do between two frames (`trial.rs`): one number put somewhere.
+pub enum Turn {
+    Switch(&'static std::sync::atomic::AtomicBool, bool),
+    Helpers([u32; 2]),
+    Skip(Vec<String>),
+    Blocks(u32),
+}
+impl Turn {
+    fn of(s: Step) -> Option<Turn> {
+        match s {
+            Step::Switch(s, on) => Some(Turn::Switch(s, on)),
+            Step::ByHand(on) => Some(Turn::Switch(&draw::programs::HANDS, on)),
+            Step::Blocks(how) => Some(Turn::Blocks(how)),
+            Step::Skip(l) => Some(Turn::Skip(l)),
+            Step::Early(on) => Some(Turn::Switch(&crate::begins::EARLY, on)),
+            Step::Helpers(n) => Some(Turn::Helpers(n)),
+            _ => None,
+        }
+    }
+    pub fn go(&self) {
+        match self {
+            Turn::Switch(s, on) => s.store(*on, std::sync::atomic::Ordering::Relaxed),
+            Turn::Helpers(n) => crate::jobs::help(*n),
+            Turn::Blocks(how) => draw::blocks::ON.store(*how, std::sync::atomic::Ordering::Relaxed),
+            Turn::Skip(l) => drop(draw::card().map(|k| k.skip.lock().clone_from(l))),
+        }
+    }
+}
 /// Ways of the port's own that can be turned off within a run, to compare: their names, and what says whether they are on.
-static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 34] = [
+static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 35] = [
     ("strands", &draw::play::STRANDS_ON),
     ("voices", &crate::scenes::VOICES),
     ("runs_later", &crate::runs::ON),
@@ -138,6 +171,7 @@ static SWITCHES: [(&str, &std::sync::atomic::AtomicBool); 34] = [
     ("finished", &screen::window::FINISHED),
     ("outside", &screen::outside::ON),
     ("hits_brought", &crate::compute::BRINGS),
+    ("hits_back", &crate::compute::BACK_AGAIN),
 ];
 enum Step {
     Wait(f64),
@@ -178,6 +212,7 @@ enum Step {
     Early(bool),
     Lookouts(bool),
     ByHand(bool),
+    Blocks(u32),
     Ahead(u32),
     Split(u32, bool),
     /// How many further threads help with the game's jobs, with its own and beside them (`jobs::help`).
@@ -248,7 +283,11 @@ enum Step {
     Alive(bool),
     Weaken(f32),
     Blow(Option<f32>),
-    Face([f32; 3]),
+    Face(String, f32),
+    Heavy(f64, bool),
+    Slowed(String),
+    Held,
+    Trial(Option<([String; 2], [Turn; 2])>),
     /// What the physics can throw about within so many metres.
     Bodies(f32),
     /// A thing gets a speed, in centimetres a second.
@@ -339,6 +378,7 @@ fn step(line: &str) -> Result<Step, String> {
         "trace" => Step::Trace(word(1)? == "on"),
         "apart" => Step::Apart(match word(1)? { "all" => draw::APART_ALL, "one" => draw::APART_ONE, "batch" => draw::APART_BATCH, "hold" => draw::APART_HOLD, "none" => draw::APART_NONE, w => return Err(format!("apart all, one, batch, hold or none, not {w}")) }),
         "by_hand" => Step::ByHand(word(1)? == "on"),
+        "blocks" => Step::Blocks(["off", "on", "always"].iter().position(|x| w.get(1) == Some(x)).ok_or("blocks off, on or always")? as u32),
         "switch" => {
             let on = matches!(word(2)?, "on");
             match (word(1)?, SWITCHES.iter().find(|s| s.0 == w[1])) {
@@ -412,6 +452,9 @@ fn step(line: &str) -> Result<Step, String> {
             let flags = w.get(3).map(|t| hex(t)).transpose()?.map_or(crate::warp::DEVELOPERS, |f| f as u32);
             Step::Warp(hex(word(1)?)?, checkpoint, flags, w.get(4).map(|t| t.to_string()))
         }
+        "slowed" => Step::Slowed(word(1)?.into()),
+        "heavy" => Step::Heavy(number(1, None)?, w.get(2) != Some(&"go")),
+        "held" => Step::Held,
         "pretend" => Step::Pretend(w[1..].iter().map(|r| r.parse().map_err(|_| format!("pretend <rate>..., not {r}"))).collect::<Result<_, _>>()?),
         "cloth" => Step::Cloth(w[1..].iter().map(|x| x.to_string()).collect()),
         "frames" => Step::Frames(number(1, None)? as u64),
@@ -471,9 +514,12 @@ fn step(line: &str) -> Result<Step, String> {
         "alive" => Step::Alive(word(1)? == "on"),
         "weaken" => Step::Weaken(number(1, None)? as f32),
         "blow" => Step::Blow(if w.len() > 1 { Some(number(1, None)? as f32) } else { None }),
-        "face" => {
-            let p: Vec<f32> = word(1)?.split(',').filter_map(|n| n.parse().ok()).collect();
-            Step::Face(p.try_into().map_err(|_| "face <x>,<y>,<z>")?)
+        "face" => Step::Face(word(1)?.into(), number(2, Some(0.0))? as f32),
+        "trial" if w.get(1) == Some(&"off") => Step::Trial(None),
+        "trial" => {
+            let (a, b) = line.trim().strip_prefix("trial").and_then(|l| l.split_once('|')).ok_or("trial <one step> | <another>, or trial off")?;
+            let turn = |l: &str| Turn::of(step(l.trim())?).ok_or(format!("{} isn't for a trial", l.trim()));
+            Step::Trial(Some(([a, b].map(|l| l.trim().into()), [turn(a)?, turn(b)?])))
         }
         "near" => Step::Near(number(1, Some(30.0))? as f32),
         "mark" => Step::Mark(word(1)?.into(), number(2, None)? as f32, number(3, None)? as f32),
@@ -538,7 +584,15 @@ pub fn start(file: &Path) -> Result<(), String> {
     let run = move || {
         let more = matches!(steps.last(), Some((_, Step::More)));
         let mut done = read(&file, 0).map_or(0, |r| r.0);
-        steps.into_iter().for_each(|(l, s)| play(&l, s));
+        for (l, s) in steps {
+            // (`heavy` has held the game's time: what was to lead there is left out.)
+            if matches!(s, Step::Held | Step::More) {
+                crate::laps::HELD.store(false, std::sync::atomic::Ordering::Relaxed);
+            } else if crate::laps::HELD.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            play(&l, s);
+        }
         while more {
             match read(&file, done) {
                 Ok((n, steps)) => {
@@ -614,7 +668,8 @@ fn press(b: u32, down: bool) {
 fn play(line: &str, s: Step) {
     // (While a rate is pretended, seconds of the game's time: so many frames. Holding a button for real seconds would hold it for a
     // different time at each rate.)
-    let sleep = |n: f64| match crate::steps::pretended() {
+    // (Not where its time all but stands still, `heavy`.)
+    let sleep = |n: f64| match crate::steps::pretended().filter(|r| *r < 10_000.0) {
         Some(rate) => frames_until(display::frames() + (n.max(0.0) * rate).round().max(1.0) as u64),
         None => std::thread::sleep(Duration::from_secs_f64(n.max(0.0))),
     };
@@ -823,6 +878,7 @@ fn play(line: &str, s: Step) {
         Step::Spoken => say!("the game's letters are enough for {}", (0..config::texts::LANGUAGES.len()).filter(|n| crate::paper::writes(*n)).map(|n| config::texts::LANGUAGES[n].0).collect::<Vec<_>>().join(", ")),
         Step::NamesAll(on) => drop(draw::card().map(|k| k.names_all.store(on, std::sync::atomic::Ordering::Relaxed))),
         Step::ByHand(on) => draw::programs::HANDS.store(on, std::sync::atomic::Ordering::Relaxed),
+        Step::Blocks(on) => draw::blocks::ON.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Lookouts(on) => sync::lookouts(on as u32),
         Step::Early(on) => crate::begins::EARLY.store(on, std::sync::atomic::Ordering::Relaxed),
         Step::Ahead(n) => crate::ahead::LEFT.store(n, std::sync::atomic::Ordering::Relaxed),
@@ -1029,10 +1085,21 @@ fn play(line: &str, s: Step) {
                 say!("blow: {e}");
             }
         }
-        Step::Face(at) => {
-            if let Err(e) = crate::fighter::face(at) {
+        Step::Face(at, up) => {
+            if let Err(e) = crate::probe::stands(&at).and_then(|p| crate::fighter::face([p[0], p[1], p[2] + up])) {
                 say!("face: {e}");
             }
+        }
+        Step::Trial(t) => crate::trial::set(t),
+        Step::Held => {}
+        Step::Slowed(how) => {
+            if let Err(e) = crate::slowed::set(&how) {
+                say!("{e}");
+            }
+        }
+        Step::Heavy(ms, hold) => {
+            crate::laps::HOLDS.store(hold, std::sync::atomic::Ordering::Relaxed);
+            crate::laps::HEAVY.store((ms * 1e3) as u64, std::sync::atomic::Ordering::Relaxed)
         }
         Step::Goto(at, ahead, up) => {
             if let Err(e) = crate::probe::goto(&at, ahead, up) {

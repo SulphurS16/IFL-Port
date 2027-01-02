@@ -1,4 +1,4 @@
-//! The HUD's signs that hang on something in the world, in the pictures between two frames.
+//! The HUD's signs that hang on something in the world, and whatever else of it slides or grows, in the pictures between two frames.
 //!
 //! "Drain" over a sign of neon, what stands over an enemy who gives up, a mission's star: once a frame the engine works out where such a thing stands on the screen, from a point on an
 //! object and the camera (0x6415b0). Left where the frame had it, it hopped against the world behind it in every picture between as soon as the camera turned. Both are known for such
@@ -6,7 +6,13 @@
 //! the shapes and letters that hang on it go along.
 //!
 //! (That such signs have to go along: another port of the author's, `graphics/marks.rs`, and his another port.)
+//!
+//! **All else of the HUD**, boxes, bars and their letters (2027-01-02), stood still in the pictures between and then went on: a list that slides in did so in steps of the game's own rate. A shape is drawn from a joint
+//! like everything in the world, so where the next frame has it is known as early (`Slide`). Letters are written corner by corner, and go as far as the box their text stands in: its place is put together only as it is
+//! drawn (0x68d7f0), from its own place and the joint of what it hangs on, and the text in it can be shifted (`Text`). (Texts after another port of the author's, 17206aa; the boxes are laid out alike here but for what
+//! says that they stand in space.)
 
+use crate::between::Joint;
 use host::{for_game, ours};
 use std::sync::Mutex;
 
@@ -23,9 +29,9 @@ mod at {
     pub const KIND_OF: usize = 0x28;
     pub const WORLD: usize = 0x160;
     pub const OWNER: usize = 0x88;
-    /// What is drawn by a step: the menus and the HUD on the screen.
+    /// What is drawn by a step: the HUD's signs, and the menus and the rest of the HUD, on the screen.
     pub const STEP: usize = 0x118;
-    pub const ON_SCREEN: i32 = 0x22;
+    pub const ON_SCREEN: [i32; 2] = [0x22, 0x23];
 }
 /// A sign, and what it hangs on: the object, the point on it, and where that is in the world.
 #[derive(Clone, Copy)]
@@ -35,16 +41,121 @@ pub struct Sign {
     point: [f32; 3],
     pub now: [f64; 3],
 }
-/// What of them a frame draws. By the sign's number: its shapes, as their four rows; its letters, as where their corners lie and how many numbers that are.
+/// What of them a frame draws. By the sign's number: its shapes, as their four rows; its letters, as where their corners lie and how many numbers that are. Then the shapes that hang on none, and the same of letters.
 #[derive(Default)]
 pub struct Drawn {
     pub signs: Vec<Sign>,
     pub shapes: Vec<([f32; 16], u32)>,
     pub letters: Vec<(usize, usize, u32)>,
+    pub slides: Vec<Slide>,
+    pub texts: Vec<(usize, usize, Text)>,
+}
+/// A shape on the screen: its four rows, and the joint they come from.
+pub struct Slide {
+    pub rows: [f32; 16],
+    pub on: Joint,
+}
+/// Further than this from one frame to the next (in the menus' units, 1080 to the screen's height) something was put somewhere else.
+const FAR: f32 = 300.0;
+/// A text's box, and what where its letters stand goes by: what it is (its class, its text's number, what it hangs on); where it stands on the screen; how far its text is shifted in it, and the two rows that turn such
+/// a shift into one on the screen.
+#[derive(Clone)]
+pub struct Text {
+    at: usize,
+    shifted: [usize; 2],
+    is: [u64; 3],
+    place: [f32; 2],
+    shift: [f32; 2],
+    rows: [[f32; 2]; 2],
+}
+/// How far a text is shifted in its box, across and down: where the box says it to each of the two ways it is drawn (0x608be0, 0x609480).
+pub const SHIFTED: [[usize; 2]; 2] = [[0x1f0, 0x1f4], [0x214, 0x220]];
+/// A text's box: the text's number, how it stands (1: in space, 2: flat on the screen, 0: like what it hangs on), and of that whether it stands in space.
+const NUMBER: usize = 0x1a0;
+const STANDS_HOW: usize = 0x24c;
+const IN_SPACE: usize = 0x596;
+/// Of anything that hangs on something: its place on that, by which of its joints it hangs (if by one: a byte), and where the joints of that lie (four rows each, the first behind another one).
+const HERE: usize = 0x120;
+const JOINT: usize = 0xec;
+const BY_JOINT: usize = 0xf0;
+const JOINTS: usize = 0x288;
+impl Text {
+    /// The box at `at` as it is now. (Asked of the system: once its frame is over it may have gone, and its memory with it.)
+    fn of(at: usize, shifted: [usize; 2]) -> Option<Text> {
+        fn bytes<const N: usize>(at: usize) -> Option<[u8; N]> {
+            let mut b = [0; N];
+            sys::memory::peek(at, &mut b).then_some(b)
+        }
+        let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let floats = |b: &[u8], at: [usize; 2]| at.map(|a| f32::from_le_bytes(b[a..a + 4].try_into().unwrap()));
+        let b: [u8; SHIFTED[1][1] + 4] = bytes(at)?;
+        let (on, here) = (word(&b, at::PARENT), floats(&b, [HERE, HERE + 4]));
+        let place = if on != 0 && b[BY_JOINT] != 0 {
+            let joints = u64::from_le_bytes(bytes(on as usize + JOINTS)?) as usize;
+            // (-1: the first of all, which is its own place. The texts of the map's box hang there.)
+            let j: [u8; 0x40] = bytes(joints + ((word(&b, JOINT) as u32 as i32).max(-1) + 1) as usize * 0x40)?;
+            let (across, down, own) = (floats(&j, [0, 4]), floats(&j, [0x10, 0x14]), floats(&j, [0x30, 0x34]));
+            [0, 1].map(|k| here[0] * across[k] + here[1] * down[k] + own[k])
+        } else {
+            here
+        };
+        Some(Text { at, shifted, is: [word(&b, 0), word(&b, NUMBER), on], place, shift: floats(&b, shifted), rows: [[0.0; 2]; 2] })
+    }
+    /// The one that is being written with this matrix, if it stands flat on the screen.
+    fn flat(at: usize, shifted: [usize; 2], matrix: usize) -> Option<Text> {
+        let flat = match (get::<i32>(at + STANDS_HOW), get::<usize>(at + at::PARENT)) {
+            (0, on) => on == 0 || get::<u8>(on + IN_SPACE) == 0,
+            (how, _) => how == 2,
+        };
+        // (Four rows the engine has made for that.)
+        let m: [f32; 8] = get(matrix);
+        flat.then(|| Some(Text { rows: [[m[0], m[1]], [m[4], m[5]]], ..Text::of(at, shifted)? })).flatten()
+    }
+    /// How far it has gone by now.
+    pub fn went(&self) -> Option<[f32; 2]> {
+        self.goes_to(&Text::of(self.at, self.shifted)?)
+    }
+    /// How far it goes to where the next frame has it, if that is the same text.
+    pub fn goes_to(&self, next: &Text) -> Option<[f32; 2]> {
+        if (next.at, next.is) != (self.at, self.is) {
+            return None;
+        }
+        let shift = [0, 1].map(|k| next.shift[k] - self.shift[k]);
+        let d = [0, 1].map(|k| next.place[k] + shift[0] * self.rows[0][k] + shift[1] * self.rows[1][k] - self.place[k]);
+        (d.iter().all(|x| x.abs() < FAR) && d != [0.0; 2]).then_some(d)
+    }
+}
+impl Slide {
+    /// What its rows change by until the next frame, which has its joint at `next`, in the menus' units. None: it stays, or was put somewhere else.
+    ///
+    /// (In the plane alone: such a joint often has no third axis, so there is no way back from it as a whole.)
+    pub fn goes(&self, next: &[f32; 16]) -> Option<[f32; 16]> {
+        let (now, r) = (&self.on.now, &self.rows);
+        if now == next {
+            return None;
+        }
+        let det = now[0] * now[5] - now[1] * now[4];
+        // From the joint's axes as they are to those it will have: by how much each goes into each.
+        let turn = if det.abs() > 1e-8 {
+            let back = [[now[5] / det, -now[1] / det], [-now[4] / det, now[0] / det]];
+            [0, 1].map(|i| [0, 1].map(|k| back[i][0] * next[k] + back[i][1] * next[4 + k]))
+        } else {
+            [[1.0, 0.0], [0.0, 1.0]]
+        };
+        let mut d = [0.0; 16];
+        for i in 0..4 {
+            let (w, at) = (r[4 * i + 3], [r[4 * i], r[4 * i + 1]]);
+            let from = [at[0] - w * now[12], at[1] - w * now[13]];
+            for k in 0..2 {
+                d[4 * i + k] = from[0] * turn[0][k] + from[1] * turn[1][k] + w * next[12 + k] - at[k];
+            }
+        }
+        (d.iter().all(|x| x.is_finite()) && d[12].abs() < FAR && d[13].abs() < FAR && d.iter().any(|x| x.abs() > 1e-4)).then_some(d)
+    }
 }
 /// Whether they go along (`between signs on|off` in a list of steps, to compare).
 pub static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-static DRAWN: Mutex<Drawn> = Mutex::new(Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new() });
+static DRAWN: Mutex<Drawn> = Mutex::new(Drawn { signs: Vec::new(), shapes: Vec::new(), letters: Vec::new(), slides: Vec::new(), texts: Vec::new() });
 fn get<T: Copy>(at: usize) -> T {
     // SAFETY: a field of an object of the engine's, on a thread that works with it.
     unsafe { (at as *const T).read_unaligned() }
@@ -76,36 +187,48 @@ fn sign_of(d: &Drawn, mut thing: usize) -> Option<u32> {
 }
 /// Shapes of a view's list are drawn (what 0x636e70 gets: the step, and in `part` the context, the view and from where to where in its list).
 pub fn shapes(step: usize, part: [usize; 4]) {
-    if !crate::between::noting() || get::<i32>(step + at::STEP) != at::ON_SCREEN {
+    if !crate::between::noting() || !at::ON_SCREEN.contains(&get::<i32>(step + at::STEP)) {
         return;
     }
     let mut d = DRAWN.lock().unwrap();
-    if d.signs.is_empty() {
-        return;
-    }
     let [_, view, _, range] = part;
     let (order, list): (usize, usize) = (get(view + 0x5028), get(view + 0x5020));
     for i in range as u32 as i32..(range >> 32) as i32 {
         let entry = list + get::<u16>(order + i as usize * 8) as usize * 0x80;
-        if let Some(n) = sign_of(&d, get(get::<usize>(entry + 0x10) + at::OWNER)) {
+        let (object, piece): (usize, usize) = (get(entry + 0x10), get(entry + 0x18));
+        if let Some(n) = sign_of(&d, get(object + at::OWNER)) {
             d.shapes.push((get(entry + 0x40), n));
+        } else if d.slides.len() < 4000 && !crate::menus::is_stretched(entry) {
+            // SAFETY: an entry of the engine's list, which is drawn now, with its object and the piece of it.
+            let on = unsafe { Joint::of(object, piece) };
+            d.slides.push(Slide { rows: get(entry + 0x40), on });
         }
     }
 }
-/// Letters of a text (0x20f1d0 gets the part of it that begins at +0x140) were written: `n` of them, from `from` on.
-pub fn letters(text: usize, from: usize, n: usize) {
-    if n > 0 && crate::between::noting() {
-        letters_of(get(text - 0x140 + at::OWNER), from, n);
+/// Letters of a text (0x20f1d0 gets the part of it that begins at +0x140) were written: `n` of them, from `from` on, by a matrix. `way`: in which of the two ways a box is drawn just now (`SHIFTED`), if that one is.
+pub fn letters(text: usize, from: usize, n: usize, way: Option<usize>, matrix: usize) {
+    if n == 0 || !crate::between::noting() {
+        return;
     }
-}
-/// The same for a thing of the HUD.
-pub fn letters_of(thing: usize, from: usize, n: usize) {
-    if n > 0 && crate::between::noting() {
+    let text = text - 0x140;
+    if !letters_of(get(text + at::OWNER), from, n)
+        && let Some(t) = way.and_then(|w| Text::flat(text, SHIFTED[w], matrix))
+    {
         let mut d = DRAWN.lock().unwrap();
-        if let Some(s) = sign_of(&d, thing) {
-            d.letters.push((from, n * 28, s));
+        if d.texts.len() < 2000 {
+            d.texts.push((from, n * 28, t));
         }
     }
+}
+/// The same for a thing of the HUD: whether it hangs on a sign.
+pub fn letters_of(thing: usize, from: usize, n: usize) -> bool {
+    if n == 0 || !crate::between::noting() {
+        return false;
+    }
+    let mut d = DRAWN.lock().unwrap();
+    let s = sign_of(&d, thing);
+    d.letters.extend(s.map(|s| (from, n * 28, s)));
+    s.is_some()
 }
 impl Sign {
     /// Where its point is in the next frame, which has this sign; none if that is another one, or hangs on something else.
@@ -190,5 +313,19 @@ mod tests {
         // A quarter turn about the third axis, at (100, 200, 30).
         let m = [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 100.0, 200.0, 30.0, 1.0];
         assert_eq!(into_the_world(&[10.0, 5.0, 2.0], &m), [95.0, 210.0, 32.0]);
+    }
+    #[test]
+    fn a_shape_goes_with_its_joint() {
+        let joint = |size: f32, x: f32| [size, 0.0, 0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, x, 50.0, 0.0, 1.0];
+        // A box of 30 by 20 that stands 10 to the right of its joint; the joint goes 200 to the left.
+        let rows = [30.0, 0.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 110.0, 50.0, 0.0, 1.0];
+        let s = Slide { rows, on: Joint::at(joint(1.0, 100.0)) };
+        let d = s.goes(&joint(1.0, -100.0)).unwrap();
+        assert_eq!(d, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -200.0, 0.0, 0.0, 0.0]);
+        // It grows to twice its size where it is: the box too, and what it stands off.
+        let d = s.goes(&joint(2.0, 100.0)).unwrap();
+        assert_eq!([d[0], d[5], d[12], d[13]], [30.0, 20.0, 10.0, 0.0]);
+        assert_eq!(s.goes(&joint(1.0, 100.0)), None);
+        assert_eq!(s.goes(&joint(1.0, 900.0)), None);
     }
 }
