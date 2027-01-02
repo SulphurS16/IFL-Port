@@ -10,5 +10,6 @@
 - The port's own texts in 21 languages have not been read by native speakers.
 - Leaderboards are not available. The game plays offline.
 - The game can stutter if you play without preparing the shaders.
+- Without Resizable BAR the game can get several times slower while another game runs beside it. Close the other one.
 
 Found something else? Here is [how to report a bug](report-a-bug.md).

@@ -2,6 +2,16 @@
 
 What changed for players, newest first.
 
+## 0.1.3
+
+- Sparks, glass and debris bounce off the ground again and lie about. Since the first release they fell through it.
+- Explosions, smoke and fire cost the graphics card about a quarter less again and look the same. This isn't tested on smaller cards yet.
+- RX 7000 and 9000 cards draw with much shorter shaders, about a third as long in AMD's own compiler. AMD players are asked to prepare their shaders once more. This couldn't be tested on such a card yet.
+- New settings for the dead zones of the left and the right stick.
+- Menu pages, boxes and texts that slide move in the Frames In Between too.
+- There's twice the room for what is drawn in a frame, which matters with Shadow Distance and Detail Distance at 300 %.
+- When the FPS fall far, the log says what the graphics card was busy with and what the game waited for.
+
 ## 0.1.2
 
 - The open city runs faster. On the test PC that is about 15 % more FPS, on a rooftop and while running and dashing.
